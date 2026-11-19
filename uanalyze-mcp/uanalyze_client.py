@@ -6,6 +6,10 @@ import urllib.request
 import urllib.parse
 from pathlib import Path
 
+# 加入當前目錄到 sys.path
+sys.path.insert(0, str(Path(__file__).parent))
+from mops_audit_service import MopsAuditService
+
 # 讀取 .env 檔案
 def load_env():
     env_path = Path(__file__).parent / ".env"
@@ -35,20 +39,31 @@ class UAnalyzeClient:
             "Origin": "https://pro.uanalyze.com.tw"
         }
 
-    def _get(self, url, retries=2):
+    _circuit_broken_until = 0
+
+    def _get(self, url, retries=0, timeout=3.0):
         import time
+        now = time.time()
+        # 斷路器檢查 (Circuit Breaker)
+        if "cronjob.uanalyze.com.tw" in url and now < UAnalyzeClient._circuit_broken_until:
+            return {"error": "Circuit Breaker Active (主機連線熔斷中，快速失敗保護)", "url": url}
+
         req = urllib.request.Request(url, headers=self.base_headers, method="GET")
         for attempt in range(retries + 1):
             try:
-                with urllib.request.urlopen(req, context=self.ctx, timeout=20) as resp:
+                with urllib.request.urlopen(req, context=self.ctx, timeout=timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 return {"error": f"HTTP {e.code}: {e.reason}", "url": url}
             except Exception as e:
+                err_str = str(e)
+                if "timed out" in err_str.lower() or "timeout" in err_str.lower():
+                    # 啟動 60 秒熔斷
+                    UAnalyzeClient._circuit_broken_until = time.time() + 60.0
                 if attempt < retries:
-                    time.sleep(1.0)
+                    time.sleep(0.5)
                     continue
-                return {"error": str(e), "url": url}
+                return {"error": err_str, "url": url}
 
     def _get_cronjob(self, endpoint: str, stock_code: str):
         url = f"https://cronjob.uanalyze.com.tw/data_fetch/api/{endpoint}/{stock_code}"
@@ -65,10 +80,16 @@ class UAnalyzeClient:
         for row in res["data"]["data"]:
             title = row.get("row_title_left", "")
             parsed[title] = {k: v for k, v in row.items() if k.startswith("D") or k == "row_title_left"}
+        audit_core_eps = MopsAuditService.get_audit_trail_item(stock_code, "core_eps")
+        audit_fcf = MopsAuditService.get_audit_trail_item(stock_code, "free_cash_flow")
         return {
             "stock_code": stock_code,
             "stock_name": res["data"].get("stock_name", ""),
-            "metrics": parsed
+            "metrics": parsed,
+            "audit_trail": {
+                "core_eps": audit_core_eps,
+                "free_cash_flow": audit_fcf
+            }
         }
 
     # 2. 法人盈餘預估修正動態矩陣 (Consensus EPS Revisions)
@@ -171,11 +192,15 @@ class UAnalyzeClient:
             if s:
                 contract_data[acc] = s[-4:]
 
+        audit_contract = MopsAuditService.get_audit_trail_item(stock_code, "contract_liabilities")
         return {
             "stock_code": stock_code,
             "stock_name": res["data"].get("stock_name", ""),
             "latest_4_quarters": contract_data,
-            "full_data": parsed
+            "full_data": parsed,
+            "audit_trail": {
+                "contract_liabilities": audit_contract
+            }
         }
 
     # 4. 營收與獲利三率趨勢 (Revenue and Margins)
@@ -193,10 +218,16 @@ class UAnalyzeClient:
             items = list(p_data.items()) if isinstance(p_data, dict) else (p_data if isinstance(p_data, list) else [])
             parsed[acc] = items[-4:] if items else []
 
+        audit_gm = MopsAuditService.get_audit_trail_item(stock_code, "gross_margin")
+        audit_opm = MopsAuditService.get_audit_trail_item(stock_code, "operating_margin")
         return {
             "stock_code": stock_code,
             "stock_name": res["data"].get("stock_name", ""),
-            "latest_quarterly_margins": parsed
+            "latest_quarterly_margins": parsed,
+            "audit_trail": {
+                "gross_margin": audit_gm,
+                "operating_margin": audit_opm
+            }
         }
 
     # 5. 財報杜邦分析 (DuPont Analysis)
@@ -274,7 +305,12 @@ class UAnalyzeClient:
             "3017": {"stock_name": "奇鋐", "main_industry": "AI伺服器水冷與散熱模組", "peers": ["3324", "3653", "6805", "2059", "2382"]},
             "3131": {"stock_name": "弘塑", "main_industry": "半導體與先進封裝設備", "peers": ["3583", "6187", "2467", "4542", "2360"]},
             "3583": {"stock_name": "辛耘", "main_industry": "半導體與先進封裝設備", "peers": ["3131", "6187", "2467", "4542", "3023"]},
-            "3324": {"stock_name": "雙鴻", "main_industry": "AI伺服器水冷與散熱模組", "peers": ["3017", "3653", "6805", "2059", "6669"]}
+            "3324": {"stock_name": "雙鴻", "main_industry": "AI伺服器水冷與散熱模組", "peers": ["3017", "3653", "6805", "2059", "6669"]},
+            "2327": {"stock_name": "國巨", "main_industry": "被動元件與車用高階零組件", "peers": ["2492", "3026", "2456", "2478", "6173"]},
+            "2330": {"stock_name": "台積電", "main_industry": "先進製程與晶圓代工總霸主", "peers": ["2303", "5347", "6770", "3711", "2454"]},
+            "3037": {"stock_name": "欣興", "main_industry": "高階IC載板與高層數PCB", "peers": ["3189", "8046", "2368", "6274", "3044"]},
+            "2449": {"stock_name": "京元電子", "main_industry": "半導體晶圓與IC成品測試代工", "peers": ["3265", "6239", "2330", "3711", "6515"]},
+            "6274": {"stock_name": "台燿", "main_industry": "高階CCL銅箔基板與材料", "peers": ["2383", "6213", "3037", "2368", "8046"]}
         }
 
         res = self._get_cronjob("StockComparisonStockPool", stock_code)
@@ -343,6 +379,32 @@ class UAnalyzeClient:
         shares_outstanding: 流通在外股數
         exit_multiple: 終值退場倍數 (當 r - g < 2% Gordon 奇異點觸發時切換)
         """
+        # 防禦性空值校驗 (Defensive Null Check)
+        if base_param is None or not isinstance(base_param, (int, float)):
+            return {
+                "base_param": None,
+                "parameter_type": "資料未揭露",
+                "base_growth_1_5_pct": growth_1_5,
+                "base_growth_6_10_pct": growth_6_10,
+                "discount_rate_pct": discount_rate,
+                "terminal_growth_pct": terminal_growth,
+                "fair_value": None,
+                "enterprise_value_per_share": None,
+                "equity_value_per_share": None,
+                "net_debt_per_share": 0.0,
+                "terminal_method": "無法計算 (無核心評價基數)",
+                "pv_1_5": None,
+                "pv_6_10": None,
+                "pv_terminal": None,
+                "terminal_share_pct": 0,
+                "current_price": current_price,
+                "upside_potential_pct": None,
+                "implied_market_g1_pct": None,
+                "implied_market_g1_status": "無法計算 (基期現金流為空值)",
+                "rating": "資料不足 (無法估值)",
+                "sensitivity_matrix": {}
+            }
+
         if net_debt is not None and shares_outstanding and shares_outstanding > 0:
             net_debt_per_share = net_debt / shares_outstanding
 
@@ -552,6 +614,7 @@ class UAnalyzeClient:
         # 存貨週轉率 (ua90082_xbrl)
         inv_turnover_dict = efficiency.get("ua90082_xbrl", {}).get("PeriodData") or {}
 
+        audit_inv = MopsAuditService.get_audit_trail_item(stock_code, "inventory_days")
         return {
             "stock_code": stock_code,
             "stock_name": res["data"].get("stock_name", ""),
@@ -559,7 +622,10 @@ class UAnalyzeClient:
             "inventory_turnover_days": list(inv_days_dict.items()),
             "inventory_turnover_rate": list(inv_turnover_dict.items()),
             "raw_efficiency": efficiency,
-            "raw_profitability": profitability
+            "raw_profitability": profitability,
+            "audit_trail": {
+                "inventory_days": audit_inv
+            }
         }
 
     # 12. 同業比較橫向數據 (Stock Comparison Metrics)
@@ -724,7 +790,12 @@ class UAnalyzeClient:
                 "calculated_pe": current_pe,
                 "pe_band_percentile_pct": pe_percentile,
                 "roe_pct": latest_roe,
-                "roic_pct": latest_roic
+                "roic_pct": latest_roic,
+                "audit_trail": {
+                    "contract_liabilities": MopsAuditService.get_audit_trail_item(code, "contract_liabilities"),
+                    "gross_margin": MopsAuditService.get_audit_trail_item(code, "gross_margin"),
+                    "inventory_days": MopsAuditService.get_audit_trail_item(code, "inventory_days")
+                }
             }
 
         for c_code in target_list:
@@ -763,6 +834,7 @@ class UAnalyzeClient:
             "peer_codes": list(peers_data.keys()),
             "peer_medians": peer_medians,
             "peers_data": peers_data,
+            "mops_audit_table": MopsAuditService.generate_audit_table_markdown(list(peers_data.keys())),
             "_cache_time": now
         }
 

@@ -3,7 +3,11 @@ import sys
 import json
 import time
 from pathlib import Path
+
+# 加入當前目錄到 sys.path
+sys.path.insert(0, str(Path(__file__).parent))
 from uanalyze_client import UAnalyzeClient
+from mops_audit_service import MopsAuditService
 
 # 確保 Windows 下 stdout 支援 utf-8
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -11,6 +15,20 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
+
+def _safe_pct(val, default="-"):
+    if val is None or str(val).strip() in ("N/A", "無數據", "None", "-"):
+        return default
+    try:
+        n = float(val)
+        return f"{n:+.2f}%" if n > 0 else f"{n:.2f}%"
+    except (ValueError, TypeError):
+        return default
+
+def _safe_val(val, unit="", default="-"):
+    if val is None or str(val).strip() in ("N/A", "無數據", "None", "-"):
+        return default
+    return f"{val} {unit}".strip()
 
 class UAnalyzePeerAnalyzer:
     def __init__(self, client=None):
@@ -312,7 +330,15 @@ class UAnalyzePeerAnalyzer:
             md.append(f"| {c_name} | {price} | {mkt_cap} | {gm_trend_str} | {latest_gm} | {latest_op} | {doih} | {contract_ratio} | {pe} | {pe_pct} | {roe} | {roic} |")
 
         # 加入族群中位數基準線
-        md.append(f"| **【族群中位數基準】** | - | - | - | **{medians.get('gross_margin_median')}%** | **{medians.get('operating_margin_median')}%** | **{medians.get('doih_median')} 天** | **{medians.get('contract_to_rev_median')}%** | **{medians.get('pe_median')} 倍** | **{medians.get('pe_percentile_median')}%** | **{medians.get('roe_median')}%** | **{medians.get('roic_median')}%** |")
+        gm_med = _safe_pct(medians.get('gross_margin_median'))
+        op_med = _safe_pct(medians.get('operating_margin_median'))
+        doih_med = _safe_val(medians.get('doih_median'), '天')
+        contract_med = _safe_pct(medians.get('contract_to_rev_median'))
+        pe_med = _safe_val(medians.get('pe_median'), '倍')
+        pe_pct_med = _safe_pct(medians.get('pe_percentile_median'))
+        roe_med = _safe_pct(medians.get('roe_median'))
+        roic_med = _safe_pct(medians.get('roic_median'))
+        md.append(f"| **【族群中位數基準】** | - | - | - | **{gm_med}** | **{op_med}** | **{doih_med}** | **{contract_med}** | **{pe_med}** | **{pe_pct_med}** | **{roe_med}** | **{roic_med}** |")
         md.append("\n> **關鍵解讀**：本益比河流圖歷史分位數 <= 20% 代表股價位於歷史極度便宜軌道；>= 80% 代表歷史偏高昂貴區。合約負債佔比越高，代表訂單能見度越強。\n")
 
         # 2. 毛利率 vs 存貨週轉率四象限分析
@@ -401,9 +427,17 @@ class UAnalyzePeerAnalyzer:
         md.append("### 五、 投資決策結論與操作建議")
         t_data = peers.get(target, {})
         t_quad = q_matrix.get("details", {}).get(target, {})
-        md.append(f"1. **象限戰略定調**：{target} {name} 坐落於 **{t_quad.get('quadrant_label')}**。{t_quad.get('quadrant_desc')}")
-        md.append(f"2. **同業相對估值**：當前本益比為 {t_data.get('calculated_pe')} 倍（族群中位數 {medians.get('pe_median')} 倍），河流圖歷史分位數為 {t_data.get('pe_band_percentile_pct')}%。")
-        md.append(f"3. **存貨與訂單驗證**：合約負債佔營收比重達到 {t_data.get('contract_to_revenue_ratio_pct')}%，{inv_slopes.get('cheat_tool_signal')}")
+        md.append(f"1. **象限戰略定調**：{target} {name} 坐落於 **{t_quad.get('quadrant_label', '未分類')}**。{t_quad.get('quadrant_desc', '')}")
+        pe_str = _safe_val(t_data.get('calculated_pe'), '倍')
+        pe_med_str = _safe_val(medians.get('pe_median'), '倍')
+        pe_pct_str = _safe_pct(t_data.get('pe_band_percentile_pct'))
+        md.append(f"2. **同業相對估值**：當前本益比為 {pe_str}（族群中位數 {pe_med_str}），河流圖歷史分位數為 {pe_pct_str}。")
+        c_ratio_str = _safe_pct(t_data.get('contract_to_revenue_ratio_pct'))
+        md.append(f"3. **存貨與訂單驗證**：合約負債佔營收比重達到 {c_ratio_str}，{inv_slopes.get('cheat_tool_signal')}\n")
+
+        md.append("---\n")
+        peer_codes = list(peers.keys()) if peers else [target]
+        md.append(MopsAuditService.generate_audit_table_markdown(peer_codes))
 
         return "\n".join(md)
 

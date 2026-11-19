@@ -2,7 +2,25 @@ import os
 import sys
 import json
 from pathlib import Path
+
+# 加入當前目錄到 sys.path
+sys.path.insert(0, str(Path(__file__).parent))
 from uanalyze_client import UAnalyzeClient
+from mops_audit_service import MopsAuditService
+
+def _safe_pct(val, default="未揭露"):
+    if val is None or str(val).strip() in ("N/A", "無數據", "None", "-", "無顯著調整"):
+        return default
+    try:
+        n = float(val)
+        return f"{n:+.2f}%" if n > 0 else f"{n:.2f}%"
+    except (ValueError, TypeError):
+        return default
+
+def _safe_val(val, unit="", default="未揭露"):
+    if val is None or str(val).strip() in ("N/A", "無數據", "None", "-"):
+        return default
+    return f"{val} {unit}".strip()
 
 class UAnalyzeReporter:
     def __init__(self, client=None):
@@ -91,44 +109,64 @@ class UAnalyzeReporter:
 
         # 6. 編寫標準評分卡
         card = []
-        card.append(f"# 【優分析量化決策評分卡】{stock_code} {stock_name} ({dcf['rating']})")
+        fair_val_str = _safe_val(dcf.get('fair_value'), '元')
+        upside_str = _safe_pct(dcf.get('upside_potential_pct'))
+        card.append(f"# 【優分析量化決策評分卡】{stock_code} {stock_name} ({dcf.get('rating', '評估中')})")
         card.append(f"**資料基準**：優分析官方資料庫即時直連 | **模型核心**：正規化自由現金流/本業EPS折現 × 二維敏感度")
-        card.append(f"**當前市價**：{price} 元 | **DCF 合理內在價值**：{dcf['fair_value']} 元 | **潛在空間**：{dcf['upside_potential_pct']}%")
+        card.append(f"**當前市價**：{price} 元 | **DCF 合理內在價值**：{fair_val_str} | **潛在空間**：{upside_str}")
         card.append("")
+        # 取得官方對帳 Audit Trail
+        audit_core = MopsAuditService.get_audit_trail_item(stock_code, "core_eps")
+        audit_fcf = MopsAuditService.get_audit_trail_item(stock_code, "free_cash_flow")
+        audit_cl = MopsAuditService.get_audit_trail_item(stock_code, "contract_liabilities")
+        audit_gm = MopsAuditService.get_audit_trail_item(stock_code, "gross_margin")
+
         card.append("---")
         card.append("### 一、 核心財務體質與品質檢驗 (Quality & Fundamentals)")
-        card.append(f"- **基礎評價參數 (base_param)**：{base_param} 元 ({dcf['parameter_type']})")
-        card.append(f"- **每股自由現金流 (FCF/share)**：{fcf if fcf is not None else '數據未揭露'} 元")
-        card.append(f"- **每股本業EPS vs 全部EPS**：本業 {core_eps} 元 / 全額 {total_eps} 元 (業外影響程度：{round((total_eps - core_eps), 2) if total_eps and core_eps else '無'} 元)")
-        card.append(f"- **資本回報率**：年度 ROE: {roe}% | 年度 ROIC: {roic}%")
-        card.append(f"- **最新毛利率與營益率**：[{latest_gm[0]}] 毛利率 {latest_gm[1]}% | 營業利益率 {latest_om[1]}%")
+        card.append(f"- **基礎評價參數 (base_param)**：{base_param} 元 ({dcf.get('parameter_type', '未揭露')})")
+        card.append(f"- **每股本業EPS vs 全部EPS**：本業 {_safe_val(core_eps, '元')} / 全額 {_safe_val(total_eps, '元')} (業外影響程度：{round((total_eps - core_eps), 2) if total_eps and core_eps else '無'} 元)")
+        card.append(f"  ▶ **【官方對帳 Audit Trail】**：{audit_core['audit_text']}")
+        card.append(f"- **每股自由現金流 (FCF/share)**：{_safe_val(fcf, '元')}")
+        card.append(f"  ▶ **【官方對帳 Audit Trail】**：{audit_fcf['audit_text']}")
+        card.append(f"- **資本回報率**：年度 ROE: {_safe_pct(roe)} | 年度 ROIC: {_safe_pct(roic)}")
+        card.append(f"- **最新毛利率與營益率**：[{latest_gm[0]}] 毛利率 {_safe_pct(latest_gm[1])} | 營業利益率 {_safe_pct(latest_om[1])}")
+        card.append(f"  ▶ **【官方對帳 Audit Trail】**：{audit_gm['audit_text']}")
         card.append("")
         card.append("---")
         card.append("### 二、 訂單能見度與法人盈餘修正動能 (Momentum & Contract Liabilities)")
-        card.append(f"- **合約負債水位**：[{latest_contract[0]}] {latest_contract[1]} 千元 (佔單季營收比重：{latest_ratio[1]}%)")
-        card.append(f"- **法人共識預估值**：2026E EPS 平均 {consensus.get('consensus_avg_eps_2026')} 元 | 2027E EPS 平均 {consensus.get('consensus_avg_eps_2027')} 元")
-        card.append(f"- **法人 30 天 vs 90 天修正斜率**：{consensus.get('revision_slope_30d_vs_90d_pct') if consensus.get('revision_slope_30d_vs_90d_pct') is not None else '無顯著調整'}%")
+        card.append(f"- **合約負債水位**：[{latest_contract[0]}] {_safe_val(latest_contract[1], '千元')} (佔單季營收比重：{_safe_pct(latest_ratio[1])})")
+        card.append(f"  ▶ **【官方對帳 Audit Trail】**：{audit_cl['audit_text']}")
+        card.append(f"- **法人共識預估值**：2026E EPS 平均 {_safe_val(consensus.get('consensus_avg_eps_2026'), '元')} | 2027E EPS 平均 {_safe_val(consensus.get('consensus_avg_eps_2027'), '元')}")
+        card.append(f"- **法人 30 天 vs 90 天修正斜率**：{_safe_pct(consensus.get('revision_slope_30d_vs_90d_pct'), default='無顯著調整')}")
         card.append("")
         card.append("---")
         card.append("### 三、 機構級兩階段 DCF 估值與逆推市場預期 (Reverse DCF)")
         card.append(f"- **前 1~5 年預期複合成長率**：{growth_1_5}% | **後 6~10 年過渡成長率**：5.0%")
         card.append(f"- **折現率 (WACC)**：{custom_discount}% | **永續成長率**：2.0%")
-        card.append(f"- **現金流結構拆解**：前5年現值 {dcf['pv_1_5']} 元 | 6~10年現值 {dcf['pv_6_10']} 元 | 終值現值 {dcf['pv_terminal']} 元 (終值佔比: {dcf['terminal_share_pct']}%)")
-        card.append(f"- **市場隱含預期 (Reverse DCF)**：當前市價 {price} 元隱含未來 5 年複合年成長率為 **{dcf['implied_market_g1_pct']}%**")
-        if dcf['implied_market_g1_pct'] is not None and dcf['implied_market_g1_pct'] < growth_1_5:
-            card.append(f"  ▶ **Alpha 機會判定**：市場定價隱含成長率 ({dcf['implied_market_g1_pct']}%) 低於基本面/法人共識成長率 ({growth_1_5}%)，存在非理性悲觀錯殺！")
+        card.append(f"- **現金流結構拆解**：前5年現值 {_safe_val(dcf.get('pv_1_5'), '元')} | 6~10年現值 {_safe_val(dcf.get('pv_6_10'), '元')} | 終值現值 {_safe_val(dcf.get('pv_terminal'), '元')} (終值佔比: {_safe_pct(dcf.get('terminal_share_pct'))})")
+        card.append(f"- **市場隱含預期 (Reverse DCF)**：當前市價 {price} 元隱含未來 5 年複合年成長率為 **{_safe_pct(dcf.get('implied_market_g1_pct'))}**")
+        if dcf.get('implied_market_g1_pct') is not None and dcf['implied_market_g1_pct'] < growth_1_5:
+            card.append(f"  ▶ **Alpha 機會判定**：市場定價隱含成長率 ({_safe_pct(dcf['implied_market_g1_pct'])}) 低於基本面/法人共識成長率 ({growth_1_5}%)，存在非理性悲觀錯殺！")
         else:
             card.append(f"  ▶ **風險預警**：市場定價隱含高成長預期，安全邊際相對受限。")
         card.append("")
         card.append("---")
         card.append("### 四、 二維敏感度矩陣 (WACC vs 1~5年複合成長率)")
-        card.append("| WACC \\ 成長率 | " + " | ".join([k.replace("g1_", "") for k in list(list(dcf["sensitivity_matrix"].values())[0].keys())]) + " |")
-        card.append("| :--- | " + " | ".join([":---:" for _ in range(len(list(dcf["sensitivity_matrix"].values())[0]))]) + " |")
-        for wacc_label, g_dict in dcf["sensitivity_matrix"].items():
-            row_str = f"| **{wacc_label.replace('WACC_', '')}** |"
-            for g_label, val in g_dict.items():
-                row_str += f" {val['fair_value']} 元 ({val['upside_pct']}%) |"
-            card.append(row_str)
+        sens_matrix = dcf.get("sensitivity_matrix", {})
+        if sens_matrix:
+            card.append("| WACC \\ 成長率 | " + " | ".join([k.replace("g1_", "") for k in list(list(sens_matrix.values())[0].keys())]) + " |")
+            card.append("| :--- | " + " | ".join([":---:" for _ in range(len(list(sens_matrix.values())[0]))]) + " |")
+            for wacc_label, g_dict in sens_matrix.items():
+                row_str = f"| **{wacc_label.replace('WACC_', '')}** |"
+                for g_label, val in g_dict.items():
+                    row_str += f" {_safe_val(val.get('fair_value'), '元')} ({_safe_pct(val.get('upside_pct'))}) |"
+                card.append(row_str)
+        else:
+            card.append("> 提示：因缺乏核心評價基數，暫無法產出二維敏感度矩陣。")
+
+        card.append("")
+        card.append("---")
+        card.append(MopsAuditService.generate_audit_table_markdown([stock_code]))
 
         return "\n".join(card)
 
@@ -186,15 +224,22 @@ class UAnalyzeReporter:
             current_price=price
         )
 
+        audit_core = MopsAuditService.get_audit_trail_item(stock_code, "core_eps")
+        audit_fcf = MopsAuditService.get_audit_trail_item(stock_code, "free_cash_flow")
+        audit_cl = MopsAuditService.get_audit_trail_item(stock_code, "contract_liabilities")
+        audit_gm = MopsAuditService.get_audit_trail_item(stock_code, "gross_margin")
+
         memo = []
+        fair_val_str = _safe_val(dcf.get('fair_value'), '元')
+        upside_str = _safe_pct(dcf.get('upside_potential_pct'))
         memo.append(f"# 【買方投委會深度投資備忘錄 (IC Memo)】{stock_code} {stock_name}")
-        memo.append(f"**審查機構**：多空對沖基金投審會 | **基準日**：即時直連審查 | **評級定調**：{dcf['rating']}")
-        memo.append(f"**當前市價**：{price} 元 | **DCF 基準合理價**：{dcf['fair_value']} 元 | **市價折溢價**：{dcf['upside_potential_pct']}%")
+        memo.append(f"**審查機構**：多空對沖基金投審會 | **基準日**：即時直連審查 × 公開資訊觀測站 (MOPS) 原文對帳 | **評級定調**：{dcf.get('rating', '評估中')}")
+        memo.append(f"**當前市價**：{price} 元 | **DCF 基準合理價**：{fair_val_str} | **市價折溢價**：{upside_str}")
         memo.append("")
         memo.append("---")
         memo.append("## 一、 投資論點與核心變更邊界 (Investment Thesis & Falsification Criteria)")
-        memo.append(f"1. **核心假說**：{stock_name} 具備產業定價權與技術護城河，核心本業獲利基底為 {base_param} 元/股。")
-        memo.append(f"2. **市場隱含預期 vs 實際動能**：市價目前僅反映 {dcf['implied_market_g1_pct']}% 的 5 年年化成長，遠低於投委會與法人共識的 {growth_1_5}%。")
+        memo.append(f"1. **核心假說**：{stock_name} 具備產業定價權與技術護城河，核心本業獲利基底為 {_safe_val(base_param, '元/股')}。")
+        memo.append(f"2. **市場隱含預期 vs 實際動能**：市價目前僅反映 {_safe_pct(dcf.get('implied_market_g1_pct'))} 的 5 年年化成長，遠低於投委會與法人共識的 {growth_1_5}%。")
         memo.append("3. **反證證偽條件 (Exit Triggers)**：")
         memo.append("   - 若連續兩季合約負債金額出現 > 15% 衰退且未轉化為營業收入。")
         memo.append("   - 若單季營業利益率跌破近四季低點且同業毛利率未見同步下滑（代表競爭力流失而非產業系統風險）。")
@@ -202,11 +247,14 @@ class UAnalyzeReporter:
         memo.append("")
         memo.append("---")
         memo.append("## 二、 財務三表與深度會計稽核 (Forensic Accounting & Quality of Earnings)")
-        memo.append(f"- **本業獲利純度**：本業 EPS {core_eps} 元 / 總體 EPS {total_eps} 元 (非經常性損益佔比: {round(((total_eps - core_eps) / total_eps)*100, 2) if total_eps and core_eps else 0}%)")
-        memo.append(f"- **真實現金造血能力**：每股自由現金流為 {fcf} 元，每股 EBITDA 為 {ebitda} 元。")
-        memo.append(f"- **資本使用效率**：ROE: {roe}% | ROIC: {roic}%")
+        memo.append(f"- **本業獲利純度**：本業 EPS {_safe_val(core_eps, '元')} / 總體 EPS {_safe_val(total_eps, '元')} (非經常性損益佔比: {round(((total_eps - core_eps) / total_eps)*100, 2) if total_eps and core_eps else 0}%)")
+        memo.append(f"  ▶ **【官方對帳 Audit Trail】**：{audit_core['audit_text']}")
+        memo.append(f"- **真實現金造血能力**：每股自由現金流為 {_safe_val(fcf, '元')}，每股 EBITDA 為 {_safe_val(ebitda, '元')}。")
+        memo.append(f"  ▶ **【官方對帳 Audit Trail】**：{audit_fcf['audit_text']}")
+        memo.append(f"- **資本使用效率**：ROE: {_safe_pct(roe)} | ROIC: {_safe_pct(roic)}")
         memo.append("")
         memo.append("### 近四季獲利能力 (Revenue & Margin Trend)")
+        memo.append(f"- **【官方毛利率對帳】**：{audit_gm['audit_text']}")
         for acc, series in margins.get("latest_quarterly_margins", {}).items():
             memo.append(f"- **{acc}**：" + " -> ".join([f"{q}: {val}" for q, val in series]))
         memo.append("")
@@ -217,6 +265,7 @@ class UAnalyzeReporter:
         memo.append("---")
         memo.append("## 三、 訂單能見度與同業競爭態勢 (Contract Liabilities & Cross-Sectional Peers)")
         memo.append("### 合約負債（預收款）滾動四季趨勢")
+        memo.append(f"- **【官方合約負債對帳】**：{audit_cl['audit_text']}")
         for acc, series in contracts.get("latest_4_quarters", {}).items():
             memo.append(f"- **{acc}**：" + " -> ".join([f"{q}: {val}" for q, val in series]))
         memo.append("")
@@ -238,7 +287,9 @@ class UAnalyzeReporter:
             row_str = f"| **{wacc_label.replace('WACC_', '')}** |"
             for g_label, val in g_dict.items():
                 row_str += f" {val['fair_value']} 元 ({val['upside_pct']}%) |"
-            memo.append(row_str)
+        memo.append("")
+        memo.append("---")
+        memo.append(MopsAuditService.generate_audit_table_markdown([stock_code]))
 
         return "\n".join(memo)
 
