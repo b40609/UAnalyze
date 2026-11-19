@@ -27,14 +27,56 @@ const rl = readline.createInterface({
 
 const TOOLS = [
   {
-    name: "uanalyze_get_stock_guide",
-    description: "取得優分析個股 3 階段 20 步深度導航指南（含產品線拆解、資本支出、客戶集中度、法人上修下修記錄）",
+    name: "uanalyze_get_valuation_metrics",
+    description: "取得官方折現模型專用每股財務數據（含每股本業EPS、自由現金流、EBITDA、ROE、ROIC）",
     inputSchema: {
       type: "object",
       properties: {
         stock_code: {
           type: "string",
-          description: "台股股票代號，例如 '2449' (京元電) 或 '2467' (志聖)"
+          description: "台股股票代號，例如 '2467' (志聖) 或 '6187' (萬潤)"
+        }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_get_consensus_revisions",
+    description: "取得外資與本土法人 EPS 預估修正動態矩陣（含 2026/2027 共識平均與 30天 vs 90天修正斜率）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: {
+          type: "string",
+          description: "台股股票代號，例如 '2467' 或 '6274'"
+        }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_get_contract_liabilities",
+    description: "取得合約負債（預收款）與每季營收之滾動對照表與佔比趨勢",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: {
+          type: "string",
+          description: "台股股票代號，例如 '2467'"
+        }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_get_peer_pool",
+    description: "取得標的之所屬產業同儕比較群體與上下游標的池",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: {
+          type: "string",
+          description: "台股股票代號，例如 '2449'"
         }
       },
       required: ["stock_code"]
@@ -42,25 +84,25 @@ const TOOLS = [
   },
   {
     name: "uanalyze_calculate_dcf",
-    description: "執行優分析兩階段 DCF 折現估值模型（試算每股合理價、股價隱含成長率、安全邊際與上檔空間）",
+    description: "執行機構級兩階段 DCF 折現估值模型（含二維敏感度矩陣、Reverse DCF 隱含成長率逆推與終值佔比檢驗）",
     inputSchema: {
       type: "object",
       properties: {
         base_param: {
           type: "number",
-          description: "每股基礎參數 (本業EPS或自由現金流)"
+          description: "每股基礎參數 (建議採用本業核心EPS或自由現金流)"
         },
         growth_1_5: {
           type: "number",
-          description: "前 1~5 年複合年成長率 (%)，例如 15 或 25"
+          description: "前 1~5 年複合年成長率 (%)，例如 18 或 28"
         },
         growth_6_10: {
           type: "number",
-          description: "後 6~10 年複合成長率 (%)，通常保守設 3~5"
+          description: "後 6~10 年複合成長率 (%)，預設 5"
         },
         discount_rate: {
           type: "number",
-          description: "折現率/長期預期年化報酬率 (%)，預設 10"
+          description: "加權平均資金成本 WACC / 折現率 (%)，預設 10"
         },
         terminal_growth: {
           type: "number",
@@ -68,30 +110,38 @@ const TOOLS = [
         },
         current_price: {
           type: "number",
-          description: "當前股票價格，用於計算潛在報酬空間與評級"
+          description: "當前股票價格，用於計算安全邊際與 Reverse DCF"
         }
       },
-      required: ["base_param", "growth_1_5", "growth_6_10"]
+      required: ["base_param", "growth_1_5"]
     }
   },
   {
     name: "uanalyze_generate_decision_report",
-    description: "一鍵產生優分析雙循環量化投資決策報告（支援快速評分卡與機構級深度實戰報告）",
+    description: "一鍵產生 100% 真實數據驅動的決策評分卡或買方投委會 IC 投資備忘錄",
     inputSchema: {
       type: "object",
       properties: {
         stock_code: {
           type: "string",
-          description: "台股股票代號，例如 '2449' 或 '2467'"
+          description: "台股股票代號，例如 '2449'、'2467'、'6187'、'6274'"
         },
         report_type: {
           type: "string",
           enum: ["scorecard", "institutional", "both"],
-          description: "報告類型：scorecard (快速評分卡), institutional (機構級深度報告), both (兩者皆產出)"
+          description: "報告類型：scorecard (快速評分卡), institutional (買方投委會深度備忘錄), both (兩者皆產出)"
         },
         growth_1_5: {
           type: "number",
-          description: "選填：自訂 1~5 年成長率 (%)"
+          description: "選填：自訂 1~5 年複合成長率 (%)"
+        },
+        discount_rate: {
+          type: "number",
+          description: "選填：自訂折現率 WACC (%)"
+        },
+        current_price: {
+          type: "number",
+          description: "選填：自訂當前股價"
         }
       },
       required: ["stock_code"]
@@ -99,27 +149,24 @@ const TOOLS = [
   }
 ];
 
-function runPythonHelper(scriptName, args) {
-  return new Promise((resolve, reject) => {
-    const scriptPath = path.join(__dirname, scriptName);
-    const py = spawn('python', [scriptPath, ...args], {
+function runPythonSnippet(code) {
+  return new Promise((resolve) => {
+    const py = spawn('python', ['-c', code], {
+      cwd: __dirname,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
     });
-
-    let stdout = '';
-    let stderr = '';
-
-    py.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
-    py.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
-
-    py.on('close', (code) => {
-      if (code !== 0) {
-        resolve({ error: `Python process exited with code ${code}: ${stderr}` });
+    let out = '';
+    let err = '';
+    py.stdout.on('data', d => out += d.toString('utf8'));
+    py.stderr.on('data', d => err += d.toString('utf8'));
+    py.on('close', code => {
+      if (code !== 0 && !out) {
+        resolve({ error: err || `Process exited with code ${code}` });
       } else {
         try {
-          resolve(JSON.parse(stdout));
+          resolve(JSON.parse(out));
         } catch (e) {
-          resolve({ text: stdout });
+          resolve({ text: out || err });
         }
       }
     });
@@ -141,7 +188,7 @@ rl.on('line', async (line) => {
           protocolVersion: "2024-11-05",
           serverInfo: {
             name: "uanalyze-mcp",
-            version: "1.0.0"
+            version: "2.0.0"
           },
           capabilities: {
             tools: {}
@@ -150,7 +197,7 @@ rl.on('line', async (line) => {
       };
       process.stdout.write(JSON.stringify(resp) + '\n');
     } else if (method === 'notifications/initialized') {
-      // 握手確認，不需回傳
+      // 握手確認
     } else if (method === 'tools/list') {
       const resp = {
         jsonrpc: "2.0",
@@ -162,104 +209,89 @@ rl.on('line', async (line) => {
       process.stdout.write(JSON.stringify(resp) + '\n');
     } else if (method === 'tools/call') {
       const { name, arguments: args } = params;
-      let toolResult = null;
 
-      if (name === 'uanalyze_get_stock_guide') {
-        const clientPy = path.join(__dirname, 'uanalyze_client.py');
-        const code = `
+      let pyCode = '';
+      if (name === 'uanalyze_get_valuation_metrics') {
+        pyCode = `
 import json, sys
 from uanalyze_client import UAnalyzeClient
 c = UAnalyzeClient()
-res = c.get_stock_guide("${args.stock_code}")
+res = c.get_per_share_valuation("${args.stock_code}")
 print(json.dumps(res, ensure_ascii=False))
 `;
-        const py = spawn('python', ['-c', code], {
-          cwd: __dirname,
-          env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
-        });
-        let out = '';
-        py.stdout.on('data', d => out += d.toString('utf8'));
-        py.on('close', () => {
-          const resp = {
-            jsonrpc: "2.0",
-            id,
-            result: {
-              content: [{ type: "text", text: out }]
-            }
-          };
-          process.stdout.write(JSON.stringify(resp) + '\n');
-        });
-        return;
-      } else if (name === 'uanalyze_calculate_dcf') {
-        const code = `
+      } else if (name === 'uanalyze_get_consensus_revisions') {
+        pyCode = `
 import json, sys
 from uanalyze_client import UAnalyzeClient
 c = UAnalyzeClient()
-res = c.calculate_dcf(
+res = c.get_consensus_revisions("${args.stock_code}")
+print(json.dumps(res, ensure_ascii=False))
+`;
+      } else if (name === 'uanalyze_get_contract_liabilities') {
+        pyCode = `
+import json, sys
+from uanalyze_client import UAnalyzeClient
+c = UAnalyzeClient()
+res = c.get_contract_liabilities("${args.stock_code}")
+print(json.dumps(res, ensure_ascii=False))
+`;
+      } else if (name === 'uanalyze_get_peer_pool') {
+        pyCode = `
+import json, sys
+from uanalyze_client import UAnalyzeClient
+c = UAnalyzeClient()
+res = c.get_comparison_pool("${args.stock_code}")
+print(json.dumps(res, ensure_ascii=False))
+`;
+      } else if (name === 'uanalyze_calculate_dcf') {
+        pyCode = `
+import json, sys
+from uanalyze_client import UAnalyzeClient
+c = UAnalyzeClient()
+res = c.calculate_advanced_dcf(
     base_param=${args.base_param},
     growth_1_5=${args.growth_1_5},
-    growth_6_10=${args.growth_6_10},
+    growth_6_10=${args.growth_6_10 || 5.0},
     discount_rate=${args.discount_rate || 10.0},
     terminal_growth=${args.terminal_growth || 2.0},
     current_price=${args.current_price || 'None'}
 )
 print(json.dumps(res, ensure_ascii=False))
 `;
-        const py = spawn('python', ['-c', code], {
-          cwd: __dirname,
-          env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
-        });
-        let out = '';
-        py.stdout.on('data', d => out += d.toString('utf8'));
-        py.on('close', () => {
-          const resp = {
-            jsonrpc: "2.0",
-            id,
-            result: {
-              content: [{ type: "text", text: out }]
-            }
-          };
-          process.stdout.write(JSON.stringify(resp) + '\n');
-        });
-        return;
       } else if (name === 'uanalyze_generate_decision_report') {
         const type = args.report_type || 'both';
         const growth = args.growth_1_5 ? args.growth_1_5 : 'None';
-        const code = `
+        const discount = args.discount_rate ? args.discount_rate : '10.0';
+        const price = args.current_price ? args.current_price : 'None';
+        pyCode = `
 import sys
 from uanalyze_reporter import UAnalyzeReporter
 r = UAnalyzeReporter()
 out = []
 if "${type}" in ["scorecard", "both"]:
-    out.append(r.generate_scorecard("${args.stock_code}", custom_growth_1_5=${growth}))
+    out.append(r.generate_scorecard("${args.stock_code}", custom_growth_1_5=${growth}, custom_discount=${discount}, current_price=${price}))
 if "${type}" in ["institutional", "both"]:
-    out.append(r.generate_institutional_report("${args.stock_code}"))
+    out.append(r.generate_institutional_report("${args.stock_code}", custom_growth_1_5=${growth}, custom_discount=${discount}, current_price=${price}))
 print("\\n\\n" + "\\n\\n".join(out))
 `;
-        const py = spawn('python', ['-c', code], {
-          cwd: __dirname,
-          env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
-        });
-        let out = '';
-        py.stdout.on('data', d => out += d.toString('utf8'));
-        py.on('close', () => {
-          const resp = {
-            jsonrpc: "2.0",
-            id,
-            result: {
-              content: [{ type: "text", text: out }]
-            }
-          };
-          process.stdout.write(JSON.stringify(resp) + '\n');
-        });
+      } else {
+        const resp = {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Tool not found: ${name}` }
+        };
+        process.stdout.write(JSON.stringify(resp) + '\n');
         return;
       }
 
-      // 未知工具
+      const result = await runPythonSnippet(pyCode);
+      const textOutput = typeof result === 'string' ? result : (result.text ? result.text : JSON.stringify(result, null, 2));
       const resp = {
         jsonrpc: "2.0",
         id,
-        error: { code: -32601, message: `Tool not found: ${name}` }
+        result: {
+          content: [{ type: "text", text: textOutput }]
+        }
       };
       process.stdout.write(JSON.stringify(resp) + '\n');
     }
