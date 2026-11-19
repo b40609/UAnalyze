@@ -118,11 +118,12 @@ class UAnalyzeReporter:
         # 6. 編寫標準評分卡
         card = []
         fair_val_str = _safe_val(dcf.get('fair_value'), '元')
+        upside_str = _safe_pct(dcf.get('upside_potential_pct'))
         limit_down_str = "【跌停鎖死】" if rt_quote.get("is_limit_down") else ""
         card.append(f"# 【優分析量化決策評分卡】{stock_code} {stock_name} ({dcf.get('rating', '評估中')})")
         card.append(f"**即時現貨行情**：{price} 元 ({rt_quote.get('change_pct', 0.0):+}% {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
         if price_warning_str:
-            card.append(f"> ⚠️ **{price_warning_str}**")
+            card.append(f"> **[PRICE GUARD ALERT]** {price_warning_str}")
         card.append(f"**模型核心**：正規化自由現金流/本業EPS折現 × 二維敏感度 | **DCF 合理價值**：{fair_val_str} | **潛在空間**：{upside_str}")
         card.append("")
         # 取得官方對帳 Audit Trail
@@ -237,7 +238,8 @@ class UAnalyzeReporter:
             growth_6_10=5.0,
             discount_rate=custom_discount,
             terminal_growth=2.0,
-            current_price=price
+            current_price=price,
+            stock_code=stock_code
         )
 
         audit_core = MopsAuditService.get_audit_trail_item(stock_code, "core_eps")
@@ -252,7 +254,7 @@ class UAnalyzeReporter:
         memo.append(f"# 【買方投委會深度投資備忘錄 (IC Memo)】{stock_code} {stock_name}")
         memo.append(f"**即時現貨行情**：{price} 元 ({rt_quote.get('change_pct', 0.0):+}% {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
         if price_warning_str:
-            memo.append(f"> ⚠️ **{price_warning_str}**")
+            memo.append(f"> **[PRICE GUARD ALERT]** {price_warning_str}")
         memo.append(f"**審查機構**：多空對沖基金投審會 | **評級定調**：{dcf.get('rating', '評估中')} | **DCF 基準合理價**：{fair_val_str} | **市價折溢價**：{upside_str}")
         memo.append("")
         memo.append("---")

@@ -298,6 +298,20 @@ const TOOLS = [
         }
       }
     }
+  },
+  {
+    name: "uanalyze_get_realtime_quote",
+    description: "取得台股上市 (TWSE) 與上櫃 (TPEX) 即時現貨行情 (含雙源容災、60秒快取、現價、漲跌幅、跌停判定、交易時間戳記)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: {
+          type: "string",
+          description: "台股股票代號，例如 '6187' (萬潤), '2330' (台積電), '2327' (國巨)"
+        }
+      },
+      required: ["stock_code"]
+    }
   }
 ];
 

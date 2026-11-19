@@ -48,6 +48,7 @@ def handle_request():
             current_price = float(args["current_price"]) if args.get("current_price") is not None else None
             is_fcf = bool(args.get("is_fcf", False))
             net_debt_per_share = float(args.get("net_debt_per_share", 0.0))
+            stock_code = str(args.get("stock_code", "")).strip() or None
             res = c.calculate_advanced_dcf(
                 base_param=base_param,
                 growth_1_5=growth_1_5,
@@ -56,8 +57,15 @@ def handle_request():
                 terminal_growth=terminal_growth,
                 current_price=current_price,
                 is_fcf=is_fcf,
-                net_debt_per_share=net_debt_per_share
+                net_debt_per_share=net_debt_per_share,
+                stock_code=stock_code
             )
+            print(json.dumps(res, ensure_ascii=False))
+
+        elif tool_name == "uanalyze_get_realtime_quote":
+            from realtime_quote_provider import get_realtime_quote
+            stock_code = str(args.get("stock_code", "")).strip()
+            res = get_realtime_quote(stock_code)
             print(json.dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_generate_decision_report":

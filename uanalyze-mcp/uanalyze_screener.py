@@ -95,6 +95,18 @@ class UAnalyzeScreener:
             except Exception:
                 pass
 
+        # 0. 即時現貨行情 (Realtime Quote Guard)
+        from realtime_quote_provider import get_realtime_quote
+        rt_quote = None
+        current_price = None
+        rt_name = None
+        try:
+            rt_quote = get_realtime_quote(stock_code)
+            current_price = rt_quote.get("current_price")
+            rt_name = rt_quote.get("stock_name")
+        except Exception:
+            pass
+
         # 1. 抓取合約負債 (Contract Liabilities)
         contracts = self.client.get_contract_liabilities(stock_code)
         contract_series = contracts.get("latest_4_quarters", {}).get("合約負債", [])
@@ -199,7 +211,9 @@ class UAnalyzeScreener:
 
         factors = {
             "stock_code": stock_code,
-            "stock_name": stock_name,
+            "stock_name": rt_name or stock_name,
+            "current_price": current_price,
+            "realtime_quote": rt_quote,
             # 合約負債
             "contract_latest_quarter": latest_contract_quarter,
             "contract_latest_val": contract_latest_val,
