@@ -31,6 +31,9 @@ description: 使用優分析 (UAnalyze) 官方付費端點量化數據庫（本�
 - `uanalyze_get_consensus_revisions(stock_code)`：取得外資與本土法人 EPS 預估修正動態矩陣（含 2026/2027 共識平均與 30天 vs 90天修正斜率）。
 - `uanalyze_get_contract_liabilities(stock_code)`：取得合約負債（預收款）與每季營收對照表。
 - `uanalyze_get_peer_pool(stock_code)`：取得所屬產業同儕比較群體。
+- `uanalyze_analyze_transcript(stock_code)`：取得最新法說會逐字稿 NLP 分析（含 CAPEX 資本支出展望、訂單能見度、管理層 Bullish/Bearish 多空語意與信心指數、CoWoS/液冷/ASIC/車用/庫存關鍵字強度）。
+- `uanalyze_peer_matrix(stock_code)`：同業橫斷面比價矩陣、毛利率 vs 存貨週轉率四象限定位與細項存貨斜率熱圖。
+- `uanalyze_screener(strategy)`：全市場策略選股掃描器（作弊工具 ALT+3、訂單能見度 ALT+4、ROIC ALT+5）。
 
 ### 第二步：盈餘品質稽核（Forensic Accounting）
 - 檢驗本業獲利純度：`非經常性損益佔比 = (每股EPS - 每股本業EPS) / 每股EPS * 100%`。

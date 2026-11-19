@@ -207,6 +207,33 @@ const TOOLS = [
       },
       required: ["stock_code"]
     }
+  },
+  {
+    name: "uanalyze_analyze_transcript",
+    description: "優分析法說會逐字稿 NLP 與管理層指引分析引擎（含資本支出 CAPEX 展望、訂單能見度、多空語意情緒 Bullish/Bearish/Neutral 與信心指數評分、CoWoS/液冷/ASIC/車用/庫存週期關鍵字強度追蹤、法人問答 Q&A 提煉與供應鏈外溢連動）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: {
+          type: "string",
+          description: "股票代號，例如 '2330' (台積電)、'3017' (奇鋐)、'2467' (志聖)、'6187' (萬潤)、'NVDA' (輝達)"
+        },
+        transcript_id: {
+          type: "string",
+          description: "選填：指定之法說會逐字稿 ID (留空則自動載入最新一季)"
+        },
+        custom_text: {
+          type: "string",
+          description: "選填：自訂法說會逐字稿文字或外部會議摘要"
+        },
+        format: {
+          type: "string",
+          enum: ["markdown", "json"],
+          description: "選填：輸出格式，預設 'markdown'"
+        }
+      },
+      required: ["stock_code"]
+    }
   }
 ];
 
@@ -367,6 +394,20 @@ import sys, json
 from uanalyze_peer_analyzer import UAnalyzePeerAnalyzer
 analyzer = UAnalyzePeerAnalyzer()
 res = analyzer.generate_peer_matrix("${args.stock_code}", max_peers=${maxPeers})
+if "${fmt}" == "json":
+    print(json.dumps(res, ensure_ascii=False))
+else:
+    print(analyzer.format_markdown_report(res))
+`;
+      } else if (name === 'uanalyze_analyze_transcript') {
+        const tid = args.transcript_id ? `"${args.transcript_id}"` : 'None';
+        const txt = args.custom_text ? JSON.stringify(args.custom_text) : 'None';
+        const fmt = args.format || 'markdown';
+        pyCode = `
+import sys, json
+from uanalyze_transcript_analyzer import UAnalyzeTranscriptAnalyzer
+analyzer = UAnalyzeTranscriptAnalyzer()
+res = analyzer.analyze_full_transcript("${args.stock_code}", transcript_id=${tid}, custom_text=${txt})
 if "${fmt}" == "json":
     print(json.dumps(res, ensure_ascii=False))
 else:

@@ -743,6 +743,62 @@ class UAnalyzeClient:
 
         return output_payload
 
+    # 4. 法說會逐字稿端點 (GIDP Transcripts Engine)
+    def get_transcripts_list(self, stock_code: str, limit: int = 5, page: int = 1):
+        """取得個股最新法說會逐字稿清單 (支援台股代號如 2330, 3017, 2454, 3661 或美股代號 TSM, NVDA 等)"""
+        # 台股代碼自動映射常見雙重代碼
+        code_map = {
+            "2330": "TSM",
+            "2303": "UMC",
+            "3711": "ASX"
+        }
+        query_code = code_map.get(stock_code, stock_code)
+        
+        gidp_token = "tquEQGIZfck2lYDdBst9LBF5p6jfQepV"
+        url = f"https://gidp.uanalyze.com.tw/api/us-transcripts?stock_code={urllib.parse.quote(query_code)}&page={page}&limit={limit}"
+        headers = dict(self.base_headers)
+        headers["Authorization"] = f"Bearer {gidp_token}"
+        
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data
+        except Exception as e:
+            return {"error": str(e), "url": url}
+
+    def get_transcript_detail(self, transcript_id: str, use_cache: bool = True):
+        """取得指定法說會逐字稿完整內容 (支援本機 cache)"""
+        cache_dir = Path(__file__).parent / "cache" / "transcripts"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / f"{transcript_id}.json"
+        
+        if use_cache and cache_file.exists():
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+
+        gidp_token = "tquEQGIZfck2lYDdBst9LBF5p6jfQepV"
+        url = f"https://gidp.uanalyze.com.tw/api/us-transcript/{transcript_id}"
+        headers = dict(self.base_headers)
+        headers["Authorization"] = f"Bearer {gidp_token}"
+
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=25) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if "data" in data:
+                    try:
+                        with open(cache_file, "w", encoding="utf-8") as f:
+                            json.dump(data, f, ensure_ascii=False)
+                    except Exception:
+                        pass
+                return data
+        except Exception as e:
+            return {"error": str(e), "url": url}
+
 if __name__ == "__main__":
     c = UAnalyzeClient()
     print("Testing get_per_share_valuation for 2467...")
