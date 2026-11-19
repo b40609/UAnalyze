@@ -301,9 +301,10 @@ const TOOLS = [
   }
 ];
 
-function runPythonSnippet(code) {
+function runPythonTool(toolName, argsObj) {
   return new Promise((resolve) => {
-    const py = spawn('python', ['-c', code], {
+    const bridgeScript = path.join(__dirname, 'bridge.py');
+    const py = spawn('python', [bridgeScript], {
       cwd: __dirname,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
     });
@@ -322,6 +323,10 @@ function runPythonSnippet(code) {
         }
       }
     });
+
+    const payload = JSON.stringify({ tool: toolName, args: argsObj || {} });
+    py.stdin.write(payload);
+    py.stdin.end();
   });
 }
 
@@ -362,163 +367,8 @@ rl.on('line', async (line) => {
     } else if (method === 'tools/call') {
       const { name, arguments: args } = params;
 
-      let pyCode = '';
-      if (name === 'uanalyze_get_valuation_metrics') {
-        pyCode = `
-import json, sys
-from uanalyze_client import UAnalyzeClient
-c = UAnalyzeClient()
-res = c.get_per_share_valuation("${args.stock_code}")
-print(json.dumps(res, ensure_ascii=False))
-`;
-      } else if (name === 'uanalyze_get_consensus_revisions') {
-        pyCode = `
-import json, sys
-from uanalyze_client import UAnalyzeClient
-c = UAnalyzeClient()
-res = c.get_consensus_revisions("${args.stock_code}")
-print(json.dumps(res, ensure_ascii=False))
-`;
-      } else if (name === 'uanalyze_get_contract_liabilities') {
-        pyCode = `
-import json, sys
-from uanalyze_client import UAnalyzeClient
-c = UAnalyzeClient()
-res = c.get_contract_liabilities("${args.stock_code}")
-print(json.dumps(res, ensure_ascii=False))
-`;
-      } else if (name === 'uanalyze_get_peer_pool') {
-        pyCode = `
-import json, sys
-from uanalyze_client import UAnalyzeClient
-c = UAnalyzeClient()
-res = c.get_comparison_pool("${args.stock_code}")
-print(json.dumps(res, ensure_ascii=False))
-`;
-      } else if (name === 'uanalyze_calculate_dcf') {
-        pyCode = `
-import json, sys
-from uanalyze_client import UAnalyzeClient
-c = UAnalyzeClient()
-res = c.calculate_advanced_dcf(
-    base_param=${args.base_param},
-    growth_1_5=${args.growth_1_5},
-    growth_6_10=${args.growth_6_10 || 5.0},
-    discount_rate=${args.discount_rate || 10.0},
-    terminal_growth=${args.terminal_growth || 2.0},
-    current_price=${args.current_price || 'None'}
-)
-print(json.dumps(res, ensure_ascii=False))
-`;
-      } else if (name === 'uanalyze_generate_decision_report') {
-        const type = args.report_type || 'both';
-        const growth = args.growth_1_5 ? args.growth_1_5 : 'None';
-        const discount = args.discount_rate ? args.discount_rate : '10.0';
-        const price = args.current_price ? args.current_price : 'None';
-        pyCode = `
-import sys
-from uanalyze_reporter import UAnalyzeReporter
-r = UAnalyzeReporter()
-out = []
-if "${type}" in ["scorecard", "both"]:
-    out.append(r.generate_scorecard("${args.stock_code}", custom_growth_1_5=${growth}, custom_discount=${discount}, current_price=${price}))
-if "${type}" in ["institutional", "both"]:
-    out.append(r.generate_institutional_report("${args.stock_code}", custom_growth_1_5=${growth}, custom_discount=${discount}, current_price=${price}))
-print("\\n\\n" + "\\n\\n".join(out))
-`;
-      } else if (name === 'uanalyze_screener') {
-        const strategy = args.strategy || 'cheat_tool';
-        const pool = args.stock_pool || 'focus';
-        const c_growth = args.min_contract_liabilities_growth_qoq !== undefined ? args.min_contract_liabilities_growth_qoq : 'None';
-        const r_slope = args.min_revision_slope !== undefined ? args.min_revision_slope : 'None';
-        const r_roe = args.min_roe !== undefined ? args.min_roe : 'None';
-        const r_roic = args.min_roic !== undefined ? args.min_roic : 'None';
-        const req_rev = args.require_inventory_reversal ? 'True' : 'False';
-
-        pyCode = `
-import sys
-from uanalyze_screener import UAnalyzeScreener
-s = UAnalyzeScreener()
-res = s.screen_stocks(
-    strategy="${strategy}",
-    min_contract_liabilities_growth_qoq=${c_growth},
-    min_revision_slope=${r_slope},
-    min_roe=${r_roe},
-    min_roic=${r_roic},
-    require_inventory_reversal=${req_rev},
-    stock_pool_type="${pool}"
-)
-print(s.generate_markdown_report(res))
-`;
-      } else if (name === 'uanalyze_peer_matrix') {
-        const maxPeers = args.max_peers || 5;
-        const fmt = args.format || 'markdown';
-        pyCode = `
-import sys, json
-from uanalyze_peer_analyzer import UAnalyzePeerAnalyzer
-analyzer = UAnalyzePeerAnalyzer()
-res = analyzer.generate_peer_matrix("${args.stock_code}", max_peers=${maxPeers})
-if "${fmt}" == "json":
-    print(json.dumps(res, ensure_ascii=False))
-else:
-    print(analyzer.format_markdown_report(res))
-`;
-      } else if (name === 'uanalyze_analyze_transcript') {
-        const tid = args.transcript_id ? `"${args.transcript_id}"` : 'None';
-        const txt = args.custom_text ? JSON.stringify(args.custom_text) : 'None';
-        const fmt = args.format || 'markdown';
-        pyCode = `
-import sys, json
-from uanalyze_transcript_analyzer import UAnalyzeTranscriptAnalyzer
-analyzer = UAnalyzeTranscriptAnalyzer()
-res = analyzer.analyze_full_transcript("${args.stock_code}", transcript_id=${tid}, custom_text=${txt})
-if "${fmt}" == "json":
-    print(json.dumps(res, ensure_ascii=False))
-else:
-    print(analyzer.format_markdown_report(res))
-`;
-      } else if (name === 'uanalyze_get_commodity_trends') {
-        const commList = args.commodities ? JSON.stringify(args.commodities.split(',').map(s => s.trim().toUpperCase())) : 'None';
-        const refresh = args.force_refresh ? 'True' : 'False';
-        const fmt = args.format || 'markdown';
-        pyCode = `
-import sys, json
-from uanalyze_commodity_tracker import CommodityTracker
-tracker = CommodityTracker()
-res = tracker.get_all_commodity_trends(keys=${commList}, force_refresh=${refresh})
-if "${fmt}" == "json":
-    print(json.dumps(res, ensure_ascii=False))
-else:
-    print(tracker.format_trends_markdown(res))
-`;
-      } else if (name === 'uanalyze_calculate_margin_sensitivity') {
-        const stock = args.stock_code ? `"${args.stock_code}"` : 'None';
-        const ind = args.industry_name ? `"${args.industry_name}"` : 'None';
-        const comm = args.commodity ? `"${args.commodity.toUpperCase()}"` : 'None';
-        const baseMg = args.base_margin !== undefined ? args.base_margin : 'None';
-        const matRatio = args.material_ratio !== undefined ? args.material_ratio : 'None';
-        const commWeight = args.commodity_weight !== undefined ? args.commodity_weight : 'None';
-        const passRate = args.pass_through_rate !== undefined ? args.pass_through_rate : 'None';
-        const fmt = args.format || 'markdown';
-        pyCode = `
-import sys, json
-from uanalyze_commodity_tracker import MarginSensitivityModel
-model = MarginSensitivityModel()
-res = model.calculate_sensitivity(
-    stock_code=${stock},
-    industry_name=${ind},
-    commodity=${comm},
-    base_margin=${baseMg},
-    material_ratio=${matRatio},
-    commodity_weight=${commWeight},
-    pass_through_rate=${passRate}
-)
-if "${fmt}" == "json":
-    print(json.dumps(res, ensure_ascii=False))
-else:
-    print(model.format_sensitivity_markdown(res))
-`;
-      } else {
+      const matchedTool = TOOLS.find(t => t.name === name);
+      if (!matchedTool) {
         const resp = {
           jsonrpc: "2.0",
           id,
@@ -528,7 +378,7 @@ else:
         return;
       }
 
-      const result = await runPythonSnippet(pyCode);
+      const result = await runPythonTool(name, args);
       const textOutput = typeof result === 'string' ? result : (result.text ? result.text : JSON.stringify(result, null, 2));
       const resp = {
         jsonrpc: "2.0",

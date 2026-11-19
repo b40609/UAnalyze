@@ -158,24 +158,39 @@ class UAnalyzeScreener:
             latest_inv_q, latest_inv_ratio = inv_to_sales[-1]
             prev_inv_q, prev_inv_ratio = inv_to_sales[-2]
             
-            # 檢查是否見頂反轉 (前兩季在高檔，最新一季反轉向下)
+            # 檢查是否見頂反轉 (加入 5% 顯著性門檻 + YoY 差分去季節性)
             if latest_inv_ratio is not None and prev_inv_ratio is not None:
                 diff = round(latest_inv_ratio - prev_inv_ratio, 2)
+                
+                # 1. 顯著性門檻：下修幅度必須至少達到前期之 5%
+                significant_drop = False
+                pct_drop = 0.0
+                if prev_inv_ratio > 0:
+                    pct_drop = (prev_inv_ratio - latest_inv_ratio) / prev_inv_ratio
+                    significant_drop = pct_drop >= 0.05
+
+                # 2. YoY 去季節性檢驗：若存在去年同期 (t-4) 數據，必須 YoY 亦呈現下降 (排除 Q3 淡旺季假反轉)
+                yoy_confirmed = True
+                if len(inv_to_sales) >= 5:
+                    prior_year_ratio = inv_to_sales[-5][1]
+                    if prior_year_ratio is not None and prior_year_ratio > 0:
+                        yoy_confirmed = (latest_inv_ratio < prior_year_ratio)
+
+                # 3. 拐點見頂確認
                 if len(inv_to_sales) >= 3:
                     prior2_ratio = inv_to_sales[-3][1]
-                    # 前一季高於或等於前前季，且最新季低於前一季 => 明顯見頂反轉
-                    if prev_inv_ratio >= (prior2_ratio or 0) and latest_inv_ratio < prev_inv_ratio:
+                    if prev_inv_ratio >= (prior2_ratio or 0) and latest_inv_ratio < prev_inv_ratio and significant_drop and yoy_confirmed:
                         is_peaked_and_reversing = True
-                elif latest_inv_ratio < prev_inv_ratio:
+                elif latest_inv_ratio < prev_inv_ratio and significant_drop and yoy_confirmed:
                     is_peaked_and_reversing = True
 
                 inv_ratio_trend = f"{prev_inv_ratio} -> {latest_inv_ratio}"
                 if is_peaked_and_reversing:
-                    inv_ratio_trend += " (見頂反轉)"
+                    inv_ratio_trend += f" (見頂反轉確立, 下修 {round(pct_drop*100, 1)}%)"
                 elif diff > 0:
                     inv_ratio_trend += f" (上升 +{diff})"
                 else:
-                    inv_ratio_trend += f" (持平/微降 {diff})"
+                    inv_ratio_trend += f" (微降 {diff}, 未達5%顯著門檻)"
         elif len(inv_to_sales) == 1:
             latest_inv_ratio = inv_to_sales[-1][1]
             inv_ratio_trend = f"{latest_inv_ratio}"

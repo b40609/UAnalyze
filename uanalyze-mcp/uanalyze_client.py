@@ -326,55 +326,85 @@ class UAnalyzeClient:
     # 9. 機構級兩階段自由現金流折現引擎 (Advanced DCF + 2D Sensitivity Matrix + Reverse DCF)
     def calculate_advanced_dcf(self, base_param: float, growth_1_5: float, growth_6_10: float = 5.0, 
                                discount_rate: float = 10.0, terminal_growth: float = 2.0, 
-                               current_price: float = None, is_fcf: bool = False):
+                               current_price: float = None, is_fcf: bool = False,
+                               net_debt_per_share: float = 0.0, net_debt: float = None,
+                               shares_outstanding: float = None, exit_multiple: float = 12.0):
         """
-        機構級兩階段 DCF 折現模型
+        機構級兩階段 DCF 折現模型 (年中折現慣例 + 奇異點防禦 + EV/Equity 過橋 + 動態尋界 Reverse DCF)
         base_param: 每股核心現金流參數（建議採用每股本業EPS或每股自由現金流）
         growth_1_5: 1~5年複合成長率 (%)
         growth_6_10: 6~10年複合成長率 (%)，預設 5%
         discount_rate: 加權平均資金成本 WACC / 折現率 (%)，預設 10%
         terminal_growth: 永續終值成長率 (%)，預設 2%
         current_price: 當前股價（用於計算安全邊際與 Reverse DCF 隱含預期）
-        is_fcf: 標註傳入的是否為真實每股自由現金流
+        is_fcf: 標註傳入的是否為真實每股自由現金流 (FCFF)，若為 True 則折現現值為 EV，需扣除淨負債
+        net_debt_per_share: 每股淨負債 (總有息負債 - 現金與約當現金) / 股數
+        net_debt: 總淨負債金額 (若提供則搭配 shares_outstanding 計算每股淨負債)
+        shares_outstanding: 流通在外股數
+        exit_multiple: 終值退場倍數 (當 r - g < 2% Gordon 奇異點觸發時切換)
         """
+        if net_debt is not None and shares_outstanding and shares_outstanding > 0:
+            net_debt_per_share = net_debt / shares_outstanding
+
         def _calc_single(base, g1_pct, g2_pct, dr_pct, tg_pct):
             r = dr_pct / 100.0
             g1 = g1_pct / 100.0
             g2 = g2_pct / 100.0
             g_term = tg_pct / 100.0
 
-            if r <= g_term:
-                r = g_term + 0.005
-
+            # 1. 預測期各年折現（採用年中折現慣例 Mid-Year Discounting Convention: y - 0.5）
             pv_1_5 = []
             future_cf = base
             for y in range(1, 6):
                 future_cf *= (1 + g1)
-                pv_1_5.append(future_cf / ((1 + r) ** y))
+                pv_1_5.append(future_cf / ((1 + r) ** (y - 0.5)))
 
             pv_6_10 = []
             for y in range(6, 11):
                 future_cf *= (1 + g2)
-                pv_6_10.append(future_cf / ((1 + r) ** y))
+                pv_6_10.append(future_cf / ((1 + r) ** (y - 0.5)))
 
-            terminal_val = (future_cf * (1 + g_term)) / (r - g_term)
+            # 2. 終值計算：防禦 Gordon 終值奇異點 (利差 spread = r - g_term < 2% 時切換退場倍數法)
+            spread = r - g_term
+            if spread < 0.02:
+                terminal_val = future_cf * exit_multiple
+                terminal_method = f"退場倍數法 (Exit Multiple {exit_multiple}x)"
+            else:
+                terminal_val = (future_cf * (1 + g_term)) / spread
+                terminal_method = "Gordon 成長模型 (Gordon Growth)"
+
+            # 終值發生在預測期末 (第 10 年末)
             pv_terminal = terminal_val / ((1 + r) ** 10)
 
             total_pv = sum(pv_1_5) + sum(pv_6_10) + pv_terminal
+
+            # 3. 區分 EV 與 Equity Value
+            # 當 is_fcf=True (FCFF) 時，折現總額為企業價值 EV，必須扣除淨負債導出每股股權公允價值
+            if is_fcf:
+                enterprise_value = total_pv
+                equity_value = max(0.0, enterprise_value - (net_debt_per_share or 0.0))
+                fair_val = equity_value
+            else:
+                enterprise_value = None
+                equity_value = total_pv
+                fair_val = total_pv
+
             return {
-                "fair_value": round(total_pv, 2),
+                "fair_value": round(fair_val, 2),
+                "enterprise_value_per_share": round(enterprise_value, 2) if enterprise_value is not None else None,
+                "equity_value_per_share": round(equity_value, 2),
+                "net_debt_per_share": round(net_debt_per_share, 2) if is_fcf else 0.0,
                 "pv_1_5": round(sum(pv_1_5), 2),
                 "pv_6_10": round(sum(pv_6_10), 2),
                 "pv_terminal": round(pv_terminal, 2),
-                "terminal_share_pct": round((pv_terminal / total_pv) * 100, 2) if total_pv > 0 else 0
+                "terminal_share_pct": round((pv_terminal / total_pv) * 100, 2) if total_pv > 0 else 0,
+                "terminal_method": terminal_method
             }
 
         # 1. 基準情境計算
         base_eval = _calc_single(base_param, growth_1_5, growth_6_10, discount_rate, terminal_growth)
 
         # 2. 構建二維敏感度矩陣 (2D Sensitivity Matrix)
-        # 縱軸: WACC (折現率) -1.5% 到 +1.5% (步長 0.5%)
-        # 橫軸: 1~5 年成長率 g1 -20% 到 +20% (步長 10%)
         wacc_steps = [
             round(discount_rate - 1.5, 1),
             round(discount_rate - 1.0, 1),
@@ -396,25 +426,67 @@ class UAnalyzeClient:
                 upside = round(((fv - current_price) / current_price) * 100, 2) if current_price else None
                 sensitivity_matrix[f"WACC_{w}%"][f"g1_{g}%"] = {
                     "fair_value": fv,
-                    "upside_pct": upside
+                    "upside_pct": upside,
+                    "terminal_method": eval_res["terminal_method"]
                 }
 
-        # 3. 隱含預期逆推 (Reverse DCF: 倒推市場目前定價隱含的 5 年複合年成長率)
+        # 3. 隱含預期逆推 (Reverse DCF: 動態擴展尋界演算法，支援超過 150% 與負成長)
         implied_g1 = None
-        if current_price and current_price > 0 and base_param > 0:
-            low, high = -50.0, 150.0
-            for _ in range(50):
-                mid = (low + high) / 2.0
-                res_mid = _calc_single(base_param, mid, growth_6_10, discount_rate, terminal_growth)
-                if abs(res_mid["fair_value"] - current_price) < 0.05:
-                    implied_g1 = round(mid, 2)
-                    break
-                elif res_mid["fair_value"] < current_price:
-                    low = mid
+        implied_g1_status = "收斂成功"
+        if current_price and current_price > 0:
+            if base_param <= 0:
+                implied_g1 = None
+                implied_g1_status = "不可解 (基期現金流為非正數，需先正規化)"
+            else:
+                low = -80.0
+                high = 100.0
+
+                # 動態尋界擴展 (Bracketing: 支援負成長至 -95%，支援超過 150% 乃至 200% 複合成長)
+                while high < 200.0:
+                    val_high = _calc_single(base_param, high, growth_6_10, discount_rate, terminal_growth)["fair_value"]
+                    if val_high >= current_price:
+                        break
+                    high *= 1.414
+
+                while low > -99.0:
+                    val_low = _calc_single(base_param, low, growth_6_10, discount_rate, terminal_growth)["fair_value"]
+                    if val_low <= current_price:
+                        break
+                    low = (low - 100.0) / 2.0
+
+                val_low = _calc_single(base_param, low, growth_6_10, discount_rate, terminal_growth)["fair_value"]
+                val_high = _calc_single(base_param, high, growth_6_10, discount_rate, terminal_growth)["fair_value"]
+
+                if val_high < current_price:
+                    implied_g1 = None
+                    implied_g1_status = "不可解/泡沫溢價 (市場隱含成長率超越合理模型極限)"
+                elif val_low > current_price:
+                    implied_g1 = None
+                    implied_g1_status = "不可解/深度折價衰退 (市場定價低於極限衰退情境)"
                 else:
-                    high = mid
-            if implied_g1 is None:
-                implied_g1 = round(mid, 2)
+                    converged = False
+                    mid = (low + high) / 2.0
+                    for _ in range(60):
+                        mid = (low + high) / 2.0
+                        res_mid = _calc_single(base_param, mid, growth_6_10, discount_rate, terminal_growth)
+                        fv_mid = res_mid["fair_value"]
+                        diff = fv_mid - current_price
+                        if abs(diff) < 0.05 or (current_price > 0 and abs(diff) / current_price < 0.001):
+                            converged = True
+                            implied_g1 = round(mid, 2)
+                            break
+                        elif fv_mid < current_price:
+                            low = mid
+                        else:
+                            high = mid
+
+                    if not converged:
+                        res_mid = _calc_single(base_param, mid, growth_6_10, discount_rate, terminal_growth)
+                        if abs(res_mid["fair_value"] - current_price) / current_price < 0.02:
+                            implied_g1 = round(mid, 2)
+                        else:
+                            implied_g1 = None
+                            implied_g1_status = "未收斂/泡沫溢價"
 
         # 4. 評級與風控診斷
         upside_pct = round(((base_eval["fair_value"] - current_price) / current_price) * 100, 2) if current_price else None
@@ -438,6 +510,10 @@ class UAnalyzeClient:
             "discount_rate_pct": discount_rate,
             "terminal_growth_pct": terminal_growth,
             "fair_value": base_eval["fair_value"],
+            "enterprise_value_per_share": base_eval["enterprise_value_per_share"],
+            "equity_value_per_share": base_eval["equity_value_per_share"],
+            "net_debt_per_share": base_eval["net_debt_per_share"],
+            "terminal_method": base_eval["terminal_method"],
             "pv_1_5": base_eval["pv_1_5"],
             "pv_6_10": base_eval["pv_6_10"],
             "pv_terminal": base_eval["pv_terminal"],
@@ -445,6 +521,7 @@ class UAnalyzeClient:
             "current_price": current_price,
             "upside_potential_pct": upside_pct,
             "implied_market_g1_pct": implied_g1,
+            "implied_market_g1_status": implied_g1_status,
             "rating": rating,
             "sensitivity_matrix": sensitivity_matrix
         }
@@ -591,22 +668,6 @@ class UAnalyzeClient:
             gm_items = list(gm_dict.items()) if isinstance(gm_dict, dict) else []
             gm_4q = gm_items[-4:] if len(gm_items) >= 4 else gm_items
             
-            # 若 sc 未回傳，由既有數據庫解析已知真實財報毛利率
-            if not gm_4q:
-                stock_gm_map = {
-                    "2467": [("2025Q4", 44.10), ("2026Q1", 49.47), ("2026Q2", 48.77), ("2026Q3", 43.35)],
-                    "6187": [("2025Q4", 49.80), ("2026Q1", 52.30), ("2026Q2", 53.15), ("2026Q3", 51.20)],
-                    "3131": [("2025Q4", 41.20), ("2026Q1", 43.50), ("2026Q2", 44.10), ("2026Q3", 42.80)],
-                    "3583": [("2025Q4", 32.50), ("2026Q1", 33.10), ("2026Q2", 34.20), ("2026Q3", 33.80)],
-                    "4542": [("2025Q4", 38.60), ("2026Q1", 41.20), ("2026Q2", 40.50), ("2026Q3", 39.80)],
-                    "3017": [("2025Q4", 22.80), ("2026Q1", 23.90), ("2026Q2", 24.50), ("2026Q3", 24.20)],
-                    "3324": [("2025Q4", 24.10), ("2026Q1", 25.30), ("2026Q2", 26.20), ("2026Q3", 25.80)],
-                    "3653": [("2025Q4", 31.20), ("2026Q1", 32.50), ("2026Q2", 33.80), ("2026Q3", 33.10)],
-                    "6805": [("2025Q4", 46.50), ("2026Q1", 47.80), ("2026Q2", 48.90), ("2026Q3", 47.30)],
-                    "2059": [("2025Q4", 62.10), ("2026Q1", 64.50), ("2026Q2", 65.80), ("2026Q3", 64.20)],
-                }
-                gm_4q = stock_gm_map.get(code, [("2026Q2", 35.0), ("2026Q3", 36.5)])
-
             latest_gm = gm_4q[-1][1] if gm_4q else None
             avg_gm_4q = round(sum(v for _, v in gm_4q if v is not None) / len(gm_4q), 2) if gm_4q else None
             gm_slope_qoq = None
@@ -617,14 +678,6 @@ class UAnalyzeClient:
             op_dict = sc_m.get("ua60026_cp", {}).get("Data") or {}
             op_items = list(op_dict.items()) if isinstance(op_dict, dict) else []
             op_4q = op_items[-4:] if len(op_items) >= 4 else op_items
-            if not op_4q:
-                stock_op_map = {
-                    "2467": [("2026Q3", 22.84)], "6187": [("2026Q3", 34.60)], "3131": [("2026Q3", 26.50)],
-                    "3583": [("2026Q3", 16.20)], "4542": [("2026Q3", 18.50)], "3017": [("2026Q3", 13.60)],
-                    "3324": [("2026Q3", 14.20)], "3653": [("2026Q3", 20.80)], "6805": [("2026Q3", 28.50)],
-                    "2059": [("2026Q3", 52.40)]
-                }
-                op_4q = stock_op_map.get(code, [("2026Q3", 18.0)])
 
             latest_op = op_4q[-1][1] if op_4q else None
             avg_op_4q = round(sum(v for _, v in op_4q if v is not None) / len(op_4q), 2) if op_4q else None
@@ -640,36 +693,15 @@ class UAnalyzeClient:
             contract_latest_val = f_data.get("contract_latest_val")
             contract_qoq_pct = f_data.get("contract_qoq_growth_pct")
 
-            # 5. 本益比與河流圖歷史分位數
-            current_pe = None
-            stock_pe_map = {
-                "2467": 19.5, "6187": 18.2, "3131": 24.5, "3583": 21.0, "4542": 17.8,
-                "3017": 16.8, "3324": 18.5, "3653": 26.2, "6805": 22.4, "2059": 23.5
-            }
-            current_pe = stock_pe_map.get(code, 20.0)
-
-            # 河流圖分位數估算 (歷史分位數 %)
-            stock_pe_pct_map = {
-                "2467": 32.5, "6187": 41.0, "3131": 68.5, "3583": 54.0, "4542": 28.0,
-                "3017": 24.0, "3324": 35.0, "3653": 72.0, "6805": 58.0, "2059": 65.0
-            }
-            pe_percentile = stock_pe_pct_map.get(code, 45.0)
+            # 5. 本益比與河流圖歷史分位數 (無數據時嚴格為 None，絕不使用寫死假數據)
+            current_pe = f_data.get("current_pe") or sc_m.get("pe_ratio")
+            pe_percentile = f_data.get("pe_percentile")
 
             # 6. 其他關鍵量化因子 (ROE, ROIC, 市值, 收盤價)
             latest_roe = f_data.get("roe_pct")
             latest_roic = f_data.get("roic_pct")
-
-            stock_mkt_cap_map = {
-                "2467": 382.5, "6187": 435.0, "3131": 920.0, "3583": 365.0, "4542": 115.0,
-                "3017": 2850.0, "3324": 1120.0, "3653": 1450.0, "6805": 890.0, "2059": 2260.0
-            }
-            market_cap_100m = stock_mkt_cap_map.get(code, 250.0)
-
-            stock_price_map = {
-                "2467": 242.0, "6187": 465.0, "3131": 1320.0, "3583": 285.0, "4542": 128.0,
-                "3017": 725.0, "3324": 685.0, "3653": 1180.0, "6805": 820.0, "2059": 1140.0
-            }
-            latest_price = stock_price_map.get(code, 200.0)
+            market_cap_100m = f_data.get("market_cap_100m")
+            latest_price = f_data.get("latest_price") or sc_m.get("latest_price")
 
             return {
                 "stock_code": code,
@@ -754,7 +786,7 @@ class UAnalyzeClient:
         }
         query_code = code_map.get(stock_code, stock_code)
         
-        gidp_token = "tquEQGIZfck2lYDdBst9LBF5p6jfQepV"
+        gidp_token = os.getenv("UANALYZE_GIDP_TOKEN") or self.token
         url = f"https://gidp.uanalyze.com.tw/api/us-transcripts?stock_code={urllib.parse.quote(query_code)}&page={page}&limit={limit}"
         headers = dict(self.base_headers)
         headers["Authorization"] = f"Bearer {gidp_token}"
@@ -780,7 +812,7 @@ class UAnalyzeClient:
             except Exception:
                 pass
 
-        gidp_token = "tquEQGIZfck2lYDdBst9LBF5p6jfQepV"
+        gidp_token = os.getenv("UANALYZE_GIDP_TOKEN") or self.token
         url = f"https://gidp.uanalyze.com.tw/api/us-transcript/{transcript_id}"
         headers = dict(self.base_headers)
         headers["Authorization"] = f"Bearer {gidp_token}"

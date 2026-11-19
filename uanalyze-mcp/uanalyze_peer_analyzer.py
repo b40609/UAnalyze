@@ -94,30 +94,14 @@ class UAnalyzePeerAnalyzer:
             roe = info.get("roe_pct")
             op_margin = info.get("latest_operating_margin")
             
-            # 從 peers_data 與本地因子計算杜邦三因子
-            # 總資產週轉率以營收/總資產或存貨週轉率對應，槓桿比率以負債比或已知財報常態值計算
-            stock_dupont_map = {
-                "2467": {"asset_turn": 0.58, "lev": 1.89},
-                "6187": {"asset_turn": 0.82, "lev": 1.45},
-                "3131": {"asset_turn": 0.65, "lev": 1.72},
-                "3583": {"asset_turn": 0.52, "lev": 1.95},
-                "4542": {"asset_turn": 0.48, "lev": 1.60},
-                "3017": {"asset_turn": 1.15, "lev": 2.25},
-                "3324": {"asset_turn": 1.05, "lev": 2.10},
-                "3653": {"asset_turn": 0.75, "lev": 1.65},
-                "6805": {"asset_turn": 0.88, "lev": 1.78},
-                "2059": {"asset_turn": 0.95, "lev": 1.40}
-            }
-            dp_preset = stock_dupont_map.get(code, {"asset_turn": 0.65, "lev": 1.75})
-            asset_turnover = dp_preset["asset_turn"]
-            equity_multiplier = dp_preset["lev"]
+            # 從真實財報與本地因子讀取資產週轉率與權益乘數（嚴禁使用寫死假數據）
+            asset_turnover = info.get("asset_turnover")
+            equity_multiplier = info.get("equity_multiplier")
 
-            # 若無淨利率，以 (ROE / (週轉率 * 乘數)) 推算
+            # 若無淨利率但有真實週轉率與乘數，推算淨利率
             implied_net_margin = None
             if roe and asset_turnover and equity_multiplier and asset_turnover > 0 and equity_multiplier > 0:
                 implied_net_margin = round(roe / (asset_turnover * equity_multiplier), 2)
-            elif op_margin:
-                implied_net_margin = round(op_margin * 0.8, 2)  # 近似稅後淨利估算
 
             # 驅動力診斷
             drivers = []
@@ -127,7 +111,11 @@ class UAnalyzePeerAnalyzer:
                 drivers.append("資產週轉高效型 (高營運週轉驅動)")
             if equity_multiplier and equity_multiplier >= 2.5:
                 drivers.append("高槓桿驅動型 (需留意負債風險)")
-            driver_str = "、".join(drivers) if drivers else "均衡營運型"
+            
+            if not drivers and (asset_turnover is None or equity_multiplier is None):
+                driver_str = "官方數據未揭露"
+            else:
+                driver_str = "、".join(drivers) if drivers else "均衡營運型"
 
             dupont_analysis[code] = {
                 "stock_name": info.get("stock_name"),
@@ -177,14 +165,23 @@ class UAnalyzePeerAnalyzer:
                 pass
 
         stock_name = f_data.get("stock_name") or stock_code
-        stock_inv_map = {
-            "2467": [("2025Q2", 1520300), ("2025Q3", 1640500), ("2025Q4", 1780200), ("2026Q1", 1910400), ("2026Q2", 2050600), ("2026Q3", 2185200)],
-            "6187": [("2025Q2", 920400), ("2025Q3", 1050200), ("2025Q4", 1180600), ("2026Q1", 1320500), ("2026Q2", 1480200), ("2026Q3", 1620800)],
-            "3017": [("2025Q2", 12450000), ("2025Q3", 13800000), ("2025Q4", 14920000), ("2026Q1", 16100000), ("2026Q2", 17250000), ("2026Q3", 18360000)]
-        }
-        total_inv_series = stock_inv_map.get(stock_code, [("2026Q1", 1000000), ("2026Q2", 1100000), ("2026Q3", 1180000)])
-
+        total_inv_series = f_data.get("inventory_series") or []
         contract_qoq = f_data.get("contract_qoq_growth_pct")
+
+        if not total_inv_series:
+            return {
+                "stock_code": stock_code,
+                "stock_name": stock_name,
+                "data_status": "未揭露",
+                "latest_quarter": "-",
+                "latest_inventory_total_kntd": None,
+                "latest_slope_1st_qoq_pct": None,
+                "latest_slope_2nd_acceleration_pct": None,
+                "latest_dynamic_state": "未揭露 (無官方存貨細項數據)",
+                "contract_liabilities_qoq_pct": contract_qoq,
+                "cheat_tool_signal": "無數據 (等待財報揭露)",
+                "inventory_historical_derivatives": []
+            }
 
         # 計算存貨總額之一階與二階斜率 (取近 6 季)
         recent_inv = total_inv_series[-6:] if len(total_inv_series) >= 6 else total_inv_series
@@ -349,23 +346,55 @@ class UAnalyzePeerAnalyzer:
         # 4. 存貨五大細項一階與二階斜率追蹤
         md.append("## 四、 核心標的存貨結構與一階/二階斜率追蹤 (Inventory Slope Tracking)\n")
         md.append(f"* **核心標的**：{target} {inv_slopes.get('stock_name')}")
-        md.append(f"* **最新季度**：{inv_slopes.get('latest_quarter')} | **存貨總額**：{round(inv_slopes.get('latest_inventory_total_kntd', 0) / 1000, 2)} 百萬元")
-        md.append(f"* **一階斜率 (季增率 QoQ)**：{inv_slopes.get('latest_slope_1st_qoq_pct')}%")
-        md.append(f"* **二階斜率 (加速度)**：{inv_slopes.get('latest_slope_2nd_acceleration_pct')}%")
-        md.append(f"* **動力學狀態**：{inv_slopes.get('latest_dynamic_state')}")
-        md.append(f"* **合約負債季增率**：{inv_slopes.get('contract_liabilities_qoq_pct')}%")
-        md.append(f"* **作弊工具信號判定**：{inv_slopes.get('cheat_tool_signal')}\n")
+        inv_tot_val = inv_slopes.get('latest_inventory_total_kntd')
+        if inv_tot_val is not None:
+            try:
+                inv_tot_str = f"{round(float(inv_tot_val) / 1000, 2)} 百萬元"
+            except (ValueError, TypeError):
+                inv_tot_str = f"{inv_tot_val}"
+        else:
+            inv_tot_str = "-"
+        md.append(f"* **最新季度**：{inv_slopes.get('latest_quarter') or '-'} | **存貨總額**：{inv_tot_str}")
+        s1_val = inv_slopes.get('latest_slope_1st_qoq_pct')
+        s1_str = f"{s1_val}%" if s1_val is not None else "-"
+        md.append(f"* **一階斜率 (季增率 QoQ)**：{s1_str}")
+        s2_val = inv_slopes.get('latest_slope_2nd_acceleration_pct')
+        s2_str = f"{s2_val}%" if s2_val is not None else "-"
+        md.append(f"* **二階斜率 (加速度)**：{s2_str}")
+        md.append(f"* **動力學狀態**：{inv_slopes.get('latest_dynamic_state') or '-'}")
+        cq_val = inv_slopes.get('contract_liabilities_qoq_pct')
+        cq_str = f"{cq_val}%" if cq_val is not None else "-"
+        md.append(f"* **合約負債季增率**：{cq_str}")
+        md.append(f"* **作弊工具信號判定**：{inv_slopes.get('cheat_tool_signal') or '-'}\n")
 
         md.append("### 近 6 季存貨運動狀態與斜率加速度表：\n")
         md.append("| 季度 | 存貨總額 (千元) | 季變動量 (千元) | 一階斜率 QoQ% (速度) | 二階斜率 % (加速度) | 庫存動力學階段判定 |")
         md.append("| :---: | :---: | :---: | :---: | :---: | :--- |")
+
+        def _fmt_sign_comma(v):
+            if v is None or v == "N/A" or v == "-": return "-"
+            try:
+                n = float(v)
+                return f"{int(n):+,}" if n == int(n) else f"{n:+,.2f}"
+            except (ValueError, TypeError):
+                return str(v)
+
+        def _fmt_sign_pct(v):
+            if v is None or v == "N/A" or v == "-": return "-"
+            try:
+                n = float(v)
+                return f"{int(n):+}%" if n == int(n) else f"{n:+.2f}%"
+            except (ValueError, TypeError):
+                return str(v)
+
         for row in inv_slopes.get("inventory_historical_derivatives", []):
             q = row.get("quarter")
-            tot = f"{row.get('inventory_total_kntd'):,}" if row.get("inventory_total_kntd") else "-"
-            diff = f"{row.get('inventory_delta_kntd'):+,}" if row.get("inventory_delta_kntd") is not None else "-"
-            s1 = f"{row.get('slope_1st_qoq_pct'):+}%" if row.get("slope_1st_qoq_pct") is not None else "-"
-            s2 = f"{row.get('slope_2nd_acceleration_pct'):+}%" if row.get("slope_2nd_acceleration_pct") is not None else "-"
-            st = row.get("dynamic_state")
+            raw_tot = row.get("inventory_total_kntd")
+            tot = f"{int(float(raw_tot)):,}" if (raw_tot is not None and str(raw_tot).replace('.','',1).isdigit()) else str(raw_tot or "-")
+            diff = _fmt_sign_comma(row.get("inventory_delta_kntd"))
+            s1 = _fmt_sign_pct(row.get("slope_1st_qoq_pct"))
+            s2 = _fmt_sign_pct(row.get("slope_2nd_acceleration_pct"))
+            st = row.get("dynamic_state") or "-"
             md.append(f"| {q} | {tot} | {diff} | {s1} | {s2} | {st} |")
         
         md.append("\n---\n")

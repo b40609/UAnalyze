@@ -185,8 +185,15 @@ class CommodityTracker:
         """抓取 Yahoo Finance v8 chart API 歷史日線資料"""
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range={range_param}&interval=1d"
         req = urllib.request.Request(url, headers=self.headers)
-        with urllib.request.urlopen(req, context=self.ctx, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise ValueError(f"Yahoo Finance API 回傳 HTTP {e.code}: {e.reason} (symbol: {symbol})") from e
+        except urllib.error.URLError as e:
+            raise ValueError(f"連線 Yahoo Finance 失敗: {e.reason} (symbol: {symbol})") from e
+        except Exception as e:
+            raise ValueError(f"抓取 Yahoo Finance 資料異常: {str(e)} (symbol: {symbol})") from e
         
         result = data.get("chart", {}).get("result", [])
         if not result:
@@ -409,7 +416,7 @@ class MarginSensitivityModel:
         self.tracker = CommodityTracker()
 
     def resolve_stock_parameters(self, stock_code: str) -> Dict[str, Any]:
-        """嘗試從快取或產業手冊自動解析個股之真實毛利率與對應產業"""
+        """嘗試從快取自動解析個股之真實毛利率與對應產業（杜絕硬編碼假數據）"""
         code = str(stock_code).strip()
         
         # 檢查 factor cache
@@ -423,55 +430,47 @@ class MarginSensitivityModel:
                 with open(factor_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 stock_name = data.get("stock_name", code)
+                base_margin = data.get("latest_gross_margin") or data.get("gross_margin")
+                matched_industry = data.get("main_industry") or data.get("industry")
             except Exception:
                 pass
 
-        # 映射已知的 25 檔龍頭與產業對應
-        stock_industry_map = {
-            "3017": ("奇鋐", "散熱模組", 24.2),
-            "3324": ("雙鴻", "散熱模組", 25.8),
-            "3653": ("健策", "散熱模組", 33.1),
-            "2351": ("順德", "導線架", 17.5),
-            "6548": ("長科*", "導線架", 26.5),
-            "5285": ("界霖", "導線架", 16.0),
-            "3533": ("嘉澤", "連接器與線束", 48.5),
-            "3665": ("貿聯-KY", "連接器與線束", 26.8),
-            "3526": ("凡甲", "連接器與線束", 51.2),
-            "2383": ("台光電", "CCL與PCB", 29.5),
-            "6274": ("台燿", "CCL與PCB", 23.2),
-            "2368": ("金像電", "CCL與PCB", 31.0),
-            "3037": ("欣興", "CCL與PCB", 15.8),
-            "2327": ("國巨", "被動元件", 34.5),
-            "2492": ("華新科", "被動元件", 18.2),
-            "3026": ("禾伸堂", "被動元件", 19.5),
-            "2467": ("志聖", "導線架與封測", 44.1),
-            "6187": ("萬潤", "導線架與封測", 51.2),
-            "1717": ("長興", "特用化學與塑化", 21.0),
-            "4763": ("材料-KY", "特用化學與塑化", 61.5),
-            "1303": ("南亞", "特用化學與塑化", 12.0)
-        }
+        # 檢查 peer_metrics cache
+        if base_margin is None or matched_industry is None:
+            peer_file = Path(__file__).parent / "cache" / "peer_metrics" / f"{code}.json"
+            if peer_file.exists():
+                try:
+                    with open(peer_file, "r", encoding="utf-8") as f:
+                        pdata = json.load(f)
+                    stock_name = pdata.get("target_name") or stock_name
+                    matched_industry = matched_industry or pdata.get("main_industry")
+                    target_info = pdata.get("peers_data", {}).get(code, {})
+                    if base_margin is None:
+                        base_margin = target_info.get("latest_gross_margin")
+                except Exception:
+                    pass
 
-        if code in stock_industry_map:
-            s_name, ind, gm = stock_industry_map[code]
-            stock_name = s_name
-            matched_industry = ind
-            base_margin = gm
-        else:
-            # 預設
-            matched_industry = "散熱模組"
-            base_margin = 25.0
+        # 依據 INDUSTRY_PROFILES 標準產業手冊成份股對齊標準產業分類
+        if not matched_industry or matched_industry not in INDUSTRY_PROFILES:
+            for ind_name, prof in INDUSTRY_PROFILES.items():
+                if code in prof.get("stocks", []):
+                    matched_industry = ind_name
+                    break
 
-        ind_profile = INDUSTRY_PROFILES.get(matched_industry, INDUSTRY_PROFILES["散熱模組"])
+        if isinstance(matched_industry, str) and not matched_industry.strip():
+            matched_industry = None
+
+        ind_profile = INDUSTRY_PROFILES.get(matched_industry) if matched_industry else None
 
         return {
             "stock_code": code,
             "stock_name": stock_name,
             "industry": matched_industry,
-            "base_margin": base_margin or ind_profile["base_margin"],
-            "default_commodity": ind_profile["default_commodity"],
-            "material_ratio": ind_profile["material_ratio"],
-            "commodity_weight": ind_profile["commodity_weight"],
-            "pass_through_rate": ind_profile["pass_through_rate"]
+            "base_margin": base_margin,
+            "default_commodity": ind_profile["default_commodity"] if ind_profile else "COPPER",
+            "material_ratio": ind_profile["material_ratio"] if ind_profile else 0.65,
+            "commodity_weight": ind_profile["commodity_weight"] if ind_profile else 0.40,
+            "pass_through_rate": ind_profile["pass_through_rate"] if ind_profile else 0.50
         }
 
     def calculate_sensitivity(
@@ -507,6 +506,9 @@ class MarginSensitivityModel:
             industry = stock_info["industry"]
             stock_name = stock_info["stock_name"]
             c_margin = base_margin if base_margin is not None else stock_info["base_margin"]
+            if c_margin is None:
+                ind_p = INDUSTRY_PROFILES.get(industry, INDUSTRY_PROFILES["散熱模組"])
+                c_margin = ind_p["base_margin"]
             c_comm = commodity or stock_info["default_commodity"]
             c_mat_ratio = material_ratio if material_ratio is not None else stock_info["material_ratio"]
             c_comm_weight = commodity_weight if commodity_weight is not None else stock_info["commodity_weight"]
@@ -530,10 +532,14 @@ class MarginSensitivityModel:
             c_comm_weight = commodity_weight if commodity_weight is not None else ind_p["commodity_weight"]
             c_pass = pass_through_rate if pass_through_rate is not None else ind_p["pass_through_rate"]
 
-        # 取得原物料真實趨勢
-        comm_data = self.tracker.get_commodity_data(c_comm)
-        actual_30d_change = comm_data.get("slope_30d_pct", 0.0)
-        actual_90d_change = comm_data.get("slope_90d_pct", 0.0)
+        # 取得原物料真實趨勢 (帶容錯保護，不拋出未捕獲崩潰)
+        comm_data = self.tracker.get_commodity_trend(c_comm)
+        if "error" in comm_data or "slope_30d_pct" not in comm_data:
+            actual_30d_change = 0.0
+            actual_90d_change = 0.0
+        else:
+            actual_30d_change = comm_data.get("slope_30d_pct", 0.0)
+            actual_90d_change = comm_data.get("slope_90d_pct", 0.0)
 
         # 二維敏感度設定
         p_scenarios = price_change_scenarios or [-30.0, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0]
