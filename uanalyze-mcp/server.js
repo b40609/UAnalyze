@@ -184,6 +184,29 @@ const TOOLS = [
         }
       }
     }
+  },
+  {
+    name: "uanalyze_peer_matrix",
+    description: "同業橫斷面比價矩陣與財報熱圖（含 Cross-Sectional 比價矩陣、毛利率 vs 存貨週轉率四象限定位、杜邦三因子族群散佈、存貨五大細項一階與二階斜率追蹤）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: {
+          type: "string",
+          description: "台股股票代號，例如 '2467' (志聖)、'6187' (萬潤)、'3017' (奇鋐)"
+        },
+        max_peers: {
+          type: "number",
+          description: "選填：最多對比同業數量，預設 5"
+        },
+        format: {
+          type: "string",
+          enum: ["markdown", "json"],
+          description: "選填：輸出格式，預設 'markdown'"
+        }
+      },
+      required: ["stock_code"]
+    }
   }
 ];
 
@@ -335,6 +358,19 @@ res = s.screen_stocks(
     stock_pool_type="${pool}"
 )
 print(s.generate_markdown_report(res))
+`;
+      } else if (name === 'uanalyze_peer_matrix') {
+        const maxPeers = args.max_peers || 5;
+        const fmt = args.format || 'markdown';
+        pyCode = `
+import sys, json
+from uanalyze_peer_analyzer import UAnalyzePeerAnalyzer
+analyzer = UAnalyzePeerAnalyzer()
+res = analyzer.generate_peer_matrix("${args.stock_code}", max_peers=${maxPeers})
+if "${fmt}" == "json":
+    print(json.dumps(res, ensure_ascii=False))
+else:
+    print(analyzer.format_markdown_report(res))
 `;
       } else {
         const resp = {
