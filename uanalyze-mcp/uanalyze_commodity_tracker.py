@@ -333,6 +333,13 @@ class CommodityTracker:
 
         return result_data
 
+    def get_commodity_trend(self, key_or_symbol: str, force_refresh: bool = False) -> Dict[str, Any]:
+        """取得單一原物料數據（若失敗安全返回錯誤字典，不拋出未捕獲異常）"""
+        try:
+            return self.get_commodity_data(key_or_symbol, force_refresh=force_refresh)
+        except Exception as e:
+            return {"error": str(e), "key": str(key_or_symbol)}
+
     def get_all_commodity_trends(self, keys: Optional[List[str]] = None, force_refresh: bool = False) -> Dict[str, Any]:
         """批次取得所有或指定原物料之行情趨勢彙總"""
         target_keys = keys or list(COMMODITY_CONFIG.keys())
@@ -599,6 +606,7 @@ class MarginSensitivityModel:
             "commodity_slope_90d_pct": actual_90d_change,
             "commodity_percentile_1y": comm_data.get("percentile_1y"),
             "base_gross_margin_pct": c_margin,
+            "base_margin": c_margin,
             "assumptions": {
                 "material_ratio_pct": round(c_mat_ratio * 100, 1),
                 "commodity_weight_in_material_pct": round(c_comm_weight * 100, 1),
@@ -613,7 +621,8 @@ class MarginSensitivityModel:
             "resilience_rating": resilience_rating,
             "price_scenarios": p_scenarios,
             "pass_through_scenarios": pass_scenarios,
-            "matrix_2d": matrix_2d
+            "matrix_2d": matrix_2d,
+            "sensitivity_matrix": matrix_2d
         }
 
     def format_sensitivity_markdown(self, result: Dict[str, Any]) -> str:

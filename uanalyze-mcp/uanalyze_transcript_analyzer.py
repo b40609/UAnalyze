@@ -267,17 +267,22 @@ class UAnalyzeTranscriptAnalyzer:
         net_score = round((total_score / (denom * 1.5)) * 100, 1)
         net_score = max(-100.0, min(100.0, net_score))
 
-        # 定調 Label
+        # 定調 Label 與純代碼 (Code)
         if net_score >= 20.0:
             sentiment_label = "Bullish (強烈樂觀)"
+            sentiment_code = "BULLISH"
         elif net_score >= 5.0:
             sentiment_label = "Moderately Bullish (偏多正向)"
+            sentiment_code = "MODERATELY_BULLISH"
         elif net_score <= -20.0:
             sentiment_label = "Bearish (保守悲觀)"
+            sentiment_code = "BEARISH"
         elif net_score <= -5.0:
             sentiment_label = "Moderately Bearish (偏空謹慎)"
+            sentiment_code = "MODERATELY_BEARISH"
         else:
             sentiment_label = "Neutral (持平審慎)"
+            sentiment_code = "NEUTRAL"
 
         # 信心指數計算 (0 ~ 100)
         conf_total = firm_count + hesitant_count
@@ -289,6 +294,8 @@ class UAnalyzeTranscriptAnalyzer:
         return {
             "net_sentiment_score": net_score,
             "sentiment_label": sentiment_label,
+            "sentiment_code": sentiment_code,
+            "label": sentiment_label,
             "confidence_score": confidence_score,
             "bull_signal_count": bull_count,
             "bear_signal_count": bear_count,
