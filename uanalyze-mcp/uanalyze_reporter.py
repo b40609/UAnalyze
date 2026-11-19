@@ -22,6 +22,8 @@ def _safe_val(val, unit="", default="未揭露"):
         return default
     return f"{val} {unit}".strip()
 
+from realtime_quote_provider import get_realtime_quote, RealtimePriceGuardError
+
 class UAnalyzeReporter:
     def __init__(self, client=None):
         self.client = client or UAnalyzeClient()
@@ -39,7 +41,21 @@ class UAnalyzeReporter:
 
     def generate_scorecard(self, stock_code: str, custom_growth_1_5: float = None, 
                            custom_discount: float = 10.0, current_price: float = None) -> str:
-        """產生量化決策評分卡 (Quantitative Scorecard) - 100% 串接真實優分析後台 API"""
+        """產生量化決策評分卡 (Quantitative Scorecard) - 強制整合台股即時現貨雙源行情"""
+        # 即時市價強制校驗防線 (Real-Time Price Guard)
+        rt_quote = get_realtime_quote(stock_code)
+        real_current_price = rt_quote["current_price"]
+        
+        # 若外部指定之市價與真實即時市價偏離 > 10%，強制以即時真實市價為準並標記警報
+        price = real_current_price
+        price_warning_str = ""
+        if current_price is not None:
+            diff_pct = abs(current_price - real_current_price) / real_current_price * 100
+            if diff_pct > 10.0:
+                price_warning_str = f"【嚴重警報：外部傳入市價 {current_price} 元與即時現貨價 {real_current_price} 元偏離 {diff_pct:.1f}%，已自動校準為最新真實市價！】"
+            else:
+                price = current_price
+
         # 1. 抓取真實數據
         val_data = self.client.get_per_share_valuation(stock_code)
         consensus = self.client.get_consensus_revisions(stock_code)
@@ -47,7 +63,7 @@ class UAnalyzeReporter:
         margins = self.client.get_revenue_and_margins(stock_code)
         bands = self.client.get_pe_pb_bands(stock_code)
 
-        stock_name = val_data.get("stock_name") or consensus.get("stock_name") or stock_code
+        stock_name = rt_quote.get("stock_name") or val_data.get("stock_name") or consensus.get("stock_name") or stock_code
         metrics = val_data.get("metrics", {})
 
         # 2. 提取核心估值基數 (優先使用本業核心EPS，若有自由現金流則一併對照)
@@ -59,15 +75,6 @@ class UAnalyzeReporter:
 
         base_param = core_eps if core_eps is not None else (total_eps if total_eps is not None else 1.0)
         is_fcf = False
-
-        # 市價提取
-        price = current_price
-        if price is None:
-            latest_price_tuple = bands.get("pe_band", {}).get("latest_month_price")
-            if latest_price_tuple and latest_price_tuple[1]:
-                price = float(latest_price_tuple[1])
-            else:
-                price = 100.0  # 若市價無公開資料之標記
 
         # 成長率設定 (依法人 2026~2027 共識年化推估，機構模型設定 5 年複合上限以防短線週期暴衝扭曲)
         growth_1_5 = custom_growth_1_5
@@ -83,7 +90,7 @@ class UAnalyzeReporter:
             else:
                 growth_1_5 = 18.0  # 保守基準假設
 
-        # 3. 執行機構級兩階段 DCF 估值運算 (含二維敏感度矩陣與 Reverse DCF)
+        # 3. 執行機構級兩階段 DCF 估值運算 (含二維敏感度矩陣與 Reverse DCF，以最新真實現價鎖定)
         dcf = self.client.calculate_advanced_dcf(
             base_param=base_param,
             growth_1_5=growth_1_5,
@@ -91,6 +98,7 @@ class UAnalyzeReporter:
             discount_rate=custom_discount,
             terminal_growth=2.0,
             current_price=price,
+            stock_code=stock_code,
             is_fcf=is_fcf
         )
 
@@ -110,10 +118,12 @@ class UAnalyzeReporter:
         # 6. 編寫標準評分卡
         card = []
         fair_val_str = _safe_val(dcf.get('fair_value'), '元')
-        upside_str = _safe_pct(dcf.get('upside_potential_pct'))
+        limit_down_str = "【跌停鎖死】" if rt_quote.get("is_limit_down") else ""
         card.append(f"# 【優分析量化決策評分卡】{stock_code} {stock_name} ({dcf.get('rating', '評估中')})")
-        card.append(f"**資料基準**：優分析官方資料庫即時直連 | **模型核心**：正規化自由現金流/本業EPS折現 × 二維敏感度")
-        card.append(f"**當前市價**：{price} 元 | **DCF 合理內在價值**：{fair_val_str} | **潛在空間**：{upside_str}")
+        card.append(f"**即時現貨行情**：{price} 元 ({rt_quote.get('change_pct', 0.0):+}% {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
+        if price_warning_str:
+            card.append(f"> ⚠️ **{price_warning_str}**")
+        card.append(f"**模型核心**：正規化自由現金流/本業EPS折現 × 二維敏感度 | **DCF 合理價值**：{fair_val_str} | **潛在空間**：{upside_str}")
         card.append("")
         # 取得官方對帳 Audit Trail
         audit_core = MopsAuditService.get_audit_trail_item(stock_code, "core_eps")
@@ -194,13 +204,19 @@ class UAnalyzeReporter:
         roic = self._extract_metric(metrics, "ROIC")
         base_param = core_eps if core_eps is not None else (total_eps if total_eps is not None else 1.0)
 
-        price = current_price
-        if price is None:
-            latest_price_tuple = bands.get("pe_band", {}).get("latest_month_price")
-            if latest_price_tuple and latest_price_tuple[1]:
-                price = float(latest_price_tuple[1])
+        # 即時市價強制校驗防線 (Real-Time Price Guard)
+        rt_quote = get_realtime_quote(stock_code)
+        real_current_price = rt_quote["current_price"]
+        
+        # 若外部指定之市價與真實即時市價偏離 > 10%，強制以即時真實市價為準並標記警報
+        price = real_current_price
+        price_warning_str = ""
+        if current_price is not None:
+            diff_pct = abs(current_price - real_current_price) / real_current_price * 100
+            if diff_pct > 10.0:
+                price_warning_str = f"【警告：外部傳入市價 {current_price} 元與真實即時市價 {real_current_price} 元偏離 {diff_pct:.1f}%，系統強制鎖定真實市價！】"
             else:
-                price = 100.0
+                price = current_price
 
         growth_1_5 = custom_growth_1_5
         if growth_1_5 is None:
@@ -232,9 +248,12 @@ class UAnalyzeReporter:
         memo = []
         fair_val_str = _safe_val(dcf.get('fair_value'), '元')
         upside_str = _safe_pct(dcf.get('upside_potential_pct'))
+        limit_down_str = "【跌停鎖死】" if rt_quote.get("is_limit_down") else ""
         memo.append(f"# 【買方投委會深度投資備忘錄 (IC Memo)】{stock_code} {stock_name}")
-        memo.append(f"**審查機構**：多空對沖基金投審會 | **基準日**：即時直連審查 × 公開資訊觀測站 (MOPS) 原文對帳 | **評級定調**：{dcf.get('rating', '評估中')}")
-        memo.append(f"**當前市價**：{price} 元 | **DCF 基準合理價**：{fair_val_str} | **市價折溢價**：{upside_str}")
+        memo.append(f"**即時現貨行情**：{price} 元 ({rt_quote.get('change_pct', 0.0):+}% {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
+        if price_warning_str:
+            memo.append(f"> ⚠️ **{price_warning_str}**")
+        memo.append(f"**審查機構**：多空對沖基金投審會 | **評級定調**：{dcf.get('rating', '評估中')} | **DCF 基準合理價**：{fair_val_str} | **市價折溢價**：{upside_str}")
         memo.append("")
         memo.append("---")
         memo.append("## 一、 投資論點與核心變更邊界 (Investment Thesis & Falsification Criteria)")
