@@ -400,6 +400,42 @@ class UAnalyzeClient:
             "sensitivity_matrix": sensitivity_matrix
         }
 
+    # 10. 全市場股票池清單 (All Stock Pool)
+    def get_stock_pool(self):
+        """取得全市場台股代號與名稱清單"""
+        res = self._get_cronjob("StockPool", "")
+        if "data" not in res:
+            return {"error": "Failed to fetch stock pool", "raw": res}
+        return res["data"]
+
+    # 11. 財務比率與經營能力（含存銷比、存貨週轉率、存貨週轉天數）
+    def get_financial_ratio(self, stock_code: str):
+        """取得財務比率（經營能力、獲利能力、償債能力、價值比率等）"""
+        res = self._get_cronjob("FinancialRatio", stock_code)
+        if "data" not in res or "data" not in res["data"]:
+            return {"error": "No financial ratio data", "raw": res}
+        
+        inner = res["data"]["data"]
+        efficiency = inner.get("efficiency_financialratio", {}).get("Child", {})
+        profitability = inner.get("profitability_financialratio", {}).get("Child", {})
+        
+        # 存銷比 (ua90125_xbrl)
+        inv_ratio_dict = efficiency.get("ua90125_xbrl", {}).get("PeriodData") or {}
+        # 存貨週轉天數 (ua90087_xbrl)
+        inv_days_dict = efficiency.get("ua90087_xbrl", {}).get("PeriodData") or {}
+        # 存貨週轉率 (ua90082_xbrl)
+        inv_turnover_dict = efficiency.get("ua90082_xbrl", {}).get("PeriodData") or {}
+
+        return {
+            "stock_code": stock_code,
+            "stock_name": res["data"].get("stock_name", ""),
+            "inventory_to_sales_ratio": list(inv_ratio_dict.items()),
+            "inventory_turnover_days": list(inv_days_dict.items()),
+            "inventory_turnover_rate": list(inv_turnover_dict.items()),
+            "raw_efficiency": efficiency,
+            "raw_profitability": profitability
+        }
+
 if __name__ == "__main__":
     c = UAnalyzeClient()
     print("Testing get_per_share_valuation for 2467...")

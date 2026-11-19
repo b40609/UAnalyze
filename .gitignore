@@ -4,3 +4,4 @@ node_modules/
 __pycache__/
 *.pyc
 tokens.json
+uanalyze-mcp/cache/

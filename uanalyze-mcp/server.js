@@ -146,6 +146,44 @@ const TOOLS = [
       },
       required: ["stock_code"]
     }
+  },
+  {
+    name: "uanalyze_screener",
+    description: "優分析全市場策略選股掃描器（作弊工具 ALT+3、訂單能見度 ALT+4、ROIC選股 ALT+5、營收快報 ALT+1、快速選股表與多因子自訂篩選）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        strategy: {
+          type: "string",
+          enum: ["cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "custom"],
+          description: "選股策略模式：cheat_tool (作弊工具 ALT+3: 存銷比見頂反轉+訂單轉正), order_visibility (訂單能見度 ALT+4: 合約負債季增>15%), roic_growth (ROIC選股 ALT+5: ROIC>10%+法人上修), revenue_flash (營收快報 ALT+1: 合約負債>10%+ROE>12%), quick_screener (快速選股表), custom (自訂多因子)"
+        },
+        stock_pool: {
+          type: "string",
+          description: "選填：股票池類型，預設 'focus' (核心25檔龍頭池)，亦可填 'all' (全市場上市櫃) 或自訂代號如 '2467,6187,6274'"
+        },
+        min_contract_liabilities_growth_qoq: {
+          type: "number",
+          description: "選填：合約負債季增率下限 (%)"
+        },
+        min_revision_slope: {
+          type: "number",
+          description: "選填：法人 30 天 vs 90 天上修斜率下限 (%)"
+        },
+        min_roe: {
+          type: "number",
+          description: "選填：股東權益報酬率 ROE 下限 (%)"
+        },
+        min_roic: {
+          type: "number",
+          description: "選填：資本回報率 ROIC 下限 (%)"
+        },
+        require_inventory_reversal: {
+          type: "boolean",
+          description: "選填：是否強制要求存銷比見頂反轉"
+        }
+      }
+    }
   }
 ];
 
@@ -273,6 +311,30 @@ if "${type}" in ["scorecard", "both"]:
 if "${type}" in ["institutional", "both"]:
     out.append(r.generate_institutional_report("${args.stock_code}", custom_growth_1_5=${growth}, custom_discount=${discount}, current_price=${price}))
 print("\\n\\n" + "\\n\\n".join(out))
+`;
+      } else if (name === 'uanalyze_screener') {
+        const strategy = args.strategy || 'cheat_tool';
+        const pool = args.stock_pool || 'focus';
+        const c_growth = args.min_contract_liabilities_growth_qoq !== undefined ? args.min_contract_liabilities_growth_qoq : 'None';
+        const r_slope = args.min_revision_slope !== undefined ? args.min_revision_slope : 'None';
+        const r_roe = args.min_roe !== undefined ? args.min_roe : 'None';
+        const r_roic = args.min_roic !== undefined ? args.min_roic : 'None';
+        const req_rev = args.require_inventory_reversal ? 'True' : 'False';
+
+        pyCode = `
+import sys
+from uanalyze_screener import UAnalyzeScreener
+s = UAnalyzeScreener()
+res = s.screen_stocks(
+    strategy="${strategy}",
+    min_contract_liabilities_growth_qoq=${c_growth},
+    min_revision_slope=${r_slope},
+    min_roe=${r_roe},
+    min_roic=${r_roic},
+    require_inventory_reversal=${req_rev},
+    stock_pool_type="${pool}"
+)
+print(s.generate_markdown_report(res))
 `;
       } else {
         const resp = {
