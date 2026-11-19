@@ -234,6 +234,70 @@ const TOOLS = [
       },
       required: ["stock_code"]
     }
+  },
+  {
+    name: "uanalyze_get_commodity_trends",
+    description: "優分析全球關鍵原物料行情監控（含紐約期銅、黃金、白銀、鋁、WTI/布蘭特原油、天然氣、鈀金、白金、錫產業即時行情、近30/90天斜率、歷史1年分位點與趨勢研判）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        commodities: {
+          type: "string",
+          description: "選填：原物料代碼，例如 'COPPER'、'GOLD'、'SILVER'、'ALUMINUM'、'OIL_WTI' 或逗號分隔 'COPPER,GOLD,OIL_WTI'，留空則追蹤全清單"
+        },
+        force_refresh: {
+          type: "boolean",
+          description: "選填：是否強制穿透重新抓取最新線上行情，預設 false (使用快取)"
+        },
+        format: {
+          type: "string",
+          enum: ["markdown", "json"],
+          description: "選填：輸出格式，預設 'markdown'"
+        }
+      }
+    }
+  },
+  {
+    name: "uanalyze_calculate_margin_sensitivity",
+    description: "原物料價格波動對個股/產業毛利率成本敏感度連動模型（輸出銷貨成本COGS結構拆解、二維敏感度矩陣、實際30/90天趨勢衝擊與抗震防禦力評級）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: {
+          type: "string",
+          description: "選填：台股股票代號，例如 '3017' (奇鋐)、'3324' (雙鴻)、'2351' (順德)、'3533' (嘉澤)、'2383' (台光電)、'2467' (志聖)"
+        },
+        industry_name: {
+          type: "string",
+          description: "選填：產業名稱，例如 '散熱模組'、'導線架'、'連接器與線束'、'CCL與PCB'、'被動元件'、'特用化學與塑化'"
+        },
+        commodity: {
+          type: "string",
+          description: "選填：連動關鍵原物料代碼，例如 'COPPER'、'GOLD'、'SILVER'、'ALUMINUM'、'OIL_WTI'"
+        },
+        base_margin: {
+          type: "number",
+          description: "選填：自訂基準毛利率 (%)，未指定則自動由個股最新財報或產業常模代入"
+        },
+        material_ratio: {
+          type: "number",
+          description: "選填：原材料佔營業成本比重 (0.0~1.0)，例如 0.65 代表 65%"
+        },
+        commodity_weight: {
+          type: "number",
+          description: "選填：關鍵原物料佔總原料比重 (0.0~1.0)，例如 0.40 代表 40%"
+        },
+        pass_through_rate: {
+          type: "number",
+          description: "選填：客戶成本轉嫁能力 (0.0~1.0)，例如 0.50 代表 50%"
+        },
+        format: {
+          type: "string",
+          enum: ["markdown", "json"],
+          description: "選填：輸出格式，預設 'markdown'"
+        }
+      }
+    }
   }
 ];
 
@@ -412,6 +476,47 @@ if "${fmt}" == "json":
     print(json.dumps(res, ensure_ascii=False))
 else:
     print(analyzer.format_markdown_report(res))
+`;
+      } else if (name === 'uanalyze_get_commodity_trends') {
+        const commList = args.commodities ? JSON.stringify(args.commodities.split(',').map(s => s.trim().toUpperCase())) : 'None';
+        const refresh = args.force_refresh ? 'True' : 'False';
+        const fmt = args.format || 'markdown';
+        pyCode = `
+import sys, json
+from uanalyze_commodity_tracker import CommodityTracker
+tracker = CommodityTracker()
+res = tracker.get_all_commodity_trends(keys=${commList}, force_refresh=${refresh})
+if "${fmt}" == "json":
+    print(json.dumps(res, ensure_ascii=False))
+else:
+    print(tracker.format_trends_markdown(res))
+`;
+      } else if (name === 'uanalyze_calculate_margin_sensitivity') {
+        const stock = args.stock_code ? `"${args.stock_code}"` : 'None';
+        const ind = args.industry_name ? `"${args.industry_name}"` : 'None';
+        const comm = args.commodity ? `"${args.commodity.toUpperCase()}"` : 'None';
+        const baseMg = args.base_margin !== undefined ? args.base_margin : 'None';
+        const matRatio = args.material_ratio !== undefined ? args.material_ratio : 'None';
+        const commWeight = args.commodity_weight !== undefined ? args.commodity_weight : 'None';
+        const passRate = args.pass_through_rate !== undefined ? args.pass_through_rate : 'None';
+        const fmt = args.format || 'markdown';
+        pyCode = `
+import sys, json
+from uanalyze_commodity_tracker import MarginSensitivityModel
+model = MarginSensitivityModel()
+res = model.calculate_sensitivity(
+    stock_code=${stock},
+    industry_name=${ind},
+    commodity=${comm},
+    base_margin=${baseMg},
+    material_ratio=${matRatio},
+    commodity_weight=${commWeight},
+    pass_through_rate=${passRate}
+)
+if "${fmt}" == "json":
+    print(json.dumps(res, ensure_ascii=False))
+else:
+    print(model.format_sensitivity_markdown(res))
 `;
       } else {
         const resp = {
