@@ -6,3 +6,4 @@ __pycache__/
 tokens.json
 uanalyze-mcp/cache/
 _quarantine/
+private/
