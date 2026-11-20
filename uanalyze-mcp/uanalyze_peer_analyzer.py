@@ -7,6 +7,7 @@ from pathlib import Path
 # 加入當前目錄到 sys.path
 sys.path.insert(0, str(Path(__file__).parent))
 from uanalyze_client import UAnalyzeClient
+from public_client import make_client
 from mops_audit_service import MopsAuditService
 
 # 確保 Windows 下 stdout 支援 utf-8
@@ -32,7 +33,7 @@ def _safe_val(val, unit="", default="-"):
 
 class UAnalyzePeerAnalyzer:
     def __init__(self, client=None):
-        self.client = client or UAnalyzeClient()
+        self.client = client or make_client()
 
     # 1. 產生同業橫斷面對比矩陣 (Cross-Sectional Matrix)
     def generate_peer_matrix(self, stock_code: str, max_peers: int = 5, use_cache: bool = True) -> dict:
@@ -173,7 +174,8 @@ class UAnalyzePeerAnalyzer:
         二階斜率 (Acceleration): 季增率之差分 = Slope_1st_t - Slope_1st_{t-1}
         """
         # 抓取 FinancialRatio 輔助存銷比與存貨週轉天數 (優先讀取本地因子快取)
-        f_cache_file = Path(__file__).parent / "cache" / "factors" / f"{stock_code}.json"
+        src = getattr(self.client, "data_source", "uanalyze")
+        f_cache_file = Path(__file__).parent / "cache" / ("factors" if src == "uanalyze" else f"factors_{src}") / f"{stock_code}.json"
         f_data = {}
         if f_cache_file.exists():
             try:
@@ -298,9 +300,10 @@ class UAnalyzePeerAnalyzer:
         inv_slopes = data.get("inventory_slopes", {})
 
         md = []
-        md.append(f"# 優分析同業橫斷面比價矩陣與財報熱圖 (Peer Comparison & Heatmap)")
+        md.append(f"# 同業橫斷面比價矩陣與財報熱圖 (Peer Comparison & Heatmap)")
         md.append(f"**核心標的**：{target} {name} | **所屬產業族群**：{ind} | **分析日期**：{time.strftime('%Y-%m-%d')}")
-        md.append(f"**資料來源**：優分析官方付費資料庫（StockComparison, FinancialRatio, StatementOfFinancialPosition, PE_Band）\n")
+        is_public = getattr(self.client, "data_source", "uanalyze") == "public"
+        md.append("**資料來源**：" + ("公開資料（TWSE、TPEx OpenAPI 與公開資訊觀測站），明細見文末" if is_public else "優分析 API（StockComparison, FinancialRatio, StatementOfFinancialPosition, PE_Band）") + "\n")
         md.append("---\n")
 
         # 1. 同業橫斷面對比矩陣 (Cross-Sectional Matrix)
@@ -437,7 +440,13 @@ class UAnalyzePeerAnalyzer:
 
         md.append("---\n")
         peer_codes = list(peers.keys()) if peers else [target]
-        md.append(MopsAuditService.generate_audit_table_markdown(peer_codes))
+        md.append("## 資料來源\n")
+        md.append(f"- 同業選取方式：{data.get('peer_method') or ('同產業別中累計營收最接近的公司（公開資料自選，非優分析同業池）' if getattr(self.client, 'data_source', 'uanalyze') == 'public' else '優分析同業池')}")
+        for code, d in (peers or {}).items():
+            src = (d or {}).get("sources") or {}
+            if src:
+                md.append(f"- {code}：{src.get('income_statement')}；{src.get('balance_sheet')}（{src.get('fetched_at')}）")
+        md.append("- 舊版寫死的 MOPS 對帳表已停用")
 
         return "\n".join(md)
 

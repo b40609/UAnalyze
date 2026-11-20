@@ -36,6 +36,7 @@ CACHE_DIR = Path(__file__).parent / "cache" / "public"
 TWSE_OPENAPI = "https://openapi.twse.com.tw/v1/opendata"
 TPEX_OPENAPI = "https://www.tpex.org.tw/openapi/v1"
 MOPS_BALANCE_SHEET = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb03"
+MOPS_INCOME_STATEMENT = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb04"
 MOPS_MONTHLY_REVENUE = "https://mopsov.twse.com.tw/nas/t21/{mkt}/t21sc03_{roc_year}_{month}_{kind}.html"
 
 
@@ -158,13 +159,39 @@ def parse_balance_sheet(html_text: str) -> dict:
         name = cells[0]
         if not name or name in items:
             continue
-        nums = cells[1:]
-        if len(nums) >= 5:
-            vals = [to_number(nums[0]), to_number(nums[2]), to_number(nums[4])]
-            if any(v is not None for v in vals):
-                items[name] = vals
+        vals = [to_number(c) for c in cells[1::2]][:3]  # 金額欄（跳過百分比欄）；年報只有 2 期
+        if len(vals) >= 2 and any(v is not None for v in vals):
+            items[name] = vals + [None] * (3 - len(vals))
     unit = "仟元" if "仟元" in text else None
     return {"unit": unit, "columns": ["{}-{}-{}".format(int(y) + 1911, m, d) for y, m, d in cols], "items": items}
+
+
+def parse_income_statement(html_text: str, season: int | None = None) -> dict:
+    """MOPS t164sb04：回傳 {'layout': 'quarter'|'annual', 'items': {科目: [...]}}。
+
+    quarter（Q2、Q3）：[本季, 去年同季, 本年累計, 去年累計]
+    q1：[本季, 去年同季]（本季即累計）
+    annual（Q4 申報的是全年）：[本年度, 去年度]
+    金額單位：仟元；每股盈餘單位：元。
+    """
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_text))
+    if "損益表" not in text:
+        raise PublicDataError("不是綜合損益表頁面（可能查無資料或被限流）")
+    items: dict[str, list] = {}
+    layout = None
+    for cells in _rows(html_text):
+        name = cells[0]
+        amounts = [to_number(c) for c in cells[1::2]]
+        if not name or not any(v is not None for v in amounts):
+            continue
+        if layout is None and len(amounts) in (2, 4):
+            if len(amounts) == 4:
+                layout = "quarter"
+            else:  # 2 欄：Q1 是 [本季, 去年同季]（本季即累計），Q4 是 [本年度, 去年度]
+                layout = "q1" if season == 1 else "annual"
+        if name not in items:
+            items[name] = amounts
+    return {"layout": layout, "items": items}
 
 
 def parse_monthly_revenue(html_text: str) -> dict:
@@ -271,6 +298,102 @@ class PublicData:
                                      f"{roc_year + 1911}-{month:02d}", meta) if isinstance(v, float) else v)
                         for k, v in row.items()}
         return {"error": f"{roc_year + 1911}-{month:02d} 月營收檔查無 {code}"}
+
+    # ── 逐季財報（每季 2 個 MOPS 請求；已結束的季度永久快取） ──
+
+    def _mops_post(self, url, code, roc_year, season):
+        raw, meta = self.http.fetch(url, data={
+            "encodeURIComponent": 1, "step": 1, "firstin": 1, "off": 1, "queryName": "co_id",
+            "inpuType": "co_id", "TYPEK": "all", "isnew": "false", "co_id": code,
+            "year": roc_year, "season": f"{season:02d}"}, ttl=None)
+        return decode_html(raw), meta
+
+    @staticmethod
+    def _pick(items: dict, names: tuple, idx: int = 0):
+        for n in names:
+            if n in items and len(items[n]) > idx and items[n][idx] is not None:
+                return items[n][idx]
+        return None
+
+    def quarter_raw(self, code: str, roc_year: int, season: int) -> dict:
+        """單一季度的原始數字（單季損益在 Q4 先放全年，由 quarters() 換算）。"""
+        is_html, is_meta = self._mops_post(MOPS_INCOME_STATEMENT, code, roc_year, season)
+        bs_html, bs_meta = self._mops_post(MOPS_BALANCE_SHEET, code, roc_year, season)
+        inc = parse_income_statement(is_html, season)
+        bs = parse_balance_sheet(bs_html)
+        it, bi = inc["items"], bs["items"]
+        names = {
+            "revenue": ("營業收入合計", "營業收入淨額", "收入合計"),
+            "cogs": ("營業成本合計", "營業成本"),
+            "gross": ("營業毛利（毛損）淨額", "營業毛利（毛損）"),
+            "op_income": ("營業利益（損失）",),
+            "net_income": ("本期淨利（淨損）",),
+            "net_parent": ("母公司業主（淨利／損）", "淨利（淨損）歸屬於母公司業主", "母公司業主"),
+            "eps": ("基本每股盈餘", "基本每股盈餘（元）"),
+        }
+        q = {"code": code, "roc_year": roc_year, "season": season, "label": f"{roc_year + 1911}Q{season}",
+             "layout": inc["layout"],
+             "sources": {"income_statement": is_meta.get("url"), "balance_sheet": bs_meta.get("url"),
+                         "fetched_at": is_meta.get("fetched_at")}}
+        for key, ns in names.items():
+            if inc["layout"] == "quarter":
+                q[key] = self._pick(it, ns, 0)
+                q[key + "_ly"] = self._pick(it, ns, 1)
+                q[key + "_cum"] = self._pick(it, ns, 2)
+                q[key + "_cum_ly"] = self._pick(it, ns, 3)
+            elif inc["layout"] == "q1":
+                q[key] = q[key + "_cum"] = self._pick(it, ns, 0)
+                q[key + "_ly"] = q[key + "_cum_ly"] = self._pick(it, ns, 1)
+            else:  # annual：Q4 申報只有全年
+                q[key] = None
+                q[key + "_ly"] = None
+                q[key + "_cum"] = self._pick(it, ns, 0)
+                q[key + "_cum_ly"] = self._pick(it, ns, 1)
+        if q["net_parent_cum"] is None:
+            for k in ("", "_ly", "_cum", "_cum_ly"):
+                q["net_parent" + k] = q["net_income" + k]
+        inv = find_item(bi, "存貨", exclude=("備抵", "跌價"))
+        q["inventory"] = inv[0][1][0] if inv else None
+        cl = find_item(bi, "合約負債")
+        q["contract_liabilities"] = sum(v[0] for _, v in cl if v[0] is not None) if cl else None
+        q["contract_liabilities_items"] = [k for k, _ in cl]
+        q["equity_parent"] = self._pick(bi, ("歸屬於母公司業主之權益合計", "歸屬於母公司業主之權益"), 0)
+        q["equity_total"] = self._pick(bi, ("權益總計", "權益總額"), 0)
+        q["total_assets"] = self._pick(bi, ("資產總計", "資產總額"), 0)
+        return q
+
+    def latest_season(self, code: str, market: str) -> tuple[int, int]:
+        inc = self.income_snapshot(code, market)
+        if "roc_year" not in inc:
+            raise PublicDataError(inc.get("error", "查無最新財報季度"))
+        return inc["roc_year"], inc["season"]
+
+    @staticmethod
+    def _prev(y, s):
+        return (y, s - 1) if s > 1 else (y - 1, 4)
+
+    def quarters(self, code: str, n: int = 5, market: str | None = None) -> list[dict]:
+        """最近 n 季（舊→新），Q4 單季值以全年減前三季累計換算。"""
+        market = market or self.market_of(code)
+        y, s = self.latest_season(code, market)
+        seq = []
+        for _ in range(n):
+            seq.append((y, s))
+            y, s = self._prev(y, s)
+        seq.reverse()
+        rows = {}
+        for (yy, ss) in seq:
+            rows[(yy, ss)] = self.quarter_raw(code, yy, ss)
+        for (yy, ss), q in rows.items():
+            if q["layout"] == "annual":
+                q3 = rows.get((yy, 3)) or self.quarter_raw(code, yy, 3)
+                for key in ("revenue", "cogs", "gross", "op_income", "net_income", "net_parent", "eps"):
+                    a, b = q.get(key + "_cum"), q3.get(key + "_cum")
+                    q[key] = round(a - b, 2) if a is not None and b is not None else None
+                    a, b = q.get(key + "_cum_ly"), q3.get(key + "_cum_ly")
+                    q[key + "_ly"] = round(a - b, 2) if a is not None and b is not None else None
+                q["q4_derived"] = "單季值 = 全年 − 前三季累計"
+        return [rows[k] for k in seq]
 
     def summary(self, code: str) -> dict:
         market = self.market_of(code)

@@ -14,32 +14,32 @@ def handle_request():
         args = payload.get("args") or {}
 
         if tool_name == "uanalyze_get_valuation_metrics":
-            from uanalyze_client import UAnalyzeClient
-            c = UAnalyzeClient()
+            from public_client import make_client
+            c = make_client()
             res = c.get_per_share_valuation(str(args.get("stock_code", "")).strip())
             print(json.dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_get_consensus_revisions":
-            from uanalyze_client import UAnalyzeClient
-            c = UAnalyzeClient()
+            from public_client import make_client
+            c = make_client()
             res = c.get_consensus_revisions(str(args.get("stock_code", "")).strip())
             print(json.dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_get_contract_liabilities":
-            from uanalyze_client import UAnalyzeClient
-            c = UAnalyzeClient()
+            from public_client import make_client
+            c = make_client()
             res = c.get_contract_liabilities(str(args.get("stock_code", "")).strip())
             print(json.dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_get_peer_pool":
-            from uanalyze_client import UAnalyzeClient
-            c = UAnalyzeClient()
+            from public_client import make_client
+            c = make_client()
             res = c.get_comparison_pool(str(args.get("stock_code", "")).strip())
             print(json.dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_calculate_dcf":
-            from uanalyze_client import UAnalyzeClient
-            c = UAnalyzeClient()
+            from public_client import make_client
+            c = make_client()
             base_param = float(args.get("base_param", 0.0))
             growth_1_5 = float(args.get("growth_1_5", 0.0))
             growth_6_10 = float(args.get("growth_6_10", 5.0))

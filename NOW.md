@@ -18,9 +18,18 @@
 - 「GIDP 雙源容災」「Proxy 支援」：已移除，這兩個都屬於繞過封鎖。
 - 「作弊工具／訂單能見度實盤 100% 吻合」「MOPS 對帳 100%」：沒有證據，不能引用。`mops_audit_service.py` 的數字是寫死的，待重做。
 
+## 資料層（2026-11-20 起）
+
+- 預設用 `uanalyze-mcp/public_client.py` 的 `PublicClient`（`make_client()` 決定），資料來自 `public_data.py`：TWSE、TPEx OpenAPI 與公開資訊觀測站。
+- 公開資料沒有：法人預估共識、本業 EPS、自由現金流、ROIC、河流圖歷史分位、法說逐字稿、崩盤統計（待用 TWSE 歷史股價自算）。這些欄位一律顯示「未揭露」或「無資料」，不准補數字。
+- 指標定義見 `public_client.py` 開頭（存銷比、存貨週轉天數、近四季 ROE），跟優分析的定義可能不同，等 Ryan 手動核對後再調整。
+- `mops_audit_service.py` 的手填對帳已停用（回 None）。`uanalyze_client.py` 的遠端路徑還留著舊的捏造備援（例如河流圖缺資料時用 EPS 10.0 硬造），打開遠端開關前必須先清掉。
+
 ## 離線測試
 
 ```
 python -X utf8 uanalyze-mcp/test_remote_guard.py
 python -X utf8 uanalyze-mcp/test_request_throttle.py
+python -X utf8 uanalyze-mcp/test_public_data.py
+python -X utf8 uanalyze-mcp/test_public_client.py
 ```

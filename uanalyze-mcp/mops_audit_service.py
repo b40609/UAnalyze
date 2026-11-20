@@ -1,3 +1,4 @@
+import os
 """
 UAnalyze MOPS Audit Trail Service
 公開資訊觀測站 (MOPS) 原文對帳單與防偽審計服務
@@ -712,7 +713,10 @@ class MopsAuditService:
 
     @classmethod
     def get_audit_trail_item(cls, stock_code: str, metric_key: str) -> Dict[str, Any]:
-        """產生單筆指標的官方原文對帳單"""
+        """已停用（2026-11-20）：OFFICIAL_MOPS_MASTER_RECORDS 是手填數字，期別標錯、「吻合」是寫死的。
+        一律回 None，避免假對帳流進報告。待用公開資料層重做。"""
+        if not os.getenv("UANALYZE_ALLOW_LEGACY_MOPS_AUDIT"):
+            return None
         prof = cls.get_stock_official_profile(stock_code)
         tax = MOPS_TAXONOMY.get(metric_key, {})
         if not prof:
@@ -784,7 +788,9 @@ class MopsAuditService:
 
     @classmethod
     def generate_audit_table_markdown(cls, stock_codes: List[str]) -> str:
-        """產出《官方公開財報逐筆對帳證明表》標準 Markdown"""
+        """已停用（2026-11-20），理由同 get_audit_trail_item。"""
+        if not os.getenv("UANALYZE_ALLOW_LEGACY_MOPS_AUDIT"):
+            return "（舊版 MOPS 對帳表是寫死的數字，已停用；待用公開資料重做。各數字來源見報告的「資料來源」段落）"
         lines = []
         lines.append("## 《官方公開財報逐筆對帳證明表 (MOPS Official Audit Trail)》")
         lines.append("")

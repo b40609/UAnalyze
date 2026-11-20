@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from uanalyze_client import UAnalyzeClient
+from public_client import make_client
 
 # 確保 Windows 下 stdout 支援 utf-8
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -49,7 +50,8 @@ FOCUS_STOCK_POOL = [
 
 class UAnalyzeScreener:
     def __init__(self, client=None):
-        self.client = client or UAnalyzeClient()
+        self.client = client or make_client()
+        self.data_source = getattr(self.client, "data_source", "uanalyze")
 
     def get_stock_pool(self, pool_type: str = "focus") -> list:
         """
@@ -62,6 +64,8 @@ class UAnalyzeScreener:
         if pool_type == "focus":
             return FOCUS_STOCK_POOL
         elif pool_type == "all":
+            if self.data_source == "public":
+                raise ValueError("公開資料版不支援全市場深度掃描：每檔要查 MOPS 10 次、每次間隔 6 秒，全市場約需 30 小時。請用 focus 或自訂代號清單。")
             raw_pool = self.client.get_stock_pool()
             if isinstance(raw_pool, list):
                 result = []
@@ -79,7 +83,9 @@ class UAnalyzeScreener:
             return [(c, "") for c in codes]
 
     def _get_cache_path(self, stock_code: str) -> Path:
-        return CACHE_DIR / f"{stock_code}.json"
+        d = CACHE_DIR if self.data_source == "uanalyze" else CACHE_DIR.parent / f"factors_{self.data_source}"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{stock_code}.json"
 
     def fetch_stock_factors(self, stock_code: str, use_cache: bool = True) -> dict:
         """抓取並解析單一標的之多因子數據（帶本地快取）"""
@@ -142,7 +148,7 @@ class UAnalyzeScreener:
         def _extract(key_sub, default_year="D2025"):
             for k, v in metrics.items():
                 if key_sub in k:
-                    val = v.get(default_year) or v.get("D2024")
+                    val = v.get("TTM") if v.get("TTM") is not None else (v.get(default_year) or v.get("D2024"))
                     if val is not None:
                         try:
                             return float(val)
@@ -202,7 +208,12 @@ class UAnalyzeScreener:
                 elif diff > 0:
                     inv_ratio_trend += f" (上升 +{diff})"
                 else:
-                    inv_ratio_trend += f" (微降 {diff}, 未達5%顯著門檻)"
+                    if not significant_drop:
+                        inv_ratio_trend += f" (微降 {diff}, 未達 5% 門檻)"
+                    elif not yoy_confirmed:
+                        inv_ratio_trend += f" (下降 {round(pct_drop*100, 1)}%，但未低於去年同期，可能是季節性)"
+                    else:
+                        inv_ratio_trend += f" (下降 {round(pct_drop*100, 1)}%，前一季未見頂，屬連續下降而非反轉)"
         elif len(inv_to_sales) == 1:
             latest_inv_ratio = inv_to_sales[-1][1]
             inv_ratio_trend = f"{latest_inv_ratio}"
@@ -481,7 +492,7 @@ class UAnalyzeScreener:
 
             item["is_matched"] = passed
             item["rating"] = rating
-            item["signals"] = "、".join(signals) if signals else "數據持平"
+            item["signals"] = "、".join(signals) if signals else "無符合的信號"
 
             if passed:
                 matched_stocks.append(item)
@@ -519,8 +530,8 @@ class UAnalyzeScreener:
         matched = screen_result.get("matched_stocks", [])
 
         lines = []
-        lines.append(f"# 【優分析全市場量化策略選股矩陣】{strategy_desc}")
-        lines.append(f"**掃描範圍**：全市場核心池共 {total} 檔 | **篩選通過標的**：共 {matched_count} 檔 | **執行基準**：優分析官方 API 直連")
+        lines.append(f"# 【量化策略選股矩陣】{strategy_desc}")
+        lines.append(f"**掃描範圍**：股票池共 {total} 檔 | **篩選通過標的**：共 {matched_count} 檔 | **資料來源**：{'公開資料（TWSE、TPEx、MOPS）' if self.data_source == 'public' else '優分析 API'}")
         lines.append("")
         lines.append("---")
         lines.append("## 一、 核心策略篩選結果矩陣")
@@ -532,7 +543,7 @@ class UAnalyzeScreener:
             return "\n".join(lines)
 
         # 輸出 Markdown 表格
-        lines.append("| 股票代號與名稱 | 合約負債季增率 | 合約負債佔營收比重 | 法人30天上修斜率 | 年度 ROIC | 年度 ROE | 存銷比趨勢 | 決策評級 | 核心量化信號 |")
+        lines.append("| 股票代號與名稱 | 合約負債季增率 | 合約負債佔營收比重 | 法人30天上修斜率 | ROIC | ROE | 存銷比趨勢 | 決策評級 | 核心量化信號 |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
 
         for s in matched:
@@ -545,7 +556,7 @@ class UAnalyzeScreener:
             c_ratio_str = f"{c_ratio}%" if c_ratio is not None else "無揭露"
 
             slope = s.get("revision_slope_pct")
-            slope_str = f"+{slope}%" if slope is not None and slope > 0 else (f"{slope}%" if slope is not None else "持平")
+            slope_str = f"+{slope}%" if slope is not None and slope > 0 else (f"{slope}%" if slope is not None else "無資料")
 
             roic = s.get("roic_pct")
             roic_str = f"{roic}%" if roic is not None else "無數據"
