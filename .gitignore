@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 tokens.json
 uanalyze-mcp/cache/
+_quarantine/

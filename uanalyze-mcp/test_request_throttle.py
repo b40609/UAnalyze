@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 os.environ["UANALYZE_MIN_INTERVAL"] = "0.3"
+os.environ["UANALYZE_REMOTE_ENABLED"] = "1"  # 測試全程以假 urlopen 取代，不會真的連線
 import uanalyze_client as uc
 
 

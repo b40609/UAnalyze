@@ -104,7 +104,7 @@ function runPythonTool(moduleName, methodName, argsObj) {
   - [uanalyze_client.py:783](file:///C:/Users/user/Desktop/UAnalyze/uanalyze-mcp/uanalyze_client.py#L783)
 - **當前寫法的危害分析**：
   程式碼中直接寫死：
-  `gidp_token = "tquEQGIZfck2lYDdBst9LBF5p6jfQepV"`
+  `gidp_token = "<已移除>"`
   違反安全底線與憑證管理原則。Token 一旦隨著版本控制庫外洩，將導致第三方未授權存取優分析 GIDP 後台端點，或因金鑰輪替失效而使法說逐字稿分析全數斷線。
 - **標準修正方案**：
   將 GIDP Token 納入 `.env` 統一由環境變數讀取，並在找不到時繼承主 Token 或明確回報憑證遺失。
