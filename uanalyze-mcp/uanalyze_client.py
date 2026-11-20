@@ -32,6 +32,7 @@ load_env()
 TOKEN = os.getenv("UANALYZE_TOKEN", "")
 API_BASE = os.getenv("UANALYZE_API_BASE", "https://data.uanalyze.com.tw")
 COOKIE = os.getenv("UANALYZE_COOKIE", os.getenv("UANALYZE_SESSION", ""))
+PROXY = os.getenv("UANALYZE_PROXY", os.getenv("HTTPS_PROXY", os.getenv("HTTP_PROXY", os.getenv("ALL_PROXY", ""))))
 
 from realtime_quote_provider import (
     get_realtime_quote, 
@@ -40,10 +41,11 @@ from realtime_quote_provider import (
 )
 
 class UAnalyzeClient:
-    def __init__(self, token=None, api_base=None, cookie=None):
+    def __init__(self, token=None, api_base=None, cookie=None, proxy=None):
         self.token = token or TOKEN
         self.api_base = (api_base or API_BASE).rstrip("/")
         self.cookie = cookie or COOKIE
+        self.proxy = (proxy or os.getenv("UANALYZE_PROXY") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or os.getenv("ALL_PROXY") or PROXY or "").strip()
         self.ctx = ssl._create_unverified_context()
         self.base_headers = {
             "Accept": "application/json, text/plain, */*",
@@ -55,6 +57,17 @@ class UAnalyzeClient:
         }
         if self.cookie:
             self.base_headers["Cookie"] = self.cookie
+
+        # 配置 Proxy 開啟器 (支援 HTTP, HTTPS, SOCKS5)
+        self.opener = None
+        if self.proxy:
+            proxy_dict = {
+                "http": self.proxy,
+                "https": self.proxy
+            }
+            proxy_handler = urllib.request.ProxyHandler(proxy_dict)
+            https_handler = urllib.request.HTTPSHandler(context=self.ctx)
+            self.opener = urllib.request.build_opener(proxy_handler, https_handler)
 
     # ── 對優分析主機的節流與冷卻（避免被伺服器封鎖 IP）──
     # 同一主機兩次請求至少間隔 UANALYZE_MIN_INTERVAL 秒（預設 1.5）；
@@ -112,7 +125,8 @@ class UAnalyzeClient:
         for attempt in range(retries + 1):
             self._wait_for_slot(host)
             try:
-                with urllib.request.urlopen(req, context=self.ctx, timeout=timeout) as resp:
+                resp_ctx = self.opener.open(req, timeout=timeout) if self.opener else urllib.request.urlopen(req, context=self.ctx, timeout=timeout)
+                with resp_ctx as resp:
                     raw_data = resp.read().decode("utf-8")
                 try:
                     data = json.loads(raw_data)
@@ -144,14 +158,36 @@ class UAnalyzeClient:
         return self._request_json(url, timeout=timeout, extra_headers=extra_headers, retries=retries)
 
     def _get_cronjob(self, endpoint: str, stock_code: str):
-        """雙源容災 API 調度引擎：優先走 cronjob.uanalyze.com.tw 官方生產端點，容災 data.uanalyze.com.tw 與 GIDP"""
+        """雙源容災 API 調度引擎：主動容災 GIDP、生產端點與備用線路 (免受 cronjob IP 封鎖干擾)"""
         target_code = str(stock_code).strip()
+        gidp_token = os.getenv("UANALYZE_GIDP_TOKEN") or self.token
         
-        # 1. 優先嘗試官方 cronjob 端點 (實盤最穩定高速端點)
-        cronjob_url = f"https://cronjob.uanalyze.com.tw/data_fetch/api/{endpoint}/{target_code}" if target_code else f"https://cronjob.uanalyze.com.tw/data_fetch/api/{endpoint}"
-        res = self._get(cronjob_url, timeout=5.0)
-        if "data" in res:
-            return res
+        # 0. 針對 GIDP 已打通之核心端點優先直連 (暢通且安全)
+        gidp_supported = [
+            "CurrentContractLiabilitiesVSRevenue", 
+            "RevenueAndMargin", 
+            "StockPool", 
+            "Consensus_EPS_Estimatetable_R0001", 
+            "StatementOfFinancialPosition"
+        ]
+        if endpoint in gidp_supported and gidp_token:
+            if target_code:
+                suffix = f"/{target_code}?country=TW" if endpoint in ["Consensus_EPS_Estimatetable_R0001", "StatementOfFinancialPosition"] else f"/{target_code}"
+                gidp_url = f"https://gidp.uanalyze.com.tw/data_fetch/api/{endpoint}{suffix}"
+            else:
+                gidp_url = f"https://gidp.uanalyze.com.tw/data_fetch/api/{endpoint}"
+            gidp_headers = {"Authorization": f"Bearer {gidp_token}"}
+            res_gidp = self._get(gidp_url, timeout=4.0, extra_headers=gidp_headers)
+            if "data" in res_gidp:
+                return res_gidp
+
+        # 1. 嘗試官方 cronjob 端點 (若當前未被熔斷)
+        cronjob_host = "cronjob.uanalyze.com.tw"
+        if time.time() >= UAnalyzeClient._host_blocked_until.get(cronjob_host, 0):
+            cronjob_url = f"https://{cronjob_host}/data_fetch/api/{endpoint}/{target_code}" if target_code else f"https://{cronjob_host}/data_fetch/api/{endpoint}"
+            res = self._get(cronjob_url, timeout=3.0)
+            if "data" in res:
+                return res
 
         # 2. 次選配置的 API BASE (如 data.uanalyze.com.tw)
         url = f"{self.api_base}/data_fetch/api/{endpoint}/{target_code}" if target_code else f"{self.api_base}/data_fetch/api/{endpoint}"
@@ -159,17 +195,7 @@ class UAnalyzeClient:
         if "data" in res_base:
             return res_base
         
-        # 3. 若前兩者皆失敗，針對 GIDP 支援端點進行容災 Fallback
-        gidp_supported = ["CurrentContractLiabilitiesVSRevenue", "RevenueAndMargin", "StockPool", "DuPontAnalysis", "FinancialRatio"]
-        if endpoint in gidp_supported:
-            gidp_token = os.getenv("UANALYZE_GIDP_TOKEN") or self.token
-            gidp_url = f"https://gidp.uanalyze.com.tw/data_fetch/api/{endpoint}/{target_code}" if target_code else f"https://gidp.uanalyze.com.tw/data_fetch/api/{endpoint}"
-            gidp_headers = {"Authorization": f"Bearer {gidp_token}"}
-            res_gidp = self._get(gidp_url, timeout=4.0, extra_headers=gidp_headers)
-            if "data" in res_gidp:
-                return res_gidp
-
-        return res
+        return {"error": f"All endpoints failed for {endpoint}/{target_code}"}
 
     # 1. 每股評價指標 (含自由現金流、本業EPS、正規化EBITDA、ROE、ROIC)
     def get_per_share_valuation(self, stock_code: str):

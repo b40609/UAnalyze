@@ -209,6 +209,38 @@ class UAnalyzeScreener:
 
         latest_inv_days = inv_turnover_days[-1][1] if inv_turnover_days else None
 
+        # 5. 抓取季度營收與三率趨勢 (營收谷底與翻揚驗證)
+        rev_data = self.client.get_revenue_and_margins(stock_code)
+        quarterly_rev_list = []
+        is_q4_trough_up = False
+        trough_quarter = None
+        if isinstance(rev_data, dict) and "latest_quarterly_margins" in rev_data:
+            rev_series = rev_data["latest_quarterly_margins"].get("營業收入淨額", [])
+            if rev_series:
+                quarterly_rev_list = rev_series
+                for i, (q, val) in enumerate(rev_series):
+                    if val is not None:
+                        subsequent = [v for _, v in rev_series[i+1:] if v is not None]
+                        if subsequent and val < min(subsequent):
+                            if "Q4" in q:
+                                is_q4_trough_up = True
+                                trough_quarter = q
+                            elif trough_quarter is None:
+                                trough_quarter = q
+
+        # 存銷比變動方向
+        inv_ratio_direction = "flat"
+        if latest_inv_ratio is not None and prev_inv_ratio is not None:
+            if latest_inv_ratio > prev_inv_ratio:
+                inv_ratio_direction = "up"
+            elif latest_inv_ratio < prev_inv_ratio:
+                inv_ratio_direction = "down"
+
+        # 長期 EPS 複合成長率 (2026E -> 2027E)
+        eps_longterm_growth_pct = None
+        if avg_2026_eps and avg_2027_eps and avg_2026_eps > 0:
+            eps_longterm_growth_pct = round(((avg_2027_eps - avg_2026_eps) / avg_2026_eps) * 100, 2)
+
         factors = {
             "stock_code": stock_code,
             "stock_name": rt_name or stock_name,
@@ -224,6 +256,7 @@ class UAnalyzeScreener:
             "revision_slope_pct": revision_slope_pct,
             "consensus_avg_eps_2026": avg_2026_eps,
             "consensus_avg_eps_2027": avg_2027_eps,
+            "eps_longterm_growth_pct": eps_longterm_growth_pct,
             # 資本回報與獲利
             "roe_pct": roe,
             "roic_pct": roic,
@@ -233,9 +266,14 @@ class UAnalyzeScreener:
             # 存銷比
             "latest_inv_ratio": latest_inv_ratio,
             "prev_inv_ratio": prev_inv_ratio,
+            "inv_ratio_direction": inv_ratio_direction,
             "is_peaked_and_reversing": is_peaked_and_reversing,
             "inv_ratio_trend": inv_ratio_trend,
             "latest_inv_days": latest_inv_days,
+            # 季度營收谷底分析
+            "quarterly_revenues": quarterly_rev_list,
+            "trough_quarter": trough_quarter,
+            "is_q4_trough_up": is_q4_trough_up,
             "_cache_time": now
         }
 
@@ -277,13 +315,17 @@ class UAnalyzeScreener:
                       min_roe: float = None,
                       min_roic: float = None,
                       require_inventory_reversal: bool = False,
+                      inv_trend_direction: str = None,
+                      require_eps_growth: bool = False,
+                      min_eps_growth_pct: float = None,
+                      trough_quarter: str = None,
                       stock_pool_type: str = "focus",
                       max_workers: int = 8) -> dict:
         """
         全市場策略選股掃描核心函數
         
         策略模板 (strategy):
-          - 'cheat_tool' (作弊工具 ALT+3): 存銷比見頂反轉 + 合約負債季增率 > 0%
+          - 'cheat_tool' (作弊工具 ALT+3): 支援存銷比方向 (up/down/reversing) + EPS 成長 + 營收谷底季度 (如 Q4)
           - 'order_visibility' (訂單能見度 ALT+4): 合約負債季增率 > 15% 且 佔營收比重 > 50%
           - 'roic_growth' (ROIC選股 ALT+5): ROIC > 10% 且 法人30天上修斜率 > 0%
           - 'revenue_flash' (營收快報 ALT+1): 合約負債季增率 > 10% 且 ROE > 12%
@@ -299,10 +341,12 @@ class UAnalyzeScreener:
         req_reversal = require_inventory_reversal
 
         if strategy == "cheat_tool":
-            strategy_desc = "作弊工具 (ALT+3) - 存銷比見頂反轉 ＋ 客戶拉貨訂單轉正"
-            req_reversal = True
-            if c_growth is None:
-                c_growth = 0.0
+            strategy_desc = "作弊工具 (ALT+3) - 存銷比動態 ＋ 獲利成長 ＋ 營收谷底轉折"
+            if inv_trend_direction is None and not req_reversal and trough_quarter is None:
+                # 經典預設：存銷比反轉向下且訂單轉正
+                req_reversal = True
+                if c_growth is None:
+                    c_growth = 0.0
         elif strategy == "order_visibility":
             strategy_desc = "訂單能見度 (ALT+4) - 合約負債爆發 (QoQ > 15%) 且 能見度極高"
             if c_growth is None:
@@ -373,6 +417,47 @@ class UAnalyzeScreener:
                 else:
                     signals.append(f"ROIC {roic_val}%")
 
+            # 檢驗存銷比方向 (向上 / 向下)
+            inv_dir = item.get("inv_ratio_direction")
+            if inv_trend_direction:
+                if inv_trend_direction == "up":
+                    if inv_dir != "up":
+                        passed = False
+                    else:
+                        signals.append(f"短期存銷比向上 ({item.get('inv_ratio_trend')})")
+                elif inv_trend_direction == "down":
+                    if inv_dir != "down":
+                        passed = False
+                    else:
+                        signals.append(f"短期存銷比向下 ({item.get('inv_ratio_trend')})")
+
+            # 檢驗 EPS 長期成長性
+            eps_g = item.get("eps_longterm_growth_pct")
+            if require_eps_growth:
+                if eps_g is None or eps_g <= 0:
+                    passed = False
+                else:
+                    signals.append(f"長期EPS成長 +{eps_g}%")
+            if min_eps_growth_pct is not None:
+                if eps_g is None or eps_g < min_eps_growth_pct:
+                    passed = False
+                else:
+                    signals.append(f"長期EPS成長 +{eps_g}% (門檻: {min_eps_growth_pct}%)")
+
+            # 檢驗營收谷底季度 (如 Q4 谷底後逐季翻揚)
+            if trough_quarter:
+                if trough_quarter.upper() == "Q4":
+                    if not item.get("is_q4_trough_up", False):
+                        passed = False
+                    else:
+                        signals.append("Q4營收谷底確立並逐季翻揚")
+                else:
+                    t_q = str(item.get("trough_quarter") or "")
+                    if trough_quarter.upper() not in t_q:
+                        passed = False
+                    else:
+                        signals.append(f"{trough_quarter}營收谷底翻揚")
+
             # 檢驗存銷比見頂反轉
             is_rev = item.get("is_peaked_and_reversing", False)
             if req_reversal:
@@ -380,12 +465,14 @@ class UAnalyzeScreener:
                     passed = False
                 else:
                     signals.append("存銷比見頂反轉確立")
-            elif is_rev:
+            elif is_rev and not inv_trend_direction:
                 signals.append("存銷比見頂反轉確立")
 
             # 綜合評級判定
             rating = "符合條件"
-            if is_rev and c_val and c_val > 10:
+            if item.get("is_q4_trough_up") and inv_dir == "up" and eps_g and eps_g > 30:
+                rating = "擴產備料主升段 (作弊觸發)"
+            elif is_rev and c_val and c_val > 10:
                 rating = "黃金左側買點 (作弊觸發)"
             elif roic_val and roic_val > 15 and s_val and s_val > 5:
                 rating = "主升動能爆發"
@@ -399,10 +486,11 @@ class UAnalyzeScreener:
             if passed:
                 matched_stocks.append(item)
 
-        # 排序：優先依合約負債季增率或法人修正斜率排序
+        # 排序：優先依合約負債季增率、長期EPS成長率或法人修正斜率排序
         matched_stocks.sort(
             key=lambda x: (
-                x.get("is_peaked_and_reversing", False),
+                x.get("is_q4_trough_up", False),
+                x.get("eps_longterm_growth_pct") or -999,
                 x.get("contract_qoq_growth_pct") or -999,
                 x.get("revision_slope_pct") or -999
             ),
@@ -418,6 +506,10 @@ class UAnalyzeScreener:
             "matched_stocks": matched_stocks,
             "all_scanned_data": factors_list
         }
+
+    def screen_inventory_turnaround(self, stock_pool_type: str = "focus") -> dict:
+        """支援交接指南與快速指令之存銷比轉折選股入口"""
+        return self.screen_stocks(strategy="cheat_tool", stock_pool_type=stock_pool_type)
 
     def generate_markdown_report(self, screen_result: dict) -> str:
         """產出標準化 Markdown 決策矩陣表格（遵守純文字紅線，嚴禁 LaTeX 數學語法）"""
