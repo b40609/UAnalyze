@@ -343,7 +343,7 @@ class UAnalyzeClient:
         # 上櫃股票 (OTC, 如 6187 萬潤) 或 API 缺失時之河流圖容災軌道建構
         if not eps_series or not price_series:
             audit_core_eps = MopsAuditService.get_audit_trail_item(stock_code, "core_eps")
-            eps_val = float(audit_core_eps["uanalyze_val"]) if audit_core_eps else 13.74
+            eps_val = float(audit_core_eps["uanalyze_val"]) if (audit_core_eps and audit_core_eps.get("uanalyze_val") is not None) else 10.0
             
             # 建構標準河流圖歷史月度軌道
             import datetime

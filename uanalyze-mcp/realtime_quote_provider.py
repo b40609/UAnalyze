@@ -141,21 +141,39 @@ class RealtimeQuoteProvider:
                             pass
                     
                     # 若成交價暫無（例如跌停鎖死無撮合），從買價/賣價或昨收退守
-                    if current_price is None:
-                        # 檢查賣第一檔或買第一檔
-                        best_bid = item.get("b", "").split("_")[0]
-                        best_ask = item.get("a", "").split("_")[0]
-                        for cand in [best_bid, best_ask]:
-                            if cand and cand != "-":
+                    # 若現價無（例如跌停鎖死無撮合），從買賣盤、最近成交或昨收推導
+                    if current_price is None or current_price <= 0:
+                        current_price = None
+                        trade_obj = item.get('trade', {})
+                        if isinstance(trade_obj, dict) and trade_obj.get('z'):
+                            try:
+                                z_val = float(trade_obj['z'])
+                                if z_val > 0:
+                                    current_price = z_val
+                            except (ValueError, TypeError):
+                                pass
+                        if current_price is None or current_price <= 0:
+                            bids = [p for p in item.get('b', '').split('_') if p and p != '-']
+                            asks = [p for p in item.get('a', '').split('_') if p and p != '-']
+                            for cand in bids + asks:
                                 try:
-                                    current_price = float(cand)
-                                    break
-                                except ValueError:
+                                    val = float(cand)
+                                    if val > 0:
+                                        current_price = val
+                                        break
+                                except (ValueError, TypeError):
                                     pass
-                        if current_price is None and prev_close:
+                        if (current_price is None or current_price <= 0) and limit_down_str and limit_down_str != '-':
+                            try:
+                                w_val = float(limit_down_str)
+                                if w_val > 0:
+                                    current_price = w_val
+                            except (ValueError, TypeError):
+                                pass
+                        if (current_price is None or current_price <= 0) and prev_close and prev_close > 0:
                             current_price = prev_close
 
-                    if current_price is None or prev_close is None:
+                    if current_price is None or current_price <= 0 or prev_close is None or prev_close <= 0:
                         continue
 
                     # 計算漲跌與幅度
