@@ -4,6 +4,10 @@ import json
 import ssl
 import urllib.request
 import urllib.parse
+import urllib.error
+import hashlib
+import threading
+import time
 from pathlib import Path
 
 # 加入當前目錄到 sys.path
@@ -52,50 +56,112 @@ class UAnalyzeClient:
         if self.cookie:
             self.base_headers["Cookie"] = self.cookie
 
-    _circuit_broken_until = 0
+    # ── 對優分析主機的節流與冷卻（避免被伺服器封鎖 IP）──
+    # 同一主機兩次請求至少間隔 UANALYZE_MIN_INTERVAL 秒（預設 1.5）；
+    # 逾時 → 該主機熔斷 60 秒；HTTP 403/429 → 該主機冷卻 UANALYZE_BLOCK_COOLDOWN 秒（預設 1800），期間一律不再送出。
+    # 成功的 GET 回應快取於 cache/http，TTL 為 UANALYZE_HTTP_CACHE_TTL 秒（預設 6 小時，0 表示停用）。
+    _host_last_request = {}
+    _host_blocked_until = {}
+    _throttle_lock = threading.Lock()
 
-    def _get(self, url, retries=0, timeout=3.0, extra_headers=None):
-        import time
-        now = time.time()
-        # 斷路器檢查 (Circuit Breaker)
-        if "cronjob.uanalyze.com.tw" in url and now < UAnalyzeClient._circuit_broken_until:
-            return {"error": "Circuit Breaker Active (主機連線熔斷中，快速失敗保護)", "url": url}
+    @staticmethod
+    def _host_of(url):
+        return urllib.parse.urlsplit(url).hostname or ""
+
+    @classmethod
+    def _wait_for_slot(cls, host):
+        min_interval = float(os.getenv("UANALYZE_MIN_INTERVAL", "1.5"))
+        with cls._throttle_lock:
+            now = time.time()
+            ready_at = cls._host_last_request.get(host, 0) + min_interval
+            wait = max(0.0, ready_at - now)
+            cls._host_last_request[host] = now + wait
+        if wait > 0:
+            time.sleep(wait)
+
+    @classmethod
+    def _block_host(cls, host, seconds):
+        with cls._throttle_lock:
+            cls._host_blocked_until[host] = max(cls._host_blocked_until.get(host, 0), time.time() + seconds)
+
+    @staticmethod
+    def _http_cache_path(url, extra_headers):
+        key = url + "|" + (extra_headers or {}).get("Authorization", "")[-8:]
+        return Path(__file__).parent / "cache" / "http" / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+
+    def _request_json(self, url, timeout=3.0, extra_headers=None, retries=0, use_cache=True):
+        """所有對優分析主機的 GET 都走這裡：快取 → 冷卻/熔斷檢查 → 節流 → 送出。"""
+        host = self._host_of(url)
+        ttl = float(os.getenv("UANALYZE_HTTP_CACHE_TTL", str(6 * 3600)))
+        cache_file = self._http_cache_path(url, extra_headers)
+        if use_cache and ttl > 0 and cache_file.exists() and time.time() - cache_file.stat().st_mtime < ttl:
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+
+        blocked_until = UAnalyzeClient._host_blocked_until.get(host, 0)
+        if time.time() < blocked_until:
+            return {"error": f"主機 {host} 冷卻中（熔斷/疑似被限流），{int(blocked_until - time.time())} 秒後才會再送出請求", "url": url}
 
         headers = dict(self.base_headers)
         if extra_headers:
             headers.update(extra_headers)
-
         req = urllib.request.Request(url, headers=headers, method="GET")
         for attempt in range(retries + 1):
+            self._wait_for_slot(host)
             try:
                 with urllib.request.urlopen(req, context=self.ctx, timeout=timeout) as resp:
                     raw_data = resp.read().decode("utf-8")
+                try:
+                    data = json.loads(raw_data)
+                except json.JSONDecodeError:
+                    return {"error": "Invalid JSON response", "raw_text": raw_data[:500], "url": url}
+                if use_cache and ttl > 0 and isinstance(data, dict) and "error" not in data:
                     try:
-                        return json.loads(raw_data)
-                    except json.JSONDecodeError:
-                        return {"error": "Invalid JSON response", "raw_text": raw_data[:500], "url": url}
+                        cache_file.parent.mkdir(parents=True, exist_ok=True)
+                        with open(cache_file, "w", encoding="utf-8") as f:
+                            json.dump(data, f, ensure_ascii=False)
+                    except Exception:
+                        pass
+                return data
             except urllib.error.HTTPError as e:
+                if e.code in (403, 429):
+                    self._block_host(host, float(os.getenv("UANALYZE_BLOCK_COOLDOWN", "1800")))
                 return {"error": f"HTTP {e.code}: {e.reason}", "url": url, "status_code": e.code}
             except Exception as e:
                 err_str = str(e)
                 if "timed out" in err_str.lower() or "timeout" in err_str.lower():
-                    if "cronjob.uanalyze.com.tw" in url:
-                        UAnalyzeClient._circuit_broken_until = time.time() + 60.0
+                    self._block_host(host, 60.0)
+                    return {"error": err_str, "url": url}
                 if attempt < retries:
-                    time.sleep(0.5)
+                    time.sleep(2.0 * (attempt + 1))
                     continue
                 return {"error": err_str, "url": url}
 
+    def _get(self, url, retries=0, timeout=3.0, extra_headers=None):
+        return self._request_json(url, timeout=timeout, extra_headers=extra_headers, retries=retries)
+
     def _get_cronjob(self, endpoint: str, stock_code: str):
-        """雙源容災 API 調度引擎：先走配置端點，失敗自動容災 GIDP 或替代端點"""
+        """雙源容災 API 調度引擎：優先走 cronjob.uanalyze.com.tw 官方生產端點，容災 data.uanalyze.com.tw 與 GIDP"""
         target_code = str(stock_code).strip()
-        # 優先嘗試配置的 API BASE (如 data.uanalyze.com.tw)
-        url = f"{self.api_base}/data_fetch/api/{endpoint}/{target_code}" if target_code else f"{self.api_base}/data_fetch/api/{endpoint}"
-        res = self._get(url, timeout=3.0)
         
-        # 若主 BASE 失敗、超時或回傳 404，針對 GIDP 支援的端點進行容災 Fallback
+        # 1. 優先嘗試官方 cronjob 端點 (實盤最穩定高速端點)
+        cronjob_url = f"https://cronjob.uanalyze.com.tw/data_fetch/api/{endpoint}/{target_code}" if target_code else f"https://cronjob.uanalyze.com.tw/data_fetch/api/{endpoint}"
+        res = self._get(cronjob_url, timeout=5.0)
+        if "data" in res:
+            return res
+
+        # 2. 次選配置的 API BASE (如 data.uanalyze.com.tw)
+        url = f"{self.api_base}/data_fetch/api/{endpoint}/{target_code}" if target_code else f"{self.api_base}/data_fetch/api/{endpoint}"
+        res_base = self._get(url, timeout=3.0)
+        if "data" in res_base:
+            return res_base
+        
+        # 3. 若前兩者皆失敗，針對 GIDP 支援端點進行容災 Fallback
         gidp_supported = ["CurrentContractLiabilitiesVSRevenue", "RevenueAndMargin", "StockPool", "DuPontAnalysis", "FinancialRatio"]
-        if ("error" in res or res.get("status_code") in [404, 500]) and endpoint in gidp_supported:
+        if endpoint in gidp_supported:
             gidp_token = os.getenv("UANALYZE_GIDP_TOKEN") or self.token
             gidp_url = f"https://gidp.uanalyze.com.tw/data_fetch/api/{endpoint}/{target_code}" if target_code else f"https://gidp.uanalyze.com.tw/data_fetch/api/{endpoint}"
             gidp_headers = {"Authorization": f"Bearer {gidp_token}"}
@@ -981,13 +1047,7 @@ class UAnalyzeClient:
         headers = dict(self.base_headers)
         headers["Authorization"] = f"Bearer {gidp_token}"
         
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, context=self.ctx, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data
-        except Exception as e:
-            return {"error": str(e), "url": url}
+        return self._request_json(url, timeout=15, extra_headers={"Authorization": headers["Authorization"]})
 
     def get_transcript_detail(self, transcript_id: str, use_cache: bool = True):
         """取得指定法說會逐字稿完整內容 (支援本機 cache)"""
@@ -1007,19 +1067,14 @@ class UAnalyzeClient:
         headers = dict(self.base_headers)
         headers["Authorization"] = f"Bearer {gidp_token}"
 
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, context=self.ctx, timeout=25) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if "data" in data:
-                    try:
-                        with open(cache_file, "w", encoding="utf-8") as f:
-                            json.dump(data, f, ensure_ascii=False)
-                    except Exception:
-                        pass
-                return data
-        except Exception as e:
-            return {"error": str(e), "url": url}
+        data = self._request_json(url, timeout=25, extra_headers={"Authorization": headers["Authorization"]}, use_cache=False)
+        if "data" in data:
+            try:
+                with open(cache_file, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+            except Exception:
+                pass
+        return data
 
 if __name__ == "__main__":
     c = UAnalyzeClient()
