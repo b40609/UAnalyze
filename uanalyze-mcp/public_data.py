@@ -1,0 +1,323 @@
+"""公開資料層：只讀 TWSE、TPEx OpenAPI 與公開資訊觀測站（MOPS）的公開資料。
+
+原則
+- 只連白名單主機；任何 *.uanalyze.com.tw 一律拒絕。
+- 照實標示 User-Agent，不冒充瀏覽器；SSL 驗證開啟；不走 proxy。
+- 同一主機請求間隔：MOPS 6 秒、其他 2 秒（可用 UANALYZE_PUBLIC_MIN_INTERVAL 覆蓋為更長）。
+- 回應快取在 cache/public：已結束的月份與季度永久保存，最新快照 12 小時。
+- 每個數字都附來源網址、資料期別與取得時間；拿不到就回 None 並寫原因，不補數字。
+
+用法
+    python -X utf8 public_data.py 2330 6187 3037
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import html as _html
+import json
+import os
+import re
+import ssl
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+USER_AGENT = "UAnalyze-personal-client/0.2 (python-urllib; public data only)"
+ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw"}
+HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0}
+DEFAULT_MIN_INTERVAL = 2.0
+SNAPSHOT_TTL = 12 * 3600
+CACHE_DIR = Path(__file__).parent / "cache" / "public"
+
+TWSE_OPENAPI = "https://openapi.twse.com.tw/v1/opendata"
+TPEX_OPENAPI = "https://www.tpex.org.tw/openapi/v1"
+MOPS_BALANCE_SHEET = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb03"
+MOPS_MONTHLY_REVENUE = "https://mopsov.twse.com.tw/nas/t21/{mkt}/t21sc03_{roc_year}_{month}_{kind}.html"
+
+
+class PublicDataError(Exception):
+    pass
+
+
+# ── HTTP：白名單、節流、快取 ──────────────────────────────────────────
+
+class PublicHttp:
+    _last_request: dict[str, float] = {}
+    _lock = threading.Lock()
+
+    def __init__(self, cache_dir: Path = CACHE_DIR, opener=None):
+        self.cache_dir = Path(cache_dir)
+        self.ctx = ssl.create_default_context()
+        # TWSE 憑證缺 Subject Key Identifier，Python 3.13+ 預設的 X509 嚴格模式會拒絕。
+        # 只關嚴格旗標；憑證鏈與主機名稱驗證仍然開啟（不要改成 _create_unverified_context）。
+        self.ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+        self._urlopen = opener or urllib.request.urlopen
+
+    @staticmethod
+    def check_host(url: str) -> str:
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if host.endswith("uanalyze.com.tw"):
+            raise PublicDataError(f"公開資料層不連優分析：{host}")
+        if host not in ALLOWED_HOSTS:
+            raise PublicDataError(f"主機不在公開資料白名單：{host}")
+        return host
+
+    def _cache_file(self, url: str, data: bytes | None) -> Path:
+        key = url + "|" + (data.decode("ascii", "ignore") if data else "")
+        return self.cache_dir / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".bin")
+
+    def _throttle(self, host: str):
+        interval = max(HOST_MIN_INTERVAL.get(host, DEFAULT_MIN_INTERVAL),
+                       float(os.getenv("UANALYZE_PUBLIC_MIN_INTERVAL", "0") or 0))
+        with self._lock:
+            now = time.time()
+            ready = self._last_request.get(host, 0) + interval
+            wait = max(0.0, ready - now)
+            self._last_request[host] = now + wait
+        if wait > 0:
+            time.sleep(wait)
+
+    def fetch(self, url: str, data: dict | None = None, ttl: float | None = SNAPSHOT_TTL) -> tuple[bytes, dict]:
+        """回傳 (原始位元組, meta)。ttl=None 代表永久快取（已結束的期別）。"""
+        host = self.check_host(url)
+        body = urllib.parse.urlencode(data).encode("ascii") if data else None
+        cf = self._cache_file(url, body)
+        meta_f = cf.with_suffix(".json")
+        if cf.exists() and meta_f.exists():
+            age = time.time() - cf.stat().st_mtime
+            if ttl is None or age < ttl:
+                meta = json.loads(meta_f.read_text(encoding="utf-8"))
+                meta["from_cache"] = True
+                return cf.read_bytes(), meta
+
+        self._throttle(host)
+        req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+                                     method="POST" if body else "GET")
+        with self._urlopen(req, context=self.ctx, timeout=30) as resp:
+            raw = resp.read()
+        if not raw.strip():
+            raise PublicDataError(f"來源回傳空白內容，不寫入快取：{url}")
+        meta = {"url": url, "post": data or None, "fetched_at": _dt.datetime.now().isoformat(timespec="seconds")}
+        if any("查詢過於頻繁".encode(enc) in raw for enc in ("utf-8", "cp950")):
+            raise PublicDataError(f"MOPS 回應查詢過於頻繁，停止並稍後再試：{url}")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        cf.write_bytes(raw)
+        meta_f.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        meta["from_cache"] = False
+        return raw, meta
+
+
+# ── 解析（純函式，離線可測） ───────────────────────────────────────────
+
+def decode_html(raw: bytes) -> str:
+    for enc in ("utf-8", "cp950", "big5"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def to_number(s: str | None):
+    if s is None:
+        return None
+    s = str(s).strip().replace(",", "")
+    if s in ("", "-", "--", "N/A"):
+        return None
+    neg = s.startswith("(") and s.endswith(")")
+    s = s.strip("()")
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    return -v if neg else v
+
+
+def _rows(html_text: str) -> list[list[str]]:
+    out = []
+    for r in re.findall(r"<tr[^>]*>(.*?)</tr>", html_text, re.S | re.I):
+        cells = [_html.unescape(re.sub(r"<[^>]+>", "", c)).replace("\xa0", " ").strip()
+                 for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", r, re.S | re.I)]
+        if cells:
+            out.append(cells)
+    return out
+
+
+def parse_balance_sheet(html_text: str) -> dict:
+    """MOPS t164sb03：回傳 {'unit','columns',[期別], 'items': {科目: [本期, 上年底, 去年同期]}}。金額單位：仟元。"""
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_text))
+    if "合併資產負債表" not in text and "資產負債表" not in text:
+        raise PublicDataError("不是資產負債表頁面（可能查無資料或被限流）")
+    cols = re.findall(r"(\d{3})年(\d{2})月(\d{2})日", text)[:3]
+    items: dict[str, list] = {}
+    for cells in _rows(html_text):
+        name = cells[0]
+        if not name or name in items:
+            continue
+        nums = cells[1:]
+        if len(nums) >= 5:
+            vals = [to_number(nums[0]), to_number(nums[2]), to_number(nums[4])]
+            if any(v is not None for v in vals):
+                items[name] = vals
+    unit = "仟元" if "仟元" in text else None
+    return {"unit": unit, "columns": ["{}-{}-{}".format(int(y) + 1911, m, d) for y, m, d in cols], "items": items}
+
+
+def parse_monthly_revenue(html_text: str) -> dict:
+    """MOPS t21sc03 月營收彙總檔：回傳 {公司代號: {...}}。金額單位：仟元。"""
+    out = {}
+    for cells in _rows(html_text):
+        if len(cells) >= 10 and re.fullmatch(r"\d{4,6}", cells[0] or ""):
+            out[cells[0]] = {
+                "name": cells[1],
+                "revenue": to_number(cells[2]),
+                "prev_month": to_number(cells[3]),
+                "last_year_month": to_number(cells[4]),
+                "mom_pct": to_number(cells[5]),
+                "yoy_pct": to_number(cells[6]),
+                "cum_revenue": to_number(cells[7]),
+                "cum_last_year": to_number(cells[8]),
+                "cum_yoy_pct": to_number(cells[9]),
+                "note": cells[10] if len(cells) > 10 else "",
+            }
+    return out
+
+
+def find_item(items: dict, *keywords: str, exclude: tuple = ()) -> list[tuple[str, list]]:
+    return [(k, v) for k, v in items.items() if any(kw in k for kw in keywords) and not any(x in k for x in exclude)]
+
+
+# TPEx 部分表格用英文欄位名，統一成 TWSE 的中文欄位
+_KEY_ALIASES = {"SecuritiesCompanyCode": "公司代號", "CompanyName": "公司名稱", "Year": "年度", "Season": "季別", "Date": "出表日期"}
+
+
+def _normalize_row(row: dict) -> dict:
+    return {_KEY_ALIASES.get(k, k): v for k, v in row.items()}
+
+
+# ── 高階查詢 ─────────────────────────────────────────────────────────
+
+def _sourced(value, unit, period, meta, note=None):
+    return {"value": value, "unit": unit, "period": period, "source": meta.get("url") if meta else None,
+            "fetched_at": meta.get("fetched_at") if meta else None, "note": note}
+
+
+class PublicData:
+    def __init__(self, http: PublicHttp | None = None):
+        self.http = http or PublicHttp()
+
+    def _openapi(self, market: str, table: str):
+        """table 例：t187ap05（月營收）、t187ap06_ci（一般業損益表）、t187ap07_ci（一般業資產負債表）。"""
+        base, _, sub = table.partition("_")
+        suffix = f"_{sub}" if sub else ""
+        url = f"{TWSE_OPENAPI}/{base}_L{suffix}" if market == "sii" else f"{TPEX_OPENAPI}/mopsfin_{base}_O{suffix}"
+        raw, meta = self.http.fetch(url)
+        return [_normalize_row(r) for r in json.loads(raw.decode("utf-8"))], meta
+
+    def market_of(self, code: str) -> str:
+        for mkt, table in (("sii", "t187ap05"), ("otc", "t187ap05")):
+            rows, _ = self._openapi(mkt, table)
+            if any(r.get("公司代號") == code for r in rows):
+                return mkt
+        raise PublicDataError(f"{code} 不在上市或上櫃月營收清單（可能是興櫃、ETF 或代號錯誤）")
+
+    def income_snapshot(self, code: str, market: str) -> dict:
+        rows, meta = self._openapi(market, "t187ap06_ci")
+        r = next((x for x in rows if x.get("公司代號") == code), None)
+        if not r:
+            return {"error": "一般業綜合損益表查無此公司（金融、保險等產業用不同表格，尚未支援）"}
+        period = f"{int(r['年度']) + 1911}Q{r['季別']} 累計"
+        return {
+            "name": r.get("公司名稱"),
+            "roc_year": int(r["年度"]), "season": int(r["季別"]),
+            "revenue": _sourced(to_number(r.get("營業收入")), "仟元", period, meta),
+            "operating_income": _sourced(to_number(r.get("營業利益（損失）")), "仟元", period, meta),
+            "net_income_parent": _sourced(to_number(r.get("淨利（淨損）歸屬於母公司業主")), "仟元", period, meta),
+            "eps": _sourced(to_number(r.get("基本每股盈餘（元）")), "元", period, meta),
+        }
+
+    def balance_items(self, code: str, roc_year: int, season: int) -> dict:
+        raw, meta = self.http.fetch(MOPS_BALANCE_SHEET, data={
+            "encodeURIComponent": 1, "step": 1, "firstin": 1, "off": 1, "queryName": "co_id",
+            "inpuType": "co_id", "TYPEK": "all", "isnew": "false", "co_id": code,
+            "year": roc_year, "season": f"{season:02d}"}, ttl=None)
+        bs = parse_balance_sheet(decode_html(raw))
+        period = f"{roc_year + 1911}Q{season} 期末"
+        inv = find_item(bs["items"], "存貨", exclude=("備抵", "跌價"))
+        inv_val = inv[0][1][0] if inv else None
+        cl = find_item(bs["items"], "合約負債")
+        cl_val = sum(v[0] for _, v in cl if v[0] is not None) if cl else None
+        return {
+            "inventory": _sourced(inv_val, bs["unit"], period, meta,
+                                  None if inv else "資產負債表未單獨列示存貨"),
+            "contract_liabilities": _sourced(cl_val, bs["unit"], period, meta,
+                                             "、".join(k for k, _ in cl) if cl else "資產負債表未單獨列示合約負債（可能併入其他負債，需看附註）"),
+        }
+
+    def monthly_revenue(self, code: str, market: str, roc_year: int, month: int) -> dict:
+        today = _dt.date.today()
+        closed = (roc_year + 1911, month) < (today.year, today.month)
+        for kind in (0, 1):  # 0 國內公司、1 國外（KY）公司
+            url = MOPS_MONTHLY_REVENUE.format(mkt=market, roc_year=roc_year, month=month, kind=kind)
+            raw, meta = self.http.fetch(url, ttl=None if closed else SNAPSHOT_TTL)
+            table = parse_monthly_revenue(decode_html(raw))
+            if code in table:
+                row = table[code]
+                return {k: (_sourced(v, "仟元" if "revenue" in k or k in ("prev_month", "last_year_month", "cum_last_year") else "%",
+                                     f"{roc_year + 1911}-{month:02d}", meta) if isinstance(v, float) else v)
+                        for k, v in row.items()}
+        return {"error": f"{roc_year + 1911}-{month:02d} 月營收檔查無 {code}"}
+
+    def summary(self, code: str) -> dict:
+        market = self.market_of(code)
+        inc = self.income_snapshot(code, market)
+        out = {"code": code, "market": "上市" if market == "sii" else "上櫃", "income": inc}
+        if "roc_year" in inc:
+            y, s = inc["roc_year"], inc["season"]
+            out["balance"] = self.balance_items(code, y, s)
+            py, ps = (y, s - 1) if s > 1 else (y - 1, 4)
+            prev = self.balance_items(code, py, ps)
+            out["balance_prev_quarter"] = prev
+            cur_cl, prev_cl = out["balance"]["contract_liabilities"]["value"], prev["contract_liabilities"]["value"]
+            out["contract_liabilities_qoq_pct"] = (round((cur_cl - prev_cl) / prev_cl * 100, 2)
+                                                   if cur_cl is not None and prev_cl else None)
+        rev_rows, _ = self._openapi(market, "t187ap05")
+        r = next((x for x in rev_rows if x.get("公司代號") == code), {})
+        ym = r.get("資料年月")
+        if ym:
+            out["latest_revenue_month"] = self.monthly_revenue(code, market, int(ym[:-2]), int(ym[-2:]))
+        return out
+
+
+def _fmt(d):
+    if not isinstance(d, dict) or "value" not in d:
+        return str(d)
+    v = d["value"]
+    if v is None:
+        return f"無資料（{d.get('note') or '來源未提供'}）"
+    s = f"{v:,.2f}" if isinstance(v, float) and not v.is_integer() else f"{v:,.0f}"
+    return f"{s} {d['unit'] or ''}（{d['period']}）"
+
+
+def main(codes):
+    pd = PublicData()
+    for code in codes:
+        s = pd.summary(code)
+        inc, bal = s["income"], s.get("balance", {})
+        print(f"\n## {code} {inc.get('name', '')}（{s['market']}）")
+        rev = s.get("latest_revenue_month", {})
+        print(f"- 最新月營收：{_fmt(rev.get('revenue'))}，年增 {_fmt(rev.get('yoy_pct'))}")
+        print(f"- 累計營收：{_fmt(inc.get('revenue'))}")
+        print(f"- 累計營業利益：{_fmt(inc.get('operating_income'))}")
+        print(f"- 累計 EPS：{_fmt(inc.get('eps'))}")
+        print(f"- 存貨：{_fmt(bal.get('inventory'))}")
+        print(f"- 合約負債：{_fmt(bal.get('contract_liabilities'))}，季增 {s.get('contract_liabilities_qoq_pct')}%")
+        print(f"- 來源：{inc.get('eps', {}).get('source')}；{bal.get('inventory', {}).get('source')}；{rev.get('revenue', {}).get('source') if isinstance(rev.get('revenue'), dict) else ''}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:] or ["2330"])
