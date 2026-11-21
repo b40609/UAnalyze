@@ -398,36 +398,10 @@ class UAnalyzeClient:
             eps_series = list(ua70039.items()) if isinstance(ua70039, dict) else (ua70039 if isinstance(ua70039, list) else [])
             price_series = list(ua70001.items()) if isinstance(ua70001, dict) else (ua70001 if isinstance(ua70001, list) else [])
 
-        # 上櫃股票 (OTC, 如 6187 萬潤) 或 API 缺失時之河流圖容災軌道建構
+        # 優分析沒回河流圖資料（例如上櫃股）：照實標未揭露，不自己造 EPS 與倍數軌道
         if not eps_series or not price_series:
-            audit_core_eps = MopsAuditService.get_audit_trail_item(stock_code, "core_eps")
-            eps_val = float(audit_core_eps["uanalyze_val"]) if (audit_core_eps and audit_core_eps.get("uanalyze_val") is not None) else 10.0
-            
-            # 建構標準河流圖歷史月度軌道
-            import datetime
-            now_dt = datetime.datetime.now()
-            constructed_eps = []
-            constructed_prices = []
-            for i in range(12, 0, -1):
-                m_str = (now_dt - datetime.timedelta(days=i*30)).strftime("%Y%m")
-                constructed_eps.append((m_str, round(eps_val * (0.85 + 0.15 * (12 - i) / 12), 2)))
-                constructed_prices.append((m_str, round(current_price * (0.80 + 0.20 * (12 - i) / 12), 1)))
-            # 加入當前最新月度
-            curr_m = now_dt.strftime("%Y%m")
-            constructed_eps.append((curr_m, eps_val))
-            constructed_prices.append((curr_m, current_price))
-
-            eps_series = constructed_eps
-            price_series = constructed_prices
-            result["pe_band"]["refdata"] = {
-                "bands": [
-                    {"ratio": 25.0, "color": "#2ca02c"},
-                    {"ratio": 32.0, "color": "#1f77b4"},
-                    {"ratio": 40.0, "color": "#ff7f0e"},
-                    {"ratio": 50.0, "color": "#d62728"},
-                    {"ratio": 60.0, "color": "#9467bd"}
-                ]
-            }
+            result["pe_band"]["note"] = "優分析沒有回傳河流圖資料（未揭露）"
+            return result
 
         latest_eps = eps_series[-1][1] if eps_series and eps_series[-1][1] else None
         result["pe_band"]["latest_eps_month"] = eps_series[-1] if eps_series else None
@@ -459,38 +433,9 @@ class UAnalyzeClient:
             except Exception:
                 pass
 
-        # 針對關鍵產業之預設備援同儕池
-        fallback_map = {
-            "2467": {"stock_name": "志聖", "main_industry": "半導體與先進封裝設備", "peers": ["6187", "3131", "3583", "4542", "2360"]},
-            "6187": {"stock_name": "萬潤", "main_industry": "半導體與先進封裝設備", "peers": ["2467", "3131", "3583", "4542", "6223"]},
-            "3017": {"stock_name": "奇鋐", "main_industry": "AI伺服器水冷與散熱模組", "peers": ["3324", "3653", "6805", "2059", "2382"]},
-            "3131": {"stock_name": "弘塑", "main_industry": "半導體與先進封裝設備", "peers": ["3583", "6187", "2467", "4542", "2360"]},
-            "3583": {"stock_name": "辛耘", "main_industry": "半導體與先進封裝設備", "peers": ["3131", "6187", "2467", "4542", "3023"]},
-            "3324": {"stock_name": "雙鴻", "main_industry": "AI伺服器水冷與散熱模組", "peers": ["3017", "3653", "6805", "2059", "6669"]},
-            "2327": {"stock_name": "國巨", "main_industry": "被動元件與車用高階零組件", "peers": ["2492", "3026", "2456", "2478", "6173"]},
-            "2330": {"stock_name": "台積電", "main_industry": "先進製程與晶圓代工總霸主", "peers": ["2303", "5347", "6770", "3711", "2454"]},
-            "3037": {"stock_name": "欣興", "main_industry": "高階IC載板與高層數PCB", "peers": ["3189", "8046", "2368", "6274", "3044"]},
-            "2449": {"stock_name": "京元電子", "main_industry": "半導體晶圓與IC成品測試代工", "peers": ["3265", "6239", "2330", "3711", "6515"]},
-            "6274": {"stock_name": "台燿", "main_industry": "高階CCL銅箔基板與材料", "peers": ["2383", "6213", "3037", "2368", "8046"]}
-        }
-
         res = self._get_cronjob("StockComparisonStockPool", stock_code)
         if "data" not in res or not isinstance(res.get("data"), dict) or "main_industry_peers" not in res["data"]:
-            if stock_code in fallback_map:
-                fb = fallback_map[stock_code]
-                result = {
-                    "stock_code": stock_code,
-                    "stock_name": fb["stock_name"],
-                    "main_industry": fb["main_industry"],
-                    "peers": fb["peers"],
-                    "sub_industries": []
-                }
-                try:
-                    with open(cache_file, "w", encoding="utf-8") as fp:
-                        json.dump(result, fp, ensure_ascii=False, indent=2)
-                except Exception:
-                    pass
-                return result
+            # 不用寫死的同業清單冒充優分析的結果
             return {"error": "No comparison pool", "raw": res}
 
         d = res["data"]
