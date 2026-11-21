@@ -16,6 +16,7 @@ THRESHOLDS = {
     "big_drop_pct": -7.0,         # 單日跌幅
     "big400_wchg": -1.0,          # 集保 400 張以上大戶比例單週減少 1 個百分點
     "foreign_sell_streak": -5,    # 外資連賣 5 天
+    "conc_big": 20.0,             # 權證小哥：一日籌碼集中度 20% 以上大買、-20% 以下大賣
     "big1000_wchg": -3.0,         # 千張大戶比例單週減 3 個百分點（權證小哥：一週掉 3% 算大）
 }
 
@@ -111,6 +112,27 @@ def evaluate(h: dict, t: dict = THRESHOLDS) -> list[dict]:
     if m.get("ma20_break") and m.get("ma20_slope_down"):
         out.append(_a(h, "ma20_break", "change", f"今天跌破月線，且月線走平或下彎（月線 {_val(m, 'ma20')}）",
                       "權證小哥的波段出場條件之一（另一半「主力、投信轉賣」未檢查）", d, src))
+
+    # 10. 分點：籌碼集中度（權證小哥 VoABEedhmgs 03:04 的分級）
+    c1 = _val(m, "conc_1d")
+    if c1 is not None and abs(c1) >= t["conc_big"]:
+        x = m["conc_1d"]
+        out.append(_a(h, "conc_big", "change", f"一日籌碼集中度 {c1:+}%（主力{'大買' if c1 > 0 else '大賣'}）",
+                      "前 15 大分點買超減賣超 ÷ 成交量；±20% 分級來自權證小哥影片", x["date"], x["src"]))
+
+    # 11. 分點：關鍵分點今天進出、隔日沖型分點大買
+    acts = m.get("branch_today") or []
+    for a in acts:
+        if a["role"] == "關鍵":
+            word = "買超" if a["net"] > 0 else "賣超"
+            out.append(_a(h, "key_branch", "change", f"關鍵分點 {a['name']} 今天{word} {abs(int(a['net'])):,} 張（{a['type']}）",
+                          f"前 15 大買賣超；關鍵分點由一年逐日進出算出（{m.get('key_asof')}）", a["date"], a["src"]))
+    flips = [a for a in acts if a["role"] == "隔日沖" and a["net"] > 0]
+    keysell = [a for a in acts if a["role"] == "關鍵" and a["net"] < 0]
+    if flips and keysell:
+        out.append(_a(h, "flip_key_sell", "change",
+                      f"隔日沖型分點買（{'、'.join(a['name'] for a in flips)}）＋關鍵分點賣（{'、'.join(a['name'] for a in keysell)}）",
+                      "權證小哥：隔日沖買、關鍵賣，隔天容易收黑", flips[0]["date"], flips[0]["src"]))
 
     # 9. 新月營收公布
     rv = m.get("revenue")

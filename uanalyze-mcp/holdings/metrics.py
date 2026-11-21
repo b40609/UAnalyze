@@ -153,3 +153,35 @@ def ua_metrics(ua: dict | None, prev: dict | None, close: float | None, today: d
         out["ua_revisions"] = changes
         out["ua_prev_read"] = prev.get("_asof")
     return out
+
+
+def branch_metrics(code: str, store, keyinfo: dict | None, prices: list[dict]) -> dict:
+    """分點：籌碼集中度（1 日、20 日）、關鍵分點與隔日沖型分點今天的動作。"""
+    from .branches import concentration
+    out = {}
+    vols = [p.get("volume") or 0 for p in prices]
+    for period, n in (("1d", 1), ("20d", 20)):
+        r = store.db.execute("SELECT * FROM br_sum WHERE code=? AND period=? ORDER BY date DESC LIMIT 1",
+                             (code, period)).fetchone()
+        if r and len(vols) >= n:
+            r = dict(r)
+            out[f"conc_{period}"] = _v(concentration(r, sum(vols[-n:])), r["date"], r["src"],
+                                       "(前 15 大買超合計 − 前 15 大賣超合計) ÷ 期間成交量")
+    if not keyinfo:
+        return out
+    out["key_branches"] = keyinfo.get("branches", [])
+    out["key_asof"] = keyinfo.get("asof")
+    r = store.db.execute("SELECT MAX(date) FROM br_top WHERE code=? AND period='1d'", (code,)).fetchone()
+    today = r[0] if r else None
+    acts = []
+    if today:
+        top = {x["branch_id"]: dict(x) for x in store.db.execute(
+            "SELECT * FROM br_top WHERE code=? AND period='1d' AND date=?", (code, today))}
+        for k in out["key_branches"]:
+            t = top.get(k["branch_id"])
+            if t:
+                acts.append({"branch_id": k["branch_id"], "name": k["name"], "role": k["role"], "type": k["type"],
+                             "net": t["net"] if t["side"] == "buy" else -t["net"], "pct": t["pct"],
+                             "date": today, "src": t["src"]})
+    out["branch_today"] = acts
+    return out

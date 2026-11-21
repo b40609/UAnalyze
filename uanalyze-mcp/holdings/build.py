@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from . import alerts as al
-from .metrics import chip_metrics, price_metrics, ua_metrics
+from .metrics import branch_metrics, chip_metrics, price_metrics, ua_metrics
 from .portfolio import PRIVATE, load, resolve_codes
 from .store import Store
 
@@ -48,12 +48,19 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     ua_now, ua_prev = load_ua(ua_dir)
     state_f = out / "state.json"
     state = json.loads(state_f.read_text(encoding="utf-8")) if state_f.exists() else {"revenue": {}}
+    key_f = PRIVATE / "data" / "key_branches.json"
+    keyall = json.loads(key_f.read_text(encoding="utf-8")) if (key_f.exists() and out == OUT) else {"stocks": {}}
 
     rows = []
     for h in holdings:
         m: dict = {}
         if h.code:
-            m.update(price_metrics(store.series("prices", h.code, 300)))
+            px = store.series("prices", h.code, 300)
+            m.update(price_metrics(px))
+            ki = keyall["stocks"].get(h.code)
+            if ki is not None:
+                ki = dict(ki, asof=keyall.get("asof"))
+            m.update(branch_metrics(h.code, store, ki, px))
             m.update(chip_metrics(store.series("insti", h.code, 30), store.series("margin", h.code, 30),
                                   store.series("sbl", h.code, 30), store.series("per", h.code, 5),
                                   store.series("tdcc", h.code, 8)))
@@ -114,7 +121,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         "changes": [a for a in all_alerts if a["level"] == "change"],
         "watch": [a for a in all_alerts if a["level"] == "watch"],
         "thresholds": al.THRESHOLDS,
-        "pending": ["關鍵分點進出：等 Ryan 提供關鍵分點清單，分點資料來源調研中",
+        "pending": ["分點：關鍵分點由一年逐日進出自動算出（每週重算），今天的動作只看得到進前 15 大的分點",
                     "月營收實際 vs 法人：法人預估的月營收還沒讀",
                     "興櫃（高明鐵、元澄半導體、瑞峰）：沒有法人、融資資料；日 K 從 2026-11-21 起累積"],
     }
@@ -134,6 +141,11 @@ def main(argv=None):
     if a.update:
         from .update import run
         run()
+        try:
+            from .branch_update import run as branch_run
+            branch_run()
+        except Exception as e:  # 分點來源失敗不擋總表
+            print(f"分點更新失敗：{e}")
     d = build()
     print(f"持股 {len(d['rows'])} 檔，今天有變化 {len(d['changes'])} 則，持續狀態 {len(d['watch'])} 則；"
           f"輸出 {OUT / 'index.html'}")

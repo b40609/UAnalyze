@@ -92,6 +92,7 @@ td .cnt{display:inline-block;min-width:20px;font:12px var(--mono);color:var(--wa
 .kv div{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--line);font-size:13px}
 .kv span:first-child{color:var(--text2)}
 .sec{margin-top:24px}
+table.mini{min-width:0;font-size:12px;margin-top:8px}table.mini th,table.mini td{height:28px;padding:0 6px}table.mini th{position:static;cursor:default}
 .srcline{color:var(--muted);font:11px/1.5 var(--mono);word-break:break-all}
 @media (max-width:900px){.wrap{padding:16px}.stats{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}.kv{grid-template-columns:1fr}}
 </style>
@@ -160,6 +161,8 @@ const COLS = [
   {k: 'rsi14', t: 'RSI', get: r => v(r.m, 'rsi14'), html: r => fmt(v(r.m, 'rsi14'), 0)},
   {k: 'foreign_5d', t: '外資 5 日', get: r => v(r.m, 'foreign_5d'), html: r => `<span class="src"${srcAttr(r.m, 'foreign_5d')}>${sgn(v(r.m, 'foreign_5d'), 0)}</span>`},
   {k: 'margin_5d_pct', t: '融資 5 日', get: r => v(r.m, 'margin_5d_pct'), html: r => `<span class="src"${srcAttr(r.m, 'margin')}>${sgn(v(r.m, 'margin_5d_pct'), 1, '%')}</span>`},
+  {k: 'conc_1d', t: '集中度 1 日', get: r => v(r.m, 'conc_1d'), html: r => `<span class="src"${srcAttr(r.m, 'conc_1d')}>${sgn(v(r.m, 'conc_1d'), 1, '%')}</span>`},
+  {k: 'conc_20d', t: '集中度 20 日', get: r => v(r.m, 'conc_20d'), html: r => `<span class="src"${srcAttr(r.m, 'conc_20d')}>${sgn(v(r.m, 'conc_20d'), 1, '%')}</span>`},
   {k: 'sbl_bal', t: '借券餘額', get: r => v(r.m, 'sbl_bal'), html: r => `<span class="src"${srcAttr(r.m, 'sbl_bal')}>${fmt(v(r.m, 'sbl_bal'))}</span>`},
   {k: 'big400', t: '大戶 400 張', get: r => v(r.m, 'big400'), html: r => `<span class="src"${srcAttr(r.m, 'big400')}>${v(r.m, 'big400') == null ? '–' : fmt(v(r.m, 'big400'), 1) + '%'}</span>`},
   {k: 'est_age', t: '預估距今', get: r => v(r.m, 'est_age'), html: r => { const a = v(r.m, 'est_age'); const e = r.m.est_date;
@@ -235,7 +238,7 @@ function open(code) {
     <button class="close" id="close">關閉</button>
     <h3>${r.name} <span class="code meta">${r.code || ''} · ${({sii: '上市', otc: '上櫃', esb: '興櫃'})[r.market] || ''}</span></h3>
     <div class="meta">${r.underlying_of ? `持有 ${r.underlying_of}（可轉債），以下看標的股　` : ''}比重 ${fmt(r.weight, 1)}%　損益 ${r.pnl >= 0 ? '+' : ''}${fmt(r.pnl)} 元</div>
-    ${r.code && r.market !== 'esb' ? `<div class="meta" style="margin-top:8px"><a href="https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_${r.code}.djhtm" target="_blank" rel="noopener" style="color:var(--accent)">分點進出（富邦 e01，另開分頁手動看）</a></div>` : ''}
+    ${r.code && r.market !== 'esb' ? `<div class="meta" style="margin-top:8px"><a href="https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_${r.code}.djhtm" target="_blank" rel="noopener" style="color:var(--accent)">分點進出原始頁（富邦 e01）</a></div>` : ''}
     <div id="chart"></div>
     <div class="attr">日 K 與 60、240 日均線，來源證交所／櫃買中心。圖表：<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView</a> Lightweight Charts</div>
     <div class="sec"><h2>提醒</h2><div class="alist" id="dal"></div></div>
@@ -255,6 +258,12 @@ function open(code) {
       ${kv('大戶 400 張以上', v(m, 'big400') == null ? '–' : fmt(v(m, 'big400'), 2) + '%')}${kv('大戶週變化', sgn(v(m, 'big400_wchg'), 2, ' 點'))}
       ${kv('本益比／淨值比', `${fmt(v(m, 'pe'), 1)} / ${fmt(v(m, 'pb'), 2)}`)}${kv('殖利率', v(m, 'yield') == null ? '–' : fmt(v(m, 'yield'), 2) + '%')}
     </div></div>
+    <div class="sec"><h2>分點${m.key_asof ? `（關鍵分點 ${m.key_asof} 以一年逐日進出算出）` : ''}</h2>
+      <div class="kv">${kv('集中度 1 日', sgn(v(m, 'conc_1d'), 1, '%'))}${kv('集中度 20 日', sgn(v(m, 'conc_20d'), 1, '%'))}</div>
+      ${(m.key_branches || []).length ? `<table class="mini"><thead><tr><th>分點</th><th>角色</th><th>型態</th><th>淨買賣（張）</th><th>買均價</th><th>賣均價</th><th>價差</th><th>估計損益</th><th>擇時</th><th>佔量</th><th>今天</th></tr></thead><tbody>${m.key_branches.map(k => { const t = (m.branch_today || []).find(a => a.branch_id === k.branch_id);
+        return `<tr><td>${k.name}${k.foreign ? ' <span class="mut" title="外資券商替多家法人下單，不是單一主力">外資</span>' : ''}</td><td>${k.role}</td><td>${k.type}</td><td class="num">${sgn(k.net, 0)}</td><td class="num">${fmt(k.buy_avg, 1)}</td><td class="num">${fmt(k.sell_avg, 1)}</td><td class="num">${sgn(k.spread_pct, 1, '%')}</td><td class="num">${sgn(k.pnl / 1e4, 0, ' 萬')}</td><td class="num">${sgn(k.timing_pct, 1, '%')}</td><td class="num">${fmt(k.share_pct, 1)}%</td><td class="num">${t ? sgn(t.net, 0) : '<span class="mut">–</span>'}</td></tr>`; }).join('')}</tbody></table>
+      <p class="meta">買賣均價用逐日買賣張數乘當日 (高+低+收)/3 估計；擇時是淨買超後 20 個交易日報酬的加權平均；隔日沖型是大買之後隔天淨賣掉七成以上的次數佔一半以上；標「外資」的是外資券商，代表多家法人，不是單一主力；「今天」只在該分點進入當日前 15 大時才有值。</p>` : '<p class="meta">還沒算關鍵分點</p>'}
+    </div>
     <div class="sec"><h2>優分析（手動讀取 ${m.ua_read || '–'}）</h2><div class="kv">
       ${kv('法人預估日期', (m.est_date && m.est_date.v) || '–')}${kv('預估距今', v(m, 'est_age') == null ? '–' : v(m, 'est_age') + ' 天')}
       ${kv('27f 對 26f 成長', sgn(v(m, 'g27'), 1, '%'))}${kv('預估本益比', v(m, 'fpe27') != null ? fmt(v(m, 'fpe27'), 1) + '（27f）' : v(m, 'fpe26') != null ? fmt(v(m, 'fpe26'), 1) + '（26f）' : '–')}

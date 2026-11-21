@@ -15,9 +15,13 @@ SCHEMA = {
     "tdcc": "code TEXT, date TEXT, big400_pct REAL, big1000_pct REAL, holders INTEGER, src TEXT",
     "revenue": "code TEXT, date TEXT, revenue REAL, yoy REAL, mom REAL, cum_yoy REAL, industry TEXT, src TEXT",
     "names": "code TEXT, market TEXT, name TEXT",
+    "br_top": "code TEXT, date TEXT, period TEXT, side TEXT, rank INTEGER, branch_id TEXT, name TEXT, buy REAL, sell REAL, net REAL, pct REAL, src TEXT",
+    "br_sum": "code TEXT, date TEXT, period TEXT, buy_total REAL, sell_total REAL, buy_cost REAL, sell_cost REAL, src TEXT",
+    "br_daily": "code TEXT, branch_id TEXT, date TEXT, buy REAL, sell REAL, src TEXT",
     "fetch_log": "kind TEXT, market TEXT, date TEXT, rows INTEGER, fetched_at TEXT",
 }
-KEYS = {"names": "code", "fetch_log": "kind, market, date"}
+KEYS = {"names": "code", "fetch_log": "kind, market, date", "br_top": "code, date, period, side, rank",
+        "br_sum": "code, date, period", "br_daily": "code, branch_id, date"}
 
 # sources 的欄位名 → 資料表欄位名
 RENAME = {"foreign": "foreign_net"}

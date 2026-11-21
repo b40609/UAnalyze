@@ -131,6 +131,55 @@ with tempfile.TemporaryDirectory() as tmp:
     d2 = B.build(store=st, today=dt.date(2026, 11, 22), out=tmp / "out", ua_dir=tmp / "ua", holdings_csv=tmp / "holdings-2026-11-21.csv")
     check("組表：新月營收公布會進今天有變化", any(a["rule"] == "revenue_new" for a in d2["changes"]))
 
+# ── 分點（富邦 e01 頁面結構照 2026-11-21 實測） ──
+from holdings import branches as br  # noqa: E402
+
+top_html = ("<table><TR>"
+            '<TD class="t4t1" nowrap><a href="/z/zc/zco/zco0/zco0.djhtm?a=1569&b=1470&BHID=1470">台灣摩根士丹利</a></TD>'
+            '<TD class="t3n1">149</TD><TD class="t3n1">11</TD><TD class="t3n1">138</TD><TD class="t3n1">9.16%</TD>'
+            '<TD class="t4t1" nowrap><a href="/z/zc/zco/zco0/zco0.djhtm?a=1569&b=9300&BHID=9300">華南永昌</a></TD>'
+            '<TD class="t3n1">0</TD><TD class="t3n1">1,203</TD><TD class="t3n1">1,203</TD><TD class="t3n1">13.47%</TD></TR>'
+            '<TR id="oScrollFoot"><TD class="t4t1" nowrap>合計買超張數</td><td class="t3n1" colspan=4>502</td>'
+            '<TD class="t4t1" nowrap>合計賣超張數</td><td class="t3n1" colspan=4>655</td></TR>'
+            '<TR id="oScrollFoot"><TD class="t4t1" nowrap>平均買超成本</td><td class="t3n1" colspan=4>66.76</td>'
+            '<TD class="t4t1" nowrap>平均賣超成本</td><td class="t3n1" colspan=4>66.66</td></TR></table>').encode("cp950")
+rows, summ = br.parse_top(top_html, "1569", "2026-11-20", "1d", U)
+check("分點前 15 大：買超、賣超兩邊各一列，分點代號與千分位",
+      len(rows) == 2 and rows[0]["side"] == "buy" and rows[0]["branch_id"] == "1470" and rows[0]["name"] == "台灣摩根士丹利"
+      and rows[1]["side"] == "sell" and rows[1]["net"] == 1203 and rows[1]["pct"] == 13.47)
+check("分點前 15 大：合計張數與平均成本", summ and summ["buy_total"] == 502 and summ["sell_total"] == 655 and summ["buy_cost"] == 66.76)
+check("籌碼集中度 = (買超合計 − 賣超合計) ÷ 成交量", br.concentration(summ, 1000) == -15.3 and br.concentration(None, 1000) is None)
+
+daily_html = ('<table><tr><TD class="t4n0">2026/11/20</TD><TD class="t3n1">1,656</TD><TD class="t3n1">1,251</TD>'
+              '<TD class="t3n1">2,907</TD><TD class="t3n1">405</TD></tr></table>').encode("cp950")
+d = br.parse_daily(daily_html, "2330", "9200", U)
+check("分點逐日：日期轉 ISO、買進賣出張數", d == [{"code": "2330", "branch_id": "9200", "date": "2026-11-20", "buy": 1656, "sell": 1251, "src": U}])
+
+# 40 個交易日，股價 50 → 89 一路漲；A 前 5 天買、最後 5 天賣（低買高賣）；B 每次大買隔天就賣（隔日沖）
+bp = [{"date": (dt.date(2026, 1, 1) + dt.timedelta(days=i)).isoformat(), "high": 51 + i, "low": 49 + i,
+       "close": 50 + i, "volume": 1000} for i in range(40)]
+A = [{"date": bp[i]["date"], "buy": 100, "sell": 0} for i in range(5)] + \
+    [{"date": bp[i]["date"], "buy": 0, "sell": 100} for i in range(35, 40)]
+B_ = []
+for i in range(0, 36, 4):
+    B_ += [{"date": bp[i]["date"], "buy": 80, "sell": 0}, {"date": bp[i + 1]["date"], "buy": 0, "sell": 80},
+           {"date": bp[i + 2]["date"], "buy": 1, "sell": 1}, {"date": bp[i + 3]["date"], "buy": 1, "sell": 1}]
+a = br.analyze_branch(A, bp)
+check("分點分析：買均價、賣均價、價差、擇時為正", a["buy_avg"] == 52 and a["sell_avg"] == 87 and a["spread_pct"] == 67.3
+      and a["timing_pct"] > 0 and a["net"] == 0, json.dumps(a, ensure_ascii=False))
+check("分點分類：價差 20% 以上且量夠大 → 低買高賣", br.classify(a) == "低買高賣")
+b = br.analyze_branch(B_, bp)
+check("分點分類：大買隔天賣掉 → 隔日沖型", br.classify(b) == "隔日沖型" and b["flip_ratio"] == 1.0)
+keys = br.find_key_branches({"A": A, "B": B_}, {"A": "甲", "B": "乙"}, bp)
+check("關鍵分點：隔日沖型不算關鍵、另外列", [(k["name"], k["role"]) for k in keys] == [("甲", "關鍵"), ("乙", "隔日沖")])
+
+hb = {"code": "1569", "name": "測試", "m": {
+    "conc_1d": {"v": 25.0, "date": "2026-11-20", "src": U, "basis": ""},
+    "branch_today": [{"name": "乙", "role": "隔日沖", "type": "隔日沖型", "net": 300, "pct": 10, "date": "2026-11-20", "src": U},
+                     {"name": "甲", "role": "關鍵", "type": "低買高賣", "net": -200, "pct": 8, "date": "2026-11-20", "src": U}]}}
+rules = {x["rule"] for x in alerts.evaluate(hb)}
+check("提醒：一日集中度 20% 以上、關鍵分點動作、隔日沖買＋關鍵賣", {"conc_big", "key_branch", "flip_key_sell"} <= rules, str(rules))
+
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok}/{len(results)} PASS")
 raise SystemExit(0 if ok == len(results) else 1)

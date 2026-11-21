@@ -26,11 +26,12 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-USER_AGENT = "UAnalyze-personal-client/0.2 (python-urllib; public data only)"
+USER_AGENT = "UAnalyze-personal-client/0.2 (personal research; public data only)"
 ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
-                 "www.twse.com.tw", "opendata.tdcc.com.tw"}
+                 "www.twse.com.tw", "opendata.tdcc.com.tw", "fubon-ebrokerdj.fbs.com.tw"}
 # www.twse.com.tw 常見說法是每 5 秒不超過 3 次【待驗證】，這裡取更保守的 3 秒一次。
-HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0}
+# 富邦 e01（MoneyDJ）分點頁：個人低頻讀取，3 秒一次。
+HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "fubon-ebrokerdj.fbs.com.tw": 3.0}
 DEFAULT_MIN_INTERVAL = 2.0
 SNAPSHOT_TTL = 12 * 3600
 CACHE_DIR = Path(__file__).parent / "cache" / "public"
