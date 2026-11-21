@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import datetime as dt
 
+CHART_DAYS = 260  # 圖上顯示約一年的日 K
+PRICE_DAYS = CHART_DAYS + 239 + 5  # 從資料庫讀的日 K 天數：圖上每天都要有年線
+
 
 def sma(xs: list[float], n: int) -> float | None:
     return sum(xs[-n:]) / n if len(xs) >= n else None
@@ -69,7 +72,7 @@ def price_metrics(prices: list[dict]) -> dict:
     out["rsi14"] = _v(rsi(closes[-120:]), d, src)
     out["days"] = len(px)
     out["ohlc"] = [[p["date"], p.get("open") or p["close"], p.get("high") or p["close"], p.get("low") or p["close"],
-                    p["close"]] for p in px[-260:]]
+                    p["close"]] for p in px[-CHART_DAYS - 239:]]  # 多帶 239 天，圖上每一天都畫得出年線
     return out
 
 

@@ -87,7 +87,7 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     for h in holdings:
         if not h.code or h.market == "esb":
             continue
-        have = {r["date"][:7] for r in store.series("prices", h.code, 400)}
+        have = {r["date"][:7] for r in store.series("prices", h.code, months * 23 + 30)}  # 一個月最多 23 個交易日
         for m0 in month_starts(today, months):
             ym = m0.strftime("%Y-%m")
             if ym in have and ym != today.strftime("%Y-%m") and ym != last.strftime("%Y-%m"):
@@ -126,6 +126,10 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
 
     # 5. 本益比歷史（河流圖）
     per_history(store, src, holdings, today, log=log)
+
+    # 6. 季財報（只有新一季出來才抓）
+    from . import fin_update
+    fin_update.run(store, holdings, log=log)
     return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes), "missing": missing}
 
 

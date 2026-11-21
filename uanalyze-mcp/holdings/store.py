@@ -19,6 +19,9 @@ SCHEMA = {
     "br_sum": "code TEXT, date TEXT, period TEXT, buy_total REAL, sell_total REAL, buy_cost REAL, sell_cost REAL, src TEXT",
     "br_daily": "code TEXT, branch_id TEXT, date TEXT, buy REAL, sell REAL, src TEXT",
     "fetch_log": "kind TEXT, market TEXT, date TEXT, rows INTEGER, fetched_at TEXT",
+    # 季財報（date 是 2026Q3 這種季別；金額單位仟元；revenue 等是單季值，fcf 系列是截至該季的近四季，只有最新一季有）
+    "fin": "code TEXT, date TEXT, revenue REAL, cogs REAL, net_parent REAL, inventory REAL, contract_liab REAL, "
+           "ocf_ttm REAL, capex_ttm REAL, fcf_ttm REAL, fcf_period TEXT, src TEXT",
 }
 KEYS = {"names": "code", "fetch_log": "kind, market, date", "br_top": "code, date, period, side, rank",
         "br_sum": "code, date, period", "br_daily": "code, branch_id, date"}

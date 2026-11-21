@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from . import alerts as al
-from .metrics import branch_metrics, chip_metrics, price_metrics, ua_metrics
+from .metrics import PRICE_DAYS, branch_metrics, chip_metrics, price_metrics, ua_metrics
 from .card import build_card
 from .portfolio import PRIVATE, load, other_portfolios, resolve_codes
 from .store import Store
@@ -79,7 +79,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     for h in holdings:
         m: dict = {}
         if h.code:
-            px = store.series("prices", h.code, 300)
+            px = store.series("prices", h.code, PRICE_DAYS)
             m.update(price_metrics(px))
             ki = keyall["stocks"].get(h.code)
             if ki is not None:

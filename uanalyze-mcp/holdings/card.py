@@ -211,8 +211,8 @@ def _mv(m: dict | None, k: str):
 
 def market_metrics(store: Store, code: str) -> dict:
     """單獨跑體檢卡時補行情與籌碼指標（總表會直接傳進來）。"""
-    from .metrics import price_metrics, chip_metrics, branch_metrics
-    px = store.series("prices", code, 300)
+    from .metrics import PRICE_DAYS, price_metrics, chip_metrics, branch_metrics
+    px = store.series("prices", code, PRICE_DAYS)
     m = dict(price_metrics(px))
     try:
         m.update(branch_metrics(code, store, None, px))
@@ -318,8 +318,43 @@ def latest_ua(code: str, ua_dir: Path = UA_DIR) -> dict | None:
     return None
 
 
+def _r(a, b, nd=1, mul=100):
+    return round(a / b * mul, nd) if a is not None and b else None
+
+
+def fin_section(store: Store, code: str) -> dict | None:
+    """季財報補充（不進 10 項檢查）：存銷比、合約負債、資本支出、自由現金流。只列數字與方向，不下結論。"""
+    rows = store.series("fin", code, 8)
+    if not rows:
+        return None
+    last = rows[-1]
+    yago = rows[-5] if len(rows) >= 5 else None
+    prev = rows[-2] if len(rows) >= 2 else None
+    last4 = rows[-4:]
+    rev4 = sum(r["revenue"] for r in last4) if len(last4) == 4 and all(r["revenue"] for r in last4) else None
+    ni4 = sum(r["net_parent"] for r in last4) if len(last4) == 4 and all(r["net_parent"] is not None for r in last4) else None
+    out = {"quarter": last["date"], "src": last["src"],
+           "inv_sales": [(r["date"], _r(r["inventory"], r["revenue"], 2, 1)) for r in rows[-5:]],
+           "cl_pct": [(r["date"], _r(r["contract_liab"], r["revenue"])) for r in rows[-5:]],
+           "cl_qoq": _r((last["contract_liab"] or 0) - (prev["contract_liab"] or 0), prev["contract_liab"])
+           if prev and last["contract_liab"] is not None and prev["contract_liab"] else None,
+           "inv_sales_yoy": None, "fcf": None}
+    if yago and last["inventory"] and last["revenue"] and yago["inventory"] and yago["revenue"]:
+        out["inv_sales_yoy"] = round(last["inventory"] / last["revenue"] - yago["inventory"] / yago["revenue"], 2)
+    if last["fcf_ttm"] is not None:
+        out["fcf"] = {"period": last["fcf_period"], "fcf": last["fcf_ttm"], "ocf": last["ocf_ttm"], "capex": last["capex_ttm"],
+                      "conversion": _r(last["fcf_ttm"], ni4) if ni4 and ni4 > 0 else None,
+                      "capex_to_rev": _r(-last["capex_ttm"], rev4) if rev4 else None}
+    else:
+        out["fcf_note"] = last["fcf_period"]
+    return out
+
+
 def build_card(code: str, store: Store | None = None, ua: dict | None = None, m: dict | None = None) -> dict:
-    return add_checks(_card(code, store, ua), m)
+    store = store or Store()
+    c = _card(code, store, ua)
+    c["fin"] = fin_section(store, code)
+    return add_checks(c, m)
 
 
 def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict:
@@ -440,6 +475,20 @@ def to_markdown(c: dict) -> str:
     u = c.get("ua")
     if u:
         L.append(f"- 法人共識：{u['src']}；最近法人預估日 {u.get('est_date') or '無'}")
+    fn = c.get("fin")
+    if fn:
+        L += ["", f"**季財報補充**（{fn['quarter']}，{fn['src']}；不進 10 項檢查）"]
+        L.append("- 存銷比（期末存貨 ÷ 單季營收）：" + "、".join(f"{q} {na(v)}" for q, v in fn["inv_sales"])
+                 + (f"；比去年同季 {fn['inv_sales_yoy']:+}" if fn.get("inv_sales_yoy") is not None else ""))
+        L.append("- 合約負債佔單季營收：" + "、".join(f"{q} {na(v)}%" for q, v in fn["cl_pct"])
+                 + (f"；合約負債季增 {fn['cl_qoq']:+}%" if fn.get("cl_qoq") is not None else ""))
+        f = fn.get("fcf")
+        if f:
+            L.append(f"- 自由現金流（{f['period']}）：{f['fcf']:,.0f} 仟元 = 營業現金流 {f['ocf']:,.0f} + 資本支出 {f['capex']:,.0f}；"
+                     "佔近四季淨利 " + (f"{f['conversion']}%" if f['conversion'] is not None else "不適用（近四季淨利 <= 0）")
+                     + "，資本支出佔營收 " + (f"{f['capex_to_rev']}%" if f['capex_to_rev'] is not None else "—"))
+        else:
+            L.append(f"- 自由現金流：{fn.get('fcf_note') or '無'}")
     return "\n".join(L)
 
 
@@ -453,9 +502,11 @@ def fetch_for(codes: list[str], store: Store, log=print, ua: bool = True):
     hs = [SimpleNamespace(code=c, market=names.get(c, {}).get("market")) for c in codes]
     for h in hs:
         if h.market in ("sii", "otc"):
-            for m0 in month_starts(dt.date.today(), 13):
+            for m0 in month_starts(dt.date.today(), 25):  # 24 個月：圖上每天都有年線
                 store.upsert("prices", src.stock_month(h.code, h.market, m0))
     per_history(store, src, hs, dt.date.today(), log=log)
+    from . import fin_update
+    fin_update.run(store, hs, log=log)
     if ua:
         today = UA_DIR / f"{dt.date.today().isoformat()}.json"
         have = json.loads(today.read_text(encoding="utf-8"))["stocks"] if today.exists() else {}

@@ -95,6 +95,8 @@ td .cnt{display:inline-block;min-width:20px;font:12px var(--mono);color:var(--wa
 .kv span:first-child{color:var(--text2)}
 .sec{margin-top:24px}
 table.mini{min-width:0;font-size:12px;margin-top:8px}table.mini th,table.mini td{height:28px;padding:0 6px}table.mini th{position:static;cursor:default}
+table.chk th,table.chk td{white-space:normal;text-align:left;height:auto;padding:5px 6px;line-height:1.5;vertical-align:top}
+table.chk td:first-child{width:20px;padding-left:6px}table.chk td:nth-child(2){white-space:nowrap}
 .srcline{color:var(--muted);font:11px/1.5 var(--mono);word-break:break-all}
 @media (max-width:900px){.wrap{padding:16px}.stats{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}.kv{grid-template-columns:1fr}}
 </style>
@@ -319,7 +321,21 @@ function cardSec(c) {
       ${p.zone ? kv('本益比河流圖', `第 ${p.pct} 百分位（${p.zone}）`) : kv('本益比河流圖', `<span class="mut">${p.note || '–'}</span>`)}
     </div>
     <p class="meta">反推 DCF：折現率 10%、永續 2%、第 6～10 年 ${d.g6_10 ?? '–'}%（方法庫第 19 節）。${p.zone ? `本益比近 5 年：10 百分位 ${p.p10}、中位數 ${p.median}、90 百分位 ${p.p90}（${p.from}～${p.to}）。` : ''}${c.ua ? `法人共識 ${c.ua.asof || ''} 讀取，最近法人預估日 ${c.ua.est_date || '無'}。` : ''}</p>
+    ${finBlock(c.fin)}
   </div>`;
+}
+function finBlock(fn) {
+  if (!fn) return '';
+  const qs = s => s.map(([q, v]) => `${q.slice(2)} ${v == null ? '–' : v}`).join('　');
+  const ff = fn.fcf;
+  return `<h3>季財報補充 <span class="mut" style="font-weight:400;font-size:12px">${fn.quarter}，${fn.src}；不進 10 項檢查</span></h3>
+    <div class="kv">
+      ${kv('存銷比（存貨 ÷ 單季營收）', qs(fn.inv_sales) + (fn.inv_sales_yoy != null ? `　<span class="mut">比去年同季 ${fn.inv_sales_yoy > 0 ? '+' : ''}${fn.inv_sales_yoy}</span>` : ''))}
+      ${kv('合約負債佔單季營收（%）', qs(fn.cl_pct) + (fn.cl_qoq != null ? `　<span class="mut">季增 ${fn.cl_qoq > 0 ? '+' : ''}${fn.cl_qoq}%</span>` : ''))}
+      ${ff ? kv(`自由現金流（${ff.period}）`, `${fmt(ff.fcf / 1e5, 1)} 億　<span class="mut">營業現金流 ${fmt(ff.ocf / 1e5, 1)} 億、資本支出 ${fmt(ff.capex / 1e5, 1)} 億</span>`) : kv('自由現金流', `<span class="mut">${fn.fcf_note || '–'}</span>`)}
+      ${ff ? kv('自由現金流佔近四季淨利', ff.conversion == null ? '<span class="mut">不適用（近四季淨利 &lt;= 0）</span>' : ff.conversion + '%') : ''}
+      ${ff ? kv('資本支出佔近四季營收', ff.capex_to_rev == null ? '–' : ff.capex_to_rev + '%') : ''}
+    </div>`;
 }
 function closeD() { $('#detail').classList.remove('open'); $('#detail').setAttribute('aria-hidden', 'true');
   document.querySelectorAll('tbody tr.sel').forEach(tr => tr.classList.remove('sel')); }
@@ -334,9 +350,11 @@ function drawChart(m) {
     timeScale: {borderColor: css('--line2')}, crosshair: {mode: 0}});
   const up = css('--up'), dn = css('--down');
   const s = chart.addCandlestickSeries({upColor: up, downColor: dn, borderUpColor: up, borderDownColor: dn, wickUpColor: up, wickDownColor: dn});
-  const bars = m.ohlc.map(([t, o, h, l, c]) => ({time: t, open: o, high: h, low: l, close: c}));
+  // ohlc 多帶 239 天給年線暖機；K 棒只畫最近 260 天，均線也只畫這段
+  const all = m.ohlc.map(([t, o, h, l, c]) => ({time: t, open: o, high: h, low: l, close: c}));
+  const from = Math.max(0, all.length - 260), bars = all.slice(from);
   s.setData(bars);
-  const ma = n => bars.map((b, i) => i < n - 1 ? null : {time: b.time, value: bars.slice(i - n + 1, i + 1).reduce((a, x) => a + x.close, 0) / n}).filter(Boolean);
+  const ma = n => all.map((b, i) => i < n - 1 || i < from ? null : {time: b.time, value: all.slice(i - n + 1, i + 1).reduce((a, x) => a + x.close, 0) / n}).filter(Boolean);
   chart.addLineSeries({color: css('--text2'), lineWidth: 1, priceLineVisible: false, lastValueVisible: false}).setData(ma(60));
   chart.addLineSeries({color: css('--accent'), lineWidth: 2, priceLineVisible: false, lastValueVisible: false}).setData(ma(240));
   chart.timeScale().fitContent();

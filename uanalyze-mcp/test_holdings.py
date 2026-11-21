@@ -5,6 +5,7 @@
 import datetime as dt
 import json
 import tempfile
+import types
 from pathlib import Path
 
 from holdings import alerts, metrics, sources
@@ -266,6 +267,41 @@ check("正反論點：通過的放正方、未通過的放反方，PEG 低估補
 cyc_c = cd.add_checks({"lynch": {"class": "景氣循環"}, "dcf": {"implied": 50.0, "consensus_cagr": 10.0},
                        "pe_pos": {"pct": 10, "zone": "歷史下緣"}}, {})
 check("10 項檢查：循環股不比估值、本益比在下緣算未通過", cyc_c["checks"][4]["ok"] is None and cyc_c["checks"][5]["ok"] is False)
+
+# 季財報：只有新一季才抓；體檢卡補充區的算法
+from holdings import fin_update  # noqa: E402
+
+
+class FakePD:
+    def __init__(self):
+        self.calls = 0
+
+    def income_snapshot(self, code, market):
+        return {"roc_year": 115, "season": 3}
+
+    def quarters(self, code, n, market):
+        self.calls += 1
+        qs = []
+        for i, lab in enumerate(["2025Q3", "2025Q4", "2026Q1", "2026Q2", "2026Q3"]):
+            qs.append({"label": lab, "revenue": 1000.0 + 100 * i, "cogs": 600.0, "net_parent": 100.0,
+                       "inventory": 2000.0 if i == 0 else 1800.0, "contract_liabilities": 100.0 + 20 * i})
+        return qs
+
+    def fcf_ttm(self, code, market):
+        return {"value": -50.0, "ocf": 300.0, "capex": -350.0, "period": "2025Q4～2026Q3"}
+
+
+fst = Store(":memory:")
+fpd = FakePD()
+H = types.SimpleNamespace
+fin_update.run(fst, [H(code="6187", market="otc"), H(code="7873", market="esb")], log=lambda *_: None, pd=fpd)
+fin_update.run(fst, [H(code="6187", market="otc")], log=lambda *_: None, pd=fpd)
+check("季財報：同一季第二次不再抓、興櫃略過", fpd.calls == 1 and len(fst.series("fin", "6187")) == 5)
+fs = cd.fin_section(fst, "6187")
+check("季財報補充：存銷比與去年同季比較、合約負債季增、FCF 佔淨利與資本支出佔營收",
+      fs["inv_sales"][-1] == ("2026Q3", 1.29) and fs["inv_sales_yoy"] == -0.71 and fs["cl_qoq"] == 12.5
+      and fs["fcf"]["conversion"] == -12.5 and fs["fcf"]["capex_to_rev"] == 7.0)
+check("季財報補充：沒有財報資料時回 None", cd.fin_section(fst, "2330") is None)
 
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok}/{len(results)} PASS")
