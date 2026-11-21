@@ -95,6 +95,16 @@ row3 = {"code": "9997", "name": "日期缺", "m": metrics.ua_metrics({"est_date"
 check("提醒：有預估但日期沒讀到，不誤報成沒有預估", {a["rule"] for a in alerts.evaluate(row3)} == {"ua_date_missing"})
 check("提醒文字不含買賣建議", not any(w in json.dumps(alerts.evaluate(row), ensure_ascii=False) for w in ("買進", "賣出", "停損", "加碼", "續抱")))
 
+tdcc2 = [{"date": "2026-11-13", "big400_pct": 60, "big1000_pct": 50, "src": U}, {"date": "2026-11-20", "big400_pct": 58, "big1000_pct": 46.5, "src": U}]
+m2 = metrics.chip_metrics([], [], [], [], tdcc2)
+rules2 = {a["rule"] for a in alerts.evaluate({"code": "1", "name": "x", "m": m2})}
+check("提醒：千張大戶單週減 3.5 點（權證小哥門檻 3）、400 張減 2 點", {"big1000_drop", "big400_drop"} <= rules2, str(rules2))
+px2 = [{"date": (base + dt.timedelta(days=i)).isoformat(), "high": 101, "close": 100.0 - i * 0.1, "src": U} for i in range(40)]
+px2[-2]["close"] = 99.0
+px2[-1]["close"] = 95.0
+pm2 = metrics.price_metrics(px2)
+check("提醒：跌破月線且月線下彎", "ma20_break" in {a["rule"] for a in alerts.evaluate({"code": "1", "name": "x", "m": pm2})}, f"ma20={pm2['ma20']['v']}")
+
 # ── 組表（暫存資料夾、假持股） ──
 from holdings import build as B  # noqa: E402
 

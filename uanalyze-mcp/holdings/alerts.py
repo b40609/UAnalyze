@@ -16,6 +16,7 @@ THRESHOLDS = {
     "big_drop_pct": -7.0,         # 單日跌幅
     "big400_wchg": -1.0,          # 集保 400 張以上大戶比例單週減少 1 個百分點
     "foreign_sell_streak": -5,    # 外資連賣 5 天
+    "big1000_wchg": -3.0,         # 千張大戶比例單週減 3 個百分點（權證小哥：一週掉 3% 算大）
 }
 
 
@@ -98,6 +99,18 @@ def evaluate(h: dict, t: dict = THRESHOLDS) -> list[dict]:
         x = m["big400_wchg"]
         out.append(_a(h, "big400_drop", "change", f"400 張以上大戶比例單週減 {abs(bw)} 個百分點",
                       "集保股權分散表", x["date"], x["src"]))
+
+    # 8b. 千張大戶週變化（權證小哥 OmB3hJSxQyk 01:30「一週掉 3 趴就算大」）
+    b1 = _val(m, "big1000_wchg")
+    if b1 is not None and b1 <= t["big1000_wchg"]:
+        x = m["big1000_wchg"]
+        out.append(_a(h, "big1000_drop", "change", f"千張大戶比例單週減 {abs(b1)} 個百分點",
+                      "集保股權分散表；門檻來自權證小哥影片「一週掉 3% 就算大」", x["date"], x["src"]))
+
+    # 8c. 跌破月線且月線走平或下彎（權證小哥 wwiIwD6hdzY 33:51 的出場條件之一；主力轉賣部分要分點資料，未納入）
+    if m.get("ma20_break") and m.get("ma20_slope_down"):
+        out.append(_a(h, "ma20_break", "change", f"今天跌破月線，且月線走平或下彎（月線 {_val(m, 'ma20')}）",
+                      "權證小哥的波段出場條件之一（另一半「主力、投信轉賣」未檢查）", d, src))
 
     # 9. 新月營收公布
     rv = m.get("revenue")

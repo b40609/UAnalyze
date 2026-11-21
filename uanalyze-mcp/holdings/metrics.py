@@ -46,6 +46,12 @@ def price_metrics(prices: list[dict]) -> dict:
     out["chg1d"] = _v(pct(closes[-1], closes[-2]) if len(closes) >= 2 else None, d, src)
     ma60, ma240 = sma(closes, 60), sma(closes, 240)
     note = None if len(closes) >= 240 else f"日 K 只有 {len(closes)} 天，年線需 240 天"
+    ma20 = sma(closes, 20)
+    out["ma20"] = _v(round(ma20, 2) if ma20 else None, d, src)
+    if len(closes) >= 26:
+        prev_ma20 = sum(closes[-21:-1]) / 20
+        out["ma20_slope_down"] = ma20 <= sum(closes[-25:-5]) / 20  # 月線比 5 天前持平或下彎
+        out["ma20_break"] = closes[-1] < ma20 and closes[-2] >= prev_ma20
     out["ma60"] = _v(round(ma60, 2) if ma60 else None, d, src, None if ma60 else f"日 K 只有 {len(closes)} 天")
     out["ma240"] = _v(round(ma240, 2) if ma240 else None, d, src, note)
     out["vs_ma60"] = _v(pct(last["close"], ma60), d, src)
@@ -111,6 +117,7 @@ def chip_metrics(insti: list[dict], margin: list[dict], sbl: list[dict], per: li
         out["big400"] = _v(last["big400_pct"], last["date"], last["src"], "集保 400 張以上持股比例（%）")
         if len(tdcc) >= 2:
             out["big400_wchg"] = _v(round(last["big400_pct"] - tdcc[-2]["big400_pct"], 2), last["date"], last["src"])
+            out["big1000_wchg"] = _v(round(last["big1000_pct"] - tdcc[-2]["big1000_pct"], 2), last["date"], last["src"])
     return out
 
 
