@@ -105,12 +105,14 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
             if not by_mkt[mkt]:
                 continue
             for kind in CHIP_KINDS:
-                if store.fetched(kind, mkt, iso):
+                # 全市場都存（每天一張表，跟只存持股一樣是一次請求）：新加進清單的股票不用回補，任何代號的體檢卡也有籌碼
+                # fetch_log 用 kind + "*" 記「已存全市場」；舊的只存持股的紀錄會再抓一次
+                if store.fetched(kind + "*", mkt, iso):
                     continue
                 rows = src.day(kind, mkt, d)
-                n = store.upsert(kind, rows, by_mkt[mkt])
+                n = store.upsert(kind, rows)
                 if rows:  # 空表（資料還沒出）不記，下次再抓
-                    store.mark(kind, mkt, iso, n)
+                    store.mark(kind + "*", mkt, iso, n)
                 fetched += 1
     log(f"籌碼完成：{len(tdays)} 個交易日，本次新抓 {fetched} 張表")
 

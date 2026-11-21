@@ -202,6 +202,112 @@ def judge(cls: str, implied: float | None, cons: float | None, past: float | Non
     return out
 
 
+# ── 10 項檢查與正反論點（2026-11-21 Ryan 選：方法檢驗＋一句判讀＋打勾；VIP、王董加正反論點；不做總分）──
+
+def _mv(m: dict | None, k: str):
+    x = (m or {}).get(k)
+    return x.get("v") if isinstance(x, dict) else None
+
+
+def market_metrics(store: Store, code: str) -> dict:
+    """單獨跑體檢卡時補行情與籌碼指標（總表會直接傳進來）。"""
+    from .metrics import price_metrics, chip_metrics, branch_metrics
+    px = store.series("prices", code, 300)
+    m = dict(price_metrics(px))
+    try:
+        m.update(branch_metrics(code, store, None, px))
+    except Exception:
+        pass
+    m.update(chip_metrics(store.series("insti", code, 30), store.series("margin", code, 30), store.series("sbl", code, 30),
+                          store.series("per", code, 5), store.series("tdcc", code, 8)))
+    return m
+
+
+def checklist(c: dict, m: dict | None) -> list[dict]:
+    """10 項檢查：ok = True 通過、False 未通過、None 資料不足或不適用。每項附數值。"""
+    cls = (c.get("lynch") or {}).get("class")
+    d, p, cc = c.get("dcf") or {}, c.get("pe_pos") or {}, c.get("core_check")
+    rev = c.get("revenue") or {}
+    out = []
+
+    def add(name, ok, val, rule):
+        out.append({"name": name, "ok": ok, "value": val, "rule": rule})
+
+    ttm = c.get("ttm_eps")
+    pe_now = _mv(m, "pe")
+    if ttm is not None:
+        add("近四季獲利為正", ttm > 0, f"近四季 EPS {ttm}", "近四季 EPS > 0")
+    elif pe_now is not None or (m and "pe" in m):
+        add("近四季獲利為正", bool(pe_now and pe_now > 0), f"本益比 {pe_now if pe_now else '虧損無本益比'}", "近四季 EPS > 0")
+    else:
+        add("近四季獲利為正", None, "沒有資料", "近四季 EPS > 0")
+    add("本業為主", None if not cc else not cc["flag"],
+        f"{cc['year']} 年業外佔 EPS {cc['non_op_pct']}%" if cc else "沒有本業 EPS", "業外佔 EPS 20% 以內（方法庫第 28 節）")
+    cons = d.get("consensus_cagr")
+    add("法人預估成長 10% 以上", None if cons is None else cons >= 10,
+        f"法人預估年化 {cons}%" if cons is not None else "沒有法人預估或超過半年沒更新", "法人預估年化成長 >= 10%")
+    cy = rev.get("cum_yoy")
+    add("累計營收年增", None if cy is None else cy > 0, f"{rev.get('month')} 累計年增 {cy}%" if cy is not None else "沒有月營收",
+        "最新累計營收年增 > 0")
+    imp = d.get("implied")
+    if cls in ("景氣循環", "轉機") or imp is None or cons is None:
+        why = "循環股與轉機股不用" if cls in ("景氣循環", "轉機") else "缺市場隱含或法人預估"
+        add("估值沒有超過法人預估", None, why, "反推 DCF 市場隱含成長 <= 法人預估（方法庫第 19 節）")
+    else:
+        add("估值沒有超過法人預估", imp <= cons, f"市場隱含 {imp}%、法人預估 {cons}%", "反推 DCF 市場隱含成長 <= 法人預估（方法庫第 19 節）")
+    if p.get("zone"):
+        if cls == "景氣循環":
+            add("本益比位置", p["pct"] > 20, f"第 {p['pct']} 百分位（{p['zone']}，循環股本益比高常在獲利谷底）", "循環股反過來看：不在近 5 年下緣（下緣常是獲利高峰）")
+        else:
+            add("本益比位置", p["pct"] < 80, f"第 {p['pct']} 百分位（{p['zone']}）", "不在近 5 年上緣（第 80 百分位以上）")
+    else:
+        add("本益比位置", None, p.get("note") or "沒有本益比歷史", "不在近 5 年上緣")
+    vs = _mv(m, "vs_ma240")
+    add("股價在年線之上", None if vs is None else vs > 0, f"距年線 {vs}%" if vs is not None else "日 K 不足", "收盤 > 240 日均線")
+    f20 = _mv(m, "foreign_20d")
+    add("外資近 20 日買超", None if f20 is None else f20 > 0, f"{f20} 張" if f20 is not None else "沒有法人資料", "外資 20 日合計 > 0")
+    c20 = _mv(m, "conc_20d")
+    add("主力近 20 日集中", None if c20 is None else c20 > 0, f"集中度 {c20}%" if c20 is not None else "沒有分點資料",
+        "前 15 大分點買超 > 賣超（20 日）")
+    mg5 = _mv(m, "margin_5d_pct")
+    add("融資沒有暴增", None if mg5 is None else mg5 < 20, f"融資 5 日 {mg5}%" if mg5 is not None else "沒有融資資料",
+        "融資餘額 5 日增幅 < 20%（同提醒門檻）")
+    return out
+
+
+def one_line(c: dict, checks: list[dict]) -> str:
+    ok = [x for x in checks if x["ok"] is True]
+    bad = [x for x in checks if x["ok"] is False]
+    na = len(checks) - len(ok) - len(bad)
+    s = f"{(c.get('lynch') or {}).get('class', '無法判斷')}；10 項通過 {len(ok)} 項"
+    if na:
+        s += f"、{na} 項資料不足或不適用"
+    if bad:
+        s += "；未通過：" + "、".join(x["name"] for x in bad)
+    return s
+
+
+def pros_cons(c: dict, checks: list[dict]) -> dict:
+    """正反論點：只把檢查與方法判定分兩邊放，不加權、不給結論。"""
+    pros = [f"{x['name']}（{x['value']}）" for x in checks if x["ok"] is True]
+    cons = [f"{x['name']}未通過（{x['value']}）" for x in checks if x["ok"] is False]
+    for v in c.get("verdict") or []:  # 10 項沒涵蓋的才補：PEG、法人預估過期
+        if v.startswith("PEG"):
+            (pros if v.endswith("低估") else cons if v.endswith("高估") else []).append(v)
+        elif v.startswith("法人預估已"):
+            cons.append(v)
+    return {"pros": pros, "cons": cons}
+
+
+def add_checks(c: dict, m: dict | None) -> dict:
+    if c.get("error"):
+        return c
+    ch = checklist(c, m)
+    c["checks"], c["summary"] = ch, one_line(c, ch)
+    c.update(pros_cons(c, ch))
+    return c
+
+
 # ── 組卡 ───────────────────────────────────────────────────────────────
 
 def latest_ua(code: str, ua_dir: Path = UA_DIR) -> dict | None:
@@ -212,7 +318,11 @@ def latest_ua(code: str, ua_dir: Path = UA_DIR) -> dict | None:
     return None
 
 
-def build_card(code: str, store: Store | None = None, ua: dict | None = None) -> dict:
+def build_card(code: str, store: Store | None = None, ua: dict | None = None, m: dict | None = None) -> dict:
+    return add_checks(_card(code, store, ua), m)
+
+
+def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict:
     store = store or Store()
     nm = store.names().get(code, {})
     px = store.series("prices", code, 1)
@@ -274,6 +384,7 @@ def build_card(code: str, store: Store | None = None, ua: dict | None = None) ->
     fpe = round(close / fe, 1) if (close and fe and fe > 0) else None
     peg = round(fpe / cons, 2) if (fpe and cons and cons > 0) else None
     card["forward"] = {"eps": fe, "how": fe_how, "fpe": fpe, "peg": peg}
+    card["ttm_eps"] = trailing_eps(ua)[0]
     card["pe_pos"] = pe_position(store, code)
     ce = ua.get("core_eps") or {}
     last = act[-1][0] if act else None
@@ -301,6 +412,13 @@ def to_markdown(c: dict) -> str:
     L.append(f"- 林區分類：**{ly['class']}**；依據：{'；'.join(ly['why'])}")
     for t in ly.get("tags", []):
         L.append(f"  - {t}")
+    if c.get("summary"):
+        L += ["", f"**一句判讀**：{c['summary']}", "", "**10 項檢查**"]
+        mark = {True: "✓", False: "✗", None: "－"}
+        L += [f"- {mark[x['ok']]} {x['name']}：{x['value']}（{x['rule']}）" for x in c["checks"]]
+        if c.get("pros") or c.get("cons"):
+            L += ["", "**正方論點**"] + [f"- {x}" for x in c["pros"] or ["（無）"]]
+            L += ["", "**反方論點**"] + [f"- {x}" for x in c["cons"] or ["（無）"]]
     L += ["", "**依方法判定**（只列方法的結果，買賣由你決定）"] + [f"- {v}" for v in c.get("verdict") or ["資料不足"]]
     d = c.get("dcf")
     na = lambda x: "—" if x is None else x
@@ -357,7 +475,7 @@ def main(argv=None):
         fetch_for(a.codes, store)
     CARD_DIR.mkdir(parents=True, exist_ok=True)
     for code in a.codes:
-        c = build_card(code, store)
+        c = build_card(code, store, m=market_metrics(store, code))
         md = to_markdown(c)
         (CARD_DIR / f"{code}.json").write_text(json.dumps(c, ensure_ascii=False, indent=1), encoding="utf-8")
         (CARD_DIR / f"{code}.md").write_text(md, encoding="utf-8")

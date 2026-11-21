@@ -101,7 +101,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         card = None
         if h.code and out.is_relative_to(OUT):
             try:
-                card = build_card(h.code, store, ua_now.get(h.code) or {} if ua_now else None)
+                card = build_card(h.code, store, ua_now.get(h.code) or {} if ua_now else None, m=m)
             except Exception as e:  # 體檢卡算不出來不擋總表
                 card = {"error": str(e)}
         mv = h.weight if weights_only else h.market_value(close)

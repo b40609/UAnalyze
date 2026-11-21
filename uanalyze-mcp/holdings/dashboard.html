@@ -30,6 +30,7 @@ h1{font-size:20px;font-weight:500;margin:0}
 .notice{background:var(--warn-weak);color:var(--warn);border-radius:8px;padding:8px 12px;font-size:13px;margin:-12px 0 20px}
 .num{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .up{color:var(--up)}.down{color:var(--down)}.mut{color:var(--muted)}
+.warn{color:var(--warn)}.pc{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.sec h3{font-size:13px;margin:10px 0 4px}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) 2fr;gap:12px;margin-bottom:24px}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 20px}
 .card .lbl{color:var(--text2);font-size:12px}
@@ -303,6 +304,11 @@ function cardSec(c) {
   return `<div class="sec"><h2>體檢卡（依方法判定，買賣由你決定）</h2>
     <p><b>${ly.class}</b><span class="mut">　${(ly.why || []).join('；')}</span></p>
     ${(ly.tags || []).length ? `<ul class="meta">${li(ly.tags)}</ul>` : ''}
+    ${c.summary ? `<p><b>一句判讀</b>　${c.summary}</p>` : ''}
+    ${(c.checks || []).length ? `<table class="mini chk"><thead><tr><th></th><th>檢查</th><th>數值</th><th>標準</th></tr></thead><tbody>${c.checks.map(x =>
+      `<tr><td class="${x.ok === false ? 'warn' : x.ok == null ? 'mut' : ''}">${x.ok === true ? '✓' : x.ok === false ? '✗' : '－'}</td><td>${x.name}</td><td>${x.value}</td><td class="mut">${x.rule}</td></tr>`).join('')}</tbody></table>` : ''}
+    ${DATA.mode === 'weights' && (c.pros || c.cons) ? `<div class="pc"><div><h3>正方論點</h3><ul>${li(c.pros.length ? c.pros : ['（無）'])}</ul></div><div><h3>反方論點</h3><ul>${li(c.cons.length ? c.cons : ['（無）'])}</ul></div></div>` : ''}
+    <h3>依方法判定</h3>
     <ul>${li(c.verdict && c.verdict.length ? c.verdict : ['資料不足'])}</ul>
     <div class="kv">
       ${d.base_eps != null ? kv('每股參數', `${fmt(d.base_eps, 2)} <span class="mut">${d.base_how}</span>`) : ''}

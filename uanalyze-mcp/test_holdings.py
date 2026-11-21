@@ -253,6 +253,19 @@ with tempfile.TemporaryDirectory() as tmp:
     hs, _ = load_weights(f)
     check("其他人持股只有比重：空白平均分配剩下的、重複名稱只算一次",
           [(h.name, h.weight) for h in hs] == [("台達電", 40.0), ("濱川", 30.0), ("上品", 30.0)])
+fake = {"lynch": {"class": "快速成長"}, "ttm_eps": 10.0, "core_check": {"year": 2025, "non_op_pct": 5.0, "flag": False},
+        "dcf": {"implied": 8.0, "consensus_cagr": 30.0}, "pe_pos": {"pct": 85, "zone": "歷史上緣"},
+        "revenue": {"month": "2026-10", "cum_yoy": -2.0}, "verdict": ["PEG 0.5（<= 0.8 低估、約 1 合理、> 1.2 高估）→ 低估"]}
+mm = {"vs_ma240": {"v": 3.0}, "foreign_20d": {"v": -100}, "conc_20d": {"v": None}, "margin_5d_pct": {"v": 1.0}}
+cd.add_checks(fake, mm)
+marks = [x["ok"] for x in fake["checks"]]
+check("10 項檢查：通過、未通過、資料不足分開算（本益比上緣、營收年減、外資賣超未通過；集中度沒資料）",
+      len(marks) == 10 and marks == [True, True, True, False, True, False, True, False, None, True])
+check("一句判讀列出通過幾項與未通過的項目", fake["summary"].startswith("快速成長；10 項通過 6 項、1 項資料不足") and "累計營收年增" in fake["summary"])
+check("正反論點：通過的放正方、未通過的放反方，PEG 低估補進正方", len(fake["pros"]) == 7 and len(fake["cons"]) == 3)
+cyc_c = cd.add_checks({"lynch": {"class": "景氣循環"}, "dcf": {"implied": 50.0, "consensus_cagr": 10.0},
+                       "pe_pos": {"pct": 10, "zone": "歷史下緣"}}, {})
+check("10 項檢查：循環股不比估值、本益比在下緣算未通過", cyc_c["checks"][4]["ok"] is None and cyc_c["checks"][5]["ok"] is False)
 
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok}/{len(results)} PASS")
