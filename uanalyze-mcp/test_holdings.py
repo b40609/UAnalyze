@@ -175,10 +175,13 @@ check("關鍵分點：隔日沖型不算關鍵、另外列", [(k["name"], k["rol
 
 hb = {"code": "1569", "name": "測試", "m": {
     "conc_1d": {"v": 25.0, "date": "2026-11-20", "src": U, "basis": ""},
-    "branch_today": [{"name": "乙", "role": "隔日沖", "type": "隔日沖型", "net": 300, "pct": 10, "date": "2026-11-20", "src": U},
-                     {"name": "甲", "role": "關鍵", "type": "低買高賣", "net": -200, "pct": 8, "date": "2026-11-20", "src": U}]}}
+    "branch_today": [{"name": "乙", "role": "隔日沖", "type": "隔日沖型", "net": 300, "pct": 10, "x": 4.0, "date": "2026-11-20", "src": U},
+                     {"name": "甲", "role": "關鍵", "type": "低買高賣", "net": -200, "pct": 8, "x": 3.0, "date": "2026-11-20", "src": U},
+                     {"name": "丙", "role": "關鍵", "type": "波段吸籌", "net": 50, "pct": 1, "x": 0.5, "date": "2026-11-20", "src": U}]}}
 rules = {x["rule"] for x in alerts.evaluate(hb)}
 check("提醒：一日集中度 20% 以上、關鍵分點動作、隔日沖買＋關鍵賣", {"conc_big", "key_branch", "flip_key_sell"} <= rules, str(rules))
+kb = [x for x in alerts.evaluate(hb) if x["rule"] == "key_branch"]
+check("提醒：關鍵分點平常的小動作不提醒、同檔合併一則", len(kb) == 1 and "甲" in kb[0]["text"] and "丙" not in kb[0]["text"], kb[0]["text"] if kb else "")
 
 # ── 優分析同步的防護（不連網） ──
 from holdings import ua_sync as ua  # noqa: E402

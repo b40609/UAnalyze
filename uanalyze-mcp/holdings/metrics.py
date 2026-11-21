@@ -180,8 +180,10 @@ def branch_metrics(code: str, store, keyinfo: dict | None, prices: list[dict]) -
         for k in out["key_branches"]:
             t = top.get(k["branch_id"])
             if t:
+                net = t["net"] if t["side"] == "buy" else -t["net"]
+                avg = (k.get("buy", 0) + k.get("sell", 0)) / max(1, k.get("days", 1))  # 這個分點平常每日成交（張）
                 acts.append({"branch_id": k["branch_id"], "name": k["name"], "role": k["role"], "type": k["type"],
-                             "net": t["net"] if t["side"] == "buy" else -t["net"], "pct": t["pct"],
+                             "net": net, "pct": t["pct"], "x": round(abs(net) / avg, 1) if avg else None,
                              "date": today, "src": t["src"]})
     out["branch_today"] = acts
     return out
