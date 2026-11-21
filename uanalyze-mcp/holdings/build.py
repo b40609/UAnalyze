@@ -39,6 +39,23 @@ def load_ua(ua_dir: Path = UA_DIR) -> tuple[dict, dict]:
     return snaps[-1], (snaps[-2] if len(snaps) == 2 else {})
 
 
+def ua_notice() -> str | None:
+    """優分析同步出問題時，在儀表板最上面提示（登入過期、暫停中、上次同步失敗）。"""
+    f = PRIVATE / "data" / "ua_state.json"
+    if not f.exists():
+        return None
+    st = json.loads(f.read_text(encoding="utf-8"))
+    bu = st.get("blocked_until")
+    if bu and dt.datetime.now() < dt.datetime.fromisoformat(bu):
+        return f"優分析同步暫停到 {bu}：{st.get('blocked_reason', '')}（自動恢復，不用處理）"
+    if st.get("login_ok") is False:
+        return "優分析登入已過期：在 uanalyze-mcp 資料夾執行 python -X utf8 -m holdings.ua_sync --login，跳出的視窗登入一次"
+    ls = st.get("last_sync") or {}
+    if ls.get("error"):
+        return f"優分析上次同步沒完成（{ls.get('at', '')}）：{ls['error']}"
+    return None
+
+
 def build(store: Store | None = None, today: dt.date | None = None, out: Path = OUT,
           ua_dir: Path = UA_DIR, holdings_csv: Path | None = None) -> dict:
     store = store or Store()
@@ -114,6 +131,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
                               "basis": "、".join(f"{a['name']} {a['text'].replace('單日跌 ', '')}" for a in drops),
                               "date": drops[0]["date"], "src": drops[0]["src"]})
     data = {
+        "ua_notice": ua_notice(),
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "holdings_asof": asof, "ua_asof": next(iter(ua_now.values()), {}).get("_asof"),
         "last_trading_day": store.latest_date("prices"), "missing_codes": missing,
@@ -122,7 +140,8 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         "watch": [a for a in all_alerts if a["level"] == "watch"],
         "thresholds": al.THRESHOLDS,
         "pending": ["分點：關鍵分點由一年逐日進出自動算出（每週重算），今天的動作只看得到進前 15 大的分點",
-                    "月營收實際 vs 法人：法人預估的月營收還沒讀",
+                    "優分析：每天盤後自動同步持股的法人共識（年度、季度 EPS 與營收、最近預估日）；導航員分類、備註仍是手動讀的",
+                    "月營收實際 vs 法人：法人預估的月營收還沒讀（季度營收共識已有）",
                     "興櫃（高明鐵、元澄半導體、瑞峰）：沒有法人、融資資料；日 K 從 2026-11-21 起累積"],
     }
     out.mkdir(parents=True, exist_ok=True)
@@ -141,6 +160,11 @@ def main(argv=None):
     if a.update:
         from .update import run
         run()
+        try:
+            from .ua_sync import sync as ua_sync  # 用專用瀏覽器設定檔、Ryan 自己的登入，循序讀持股的法人共識
+            ua_sync()
+        except Exception as e:  # 優分析失敗不擋總表
+            print(f"優分析同步失敗：{e}")
         try:
             from .branch_update import run as branch_run
             branch_run()

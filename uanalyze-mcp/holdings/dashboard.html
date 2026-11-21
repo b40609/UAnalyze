@@ -27,6 +27,7 @@ body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans)}
 header{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:24px}
 h1{font-size:20px;font-weight:500;margin:0}
 .meta{color:var(--muted);font:12px/1.5 var(--mono)}
+.notice{background:var(--warn-weak);color:var(--warn);border-radius:8px;padding:8px 12px;font-size:13px;margin:-12px 0 20px}
 .num{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .up{color:var(--up)}.down{color:var(--down)}.mut{color:var(--muted)}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) 2fr;gap:12px;margin-bottom:24px}
@@ -103,6 +104,7 @@ table.mini{min-width:0;font-size:12px;margin-top:8px}table.mini th,table.mini td
     <h1>持股總表</h1>
     <span class="meta" id="meta"></span>
   </header>
+  <p class="notice" id="notice" hidden></p>
 
   <section class="stats" id="stats"></section>
 
@@ -302,6 +304,7 @@ function drawChart(m) {
 function init() {
   if (!DATA) { document.body.innerHTML = '<p style="padding:24px">沒有資料：請先跑 python -X utf8 -m holdings.build</p>'; return; }
   $('#meta').textContent = `行情 ${DATA.last_trading_day}　持股清單 ${DATA.holdings_asof}　優分析 ${DATA.ua_asof || '未讀'}　產生 ${DATA.generated_at.replace('T', ' ')}`;
+  if (DATA.ua_notice) { $('#notice').textContent = DATA.ua_notice; $('#notice').hidden = false; }
   stats();
   alertList($('#changes'), DATA.changes);
   watchGroups($('#watch'), DATA.watch);

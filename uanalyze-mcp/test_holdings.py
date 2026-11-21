@@ -180,6 +180,44 @@ hb = {"code": "1569", "name": "測試", "m": {
 rules = {x["rule"] for x in alerts.evaluate(hb)}
 check("提醒：一日集中度 20% 以上、關鍵分點動作、隔日沖買＋關鍵賣", {"conc_big", "key_branch", "flip_key_sell"} <= rules, str(rules))
 
+# ── 優分析同步的防護（不連網） ──
+from holdings import ua_sync as ua  # noqa: E402
+
+now = dt.datetime(2026, 11, 21, 18, 30)
+st = {}
+check("優分析同步：一開始可以跑", ua.guard(st, now) is None)
+for _ in range(ua.MAX_PAGES_PER_DAY):
+    ua.count_page(st, now)
+check("優分析同步：達每日頁數上限就停", ua.guard(st, now) is not None and ua.guard(st, now + dt.timedelta(days=1)) is None)
+with tempfile.TemporaryDirectory() as tmp:
+    ua.STATE_F = Path(tmp) / "s.json"
+    st = {}
+    ua.block(st, "HTTP 429", now)
+    check("優分析同步：遇到 429 暫停 24 小時", ua.guard(st, now + dt.timedelta(hours=23)) is not None
+          and ua.guard(st, now + dt.timedelta(hours=25)) is None and json.loads(ua.STATE_F.read_text(encoding="utf-8"))["blocked_reason"] == "HTTP 429")
+check("優分析同步：認得登入頁與驗證碼",
+      ua.is_login_url("https://store.uanalyze.com.tw/login?redirect_uri=x") and not ua.is_login_url(ua.HOME)
+      and ua.looks_captcha("<div class='g-recaptcha'>") and not ua.looks_captcha("<div>法人預估</div>"))
+check("優分析同步：帳號相關回應不存內容", ua.SKIP_BODY.search("https://api.uanalyze.com.tw/auth/me") and not ua.SKIP_BODY.search("https://cronjob.uanalyze.com.tw/data_fetch/api/PE_Band/2330"))
+
+ann = {"status": "OK", "data": {"stock_code": "1101", "stock_name": "台泥", "data": {
+    "ua50187_cp": {"ChineseAccount": "法人平均預估EPS", "EnglishAccount": "EPS_5YearsEstimated",
+                   "Data": {"2023": 1.06, "2024": 1.45, "2025": -1.6, "2026(f)": 0.75, "2027(f)": 0.79}}},
+    "display": {"ua80468_cp": {"ChineseAccount": "最近法人預估日期", "Data": "2026/11/16"}}}}
+qtr = {"status": "OK", "data": {"data": {"ua50224_cp": {"EnglishAccount": "EPS_5QuartersEstimated",
+                                                      "Data": {"2026Q2": 0.29, "2026Q3": 0.24, "2026Q4(f)": 0.05}}}}}
+c = ua.parse_consensus(ann, qtr, U)
+check("優分析共識解析：預估日、年度鍵 2026f、季度鍵 26Q4f",
+      c["est_date"] == "2026-11-16" and c["eps"] == {"2023": 1.06, "2024": 1.45, "2025": -1.6, "2026f": 0.75, "2027f": 0.79}
+      and c["q_eps"] == {"26Q2": 0.29, "26Q3": 0.24, "26Q4f": 0.05} and "note" not in c)
+check("優分析共識解析：沒有預估時標註", ua.parse_consensus({"data": {"data": {}}}, None, U)["note"] == "沒有法人預估")
+with tempfile.TemporaryDirectory() as tmp:
+    f = Path(tmp) / "2026-11-21.json"
+    f.write_text(json.dumps({"asof": "2026-11-21", "stocks": {"1101": {"nav_class": "景氣循環", "note": "人工備註", "eps": {}}}}), encoding="utf-8")
+    j2 = ua.merge_snapshot(f, "2026-11-21", {"1101": c})
+    check("優分析同步：寫入時保留人工讀的分類與備註", j2["stocks"]["1101"]["nav_class"] == "景氣循環"
+          and j2["stocks"]["1101"]["note"] == "人工備註" and j2["stocks"]["1101"]["eps"]["2026f"] == 0.75)
+
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok}/{len(results)} PASS")
 raise SystemExit(0 if ok == len(results) else 1)
