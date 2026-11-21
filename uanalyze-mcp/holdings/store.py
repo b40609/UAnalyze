@@ -1,0 +1,71 @@
+"""本機 SQLite：公開行情與籌碼的每日資料。預設放在 repo 的 private/data/market.db（gitignore）。"""
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+DEFAULT_DB = Path(__file__).resolve().parents[2] / "private" / "data" / "market.db"
+
+SCHEMA = {
+    "prices": "code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL, src TEXT",
+    "insti": "code TEXT, date TEXT, foreign_net REAL, trust REAL, dealer REAL, total REAL, src TEXT",
+    "margin": "code TEXT, date TEXT, margin REAL, short REAL, src TEXT",
+    "sbl": "code TEXT, date TEXT, sbl_sell REAL, sbl_bal REAL, src TEXT",
+    "per": "code TEXT, date TEXT, pe REAL, pb REAL, yield REAL, src TEXT",
+    "tdcc": "code TEXT, date TEXT, big400_pct REAL, big1000_pct REAL, holders INTEGER, src TEXT",
+    "revenue": "code TEXT, date TEXT, revenue REAL, yoy REAL, mom REAL, cum_yoy REAL, industry TEXT, src TEXT",
+    "names": "code TEXT, market TEXT, name TEXT",
+    "fetch_log": "kind TEXT, market TEXT, date TEXT, rows INTEGER, fetched_at TEXT",
+}
+KEYS = {"names": "code", "fetch_log": "kind, market, date"}
+
+# sources 的欄位名 → 資料表欄位名
+RENAME = {"foreign": "foreign_net"}
+
+
+class Store:
+    def __init__(self, path: Path | str = DEFAULT_DB):
+        self.path = Path(path)
+        if str(path) != ":memory:":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path))
+        self.db.row_factory = sqlite3.Row
+        for t, cols in SCHEMA.items():
+            key = KEYS.get(t, "code, date")
+            self.db.execute(f"CREATE TABLE IF NOT EXISTS {t} ({cols}, PRIMARY KEY ({key}))")
+        self.db.commit()
+
+    def upsert(self, table: str, rows: list[dict], codes: set[str] | None = None) -> int:
+        cols = [c.split()[0] for c in SCHEMA[table].split(",")]
+        cols = [c.strip() for c in cols]
+        n = 0
+        for r in rows:
+            r = {RENAME.get(k, k): v for k, v in r.items()}
+            if codes is not None and r.get("code") not in codes:
+                continue
+            self.db.execute(f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                            [r.get(c) for c in cols])
+            n += 1
+        self.db.commit()
+        return n
+
+    def fetched(self, kind: str, market: str, date: str) -> bool:
+        return self.db.execute("SELECT 1 FROM fetch_log WHERE kind=? AND market=? AND date=?",
+                               (kind, market, date)).fetchone() is not None
+
+    def mark(self, kind: str, market: str, date: str, rows: int):
+        import datetime as dt
+        self.db.execute("INSERT OR REPLACE INTO fetch_log VALUES (?,?,?,?,?)",
+                        (kind, market, date, rows, dt.datetime.now().isoformat(timespec="seconds")))
+        self.db.commit()
+
+    def series(self, table: str, code: str, limit: int = 400) -> list[dict]:
+        rows = self.db.execute(f"SELECT * FROM {table} WHERE code=? ORDER BY date DESC LIMIT ?", (code, limit))
+        return [dict(r) for r in rows][::-1]
+
+    def names(self) -> dict[str, dict]:
+        return {r["code"]: dict(r) for r in self.db.execute("SELECT * FROM names")}
+
+    def latest_date(self, table: str) -> str | None:
+        r = self.db.execute(f"SELECT MAX(date) FROM {table}").fetchone()
+        return r[0] if r else None

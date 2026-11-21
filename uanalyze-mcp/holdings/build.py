@@ -1,0 +1,143 @@
+"""組持股總表與提醒，輸出本機儀表板。
+
+輸出（都在 private/dashboard/，gitignore）：
+- data.json：總表、提醒、組合集中度
+- index.html：dashboard.html 模板塞入 data.json
+- state.json：上次看到的月營收月份（判斷「新公布」）
+
+用法：python -X utf8 -m holdings.build [--update]
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+
+from . import alerts as al
+from .metrics import chip_metrics, price_metrics, ua_metrics
+from .portfolio import PRIVATE, load, resolve_codes
+from .store import Store
+
+HERE = Path(__file__).resolve().parent
+OUT = PRIVATE / "dashboard"
+UA_DIR = PRIVATE / "ua_data"
+
+
+def load_ua(ua_dir: Path = UA_DIR) -> tuple[dict, dict]:
+    """回傳（最新一次讀取, 前一次讀取），每筆加 _asof。"""
+    files = sorted(ua_dir.glob("*.json"))
+    snaps = []
+    for f in files[-2:]:
+        j = json.loads(f.read_text(encoding="utf-8"))
+        for v in j["stocks"].values():
+            v["_asof"] = j["asof"]
+        snaps.append(j["stocks"])
+    if not snaps:
+        return {}, {}
+    return snaps[-1], (snaps[-2] if len(snaps) == 2 else {})
+
+
+def build(store: Store | None = None, today: dt.date | None = None, out: Path = OUT,
+          ua_dir: Path = UA_DIR, holdings_csv: Path | None = None) -> dict:
+    store = store or Store()
+    today = today or dt.date.today()
+    holdings, asof = load(holdings_csv)
+    missing = resolve_codes(holdings, store.names())
+    ua_now, ua_prev = load_ua(ua_dir)
+    state_f = out / "state.json"
+    state = json.loads(state_f.read_text(encoding="utf-8")) if state_f.exists() else {"revenue": {}}
+
+    rows = []
+    for h in holdings:
+        m: dict = {}
+        if h.code:
+            m.update(price_metrics(store.series("prices", h.code, 300)))
+            m.update(chip_metrics(store.series("insti", h.code, 30), store.series("margin", h.code, 30),
+                                  store.series("sbl", h.code, 30), store.series("per", h.code, 5),
+                                  store.series("tdcc", h.code, 8)))
+            rv = store.series("revenue", h.code, 1)
+            if rv:
+                r = rv[-1]
+                seen = state["revenue"].get(h.code)
+                m["revenue"] = {"date": r["date"], "revenue": r["revenue"], "yoy": round(r["yoy"] or 0, 1),
+                                "cum_yoy": round(r["cum_yoy"] or 0, 1), "industry": r["industry"], "src": r["src"],
+                                "new": seen is not None and seen != r["date"]}
+                state["revenue"][h.code] = r["date"]
+        close = (m.get("close") or {}).get("v")
+        m.update(ua_metrics(ua_now.get(h.code), ua_prev.get(h.code), close, today))
+        mv = h.market_value(close)
+        rows.append({"code": h.code, "name": h.name, "market": h.market, "underlying_of": h.underlying_of,
+                     "kinds": h.kinds, "shares": h.shares, "mv": round(mv), "pnl": round(h.pnl(close)),
+                     "cost": round(h.cost()), "pnl_pct": h.pnl_pct(close), "margin_lots": sum(1 for x in h.lots if x.kind == "融資"),
+                     "margin_mv": round(sum(((close or x.price) * x.shares) for x in h.lots if x.kind == "融資")),
+                     "m": m})
+    total = sum(r["mv"] for r in rows) or 1
+    for r in rows:
+        r["weight"] = round(r["mv"] / total * 100, 2)
+        r["alerts"] = al.evaluate(r)
+    rows.sort(key=lambda r: -r["weight"])
+
+    by_ind: dict[str, float] = {}
+    for r in rows:
+        ind = (r["m"].get("revenue") or {}).get("industry") or ("興櫃" if r["market"] == "esb" else "未分類")
+        by_ind[ind] = by_ind.get(ind, 0) + r["weight"]
+    margin_mv = sum(r["margin_mv"] for r in rows)
+    portfolio = {
+        "total_mv": round(total), "total_pnl": sum(r["pnl"] for r in rows),
+        "margin_pct": round(margin_mv / total * 100, 2),
+        "top": [{"name": r["name"], "weight": r["weight"]} for r in rows[:3]],
+        "industries": sorted(({"industry": k, "weight": round(v, 2)} for k, v in by_ind.items()),
+                             key=lambda x: -x["weight"]),
+        "checks": [
+            {"item": "單一持股超過 30%", "hit": [r["name"] for r in rows if r["weight"] > 30],
+             "basis": "方法庫 M2 檢查表第 10 項"},
+            {"item": "單一產業超過 50%", "hit": [k for k, v in by_ind.items() if v > 50],
+             "basis": "方法庫 M2 檢查表第 10 項；產業別取自月營收 OpenAPI"},
+        ],
+    }
+    all_alerts = [a for r in rows for a in r["alerts"]]
+    # 全面大跌的日子（例如崩盤）：單日大跌超過 5 檔就合併成一則，免得洗掉其他變化
+    drops = [a for a in all_alerts if a["rule"] == "big_drop"]
+    if len(drops) >= 5:
+        all_alerts = [a for a in all_alerts if a["rule"] != "big_drop"]
+        all_alerts.insert(0, {"code": None, "name": "全部持股", "rule": "big_drop_many", "level": "change",
+                              "text": f"{len(drops)} 檔單日跌 {abs(al.THRESHOLDS['big_drop_pct'])}% 以上（共 {len(rows)} 檔）",
+                              "basis": "、".join(f"{a['name']} {a['text'].replace('單日跌 ', '')}" for a in drops),
+                              "date": drops[0]["date"], "src": drops[0]["src"]})
+    data = {
+        "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "holdings_asof": asof, "ua_asof": next(iter(ua_now.values()), {}).get("_asof"),
+        "last_trading_day": store.latest_date("prices"), "missing_codes": missing,
+        "portfolio": portfolio, "rows": rows,
+        "changes": [a for a in all_alerts if a["level"] == "change"],
+        "watch": [a for a in all_alerts if a["level"] == "watch"],
+        "thresholds": al.THRESHOLDS,
+        "pending": ["關鍵分點進出：等 Ryan 提供關鍵分點清單，分點資料來源調研中",
+                    "月營收實際 vs 法人：法人預估的月營收還沒讀",
+                    "興櫃（高明鐵、元澄半導體、瑞峰）：沒有法人、融資資料；日 K 從 2026-11-21 起累積"],
+    }
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "data.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tpl = (HERE / "dashboard.html").read_text(encoding="utf-8")
+    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    (out / "index.html").write_text(tpl.replace("/*__DATA__*/null", payload), encoding="utf-8")
+    state_f.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    return data
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--update", action="store_true", help="先跑每日更新再組表")
+    a = ap.parse_args(argv)
+    if a.update:
+        from .update import run
+        run()
+    d = build()
+    print(f"持股 {len(d['rows'])} 檔，今天有變化 {len(d['changes'])} 則，持續狀態 {len(d['watch'])} 則；"
+          f"輸出 {OUT / 'index.html'}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

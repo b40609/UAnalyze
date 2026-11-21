@@ -1,0 +1,108 @@
+"""持股提醒規則。只列事實與依據，不給買賣建議。
+
+每條提醒：{code, name, rule, level, text, basis, date, src}
+- level：change（今天有變化，會進「今天有變化的持股」）、watch（持續狀態，列在總表旁）。
+- 門檻集中在 THRESHOLDS，之後可依 Ryan 的偏好調整。
+"""
+from __future__ import annotations
+
+THRESHOLDS = {
+    "est_stale_days": 183,        # 法人預估超過 6 個月（作弊工具條件「預估日期 6 個月以內」）
+    "revision_pct": 3.0,          # 2026f／2027f EPS 變動超過 3% 視為上修或下修
+    "margin_5d_pct": 20.0,        # 融資餘額 5 日增加超過 20%
+    "margin_min_lots": 300,       # 融資餘額至少 300 張才看暴增（避免小基數誤報）
+    "sbl_spike_x": 3.0,           # 借券賣出超過 20 日均量 3 倍
+    "sbl_min_lots": 100,
+    "big_drop_pct": -7.0,         # 單日跌幅
+    "big400_wchg": -1.0,          # 集保 400 張以上大戶比例單週減少 1 個百分點
+    "foreign_sell_streak": -5,    # 外資連賣 5 天
+}
+
+
+def _a(h, rule, level, text, basis, date=None, src=None):
+    return {"code": h["code"], "name": h["name"], "rule": rule, "level": level, "text": text, "basis": basis,
+            "date": date, "src": src}
+
+
+def _val(m, k):
+    x = m.get(k)
+    return x.get("v") if isinstance(x, dict) else None
+
+
+def evaluate(h: dict, t: dict = THRESHOLDS) -> list[dict]:
+    """h：build 組好的一列（含 metrics）。"""
+    m = h["m"]
+    out = []
+    close = m.get("close", {})
+    d, src = close.get("date"), close.get("src")
+
+    # 1. 法人預估上修、下修（跟前一次讀優分析比）
+    for c in m.get("ua_revisions") or []:
+        if c["pct"] is None or abs(c["pct"]) >= t["revision_pct"]:
+            word = "上修" if c["to"] > c["from"] else "下修"
+            out.append(_a(h, "ua_revision", "change", f"法人預估 {c['year']} EPS {word}：{c['from']} → {c['to']}",
+                          f"優分析法人共識，與 {m.get('ua_prev_read')} 讀取的值比較", m.get("ua_read"), m.get("ua_src")))
+
+    # 2. 法人預估過舊或沒有
+    est = m.get("est_date", {})
+    age = _val(m, "est_age")
+    has_fc = any(k.endswith("f") for k in (m.get("ua_eps") or {}))
+    if est and est.get("v") is None and "ua_status" not in m and has_fc:
+        out.append(_a(h, "ua_date_missing", "watch", "有法人預估但日期沒讀到", "下次讀優分析時補預估日期",
+                      m.get("ua_read"), m.get("ua_src")))
+    elif est and est.get("v") is None and "ua_status" not in m:
+        out.append(_a(h, "ua_none", "watch", "沒有法人預估", "估值數字參考價值低，改看月營收與季報實際值",
+                      m.get("ua_read"), m.get("ua_src")))
+    elif age is not None and age > t["est_stale_days"]:
+        out.append(_a(h, "ua_stale", "watch", f"法人預估已 {age} 天（{est['v']}）",
+                      f"超過 {t['est_stale_days']} 天；方法庫：作弊工具要求預估日期 6 個月以內", est["v"], m.get("ua_src")))
+
+    # 3. 年線
+    vs = _val(m, "vs_ma240")
+    if vs is not None and vs < 0:
+        if m.get("prev_above_ma240"):
+            out.append(_a(h, "ma240_break", "change", f"今天跌破年線（收盤低於 240 日均線 {abs(vs)}%）",
+                          f"收盤 {close.get('v')}，年線 {_val(m, 'ma240')}", d, src))
+        else:
+            out.append(_a(h, "below_ma240", "watch", f"在年線下 {abs(vs)}%", f"年線 {_val(m, 'ma240')}", d, src))
+
+    # 4. 單日大跌
+    chg = _val(m, "chg1d")
+    if chg is not None and chg <= t["big_drop_pct"]:
+        out.append(_a(h, "big_drop", "change", f"單日跌 {chg}%", f"收盤 {close.get('v')}", d, src))
+
+    # 5. 融資暴增
+    mg, mg5 = _val(m, "margin"), _val(m, "margin_5d_pct")
+    if mg and mg5 is not None and mg >= t["margin_min_lots"] and mg5 >= t["margin_5d_pct"]:
+        x = m["margin"]
+        out.append(_a(h, "margin_surge", "change", f"融資 5 日增 {mg5}%（餘額 {int(mg):,} 張）",
+                      f"門檻 {t['margin_5d_pct']}%、餘額至少 {t['margin_min_lots']} 張", x["date"], x["src"]))
+
+    # 6. 借券賣出放量
+    s1, s20 = _val(m, "sbl_sell_1d"), _val(m, "sbl_sell_avg20")
+    if s1 and s1 >= t["sbl_min_lots"] and s20 and s1 >= s20 * t["sbl_spike_x"]:
+        x = m["sbl_sell_1d"]
+        out.append(_a(h, "sbl_spike", "change", f"借券賣出 {int(s1):,} 張，是 20 日均量 {s20} 張的 {round(s1 / s20, 1)} 倍",
+                      f"門檻 {t['sbl_spike_x']} 倍", x["date"], x["src"]))
+
+    # 7. 外資連賣
+    st = _val(m, "foreign_streak")
+    if st is not None and st <= t["foreign_sell_streak"]:
+        x = m["foreign_streak"]
+        out.append(_a(h, "foreign_streak", "watch", f"外資連賣 {abs(st)} 天（5 日合計 {_val(m, 'foreign_5d'):,} 張）",
+                      "三大法人買賣超日報", x["date"], x["src"]))
+
+    # 8. 集保大戶週變化
+    bw = _val(m, "big400_wchg")
+    if bw is not None and bw <= t["big400_wchg"]:
+        x = m["big400_wchg"]
+        out.append(_a(h, "big400_drop", "change", f"400 張以上大戶比例單週減 {abs(bw)} 個百分點",
+                      "集保股權分散表", x["date"], x["src"]))
+
+    # 9. 新月營收公布
+    rv = m.get("revenue")
+    if rv and rv.get("new"):
+        out.append(_a(h, "revenue_new", "change",
+                      f"{rv['date']} 月營收公布：年增 {rv['yoy']}%，累計年增 {rv['cum_yoy']}%",
+                      "法人預估的月營收還沒讀，暫時不比超預期", rv["date"], rv["src"]))
+    return out

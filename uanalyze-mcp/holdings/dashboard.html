@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>持股總表</title>
+<style>
+:root{
+  --bg:#f6f6f4;--surface:#ffffff;--raised:#fbfbfa;--line:rgba(28,30,33,.09);--line2:rgba(28,30,33,.16);
+  --text:#1c1e21;--text2:#55595f;--muted:#8a8e94;--accent:#22477a;--accent-weak:rgba(34,71,122,.08);
+  --up:#b8382a;--down:#2c7650;--warn:#9a6412;--warn-weak:rgba(154,100,18,.10);
+  --mono:ui-monospace,"Cascadia Mono","Consolas",monospace;
+  --sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif;
+  --ease:cubic-bezier(.2,.7,.2,1);
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#141517;--surface:#1b1c1f;--raised:#212226;--line:rgba(230,232,235,.08);--line2:rgba(230,232,235,.15);
+  --text:#e7e8ea;--text2:#a9adb3;--muted:#767a80;--accent:#8fb0dc;--accent-weak:rgba(143,176,220,.10);
+  --up:#e06a5a;--down:#5fb487;--warn:#d6a24a;--warn-weak:rgba(214,162,74,.12);}}
+:root[data-theme="dark"]{
+  --bg:#141517;--surface:#1b1c1f;--raised:#212226;--line:rgba(230,232,235,.08);--line2:rgba(230,232,235,.15);
+  --text:#e7e8ea;--text2:#a9adb3;--muted:#767a80;--accent:#8fb0dc;--accent-weak:rgba(143,176,220,.10);
+  --up:#e06a5a;--down:#5fb487;--warn:#d6a24a;--warn-weak:rgba(214,162,74,.12);}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans)}
+.wrap{max-width:1600px;margin:0 auto;padding:24px 32px 48px}
+header{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:24px}
+h1{font-size:20px;font-weight:500;margin:0}
+.meta{color:var(--muted);font:12px/1.5 var(--mono)}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.up{color:var(--up)}.down{color:var(--down)}.mut{color:var(--muted)}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) 2fr;gap:12px;margin-bottom:24px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 20px}
+.card .lbl{color:var(--text2);font-size:12px}
+.card .big{font:500 22px/1.3 var(--mono);font-variant-numeric:tabular-nums;margin-top:4px}
+.card .sub{color:var(--muted);font-size:12px;margin-top:4px}
+.bars{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.bar{display:grid;grid-template-columns:96px 1fr 48px;gap:8px;align-items:center;font-size:12px}
+.bar i{display:block;height:6px;border-radius:3px;background:var(--line2)}
+.bar i b{display:block;height:6px;border-radius:3px;background:var(--text2)}
+.bar:first-child i b{background:var(--accent)}
+.grid2{display:grid;grid-template-columns:2fr 1fr;gap:16px;margin-bottom:24px}
+h2{font-size:15px;font-weight:500;margin:0 0 12px}
+.alist{display:flex;flex-direction:column}
+.al{display:grid;grid-template-columns:8px 96px 1fr;gap:10px;align-items:baseline;padding:8px 0;border-top:1px solid var(--line);cursor:pointer}
+.al:first-child{border-top:0}
+.al:hover .t{color:var(--accent)}
+.dot{width:8px;height:8px;border-radius:4px;background:var(--warn);align-self:center}
+.dot.w{background:var(--line2)}
+.al .n{font-weight:500}
+.al .b{grid-column:3;color:var(--muted);font-size:12px}
+.empty{color:var(--muted);padding:8px 0}
+.grp{padding:8px 0;border-top:1px solid var(--line)}.grp:first-child{border-top:0}
+.gh{font-size:13px;color:var(--text2);margin-bottom:6px}
+.chips{display:flex;flex-wrap:wrap;gap:4px}
+.chip{display:inline-flex;gap:6px;align-items:baseline;height:28px;padding:0 10px;border:1px solid var(--line2);border-radius:8px;background:var(--surface);color:var(--text);font:inherit;font-size:13px;cursor:pointer;transition:background-color .12s var(--ease)}
+.chip:hover{background:var(--raised)}.chip .mut{font-size:12px}
+.toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+input[type=search]{height:32px;border:1px solid var(--line2);border-radius:8px;padding:0 12px;background:var(--surface);color:var(--text);font:inherit;width:200px}
+input[type=search]:focus,button:focus-visible,tr:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.seg{display:inline-flex;border:1px solid var(--line2);border-radius:8px;overflow:hidden}
+.seg button{height:30px;border:0;background:var(--surface);color:var(--text2);padding:0 12px;font:inherit;font-size:13px;cursor:pointer;transition:background-color .15s var(--ease),color .15s var(--ease)}
+.seg button+button{border-left:1px solid var(--line2)}
+.seg button[aria-pressed=true]{background:var(--accent-weak);color:var(--accent)}
+.tablebox{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:auto}
+table{border-collapse:collapse;width:100%;min-width:1280px}
+th,td{padding:0 10px;height:36px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:right}
+th:first-child,td:first-child{text-align:left;padding-left:16px}
+th{position:sticky;top:0;background:var(--raised);color:var(--text2);font-weight:500;font-size:12px;cursor:pointer;user-select:none}
+th[aria-sort] {color:var(--text)}
+th[aria-sort=ascending]::after{content:" ↑"}th[aria-sort=descending]::after{content:" ↓"}
+tbody tr{cursor:pointer;transition:background-color .12s var(--ease)}
+tbody tr:hover{background:var(--raised)}
+tbody tr.sel{background:var(--accent-weak)}
+td .code{color:var(--muted);font:12px var(--mono);margin-left:6px}
+td .tag{color:var(--warn);font-size:12px;margin-left:6px}
+td .cnt{display:inline-block;min-width:20px;font:12px var(--mono);color:var(--warn)}
+/* 來源標記：每個數字都能看到出處與日期 */
+.src{position:relative}
+.src[data-src]:hover::after{content:attr(data-src);position:absolute;right:0;top:100%;z-index:5;background:var(--text);color:var(--bg);font:11px/1.4 var(--mono);padding:4px 8px;border-radius:6px;white-space:pre;pointer-events:none}
+.pending{color:var(--muted);font-size:12px;margin-top:12px}
+.pending li{margin:2px 0}
+/* 細節 */
+.detail{position:fixed;top:0;right:0;bottom:0;width:min(720px,100%);background:var(--surface);border-left:1px solid var(--line2);overflow:auto;padding:24px;transform:translateX(100%);transition:transform .22s var(--ease);z-index:10}
+.detail.open{transform:none}
+.detail .close{float:right;height:32px;border:1px solid var(--line2);border-radius:8px;background:var(--surface);color:var(--text2);padding:0 12px;cursor:pointer;font:inherit}
+.detail h3{font-size:18px;font-weight:500;margin:0 0 4px}
+#chart{height:320px;margin:16px 0 4px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.attr{color:var(--muted);font-size:11px}
+.attr a{color:inherit}
+.kv{display:grid;grid-template-columns:1fr 1fr;gap:0 24px;margin-top:16px}
+.kv div{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--line);font-size:13px}
+.kv span:first-child{color:var(--text2)}
+.sec{margin-top:24px}
+.srcline{color:var(--muted);font:11px/1.5 var(--mono);word-break:break-all}
+@media (max-width:900px){.wrap{padding:16px}.stats{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}.kv{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>持股總表</h1>
+    <span class="meta" id="meta"></span>
+  </header>
+
+  <section class="stats" id="stats"></section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>今天有變化的持股</h2>
+      <div class="alist" id="changes"></div>
+    </div>
+    <div class="card">
+      <h2>持續狀態</h2>
+      <div class="alist" id="watch"></div>
+    </div>
+  </section>
+
+  <div class="toolbar">
+    <input type="search" id="q" placeholder="名稱或代號" aria-label="搜尋持股">
+    <div class="seg" role="group" aria-label="篩選" id="filters">
+      <button data-f="all" aria-pressed="true">全部</button>
+      <button data-f="alert" aria-pressed="false">有提醒</button>
+      <button data-f="below" aria-pressed="false">在年線下</button>
+      <button data-f="margin" aria-pressed="false">融資部位</button>
+      <button data-f="stale" aria-pressed="false">預估過舊或沒有</button>
+    </div>
+    <span class="meta" id="count"></span>
+  </div>
+  <div class="tablebox">
+    <table>
+      <thead><tr id="thead"></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+  <ul class="pending" id="pending"></ul>
+</div>
+
+<aside class="detail" id="detail" aria-hidden="true"></aside>
+
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<script>
+const DATA = /*__DATA__*/null;
+const $ = s => document.querySelector(s);
+const v = (m, k) => (m && m[k] && typeof m[k] === 'object' && 'v' in m[k]) ? m[k].v : null;
+const fmt = (x, d = 0) => x == null ? '–' : Number(x).toLocaleString('zh-TW', {minimumFractionDigits: d, maximumFractionDigits: d});
+const sgn = (x, d = 1, unit = '') => x == null ? '<span class="mut">–</span>' :
+  `<span class="${x > 0 ? 'up' : x < 0 ? 'down' : ''}">${x > 0 ? '+' : ''}${fmt(x, d)}${unit}</span>`;
+const srcAttr = (m, k) => { const o = m && m[k]; if (!o || typeof o !== 'object') return '';
+  const t = [o.date, o.note, o.src].filter(Boolean).join('\n'); return t ? ` data-src="${t.replace(/"/g, '&quot;')}"` : ''; };
+
+const COLS = [
+  {k: 'name', t: '持股', l: true, get: r => r.name, html: r => `${r.name}<span class="code">${r.code || ''}</span>${r.underlying_of ? `<span class="tag">持有${r.underlying_of}</span>` : ''}${r.kinds.includes('融資') ? '<span class="tag">融資</span>' : ''}`},
+  {k: 'weight', t: '比重', get: r => r.weight, html: r => fmt(r.weight, 1) + '%'},
+  {k: 'pnl_pct', t: '損益', get: r => r.pnl_pct, html: r => sgn(r.pnl_pct, 1, '%')},
+  {k: 'close', t: '收盤', get: r => v(r.m, 'close'), html: r => `<span class="src"${srcAttr(r.m, 'close')}>${fmt(v(r.m, 'close'), 2)}</span>`},
+  {k: 'chg1d', t: '日漲跌', get: r => v(r.m, 'chg1d'), html: r => sgn(v(r.m, 'chg1d'), 2, '%')},
+  {k: 'vs_ma240', t: '距年線', get: r => v(r.m, 'vs_ma240'), html: r => `<span class="src"${srcAttr(r.m, 'vs_ma240')}>${sgn(v(r.m, 'vs_ma240'), 1, '%')}</span>`},
+  {k: 'from_high52', t: '距 52 週高', get: r => v(r.m, 'from_high52'), html: r => `<span class="src"${srcAttr(r.m, 'high52')}>${sgn(v(r.m, 'from_high52'), 1, '%')}</span>`},
+  {k: 'rsi14', t: 'RSI', get: r => v(r.m, 'rsi14'), html: r => fmt(v(r.m, 'rsi14'), 0)},
+  {k: 'foreign_5d', t: '外資 5 日', get: r => v(r.m, 'foreign_5d'), html: r => `<span class="src"${srcAttr(r.m, 'foreign_5d')}>${sgn(v(r.m, 'foreign_5d'), 0)}</span>`},
+  {k: 'margin_5d_pct', t: '融資 5 日', get: r => v(r.m, 'margin_5d_pct'), html: r => `<span class="src"${srcAttr(r.m, 'margin')}>${sgn(v(r.m, 'margin_5d_pct'), 1, '%')}</span>`},
+  {k: 'sbl_bal', t: '借券餘額', get: r => v(r.m, 'sbl_bal'), html: r => `<span class="src"${srcAttr(r.m, 'sbl_bal')}>${fmt(v(r.m, 'sbl_bal'))}</span>`},
+  {k: 'big400', t: '大戶 400 張', get: r => v(r.m, 'big400'), html: r => `<span class="src"${srcAttr(r.m, 'big400')}>${v(r.m, 'big400') == null ? '–' : fmt(v(r.m, 'big400'), 1) + '%'}</span>`},
+  {k: 'est_age', t: '預估距今', get: r => v(r.m, 'est_age'), html: r => { const a = v(r.m, 'est_age'); const e = r.m.est_date;
+      return a == null ? `<span class="mut">${e && e.note ? (e.note.length > 8 ? '沒有' : e.note) : '未讀'}</span>` : `<span class="src ${a > 183 ? 'tag' : ''}"${srcAttr(r.m, 'est_date')}>${a} 天</span>`; }},
+  {k: 'g27', t: '27f 成長', get: r => v(r.m, 'g27'), html: r => `<span class="src"${srcAttr(r.m, 'g27')}>${sgn(v(r.m, 'g27'), 0, '%')}</span>`},
+  {k: 'fpe', t: '預估本益比', get: r => v(r.m, 'fpe27') ?? v(r.m, 'fpe26'), html: r => { const a = v(r.m, 'fpe27'), b = v(r.m, 'fpe26');
+      return a != null ? `<span class="src"${srcAttr(r.m, 'fpe27')}>${fmt(a, 1)}</span>` : b != null ? `<span class="src"${srcAttr(r.m, 'fpe26')}>${fmt(b, 1)}<span class="mut"> 26f</span></span>` : '<span class="mut">–</span>'; }},
+  {k: 'pe', t: '本益比', get: r => v(r.m, 'pe'), html: r => `<span class="src"${srcAttr(r.m, 'pe')}>${v(r.m, 'pe') ? fmt(v(r.m, 'pe'), 1) : '–'}</span>`},
+  {k: 'rev', t: '月營收年增', get: r => r.m.revenue ? r.m.revenue.yoy : null, html: r => r.m.revenue ? `<span class="src" data-src="${r.m.revenue.date}\n${r.m.revenue.src}">${sgn(r.m.revenue.yoy, 1, '%')}</span>` : '<span class="mut">–</span>'},
+  {k: 'alerts', t: '提醒', get: r => r.alerts.filter(a => a.level === 'change').length * 10 + r.alerts.length, html: r => { const c = r.alerts.filter(a => a.level === 'change').length;
+      return r.alerts.length ? `<span class="cnt">${c ? c + ' 新' : ''}</span><span class="mut"> ${r.alerts.length}</span>` : ''; }},
+];
+
+let sortK = 'weight', sortDir = -1, filt = 'all', q = '', chart = null;
+
+function header() {
+  $('#thead').innerHTML = COLS.map(c => `<th data-k="${c.k}" ${c.k === sortK ? `aria-sort="${sortDir > 0 ? 'ascending' : 'descending'}"` : ''}>${c.t}</th>`).join('');
+  document.querySelectorAll('th').forEach(th => th.onclick = () => {
+    const k = th.dataset.k; sortDir = k === sortK ? -sortDir : (k === 'name' ? 1 : -1); sortK = k; header(); body();
+  });
+}
+function rowsView() {
+  const col = COLS.find(c => c.k === sortK);
+  return DATA.rows.filter(r => {
+    if (q && !(r.name + (r.code || '')).includes(q)) return false;
+    if (filt === 'alert') return r.alerts.length > 0;
+    if (filt === 'below') return (v(r.m, 'vs_ma240') ?? 0) < 0;
+    if (filt === 'margin') return r.kinds.includes('融資');
+    if (filt === 'stale') return r.alerts.some(a => ['ua_stale', 'ua_none'].includes(a.rule));
+    return true;
+  }).sort((a, b) => { const x = col.get(a), y = col.get(b);
+    if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1;
+    return (typeof x === 'string' ? x.localeCompare(y, 'zh-Hant') : x - y) * sortDir; });
+}
+function body() {
+  const rs = rowsView();
+  $('#tbody').innerHTML = rs.map(r => `<tr tabindex="0" data-code="${r.code || r.name}">${COLS.map(c => `<td${c.l ? '' : ' class="num"'}>${c.html(r)}</td>`).join('')}</tr>`).join('');
+  $('#count').textContent = `${rs.length} / ${DATA.rows.length} 檔`;
+  document.querySelectorAll('tbody tr').forEach(tr => { tr.onclick = () => open(tr.dataset.code);
+    tr.onkeydown = e => { if (e.key === 'Enter') open(tr.dataset.code); }; });
+}
+function alertList(el, list) {
+  el.innerHTML = list.length ? list.map(a => `<div class="al" data-code="${a.code}"><span class="dot ${a.level === 'watch' ? 'w' : ''}"></span><span class="n">${a.name}</span><span class="t">${a.text}</span><span class="b">${a.basis}${a.date ? ' · ' + a.date : ''}</span></div>`).join('')
+    : '<div class="empty">沒有</div>';
+  el.querySelectorAll('.al').forEach(x => x.onclick = () => open(x.dataset.code));
+}
+const RULE_LABEL = {below_ma240: '在年線下', foreign_streak: '外資連賣', ua_stale: '法人預估超過 6 個月', ua_none: '沒有法人預估', ua_date_missing: '預估日期沒讀到'};
+function watchGroups(el, list) {
+  const g = {};
+  list.forEach(a => (g[a.rule] = g[a.rule] || []).push(a));
+  const short = a => { const m = a.text.match(/(-?[\d,.]+)\s*(%|天)/); return m ? m[1] + m[2] : ''; };
+  el.innerHTML = Object.keys(g).length ? Object.entries(g).map(([rule, as]) => `<div class="grp"><div class="gh">${RULE_LABEL[rule] || rule}<span class="mut num"> ${as.length} 檔</span></div><div class="chips">${as.map(a => `<button class="chip" data-code="${a.code}" title="${a.text}｜${a.basis}">${a.name}<span class="mut num">${short(a)}</span></button>`).join('')}</div></div>`).join('')
+    : '<div class="empty">沒有</div>';
+  el.querySelectorAll('.chip').forEach(x => x.onclick = () => open(x.dataset.code));
+}
+function stats() {
+  const p = DATA.portfolio;
+  const ind = p.industries.slice(0, 5);
+  $('#stats').innerHTML = `
+    <div class="card"><div class="lbl">總市值</div><div class="big">${fmt(p.total_mv)}</div><div class="sub">元，以 ${DATA.last_trading_day} 收盤計</div></div>
+    <div class="card"><div class="lbl">未實現損益</div><div class="big ${p.total_pnl >= 0 ? 'up' : 'down'}">${p.total_pnl >= 0 ? '+' : ''}${fmt(p.total_pnl)}</div><div class="sub">清單 ${DATA.holdings_asof} 起算</div></div>
+    <div class="card"><div class="lbl">融資部位</div><div class="big">${fmt(p.margin_pct, 1)}%</div><div class="sub">佔總市值</div></div>
+    <div class="card"><div class="lbl">前三大</div><div class="big">${fmt(p.top.reduce((s, x) => s + x.weight, 0), 1)}%</div><div class="sub">${p.top.map(x => x.name).join('、')}</div></div>
+    <div class="card"><div class="lbl">產業曝險（月營收產業別）</div><div class="bars">${ind.map(x => `<div class="bar"><span>${x.industry}</span><i><b style="width:${Math.min(100, x.weight)}%"></b></i><span class="num">${fmt(x.weight, 1)}%</span></div>`).join('')}</div></div>`;
+}
+function kv(label, html) { return `<div><span>${label}</span><span class="num">${html}</span></div>`; }
+function open(code) {
+  const r = DATA.rows.find(x => (x.code || x.name) === code); if (!r) return;
+  document.querySelectorAll('tbody tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.code === code));
+  const m = r.m, d = $('#detail');
+  const eps = m.ua_eps ? Object.entries(m.ua_eps).map(([k, x]) => `${k} ${x}`).join('　') : '未讀';
+  d.innerHTML = `
+    <button class="close" id="close">關閉</button>
+    <h3>${r.name} <span class="code meta">${r.code || ''} · ${({sii: '上市', otc: '上櫃', esb: '興櫃'})[r.market] || ''}</span></h3>
+    <div class="meta">${r.underlying_of ? `持有 ${r.underlying_of}（可轉債），以下看標的股　` : ''}比重 ${fmt(r.weight, 1)}%　損益 ${r.pnl >= 0 ? '+' : ''}${fmt(r.pnl)} 元</div>
+    <div id="chart"></div>
+    <div class="attr">日 K 與 60、240 日均線，來源證交所／櫃買中心。圖表：<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView</a> Lightweight Charts</div>
+    <div class="sec"><h2>提醒</h2><div class="alist" id="dal"></div></div>
+    <div class="sec"><h2>行情與技術</h2><div class="kv">
+      ${kv('收盤', fmt(v(m, 'close'), 2))}${kv('日漲跌', sgn(v(m, 'chg1d'), 2, '%'))}
+      ${kv('季線（60 日）', fmt(v(m, 'ma60'), 2))}${kv('距季線', sgn(v(m, 'vs_ma60'), 1, '%'))}
+      ${kv('年線（240 日）', fmt(v(m, 'ma240'), 2))}${kv('距年線', sgn(v(m, 'vs_ma240'), 1, '%'))}
+      ${kv('52 週高', `${fmt(v(m, 'high52'), 2)} <span class="mut">${(m.high52 || {}).date || ''}</span>`)}${kv('距 52 週高', sgn(v(m, 'from_high52'), 1, '%'))}
+      ${kv('RSI 14', fmt(v(m, 'rsi14'), 0))}${kv('日 K 天數', m.days ?? '–')}
+    </div></div>
+    <div class="sec"><h2>籌碼</h2><div class="kv">
+      ${kv('外資 1 日（張）', sgn(v(m, 'foreign_1d'), 0))}${kv('外資 5 日（張）', sgn(v(m, 'foreign_5d'), 0))}
+      ${kv('外資 20 日（張）', sgn(v(m, 'foreign_20d'), 0))}${kv('外資連續', v(m, 'foreign_streak') == null ? '–' : (v(m, 'foreign_streak') > 0 ? `連買 ${v(m, 'foreign_streak')} 天` : v(m, 'foreign_streak') < 0 ? `連賣 ${-v(m, 'foreign_streak')} 天` : '–'))}
+      ${kv('投信 5 日（張）', sgn(v(m, 'trust_5d'), 0))}${kv('融資餘額（張）', fmt(v(m, 'margin')))}
+      ${kv('融資 5 日', sgn(v(m, 'margin_5d_pct'), 1, '%'))}${kv('融券餘額（張）', fmt(v(m, 'short')))}
+      ${kv('借券餘額（張）', fmt(v(m, 'sbl_bal')))}${kv('借券賣出 1 日／20 日均', `${fmt(v(m, 'sbl_sell_1d'))} / ${fmt(v(m, 'sbl_sell_avg20'), 1)}`)}
+      ${kv('大戶 400 張以上', v(m, 'big400') == null ? '–' : fmt(v(m, 'big400'), 2) + '%')}${kv('大戶週變化', sgn(v(m, 'big400_wchg'), 2, ' 點'))}
+      ${kv('本益比／淨值比', `${fmt(v(m, 'pe'), 1)} / ${fmt(v(m, 'pb'), 2)}`)}${kv('殖利率', v(m, 'yield') == null ? '–' : fmt(v(m, 'yield'), 2) + '%')}
+    </div></div>
+    <div class="sec"><h2>優分析（手動讀取 ${m.ua_read || '–'}）</h2><div class="kv">
+      ${kv('法人預估日期', (m.est_date && m.est_date.v) || '–')}${kv('預估距今', v(m, 'est_age') == null ? '–' : v(m, 'est_age') + ' 天')}
+      ${kv('27f 對 26f 成長', sgn(v(m, 'g27'), 1, '%'))}${kv('預估本益比', v(m, 'fpe27') != null ? fmt(v(m, 'fpe27'), 1) + '（27f）' : v(m, 'fpe26') != null ? fmt(v(m, 'fpe26'), 1) + '（26f）' : '–')}
+      ${kv('企業透視分類', m.ua_class || '–')}${kv('循環階段', m.ua_cycle || '–')}
+    </div>
+    <p class="meta">EPS：${eps}</p>${m.ua_note ? `<p class="meta">備註：${m.ua_note}</p>` : ''}
+    ${m.revenue ? `<p class="meta">月營收 ${m.revenue.date}：${fmt(m.revenue.revenue)} 千元，年增 ${m.revenue.yoy}%，累計年增 ${m.revenue.cum_yoy}%（${m.revenue.industry}）</p>` : ''}
+    </div>
+    <div class="sec"><h2>來源</h2>${[...new Set(Object.values(m).filter(o => o && typeof o === 'object' && o.src).map(o => o.src).concat(m.revenue ? [m.revenue.src] : []))].map(s => `<div class="srcline">${s}</div>`).join('')}</div>`;
+  alertList(d.querySelector('#dal'), r.alerts);
+  d.classList.add('open'); d.setAttribute('aria-hidden', 'false');
+  $('#close').onclick = closeD;
+  drawChart(m);
+}
+function closeD() { $('#detail').classList.remove('open'); $('#detail').setAttribute('aria-hidden', 'true');
+  document.querySelectorAll('tbody tr.sel').forEach(tr => tr.classList.remove('sel')); }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeD(); });
+
+function css(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+function drawChart(m) {
+  const el = $('#chart'); el.innerHTML = '';
+  if (!window.LightweightCharts || !m.ohlc || !m.ohlc.length) { el.innerHTML = '<div class="empty" style="padding:16px">沒有日 K 資料，或圖表元件沒載入（需要連網）</div>'; return; }
+  chart = LightweightCharts.createChart(el, {height: 320, layout: {background: {color: css('--surface')}, textColor: css('--muted'), fontFamily: css('--mono')},
+    grid: {vertLines: {color: css('--line')}, horzLines: {color: css('--line')}}, rightPriceScale: {borderColor: css('--line2')},
+    timeScale: {borderColor: css('--line2')}, crosshair: {mode: 0}});
+  const up = css('--up'), dn = css('--down');
+  const s = chart.addCandlestickSeries({upColor: up, downColor: dn, borderUpColor: up, borderDownColor: dn, wickUpColor: up, wickDownColor: dn});
+  const bars = m.ohlc.map(([t, o, h, l, c]) => ({time: t, open: o, high: h, low: l, close: c}));
+  s.setData(bars);
+  const ma = n => bars.map((b, i) => i < n - 1 ? null : {time: b.time, value: bars.slice(i - n + 1, i + 1).reduce((a, x) => a + x.close, 0) / n}).filter(Boolean);
+  chart.addLineSeries({color: css('--text2'), lineWidth: 1, priceLineVisible: false, lastValueVisible: false}).setData(ma(60));
+  chart.addLineSeries({color: css('--accent'), lineWidth: 2, priceLineVisible: false, lastValueVisible: false}).setData(ma(240));
+  chart.timeScale().fitContent();
+}
+
+function init() {
+  if (!DATA) { document.body.innerHTML = '<p style="padding:24px">沒有資料：請先跑 python -X utf8 -m holdings.build</p>'; return; }
+  $('#meta').textContent = `行情 ${DATA.last_trading_day}　持股清單 ${DATA.holdings_asof}　優分析 ${DATA.ua_asof || '未讀'}　產生 ${DATA.generated_at.replace('T', ' ')}`;
+  stats();
+  alertList($('#changes'), DATA.changes);
+  watchGroups($('#watch'), DATA.watch);
+  $('#pending').innerHTML = DATA.pending.map(x => `<li>${x}</li>`).join('') + (DATA.missing_codes.length ? `<li>對不到代號：${DATA.missing_codes.join('、')}</li>` : '');
+  header(); body();
+  $('#q').oninput = e => { q = e.target.value.trim(); body(); };
+  document.querySelectorAll('#filters button').forEach(b => b.onclick = () => {
+    filt = b.dataset.f; document.querySelectorAll('#filters button').forEach(x => x.setAttribute('aria-pressed', x === b)); body(); });
+}
+init();
+</script>
+</body>
+</html>
