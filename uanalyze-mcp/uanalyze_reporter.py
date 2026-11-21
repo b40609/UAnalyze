@@ -55,7 +55,7 @@ class UAnalyzeReporter:
                     lines.append(f"- {k}：{v}（取得時間 {srcs.get('fetched_at', '未記錄')}）")
             if r.get("period"):
                 lines.append(f"- 期間：{r['period']}")
-        lines.append("- 未提供：法人預估共識、本業 EPS、自由現金流、ROIC（公開資料層尚未支援的欄位一律顯示「未揭露」，不補數字）"
+        lines.append("- 未提供：法人預估共識、本業 EPS、ROIC（公開資料層尚未支援的欄位一律顯示「未揭露」，不補數字）；自由現金流來自公開資訊觀測站現金流量表（營業活動淨現金流 + 取得不動產、廠房及設備）"
                      if src == "public" else "- 數字未經獨立核對")
         return lines
 

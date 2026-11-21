@@ -9,7 +9,8 @@
 - 存貨週轉天數 = 平均存貨 ÷ 單季營業成本 × 91
 - ROE（近四季）= 近四季歸屬母公司淨利 ÷ 期末歸屬母公司權益 × 100
 - 合約負債佔季營收 = 期末合約負債（流動＋非流動）÷ 單季營業收入 × 100
-公開資料沒有：法人預估共識、本業 EPS 調整、自由現金流（需現金流量表，尚未接）、ROIC、河流圖歷史分位。
+- 自由現金流（近四季）= 營業活動淨現金流 + 取得不動產、廠房及設備；每股值用 母公司淨利 ÷ EPS 當股數
+公開資料沒有：法人預估共識、本業 EPS 調整、ROIC、河流圖歷史分位。
 """
 from __future__ import annotations
 
@@ -54,6 +55,12 @@ class PublicClient:
         except PublicDataError:
             return code
 
+    def _fcf(self, code: str) -> dict:
+        try:
+            return self.pd.fcf_ttm(code)
+        except PublicDataError as e:
+            return {"value": None, "note": str(e)}
+
     def _safe(self, code, fn):
         try:
             return fn(self._quarters(code))
@@ -83,10 +90,20 @@ class PublicClient:
                 "每股EPS（近四季）": {"TTM": eps_ttm, "TTM_LY": eps_ttm_ly, "row_title_left": "每股EPS（近四季）"},
                 "ROE（近四季）": {"TTM": roe, "row_title_left": "ROE（近四季）"},
             }
+            unavailable = ["本業EPS", "ROIC"]
+            fcf = self._fcf(stock_code)
+            # 每股自由現金流 = 近四季 FCF × 近四季 EPS ÷ 近四季母公司淨利（等於除以加權平均股數）
+            if fcf.get("value") is not None and eps_ttm and ni_ttm:
+                metrics["每股自由現金流（近四季）"] = {
+                    "TTM": round(fcf["value"] * eps_ttm / ni_ttm, 2), "FCF_仟元": fcf["value"],
+                    "period": fcf["period"], "note": fcf["note"] + "；股數 = 母公司淨利 ÷ EPS",
+                    "sources": fcf["sources"], "row_title_left": "每股自由現金流（近四季）"}
+            else:
+                unavailable.append("自由現金流")
             return {"stock_code": stock_code, "stock_name": self._name(stock_code), "metrics": metrics,
                     "eps_ttm_growth_pct": _pct(eps_ttm - eps_ttm_ly, abs(eps_ttm_ly)) if eps_ttm is not None and eps_ttm_ly else None,
                     "period": f"{last4[0]['label']}～{last4[-1]['label']}",
-                    "unavailable": ["本業EPS", "自由現金流", "ROIC"],
+                    "unavailable": unavailable,
                     "sources": qs[-1]["sources"], "data_source": "public"}
         return self._safe(stock_code, build)
 

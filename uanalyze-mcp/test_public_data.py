@@ -31,6 +31,8 @@ class FixtureHttp:
             return b"[]", meta
         if "ajax_t164sb03" in url:
             return (FX / f"bs_{data['co_id']}_{data['year']}Q{int(data['season'])}.html").read_bytes(), meta
+        if "ajax_t164sb05" in url:
+            return (FX / f"cf_{data['co_id']}_{data['year']}Q{int(data['season'])}.html").read_bytes(), meta
         if "t21sc03_115_10_0" in url and "/otc/" in url:
             return (FX / "rev_otc_115_10_0.html").read_bytes(), meta
         raise AssertionError(f"沒有樣本：{url}")
@@ -123,10 +125,26 @@ def test_summary_with_sources():
     print(f"PASS 5: 6187 彙總數字與來源齊全（合約負債季增 {s['contract_liabilities_qoq_pct']}%），共 {len(http.calls)} 個請求、皆為公開主機")
 
 
+def test_fcf_ttm():
+    cf = p.parse_cash_flow(_html("cf_6187_115Q3.html"))
+    assert cf["unit"] == "仟元" and cf["columns"][0] == "2026-01～2026-09", cf["columns"]
+    assert cf["items"]["營業活動之淨現金流入（流出）"] == [796542, 1798311]
+    assert p.parse_cash_flow(_html("cf_6187_114Q4.html"))["columns"] == ["2025 全年", "2024 全年"]
+    http = FixtureHttp()
+    r = p.PublicData(http).fcf_ttm("6187", "otc")
+    # 近四季 = 今年 1～Q3 + 去年全年 − 去年 1～Q3
+    assert r["ocf"] == 796542 + 1958047 - 1798311 == 956278, r
+    assert r["capex"] == -1108942 - 467192 + 371849 == -1204285, r
+    assert r["value"] == -248007 and r["period"] == "2025Q4～2026Q3", r
+    assert all("ajax_t164sb05" in u for u in r["sources"])
+    print("PASS 6: 現金流量表解析與近四季自由現金流（6187：-248,007 仟元，2025Q4～2026Q3）")
+
+
 if __name__ == "__main__":
     test_parse_balance_sheet()
     test_parse_monthly_revenue()
     test_host_whitelist()
     test_http_cache_and_empty()
     test_summary_with_sources()
+    test_fcf_ttm()
     print("全部通過")

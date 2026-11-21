@@ -40,6 +40,7 @@ TWSE_OPENAPI = "https://openapi.twse.com.tw/v1/opendata"
 TPEX_OPENAPI = "https://www.tpex.org.tw/openapi/v1"
 MOPS_BALANCE_SHEET = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb03"
 MOPS_INCOME_STATEMENT = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb04"
+MOPS_CASH_FLOW = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb05"
 MOPS_MONTHLY_REVENUE = "https://mopsov.twse.com.tw/nas/t21/{mkt}/t21sc03_{roc_year}_{month}_{kind}.html"
 
 
@@ -195,6 +196,27 @@ def parse_income_statement(html_text: str, season: int | None = None) -> dict:
         if name not in items:
             items[name] = amounts
     return {"layout": layout, "items": items}
+
+
+def parse_cash_flow(html_text: str) -> dict:
+    """MOPS t164sb05：回傳 {'unit','columns', 'items': {科目: [本年累計, 去年同期累計]}}。
+    現金流量表是年初至今累計（Q4 即全年），只有金額欄、沒有百分比欄。金額單位：仟元。"""
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_text))
+    if "現金流量表" not in text:
+        raise PublicDataError("不是現金流量表頁面（可能查無資料或被限流）")
+    cols = ["{}-{}～{}-{}".format(int(a) + 1911, b, int(d) + 1911, e)
+            for a, b, _, d, e, _ in re.findall(r"(\d{3})年(\d{2})月(\d{2})日至(\d{3})年(\d{2})月(\d{2})日", text)[:2]]
+    if not cols:  # Q4 申報的表頭是「114年度」
+        cols = [f"{int(y) + 1911} 全年" for y in re.findall(r"(\d{3})年度", text)[:2]]
+    items: dict[str, list] = {}
+    for cells in _rows(html_text):
+        name = cells[0]
+        if not name or name in items:
+            continue
+        vals = [to_number(c) for c in cells[1:3]]
+        if any(v is not None for v in vals):
+            items[name] = vals + [None] * (2 - len(vals))
+    return {"unit": "仟元" if "仟元" in text else None, "columns": cols, "items": items}
 
 
 def parse_monthly_revenue(html_text: str) -> dict:
@@ -364,6 +386,48 @@ class PublicData:
         q["equity_total"] = self._pick(bi, ("權益總計", "權益總額"), 0)
         q["total_assets"] = self._pick(bi, ("資產總計", "資產總額"), 0)
         return q
+
+    # ── 自由現金流（現金流量表，年初至今累計） ──
+
+    CF_NAMES = {"ocf": ("營業活動之淨現金流入（流出）",), "capex": ("取得不動產、廠房及設備",)}
+
+    def cash_flow_ytd(self, code: str, roc_year: int, season: int) -> dict:
+        html_text, meta = self._mops_post(MOPS_CASH_FLOW, code, roc_year, season)
+        cf = parse_cash_flow(html_text)
+        out = {"label": f"{roc_year + 1911} 年 1～Q{season} 累計", "source": meta.get("url"),
+               "fetched_at": meta.get("fetched_at"), "columns": cf["columns"]}
+        for key, ns in self.CF_NAMES.items():
+            out[key] = self._pick(cf["items"], ns, 0)
+            out[key + "_ly"] = self._pick(cf["items"], ns, 1)
+        if out["ocf"] is not None and out["capex"] is None:
+            out["capex"] = 0.0  # 當期沒有購置不動產、廠房及設備
+            out["capex_note"] = "現金流量表沒有「取得不動產、廠房及設備」，當作 0"
+        return out
+
+    def fcf_ttm(self, code: str, market: str | None = None) -> dict:
+        """近四季自由現金流 = 營業活動淨現金流 + 取得不動產、廠房及設備（負數）。單位仟元。
+        近四季 = 今年累計 + 去年全年 − 去年同期累計；最新是 Q4 時直接用全年。"""
+        market = market or self.market_of(code)
+        y, s = self.latest_season(code, market)
+        cur = self.cash_flow_ytd(code, y, s)
+        parts = [cur]
+        if s == 4:
+            ocf, capex = cur["ocf"], cur["capex"]
+            period = f"{y + 1911} 全年"
+        else:
+            full = self.cash_flow_ytd(code, y - 1, 4)
+            parts.append(full)
+            vals = (cur["ocf"], full["ocf"], cur["ocf_ly"], cur["capex"], full["capex"], cur["capex_ly"])
+            if any(v is None for v in vals):
+                return {"value": None, "unit": "仟元", "note": "現金流量表缺營業活動或資本支出科目", "parts": parts}
+            ocf = cur["ocf"] + full["ocf"] - cur["ocf_ly"]
+            capex = cur["capex"] + full["capex"] - cur["capex_ly"]
+            period = f"{y + 1911 - 1}Q{s + 1}～{y + 1911}Q{s}"
+        if ocf is None or capex is None:
+            return {"value": None, "unit": "仟元", "note": "現金流量表缺營業活動或資本支出科目", "parts": parts}
+        return {"value": ocf + capex, "ocf": ocf, "capex": capex, "unit": "仟元", "period": period,
+                "note": "自由現金流 = 營業活動淨現金流 + 取得不動產、廠房及設備（未扣無形資產、租賃本金）",
+                "sources": [p["source"] for p in parts], "parts": parts}
 
     def latest_season(self, code: str, market: str) -> tuple[int, int]:
         inc = self.income_snapshot(code, market)
