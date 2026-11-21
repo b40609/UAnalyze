@@ -221,6 +221,39 @@ with tempfile.TemporaryDirectory() as tmp:
     check("優分析同步：寫入時保留人工讀的分類與備註", j2["stocks"]["1101"]["nav_class"] == "景氣循環"
           and j2["stocks"]["1101"]["note"] == "人工備註" and j2["stocks"]["1101"]["eps"]["2026f"] == 0.75)
 
+# ── M1 個股體檢卡 ─────────────────────────────────────────────────────
+from holdings import card as cd
+from holdings.portfolio import load_weights
+from holdings.sources import parse_stock_per_month, roc_to_iso
+
+v = cd.dcf_value(10, 0.15, 0.05)
+check("反推 DCF：倒算的成長率代回去等於股價", abs(cd.implied_growth(v, 10, 0.05) - 15.0) < 0.2)
+check("反推 DCF：EPS 為負不算", cd.implied_growth(100, -1) is None)
+fast = cd.classify({"2022": 5, "2023": 6, "2024": 7, "2025": 8, "2026f": 10, "2027f": 13, "2028f": 16}, "半導體業", 3)
+check("林區分類：法人預估年化 20% 以上是快速成長", fast["class"] == "快速成長" and fast["fwd_cagr"] == 26.5)
+cyc = cd.classify({"2021": 8, "2022": 2, "2023": 0.5, "2024": 3, "2025": 1, "2026f": 6, "2027f": 9}, "半導體業", 1.2)
+check("林區分類：EPS 大起大落是景氣循環，不因谷底回升的高成長算成長股", cyc["class"] == "景氣循環")
+tn = cd.classify({"2023": 1.0, "2024": -2.57, "2025": -5.61, "2026f": 1.4}, "電腦及週邊設備業", 0.8)
+check("林區分類：近兩年虧損、預估轉正是轉機；淨值比 < 1 加註資產股", tn["class"] == "轉機" and any("資產股" in t for t in tn["tags"]))
+check("林區分類：鋼鐵業直接算景氣循環", cd.classify({"2023": 1, "2024": 1.1, "2025": 1.2}, "鋼鐵工業", 1)["class"] == "景氣循環")
+vd = cd.judge("快速成長", 4.0, 25.0, 18.0, 30.0, True, None, 0.6)
+check("依方法判定：隱含 5% 以下、法人 20% 以上 → 低估區；PEG 0.6 → 低估", any("低估區" in x for x in vd) and any("→ 低估" in x for x in vd))
+nv = cd.judge("穩健成長", 12.0, None, 9.0, 5.0, False, None, None)
+check("依方法判定：沒有法人預估不給估值判定", len(nv) == 1 and "不給估值判定" in nv[0])
+hi = cd.judge("穩健成長", 25.0, 12.0, 9.0, -3.0, True, None, None)
+check("依方法判定：隱含 20% 以上且累計營收年減 → 高估或下修風險", any("高估或下修風險" in x for x in hi))
+check("櫃買日期後面的 * 也能解析", roc_to_iso("115/10/28*") == "2026-10-28")
+raw = json.dumps({"stat": "OK", "fields": ["日期", "殖利率(%)", "股利年度", "本益比", "股價淨值比", "財報年/季"],
+                  "data": [["110年11月01日", "1.69", 109, "27.61", "7.68", "110/2"]]}).encode()
+check("個股本益比月表解析（證交所格式）", parse_stock_per_month(raw, "2330", U) == [
+    {"code": "2330", "date": "2021-11-01", "pe": 27.61, "pb": 7.68, "yield": 1.69, "src": U}])
+with tempfile.TemporaryDirectory() as tmp:
+    f = Path(tmp) / "VIP.csv"
+    f.write_text("名稱,比重\n台達電,40\n濱川,\n上品,\n台達電,\n", encoding="utf-8")
+    hs, _ = load_weights(f)
+    check("其他人持股只有比重：空白平均分配剩下的、重複名稱只算一次",
+          [(h.name, h.weight) for h in hs] == [("台達電", 40.0), ("濱川", 30.0), ("上品", 30.0)])
+
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok}/{len(results)} PASS")
 raise SystemExit(0 if ok == len(results) else 1)

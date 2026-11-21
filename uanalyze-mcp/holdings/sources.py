@@ -39,7 +39,7 @@ def num(s):
 
 def roc_to_iso(s: str) -> str:
     """'115/11/02' -> '2026-11-02'。"""
-    y, m, d = s.strip().split("/")
+    y, m, d = ("".join(ch for ch in x if ch.isdigit()) for x in s.strip().split("/"))  # TPEx 有時在日期後加 *（例如新上櫃首日）
     return f"{int(y) + 1911:04d}-{int(m):02d}-{int(d):02d}"
 
 
@@ -207,6 +207,30 @@ def parse_tpex_per(raw: bytes, date: str, src: str) -> list[dict]:
              "src": src} for r in t["data"]]
 
 
+def _roc_any(s: str) -> str:
+    """115年11月20日、115/11/20 → 2026-11-20。"""
+    t = s.replace("年", "/").replace("月", "/").replace("日", "").strip("/")
+    y, m, d = t.split("/")
+    return f"{int(y) + 1911}-{int(m):02d}-{int(d):02d}"
+
+
+def parse_stock_per_month(raw: bytes, code: str, src: str) -> list[dict]:
+    """個股一個月的每日本益比、股價淨值比、殖利率（TWSE BWIBBU 或 TPEx peQryStock）。"""
+    j = _json(raw)
+    if "tables" in j:
+        t = _tpex_table(raw) or {}
+        f, data = t.get("fields") or [], t.get("data") or []
+    elif j.get("stat") == "OK":
+        f, data = j["fields"], j.get("data") or []
+    else:
+        return []
+    if not data:
+        return []
+    i_d, i_pe, i_pb, i_y = f.index("日期"), f.index("本益比"), f.index("股價淨值比"), f.index("殖利率(%)")
+    return [{"code": code, "date": _roc_any(r[i_d]), "pe": num(r[i_pe]), "pb": num(r[i_pb]), "yield": num(r[i_y]),
+             "src": src} for r in data]
+
+
 # ── 解析：TDCC 集保股權分散表 ─────────────────────────────────────────
 
 # 持股分級：12～15 是 400 張以上，15 是 1,000 張以上，17 是合計。
@@ -318,6 +342,17 @@ class MarketSource:
             if t and t.get("date") and roc_to_iso(t["date"]) != iso:
                 return []
         return rows
+
+    def per_month(self, code: str, market: str, month_first: dt.date) -> list[dict]:
+        """個股某月的每日本益比（河流圖用）；過去的月份永久快取。"""
+        done = (month_first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) <= self.today
+        d = month_first if done else None
+        if market == "sii":
+            url = f"{TWSE}/afterTrading/BWIBBU?date={ymd(month_first)}&stockNo={code}&response=json"
+        else:
+            url = f"{TPEX}/afterTrading/peQryStock?code={code}&date={slash(month_first)}&response=json"
+        raw, _ = self._get(url, d)
+        return parse_stock_per_month(raw, code, url)
 
     def esb(self) -> list[dict]:
         raw, _ = self.http.fetch(TPEX_ESB, ttl=6 * 3600)

@@ -34,6 +34,7 @@ class Holding:
     market: str | None = None      # sii 上市、otc 上櫃
     underlying_of: str | None = None  # 若是可轉債，原本的名稱
     lots: list[Lot] = field(default_factory=list)
+    weight: float | None = None    # 只有比重的持股清單（VIP、王董）：比重 %，沒有股數與成本
 
     @property
     def shares(self) -> float:
@@ -109,7 +110,7 @@ def resolve_codes(holdings: list[Holding], names: dict[str, dict]) -> list[str]:
             by_name.setdefault(r["name"].rstrip("*"), r)
     missing = []
     for h in holdings:
-        r = by_name.get(h.name)
+        r = names.get(h.name) if h.name in names else by_name.get(h.name)  # 也接受直接寫代號
         if r is None:
             cands = [v for k, v in by_name.items() if k.startswith(h.name) or h.name.startswith(k)]
             r = cands[0] if len(cands) == 1 else None
@@ -117,4 +118,48 @@ def resolve_codes(holdings: list[Holding], names: dict[str, dict]) -> list[str]:
             missing.append(h.name)
             continue
         h.code, h.market = r["code"], r["market"]
+        if h.name == r["code"]:
+            h.name = r["name"].rstrip("*")
     return missing
+
+
+# ── 其他人的持股（只有比重）與觀察清單 ─────────────────────────────────
+# private/portfolios/<名稱>.csv，欄位：名稱,比重（比重可空白，空白就平均分配）。名稱也可以直接寫代號。
+# private/watchlist.csv，欄位：名稱（想體檢、但沒持有的股票）。都在 private/，不進 git。
+PORTFOLIO_DIR = PRIVATE / "portfolios"
+WATCHLIST = PRIVATE / "watchlist.csv"
+
+
+def load_weights(path: Path) -> tuple[list[Holding], str]:
+    rows = []
+    with open(path, encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            name = (r.get("名稱") or "").strip().rstrip("*")
+            if name and name not in [x[0] for x in rows]:
+                rows.append((name, _f(r.get("比重"))))
+    if not rows:
+        return [], path.stem
+    given = sum(w for _, w in rows if w)
+    blank = [n for n, w in rows if not w]
+    rest = max(0.0, 100 - given) / len(blank) if blank else 0
+    return [Holding(name=n, weight=round(w or rest, 4)) for n, w in rows], path.stem
+
+
+def other_portfolios(d: Path = PORTFOLIO_DIR) -> list[tuple[str, list[Holding]]]:
+    return [(f.stem, load_weights(f)[0]) for f in sorted(d.glob("*.csv"))] if d.exists() else []
+
+
+def watchlist(path: Path = WATCHLIST) -> list[Holding]:
+    return load_weights(path)[0] if path.exists() else []
+
+
+def universe(names: dict[str, dict], holdings_csv: Path | None = None) -> list[Holding]:
+    """每日要抓資料的全部股票：Ryan 的持股＋其他人的持股＋觀察清單（依代號去重）。"""
+    groups = [load(holdings_csv)[0]] + [hs for _, hs in other_portfolios()] + [watchlist()]
+    out: dict[str, Holding] = {}
+    for hs in groups:
+        resolve_codes(hs, names)
+        for h in hs:
+            if h.code and h.code not in out:
+                out[h.code] = h
+    return list(out.values())

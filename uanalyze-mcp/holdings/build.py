@@ -17,7 +17,8 @@ from pathlib import Path
 
 from . import alerts as al
 from .metrics import branch_metrics, chip_metrics, price_metrics, ua_metrics
-from .portfolio import PRIVATE, load, resolve_codes
+from .card import build_card
+from .portfolio import PRIVATE, load, other_portfolios, resolve_codes
 from .store import Store
 
 HERE = Path(__file__).resolve().parent
@@ -57,16 +58,22 @@ def ua_notice() -> str | None:
 
 
 def build(store: Store | None = None, today: dt.date | None = None, out: Path = OUT,
-          ua_dir: Path = UA_DIR, holdings_csv: Path | None = None) -> dict:
+          ua_dir: Path = UA_DIR, holdings_csv: Path | None = None, holdings=None, title: str = "持股總表",
+          nav: list[dict] | None = None) -> dict:
+    """holdings 有給（其他人只有比重的持股）就用它，市值欄改放比重、不算損益。"""
     store = store or Store()
     today = today or dt.date.today()
-    holdings, asof = load(holdings_csv)
+    weights_only = holdings is not None
+    if weights_only:
+        asof = today.isoformat()
+    else:
+        holdings, asof = load(holdings_csv)
     missing = resolve_codes(holdings, store.names())
     ua_now, ua_prev = load_ua(ua_dir)
     state_f = out / "state.json"
     state = json.loads(state_f.read_text(encoding="utf-8")) if state_f.exists() else {"revenue": {}}
     key_f = PRIVATE / "data" / "key_branches.json"
-    keyall = json.loads(key_f.read_text(encoding="utf-8")) if (key_f.exists() and out == OUT) else {"stocks": {}}
+    keyall = json.loads(key_f.read_text(encoding="utf-8")) if (key_f.exists() and out.is_relative_to(OUT)) else {"stocks": {}}
 
     rows = []
     for h in holdings:
@@ -91,12 +98,18 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
                 state["revenue"][h.code] = r["date"]
         close = (m.get("close") or {}).get("v")
         m.update(ua_metrics(ua_now.get(h.code), ua_prev.get(h.code), close, today))
-        mv = h.market_value(close)
+        card = None
+        if h.code and out.is_relative_to(OUT):
+            try:
+                card = build_card(h.code, store, ua_now.get(h.code) or {} if ua_now else None)
+            except Exception as e:  # 體檢卡算不出來不擋總表
+                card = {"error": str(e)}
+        mv = h.weight if weights_only else h.market_value(close)
         rows.append({"code": h.code, "name": h.name, "market": h.market, "underlying_of": h.underlying_of,
                      "kinds": h.kinds, "shares": h.shares, "mv": round(mv), "pnl": round(h.pnl(close)),
                      "cost": round(h.cost()), "pnl_pct": h.pnl_pct(close), "margin_lots": sum(1 for x in h.lots if x.kind == "融資"),
                      "margin_mv": round(sum(((close or x.price) * x.shares) for x in h.lots if x.kind == "融資")),
-                     "m": m})
+                     "m": m, "card": card})
     total = sum(r["mv"] for r in rows) or 1
     for r in rows:
         r["weight"] = round(r["mv"] / total * 100, 2)
@@ -131,6 +144,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
                               "basis": "、".join(f"{a['name']} {a['text'].replace('單日跌 ', '')}" for a in drops),
                               "date": drops[0]["date"], "src": drops[0]["src"]})
     data = {
+        "title": title, "mode": "weights" if weights_only else "holdings", "nav": nav or [],
         "ua_notice": ua_notice(),
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "holdings_asof": asof, "ua_asof": next(iter(ua_now.values()), {}).get("_asof"),
@@ -170,9 +184,14 @@ def main(argv=None):
             branch_run()
         except Exception as e:  # 分點來源失敗不擋總表
             print(f"分點更新失敗：{e}")
-    d = build()
+    others = other_portfolios()
+    nav = [{"name": "Ryan", "href": "../index.html"}] + [{"name": n, "href": f"../{n}/index.html"} for n, _ in others]
+    d = build(nav=[{"name": "Ryan", "href": "index.html"}] + [{"name": n, "href": f"{n}/index.html"} for n, _ in others])
     print(f"持股 {len(d['rows'])} 檔，今天有變化 {len(d['changes'])} 則，持續狀態 {len(d['watch'])} 則；"
           f"輸出 {OUT / 'index.html'}")
+    for name, hs in others:
+        o = build(out=OUT / name, holdings=hs, title=f"{name} 持股健檢", nav=nav)
+        print(f"{name}：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
 
 
 if __name__ == "__main__":

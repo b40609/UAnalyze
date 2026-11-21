@@ -39,7 +39,7 @@ LOG_F = PRIVATE / "ua_access_log.csv"
 RAW = PRIVATE / "ua_raw"
 HOME = "https://pro.uanalyze.com.tw/lab/dashboard/lynch-tengrower"
 
-MAX_PAGES_PER_DAY = 40          # 每日動作上限（開頁＋切換股票，含探勘）；持股 28 檔＋幾次開頁
+MAX_PAGES_PER_DAY = 50          # 每日動作上限（開頁＋切換股票，含探勘）；持股 28 檔＋VIP／王董 7 檔＋臨時體檢幾檔
 GAP_SECONDS = (15, 45)          # 頁面之間隨機等待
 BLOCK_HOURS = 24                # 遇到封鎖訊號後暫停多久
 BLOCK_STATUS = {403, 429}
@@ -268,9 +268,9 @@ def parse_consensus(annual: dict | None, quarterly: dict | None, src: str) -> di
             est = v.get("Data")
     out["est_date"] = est.replace("/", "-") if est else None
     s = _series(annual or {})
-    out["eps"] = _keep(s.get("EPS_5YearsEstimated", {}), 4, _yk)
-    out["core_eps"] = _keep(s.get("CoreEPS_5YearsEstimated", {}), 2, _yk)
-    out["revenue_m"] = _keep(s.get("Revenue_5YearsEstimated", {}), 2, _yk)
+    out["eps"] = _keep(s.get("EPS_5YearsEstimated", {}), 5, _yk)
+    out["core_eps"] = _keep(s.get("CoreEPS_5YearsEstimated", {}), 5, _yk)
+    out["revenue_m"] = _keep(s.get("Revenue_5YearsEstimated", {}), 5, _yk)
     q = _series(quarterly or {})
     out["q_eps"] = _keep(q.get("EPS_5QuartersEstimated", {}), 4, _qk)
     out["q_revenue_m"] = _keep(q.get("Revenue_5QuartersEstimated", {}), 1, _qk)
@@ -295,11 +295,10 @@ def merge_snapshot(path: Path, asof: str, stocks: dict[str, dict]) -> dict:
 
 
 def holding_codes() -> list[str]:
-    from .portfolio import load, resolve_codes
+    """Ryan 的持股＋其他人的持股（VIP、王董）＋觀察清單。"""
+    from .portfolio import universe
     from .store import Store
-    holdings, _ = load()
-    resolve_codes(holdings, Store().names())
-    return sorted({h.code for h in holdings if h.code})
+    return sorted(h.code for h in universe(Store().names()) if h.market in ("sii", "otc"))
 
 
 def sync(codes: list[str] | None = None, log=print) -> dict:

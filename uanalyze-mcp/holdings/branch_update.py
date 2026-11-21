@@ -14,7 +14,7 @@ import json
 import sys
 
 from . import branches as br
-from .portfolio import PRIVATE, load, resolve_codes
+from .portfolio import PRIVATE, load, resolve_codes, universe
 from .store import Store
 
 KEY_FILE = PRIVATE / "data" / "key_branches.json"
@@ -47,10 +47,12 @@ def analyze(store: Store, code: str, date: str) -> dict:
     return {"candidates": len(names), "branches": keys}
 
 
-def rescan(store: Store, src: br.BranchSource, codes: list[str], date: str, log=print, fetch: bool = True) -> dict:
+def rescan(store: Store, src: br.BranchSource, codes: list[str], date: str, log=print, fetch: bool = True,
+           base: dict | None = None) -> dict:
+    """base：只補幾檔時，併進既有的結果（整體 asof 不變，該檔另記 asof）。"""
     end = dt.date.fromisoformat(date)
     start = end - dt.timedelta(days=365)
-    result = {"asof": date, "method": "見 holdings/branches.py 的說明", "stocks": {}}
+    result = base or {"asof": date, "method": "見 holdings/branches.py 的說明", "stocks": {}}
     for c in codes:
         if fetch:
             cand = {}
@@ -63,6 +65,8 @@ def rescan(store: Store, src: br.BranchSource, codes: list[str], date: str, log=
             for bid in cand:
                 store.upsert("br_daily", src.daily(c, bid, start, end))
         result["stocks"][c] = analyze(store, c, date)
+        if base is not None:
+            result["stocks"][c]["asof"] = date
         keys = result["stocks"][c]["branches"]
         log(f"{c}：候選 {result['stocks'][c]['candidates']} 個分點，關鍵 {sum(1 for k in keys if k['role'] == '關鍵')} 個")
         KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -73,15 +77,17 @@ def rescan(store: Store, src: br.BranchSource, codes: list[str], date: str, log=
 def run(force_rescan: bool = False, store: Store | None = None, src: br.BranchSource | None = None, log=print):
     store = store or Store()
     src = src or br.BranchSource()
-    holdings, _ = load()
-    resolve_codes(holdings, store.names())
-    codes = sorted({h.code for h in holdings if h.code and h.market in ("sii", "otc")})
+    codes = sorted({h.code for h in universe(store.names()) if h.market in ("sii", "otc")})
     date = store.latest_date("prices")
     daily_tops(store, src, codes, date, log)
     old = json.loads(KEY_FILE.read_text(encoding="utf-8")) if KEY_FILE.exists() else None
     stale = old is None or (dt.date.fromisoformat(date) - dt.date.fromisoformat(old["asof"])).days >= RESCAN_DAYS
     if force_rescan or stale:
         rescan(store, src, codes, date, log)
+    else:  # 新加入的股票（例如新的 VIP 持股）不用等到每週重算
+        new = [c for c in codes if c not in old["stocks"]]
+        if new:
+            rescan(store, src, new, date, log, base=old)
 
 
 def main(argv=None):
@@ -91,9 +97,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.reanalyze:
         store = Store()
-        holdings, _ = load()
-        resolve_codes(holdings, store.names())
-        codes = sorted({h.code for h in holdings if h.code and h.market in ("sii", "otc")})
+        codes = sorted({h.code for h in universe(store.names()) if h.market in ("sii", "otc")})
         date = store.db.execute("SELECT MAX(date) FROM br_top WHERE period='240d'").fetchone()[0]
         rescan(store, None, codes, date, fetch=False)
         return

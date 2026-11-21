@@ -1,6 +1,6 @@
 """每日盤後更新：持股的日 K（回補 13 個月）、三大法人、融資融券、借券、本益比、集保大戶。
 
-只抓持股需要的資料：日 K 逐檔逐月抓（過去的月份永久快取，之後每天只多抓當月）；
+只抓持股（含 VIP 等其他人的持股與觀察清單）需要的資料：日 K 逐檔逐月抓（過去的月份永久快取，之後每天只多抓當月）；
 籌碼表是單日全市場一張表，每個交易日每個市場各一次，只存持股的列。
 
 用法：python -X utf8 -m holdings.update [--days 20] [--months 13]
@@ -11,7 +11,7 @@ import argparse
 import datetime as dt
 import sys
 
-from .portfolio import load, resolve_codes
+from .portfolio import load, resolve_codes, universe
 from .sources import MarketSource, PublicDataError
 from .store import Store
 
@@ -44,6 +44,25 @@ def refresh_names(src: MarketSource, store: Store, today: dt.date, log) -> dt.da
     return None
 
 
+def per_history(store: Store, src: MarketSource, holdings, today: dt.date, years: int = 5, log=print) -> int:
+    """本益比河流圖用：個股近 N 年每日本益比，逐月抓（過去月份永久快取；第一次每檔約 60 個請求）。"""
+    n = 0
+    for h in holdings:
+        if not h.code or h.market not in ("sii", "otc"):
+            continue
+        have: dict[str, int] = {}
+        for (d,) in store.db.execute("SELECT date FROM per WHERE code=?", (h.code,)):
+            have[d[:7]] = have.get(d[:7], 0) + 1
+        for m0 in month_starts(today, years * 12):
+            ym = m0.strftime("%Y-%m")
+            if have.get(ym, 0) >= 8 and ym != today.strftime("%Y-%m"):
+                continue
+            store.upsert("per", src.per_month(h.code, h.market, m0))
+            n += 1
+    log(f"本益比歷史完成：本次新抓 {n} 個月份")
+    return n
+
+
 def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: Store | None = None,
         src: MarketSource | None = None, log=print) -> dict:
     today = today or dt.date.today()
@@ -56,6 +75,7 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     esb = src.esb()
     store.upsert("names", [{"code": r["code"], "market": "esb", "name": r["name"]} for r in esb])
     missing = resolve_codes(holdings, store.names())
+    holdings = universe(store.names())  # 加上其他人的持股與觀察清單
     if missing:
         log(f"對不到代號：{', '.join(missing)}")
     codes = {h.code for h in holdings if h.code}
@@ -95,12 +115,15 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     log(f"籌碼完成：{len(tdays)} 個交易日，本次新抓 {fetched} 張表")
 
     # 3. 月營收（OpenAPI 最新一個月，上市與上櫃各一次）
-    n = store.upsert("revenue", src.revenue(), codes)
+    n = store.upsert("revenue", src.revenue())  # 全市場都存（一次兩張表），任何代號的體檢卡都用得到
     log(f"月營收完成：{n} 檔")
 
     # 4. 集保大戶（每週五資料，只有最新一週）
     n = store.upsert("tdcc", src.tdcc(codes))
     log(f"集保完成：{n} 檔")
+
+    # 5. 本益比歷史（河流圖）
+    per_history(store, src, holdings, today, log=log)
     return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes), "missing": missing}
 
 
