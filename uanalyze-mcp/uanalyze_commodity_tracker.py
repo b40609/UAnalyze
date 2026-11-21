@@ -14,6 +14,8 @@ import urllib.request
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 
+from public_data import USER_AGENT
+
 # 設定快取路徑
 CACHE_DIR = Path(__file__).parent / "cache" / "commodity"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -176,9 +178,11 @@ class CommodityTracker:
 
     def __init__(self, cache_ttl_seconds: int = 14400):
         self.cache_ttl = cache_ttl_seconds
-        self.ctx = ssl._create_unverified_context()
+        self.ctx = ssl.create_default_context()
+        # 驗證憑證鏈與主機名稱；只關 Python 3.13+ 的 X509 嚴格旗標（TWSE 憑證缺 Subject Key Identifier）
+        self.ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
         self.headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+            "User-Agent": USER_AGENT  # 照實標示，不冒充瀏覽器
         }
 
     def _fetch_yahoo_chart(self, symbol: str, range_param: str = "1y") -> Dict[str, Any]:

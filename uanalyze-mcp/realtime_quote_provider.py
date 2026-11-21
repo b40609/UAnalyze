@@ -17,6 +17,8 @@ import urllib.error
 from datetime import datetime
 from typing import Dict, Any, Optional
 
+from public_data import USER_AGENT
+
 class RealtimePriceGuardError(RuntimeError):
     """即時市價校驗失敗異常：無法獲取最新真實市價時強制中斷，防止歷史過期數據誤導"""
     pass
@@ -25,8 +27,10 @@ class RealtimeQuoteProvider:
     def __init__(self, cache_ttl_seconds: int = 60):
         self.cache_ttl = cache_ttl_seconds
         self._cache: Dict[str, Dict[str, Any]] = {}
-        self.ctx = ssl._create_unverified_context()
-        self.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        self.ctx = ssl.create_default_context()
+        # 驗證憑證鏈與主機名稱；只關 Python 3.13+ 的 X509 嚴格旗標（TWSE 憑證缺 Subject Key Identifier）
+        self.ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+        self.user_agent = USER_AGENT  # 照實標示，不冒充瀏覽器
         
         # 已知常見上櫃股票代碼前綴或集合 (亦可動態嘗試)
         # 萬潤 (6187) 屬 TPEX 上櫃股票
@@ -94,7 +98,6 @@ class RealtimeQuoteProvider:
         """串接 TWSE/TPEX MIS OpenAPI (mis.twse.com.tw)"""
         headers = {
             "User-Agent": self.user_agent,
-            "Referer": "https://mis.twse.com.tw/stock/fibest.jsp?lang=zh_tw",
             "Accept": "application/json, text/javascript, */*; q=0.01"
         }
         
