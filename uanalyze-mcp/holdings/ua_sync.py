@@ -39,7 +39,7 @@ LOG_F = PRIVATE / "ua_access_log.csv"
 RAW = PRIVATE / "ua_raw"
 HOME = "https://pro.uanalyze.com.tw/lab/dashboard/lynch-tengrower"
 
-MAX_PAGES_PER_DAY = 50          # 每日動作上限（開頁＋切換股票，含探勘）；持股 28 檔＋VIP／王董 7 檔＋臨時體檢幾檔
+MAX_PAGES_PER_DAY = 300         # 只當保險絲：程式出錯無限重跑時才擋；真正的防護是循序、間隔 15～45 秒、遇 403／429／驗證碼停
 GAP_SECONDS = (15, 45)          # 頁面之間隨機等待
 BLOCK_HOURS = 24                # 遇到封鎖訊號後暫停多久
 BLOCK_STATUS = {403, 429}
