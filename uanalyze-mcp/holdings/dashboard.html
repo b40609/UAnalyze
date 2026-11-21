@@ -235,6 +235,7 @@ function open(code) {
     <button class="close" id="close">關閉</button>
     <h3>${r.name} <span class="code meta">${r.code || ''} · ${({sii: '上市', otc: '上櫃', esb: '興櫃'})[r.market] || ''}</span></h3>
     <div class="meta">${r.underlying_of ? `持有 ${r.underlying_of}（可轉債），以下看標的股　` : ''}比重 ${fmt(r.weight, 1)}%　損益 ${r.pnl >= 0 ? '+' : ''}${fmt(r.pnl)} 元</div>
+    ${r.code && r.market !== 'esb' ? `<div class="meta" style="margin-top:8px"><a href="https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_${r.code}.djhtm" target="_blank" rel="noopener" style="color:var(--accent)">分點進出（富邦 e01，另開分頁手動看）</a></div>` : ''}
     <div id="chart"></div>
     <div class="attr">日 K 與 60、240 日均線，來源證交所／櫃買中心。圖表：<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView</a> Lightweight Charts</div>
     <div class="sec"><h2>提醒</h2><div class="alist" id="dal"></div></div>
