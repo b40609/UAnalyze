@@ -58,6 +58,11 @@ def generate_slug() -> str:
     return secrets.token_hex(6)
 
 
+def generate_link_key() -> str:
+    """產生 256-bit URL-safe 隨機分享金鑰（放網址 # 後端，不傳給伺服器）。"""
+    return base64.urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
+
+
 def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
     """清理不應出現在外部分享報告中的本機／他人／內部資訊。"""
     d = copy.deepcopy(data)
@@ -123,6 +128,98 @@ def decrypt_payload(blob: dict, password: str) -> bytes:
     kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=int(blob["iter"]))
     key = kdf.derive(password.encode("utf-8"))
     return AESGCM(key).decrypt(iv, ct, None)
+
+
+def _decode_b64url(s: str) -> bytes:
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode(s + pad)
+
+
+def encrypt_link_payload(plaintext: bytes, link_key: str) -> dict:
+    """以 256-bit 隨機金鑰直接 AES-256-GCM 加密（供免輸密碼的 # 專屬連結秒開）。"""
+    raw_key = _decode_b64url(link_key)
+    iv = os.urandom(12)
+    ct = AESGCM(raw_key).encrypt(iv, plaintext, None)
+    return {
+        "v": 2,
+        "alg": "AES-256-GCM",
+        "iv": base64.b64encode(iv).decode("ascii"),
+        "ct": base64.b64encode(ct).decode("ascii"),
+    }
+
+
+def decrypt_link_payload(blob: dict, link_key: str) -> bytes:
+    """反向解密 encrypt_link_payload 產出（供離線驗證測試）。"""
+    raw_key = _decode_b64url(link_key)
+    iv = base64.b64decode(blob["iv"])
+    ct = base64.b64decode(blob["ct"])
+    return AESGCM(raw_key).decrypt(iv, ct, None)
+
+
+_LINK_UNLOCK_TEMPLATE = """<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<link rel="icon" href="data:,">
+<title>載入中</title>
+<style>
+:root{--bg:#f6f6f4;--text:#686d75;--sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif}
+@media (prefers-color-scheme:dark){:root{--bg:#141517;--text:#8e949d}}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);text-align:center}
+</style>
+</head>
+<body>
+<p id="msg">載入中…</p>
+<script>
+(() => {
+'use strict';
+const BLOB = /*__BLOB__*/null;
+const STORE_KEY = 'ua_share_lk_' + (location.pathname || 'default');
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const b64u = s => {
+  const p = s.replace(/-/g, '+').replace(/_/g, '/');
+  return b64(p + '='.repeat((4 - p.length % 4) % 4));
+};
+async function unlock() {
+  const raw = (location.hash || '').replace(/^#/, '').trim();
+  const k = raw || (() => { try { return localStorage.getItem(STORE_KEY) || ''; } catch (e) { return ''; } })();
+  if (!k) {
+    document.getElementById('msg').textContent = '請使用完整專屬連結開啟。';
+    return;
+  }
+  if (!window.crypto || !window.crypto.subtle) {
+    document.getElementById('msg').textContent = '請透過 HTTPS 網址開啟（不支援直接開本機檔案）。';
+    return;
+  }
+  try {
+    const key = await crypto.subtle.importKey('raw', b64u(k), {name: 'AES-GCM'}, false, ['decrypt']);
+    const buf = await crypto.subtle.decrypt({name: 'AES-GCM', iv: b64(BLOB.iv)}, key, b64(BLOB.ct));
+    const html = new TextDecoder('utf-8').decode(buf);
+    try { localStorage.setItem(STORE_KEY, k); } catch (e) {}
+    document.open();
+    document.write(html);
+    document.close();
+  } catch (e) {
+    try { localStorage.removeItem(STORE_KEY); } catch (_) {}
+    document.getElementById('msg').textContent = '連結無效或已更新，請向分享者取得最新連結。';
+  }
+}
+window.addEventListener('hashchange', unlock);
+unlock();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def encrypt_link_html(plain_html: str, link_key: str) -> str:
+    """將完整互動 HTML 以隨機金鑰加密，回傳支援 # 專屬連結免密碼秒開的單頁 HTML。"""
+    blob = encrypt_link_payload(plain_html.encode("utf-8"), link_key)
+    blob_json = json.dumps(blob, ensure_ascii=True).replace("</", "<\\/")
+    return _LINK_UNLOCK_TEMPLATE.replace("/*__BLOB__*/null", blob_json)
 
 
 _UNLOCK_TEMPLATE = """<!doctype html>
@@ -275,8 +372,9 @@ _ROOT_INDEX_HTML = """<!doctype html>
 
 
 def load_or_init_config(config_path: Path = CONFIG_PATH, portfolio_names: list[str] | None = None,
-                        *, repo: str | None = None, enable_auto: bool = False) -> dict:
-    """讀取或初始化本機 private/share_config.json（自動為新清單補隨機 slug 與密碼）。"""
+                        *, repo: str | None = None, enable_auto: bool = False,
+                        auth: str | None = None) -> dict:
+    """讀取或初始化本機 private/share_config.json（自動為新清單補隨機 slug 與金鑰）。"""
     if config_path.exists():
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
     else:
@@ -304,11 +402,24 @@ def load_or_init_config(config_path: Path = CONFIG_PATH, portfolio_names: list[s
         if n not in ports:
             ports[n] = {
                 "slug": generate_slug(),
+                "auth": auth or "link",
+                "link_key": generate_link_key(),
                 "password": generate_password(),
                 "public_only": False,
                 "enabled": True,
             }
             changed = True
+        else:
+            p = ports[n]
+            if auth and p.get("auth") != auth:
+                p["auth"] = auth
+                changed = True
+            if not p.get("auth"):
+                p["auth"] = "password"
+                changed = True
+            if not p.get("link_key"):
+                p["link_key"] = generate_link_key()
+                changed = True
     if changed:
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -384,17 +495,23 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
         plain_path = files_dir / f"{name}-{today_str}.html"
         plain_path.write_text(plain_html, encoding="utf-8")
 
-        # 加密網頁（給密碼保護固定網址）
-        enc_html = encrypt_html(plain_html, info["password"])
+        # 加密網頁（依 auth 模式：link=免密碼 # 專屬連結秒開；password=密碼輸入頁）
+        auth_mode = info.get("auth") or "password"
+        if auth_mode == "link":
+            enc_html = encrypt_link_html(plain_html, info["link_key"])
+        else:
+            enc_html = encrypt_html(plain_html, info["password"])
         slug_dir = site_dir / info["slug"]
         slug_dir.mkdir(parents=True, exist_ok=True)
         enc_path = slug_dir / "index.html"
         enc_path.write_text(enc_html, encoding="utf-8")
 
-        url = f"{base_url}/{info['slug']}/" if base_url else f"/{info['slug']}/"
+        base_link = f"{base_url}/{info['slug']}/" if base_url else f"/{info['slug']}/"
+        url = f"{base_link}#{info['link_key']}" if auth_mode == "link" else base_link
         results.append({
             "name": name,
             "slug": info["slug"],
+            "auth": auth_mode,
             "url": url,
             "public_only": pub_only,
             "plain_file": str(plain_path),
@@ -465,6 +582,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="匯出與發佈密碼保護互動報告")
     ap.add_argument("--init", action="store_true", help="初始化或補齊 private/share_config.json")
     ap.add_argument("--repo", help="指定 GitHub Pages repo（如 b40609/r-brief）")
+    ap.add_argument("--auth", choices=("link", "password"), help="存取方式：link（免密碼專屬連結）或 password（密碼輸入）")
     ap.add_argument("--enable-auto", action="store_true", help="開啟 18:30 排程自動更新（auto_publish=true）")
     ap.add_argument("--export", action="store_true", help="匯出加密站與乾淨單檔到 private/share/")
     ap.add_argument("--publish", action="store_true", help="匯出並推送到 GitHub Pages repo")
@@ -481,15 +599,17 @@ def main(argv=None):
             return 0
         res = publish_site(CONFIG_PATH, force_public_only=a.public_only)
         for r in res:
-            print(f"[auto-publish] {r['name']} -> {r['url']} ({r['encrypted_kb']} KB)")
+            print(f"[auto-publish] {r['name']} ({r['auth']}) -> slug={r['slug']} ({r['encrypted_kb']} KB)")
         return 0
 
-    if a.init or a.repo or a.enable_auto:
-        cfg = load_or_init_config(CONFIG_PATH, repo=a.repo, enable_auto=a.enable_auto)
-        print(f"設定檔已就緒：{CONFIG_PATH}（密碼已保存於檔案內，未印出）")
+    if a.init or a.repo or a.enable_auto or a.auth:
+        cfg = load_or_init_config(CONFIG_PATH, repo=a.repo, enable_auto=a.enable_auto, auth=a.auth)
+        print(f"設定檔已就緒：{CONFIG_PATH}")
         for n, info in cfg.get("portfolios", {}).items():
             base = (cfg.get("base_url") or "").rstrip("/")
-            print(f"  - {n}: {base}/{info['slug']}/ (public_only={info.get('public_only', False)})")
+            am = info.get("auth") or "password"
+            link = f"{base}/{info['slug']}/#{info['link_key']}" if am == "link" else f"{base}/{info['slug']}/"
+            print(f"  - {n} ({am}): {link} (public_only={info.get('public_only', False)})")
         if not (a.export or a.publish):
             return 0
 
@@ -498,10 +618,12 @@ def main(argv=None):
     else:
         res = export_all(CONFIG_PATH, only=a.only, force_public_only=a.public_only)
 
+    has_pw = any(r["auth"] == "password" for r in res)
     for r in res:
         mode_s = "純公開" if r["public_only"] else "完整研究（已加密）"
-        print(f"{r['name']} [{mode_s}] -> 網址：{r['url']}（加密頁 {r['encrypted_kb']} KB）｜單檔：{r['plain_file']}")
-    print(f"密碼請至本機設定檔查看或修改：{CONFIG_PATH}")
+        print(f"{r['name']} [{mode_s}｜{r['auth']}] -> {r['url']}（加密頁 {r['encrypted_kb']} KB）｜單檔：{r['plain_file']}")
+    if has_pw:
+        print(f"密碼請至本機設定檔查看或修改：{CONFIG_PATH}")
     return 0
 
 

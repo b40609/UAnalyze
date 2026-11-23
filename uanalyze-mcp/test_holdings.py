@@ -424,6 +424,21 @@ check("隨機密碼與 slug 產生格式正確且具隨機性",
       len(sh.generate_slug()) == 12 and len(sh.generate_password().split("-")) == 4
       and sh.generate_password() != sh.generate_password())
 
+lk = sh.generate_link_key()
+link_doc = sh.encrypt_link_html(sample_plain, lk)
+check("免密碼專屬連結頁：含 noindex 且完全不露出任何明文個股或代號",
+      "noindex" in link_doc and "台達電" not in link_doc and "2308" not in link_doc and "AES-GCM" in link_doc)
+m_lblob = _re.search(r"const BLOB = (\{.*?\});", link_doc)
+lblob_obj = json.loads(m_lblob.group(1))
+check("免密碼專屬連結頁：正確 # 金鑰可完整還原明文",
+      sh.decrypt_link_payload(lblob_obj, lk).decode("utf-8") == sample_plain)
+bad_lk_ok = False
+try:
+    sh.decrypt_link_payload(lblob_obj, sh.generate_link_key())
+except Exception:
+    bad_lk_ok = True
+check("免密碼專屬連結頁：錯誤金鑰無法解密（GCM 驗證拒絕）", bad_lk_ok)
+
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok}/{len(results)} PASS")
 raise SystemExit(0 if ok == len(results) else 1)
