@@ -778,9 +778,9 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
     if c_mg.get("ok") is False:
         warns.append("近期借錢買股（融資）暴增")
     if fcf and fcf["fcf"] <= 0:
-        warns.append("近四季自由現金流為負")
+        warns.append("近四季本業現金呈現流出")
     if c_ma.get("ok") is False:
-        warns.append("股價目前在長期均線（年線）下方")
+        warns.append("股價目前在近一年平均價（年線）下方")
     if unc["level"] in ("高", "極高"):
         warns.append(f"估值不確定性{unc['level']}")
     if not warns:
@@ -799,8 +799,9 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
     ]
 
     good, watch = [], []
-    if c_prof.get("ok") is True:
-        good.append(f"近四季有賺錢（{c_prof['value']}）")
+    ttm_v = c.get("ttm_eps")
+    if c_prof.get("ok") is True and (ttm_v is None or ttm_v >= 1.0):
+        good.append(f"近四季有穩定獲利（{c_prof['value']}）")
     if cy is not None and cy > 0:
         good.append(f"今年累計營收年增 {cy:+}%")
     if cons is not None and cons >= 10:
@@ -810,7 +811,7 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
     if c_f.get("ok") is True:
         good.append("外資近 20 日站在買方")
     if fn.get("cl_qoq") is not None and fn["cl_qoq"] >= 10:
-        good.append(f"客戶先付的訂金（合約負債）單季增加 {fn['cl_qoq']:+}%")
+        good.append(f"客戶先付的訂金單季增加 {fn['cl_qoq']:+}%")
 
     if unc["level"] in ("高", "極高"):
         watch.append(f"這檔不確定性{unc['level']}：{unc['reasons'][0]}")

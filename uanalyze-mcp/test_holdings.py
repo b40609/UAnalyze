@@ -663,12 +663,20 @@ check("2026 模組 C：已收錄個股掛載正式 ic_debate 並動態注入本�
       db_1001["mode"] == "ic_debate" and "總波動風險" in (db_1001.get("risk_officer") or {}).get("portfolio_risk", ""))
 check("2026 模組 C：未收錄個股自動生成透明 data_draft 初稿且含單一勝負手",
       db_1002["mode"] == "data_draft" and bool(db_1002.get("bull")) and bool(db_1002.get("bear")) and bool((db_1002.get("the_crux") or {}).get("metric")))
-all_db_txt = json.dumps(db_summary, ensure_ascii=False)
+all_db_txt = json.dumps(db_summary, ensure_ascii=False) + json.dumps(rv_full, ensure_ascii=False)
 real_debates = db_mod.load_debates()
 if real_debates:
     all_db_txt += json.dumps(real_debates, ensure_ascii=False)
-check("2026 模組 C：投委會辯論與本機 ic_debates.json 嚴格不含買賣推介禁語",
+check("2026 模組 C：投委會辯論、組合診斷與本機 ic_debates.json 嚴格不含合規禁語及同義詞",
       not any(w in all_db_txt for w in db_mod.BANNED_PHRASES))
+if real_debates:
+    plain_jargon = ("ENB", "相關係數", "MDD", "Sharpe", "DCF", "FCF", "存銷比", "合約負債", "Crux", "Key Debate", "投委會", "風控長", "VIP", "王董", "Ryan")
+    plain_all_txt = json.dumps({k: v.get("plain") for k, v in real_debates.items()}, ensure_ascii=False)
+    all_cross_leak = any(w in json.dumps(real_debates, ensure_ascii=False) for w in ("VIP", "王董", "Ryan", "高明鐵"))
+    check("2026 模組 C：本機 ic_debates.json 全部個股含純白話 plain 區塊且零黑話零跨人串台",
+          all(bool(v.get("plain") and v["plain"].get("why_watch") and v["plain"].get("watch_next")) for v in real_debates.values())
+          and not any(j in plain_all_txt for j in plain_jargon)
+          and not all_cross_leak)
 
 
 def test_holdings_all_checks():

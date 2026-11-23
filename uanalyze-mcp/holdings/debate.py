@@ -25,7 +25,11 @@ from .portfolio import PRIVATE
 
 DEBATES_PATH = PRIVATE / "data" / "ic_debates.json"
 
-BANNED_PHRASES = ("強力買進", "建議買進", "建議賣出", "停損價", "買進訊號", "賣出訊號", "目標價")
+BANNED_PHRASES = (
+    "強力買進", "建議買進", "建議賣出", "停損價", "買進訊號", "賣出訊號", "目標價",
+    "減碼", "加碼", "攤平", "淘汰", "設上限", "轉現金", "轉強股",
+    "收斂比例", "續抱", "出清", "汰弱", "降低持股", "收斂或換股",
+)
 
 
 def load_debates(path: Path = DEBATES_PATH) -> dict[str, dict]:
@@ -96,13 +100,30 @@ def build_data_draft(row: dict, risk_info: dict | None = None) -> dict[str, Any]
 
     risk_note = "一般常態追蹤"
     if risk_info:
-        risk_note = f"對本組合總風險貢獻 {risk_info['risk_pct']}%（原始權重 {risk_info['weight_norm']}%，60 日波動 {risk_info['vol60']}%，平均相關 {risk_info['avg_corr']:+.2f}）"
+        risk_note = f"對本組合總風險貢獻 {risk_info['risk_pct']}%（60 日波動 {risk_info['vol60']}%，均相關 {risk_info['avg_corr']:+.2f}）"
     elif row.get("market") == "esb":
-        risk_note = "興櫃流動性與資訊揭露有限，宜嚴控總倉位上限"
+        risk_note = "興櫃流動性與資訊揭露有限，波動與成交風險高於上市櫃"
 
     stance = "資料不足（初稿）" if row.get("market") == "esb" else ("空方訊號較強（初稿）" if len(bear) > len(bull) else "多空分歧（初稿）")
     key_debate = (
         f"{row['name']}（{cls}）目前數據面主要拉鋸在於：「{bull[0]['point']}」與「{bear[0]['point']}」何者主導未來兩季走勢。"
+    )
+    # 同步產出零黑話白話摘要（給白話重點模式使用）
+    p_pro = (
+        f"今年累計營收比去年成長 {rev['cum_yoy']:.0f}%" if (rev.get("cum_yoy") is not None and rev["cum_yoy"] > 0)
+        else "近期股價站穩近一年平均價之上" if (vs240 is not None and vs240 >= 0)
+        else "目前公開資料尚未見到明顯的成長亮點"
+    )
+    p_con = (
+        "興櫃公司公開資料與成交量較少，震盪沒有漲跌幅保護" if row.get("market") == "esb"
+        else f"今年累計營收比去年減少 {abs(rev['cum_yoy']):.0f}%" if (rev.get("cum_yoy") is not None and rev["cum_yoy"] < 0)
+        else "股價落在近一年平均價以下，近期走勢偏弱" if (vs240 is not None and vs240 < 0)
+        else "本業現金流偏緊，擴產或庫存壓力需持續留意" if (fcf.get("fcf") is not None and fcf["fcf"] < 0)
+        else "容易跟著大盤與同族群一起上下震盪"
+    )
+    p_why = (
+        f"興櫃標的公開資料少、成交量較小，判斷容易失準。" if row.get("market") == "esb"
+        else f"{p_con}，短期走勢與基本面仍需持續確認。"
     )
     return {
         "mode": "data_draft",
@@ -112,12 +133,18 @@ def build_data_draft(row: dict, risk_info: dict | None = None) -> dict[str, Any]
         "key_debate": key_debate,
         "bull": bull[:3],
         "bear": bear[:3],
-        "risk_officer": {"verdict": "依倉位上限與條件追蹤", "note": risk_note, "cite": "跨持股風險分解"},
+        "risk_officer": {"verdict": "依公開財報與走勢條件追蹤", "note": risk_note, "cite": "跨持股風險分解"},
         "the_crux": {
             "metric": "下季財報毛利率、自由現金流與月營收年增方向",
             "timeline": "未來 1～2 個月月營收與下季季報",
             "bull_trigger": "累計營收維持成長且守穩關鍵均線／法人轉買",
             "bear_trigger": "營收年增轉負或基本面證偽條件續亮紅燈",
+        },
+        "plain": {
+            "why_watch": p_why,
+            "pro": p_pro,
+            "con": p_con,
+            "watch_next": "每月 10 號看月營收方向，以及下季財報獲利與毛利率有沒有改善。",
         },
     }
 
@@ -158,6 +185,7 @@ def attach_debates(rows: list[dict], debates: dict[str, dict],
             "bear": db.get("bear") or [],
             "risk_officer": db.get("risk_officer") or {},
             "the_crux": db.get("the_crux") or {},
+            "plain": db.get("plain") or {},
             "asof": db.get("asof", ""),
         })
     return summary_list

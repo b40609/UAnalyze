@@ -156,12 +156,10 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
     rc = w_norm * mrc
     rc_pct = (rc / max(float(rc.sum()), 1e-12)) * 100.0
 
-    # 風險貢獻加權有效獨立押注數（Risk-Weighted Effective Number of Bets）
-    # 取絕對風險貢獻歸一化（避免負相關避險股讓負 rc 導致值 < 1），數學恆保證 1.0 <= ENB <= N
-    abs_rc = np.abs(rc)
-    rc_w = abs_rc / max(float(abs_rc.sum()), 1e-12)
-    q_rc = float(rc_w @ np.maximum(corr_psd, 0.0) @ rc_w)
-    enb_risk = min(float(n), max(1.0, 1.0 / max(q_rc, 1e-6)))
+    # 權重加權有效獨立押注數（Effective Number of Bets）
+    # 與 portfolio_review.xray.enb_weighted 及瀏覽器沙盒採完全相同口徑 1 / (w^T Corr_+ w)，避免同頁數字打架
+    q_w = float(w_norm @ np.maximum(corr_psd, 0.0) @ w_norm)
+    enb_weighted = min(float(n), max(1.0, 1.0 / max(q_w, 1e-6)))
 
     # 相關矩陣第一主成分解釋變異比（PCA PC1：全組合共同市場/景氣軸）
     ev_corr = np.sort(eigvals_pos)[::-1]
@@ -280,7 +278,7 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
         "codes": codes,
         "names": names,
         "avg_corr": avg_corr,
-        "effective_bets": round(enb_risk, 1),
+        "effective_bets": round(enb_weighted, 1),
         "pc1_var_pct": pc1_var_pct,
         "port_vol_pct": round(port_vol * 100, 1),
         "corr_matrix": [[round(float(corr_mat[i, j]), 2) for j in range(n)] for i in range(n)],
@@ -293,6 +291,6 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
             "crash_from": crash_from,
             "crash_dd_pct": round(max_dd * 100, 1),
             "total_days": len(valid_dates),
-            "extra_preset": {"id": "de_correlate", "label": "降共振＋20% 現金", "desc": "壓低高共振重疊股並留 20% 現金安全墊", "weights": w_dec},
+            "extra_preset": {"id": "de_correlate", "label": "分散同向重疊＋留 2 成現金", "desc": "降低同方向高重疊比重並保留 20% 現金安全墊（純歷史試算）", "weights": w_dec},
         },
     }

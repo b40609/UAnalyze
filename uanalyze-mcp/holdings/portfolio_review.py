@@ -33,14 +33,14 @@ PILLAR_META = [
 ]
 
 BUCKET_META = [
-    ("review", "第一優先：減碼／汰弱評估", "high",
-     "基本面品質或領先指標亮警訊、或多構面同步轉弱；若要收斂風險或籌換股資金，優先從這裡檢視原買進假設是否失效"),
+    ("review", "第一優先：基本面與風險檢視", "high",
+     "基本面品質或領先指標亮警訊、或多構面同步轉弱，建議優先核對原買進假設是否仍成立"),
     ("watch", "第二優先：設條件緊盯觀察", "warn",
-     "基本面尚未破局，但趨勢、籌碼或存貨出現警戒；不急著恐慌殺低也不盲目加碼，依下方轉強／警戒線紀律追蹤"),
+     "基本面尚未破局，但趨勢、籌碼或存貨出現警戒，可依下方轉強與警戒線持續追蹤"),
     ("core", "核心穩健：定期財報追蹤", "good",
-     "多構面體質穩健且無基本面證偽觸發；可當組合壓艙石，每季檢視財報與營收即可"),
-    ("blind", "資訊盲區：控管倉位上限", "neutral",
-     "興櫃或公開籌碼財報嚴重不足，量化模型看不到全貌；仰賴個人產業消息面，宜嚴控總倉位比例"),
+     "多構面體質穩健且無基本面證偽觸發，按季檢視財報與營收即可"),
+    ("blind", "資訊盲區：公開資料不足", "neutral",
+     "興櫃或公開籌碼財報嚴重不足，量化模型看不到全貌，需獨立追蹤公司一手營運進度"),
 ]
 
 
@@ -447,8 +447,8 @@ def build_if_then(row: dict, scored: dict, bucket: str) -> tuple[str, str]:
 
     if bucket == "blind":
         return (
-            "僅在掌握公司一手產業與營收進度、且單檔倉位維持在可承受上限內時續抱",
-            "若月營收連續轉負、或單一盲區倉位過重影響整體波動，優先收斂比例",
+            "若公司月營收與產業進度符合預期，原本看好的理由仍成立",
+            "若月營收連續轉負或基本面進度明顯落後，原本看好的理由轉弱",
         )
 
     keep_conds, warn_conds = [], []
@@ -745,13 +745,15 @@ def compute_correlation_xray(rows: list[dict], store: Store | None, max_days: in
     diversifiers = sorted(pairs_detail, key=lambda x: x["corr"])[:4]
     high_corr_cnt = sum(1 for x in pairs_detail if x["corr"] >= 0.5)
 
-    # 組合白話 X 光結論
+    # 組合 X 光結論（避免同數字重複括號，亦避免 0 組高相關卻寫「高達」的語氣矛盾）
+    pair_note = f"（其中 {high_corr_cnt} 組配對相關 >= 0.50）" if high_corr_cnt > 0 else ""
+    corr_adj = "偏高" if avg_corr < 0.45 else "高達"
     if enb_weighted <= 2.5 and n >= 4:
-        summary = (f"表面持有 {n} 檔上市櫃股，但平均相關係數高達 {avg_corr:.2f}（{high_corr_cnt} 組配對 >= 0.50），"
-                   f"加權有效獨立押注僅約 {enb_weighted:.1f} 檔（等權約 {enb_eq:.1f} 檔）——大盤急跌時容易同漲同跌。")
+        summary = (f"表面持有 {n} 檔上市櫃股，平均相關係數{corr_adj} {avg_corr:.2f}{pair_note}，"
+                   f"加權有效獨立押注僅約 {enb_weighted:.1f} 檔——大盤急跌時容易同漲同跌。")
     elif avg_corr >= 0.30:
-        summary = (f"{n} 檔上市櫃持股平均相關性 {avg_corr:.2f}，加權有效獨立押注約 {enb_weighted:.1f} 檔（等權約 {enb_eq:.1f} 檔），"
-                   f"仍存在明顯族群共振，新增或換股宜刻意挑低相關標的。")
+        summary = (f"{n} 檔上市櫃持股平均相關性 {avg_corr:.2f}{pair_note}，加權有效獨立押注約 {enb_weighted:.1f} 檔，"
+                   f"仍存在明顯族群共振，分散度有提升空間。")
     else:
         summary = f"{n} 檔上市櫃持股平均相關性 {avg_corr:.2f}，加權有效獨立押注約 {enb_weighted:.1f} 檔，分散度相對健康。"
 
@@ -849,10 +851,10 @@ def build_sandbox_payload(rows: list[dict], store: Store | None, items: list[dic
         "covered_weight": round(orig_sum, 1),
         "series": series_out,
         "presets": [
-            {"id": "orig", "label": "原配置", "desc": "還原目前持股權重", "weights": orig},
-            {"id": "cut_review", "label": "紅燈區轉現金", "desc": "將優先檢視區歸零改持現金（模擬降波動）", "weights": cut_review},
-            {"id": "shift_core", "label": "紅燈減半轉強股＋半數現金", "desc": "紅燈區一半轉向組合體質前 3 檔、一半留現金", "weights": shift_core},
-            {"id": "equal", "label": "等權分散試算", "desc": "所有上市櫃持股等權配置（對照集中度影響）", "weights": equal_wt},
+            {"id": "orig", "label": "目前配置", "desc": "還原目前持股比重", "weights": orig},
+            {"id": "cut_review", "label": "移除高波動與警示股（留現金）", "desc": "將基本面警示較多標的歸零改留現金（純歷史波動對照）", "weights": cut_review},
+            {"id": "shift_core", "label": "高波動減半並分散其餘", "desc": "將警示標的減半分散至其餘持股、一半留現金（純歷史試算）", "weights": shift_core},
+            {"id": "equal", "label": "全部平均分配", "desc": "所有上市櫃持股等權配置（對照集中度影響）", "weights": equal_wt},
         ],
     }
 
@@ -1007,10 +1009,10 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
          "note": "基本面尚穩但等趨勢／籌碼／存貨轉佳"},
         {"group": "🔴 優先檢視區", "now": bucket_weights["review"], "ref": "0%～10%",
          "gap": round(bucket_weights["review"] - 10.0, 1),
-         "note": "基本面亮紅燈或三構面轉弱，優先評估減碼／換股"},
+         "note": "基本面亮紅燈或三構面轉弱，列為優先檢視對象"},
         {"group": "⚪ 資訊盲區（興櫃等）", "now": bucket_weights["blind"], "ref": "<= 15%",
          "gap": round(bucket_weights["blind"] - 15.0, 1),
-         "note": "缺公開籌碼與財報，宜設倉位上限"},
+         "note": "缺公開籌碼與財報，資訊透明度偏低"},
     ]
     what_if = (
         f"若將超標的優先檢視＋資訊盲區從 {high_risk_pct:.1f}% 收斂至參考上限 {target_high_cap:.0f}% 以內（約釋出 {excess_high:.1f}% 倉位），"
@@ -1064,7 +1066,7 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
     # 3 步行動摘要（給白話版快速掌握）
     next_steps = []
     if review_names:
-        next_steps.append(f"第 1 步｜先檢視紅燈區（{'、'.join(review_names[:3])}）：確認當初買進理由是否已失效，決定是否收斂或換股。")
+        next_steps.append(f"第 1 步｜先檢視高警示區（{'、'.join(review_names[:3])}）：對照財報與營收數字，確認當初看好的理由是否仍成立。")
     if blind_pct >= 20:
         blind_names = [x["name"] for x in items if x["bucket"] == "blind"]
         next_steps.append(f"第 2 步｜控管盲區倉位（{'、'.join(blind_names[:3])}，共 {blind_pct:.1f}%）：模型看不到興櫃籌碼財報，設定你能承受的總比例上限。")

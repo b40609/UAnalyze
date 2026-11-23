@@ -145,12 +145,12 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         ],
     }
     all_alerts = [a for r in rows for a in r["alerts"]]
-    # 全面大跌的日子（例如崩盤）：單日大跌超過 5 檔就合併成一則，免得洗掉其他變化
+    # 全面大跌的日子（例如崩盤）：單日大跌達 5 檔，或佔全部持股一半以上且至少 3 檔，就合併成一則免得重複洗版
     drops = [a for a in all_alerts if a["rule"] == "big_drop"]
-    if len(drops) >= 5:
+    if len(drops) >= 5 or (len(drops) >= 3 and len(drops) * 2 >= len(rows)):
         all_alerts = [a for a in all_alerts if a["rule"] != "big_drop"]
         all_alerts.insert(0, {"code": None, "name": "全部持股", "rule": "big_drop_many", "level": "change",
-                              "text": f"{len(drops)} 檔單日跌 {abs(al.THRESHOLDS['big_drop_pct'])}% 以上（共 {len(rows)} 檔）",
+                              "text": f"{len(drops)} 檔單日大跌 {abs(al.THRESHOLDS['big_drop_pct'])}% 以上（共 {len(rows)} 檔）",
                               "basis": "、".join(f"{a['name']} {a['text'].replace('單日跌 ', '')}" for a in drops),
                               "date": drops[0]["date"], "src": drops[0]["src"]})
     review = build_portfolio_review(rows, store, mode="weights" if weights_only else "holdings", portfolio_meta=portfolio)
@@ -167,10 +167,14 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         "changes": [a for a in all_alerts if a["level"] == "change"],
         "watch": [a for a in all_alerts if a["level"] == "watch"],
         "thresholds": al.THRESHOLDS,
-        "pending": ["分點：關鍵分點由一年逐日進出自動算出（每週重算），今天的動作只看得到進前 15 大的分點",
-                    "優分析：每天盤後自動同步持股的法人共識（年度、季度 EPS 與營收、最近預估日）；導航員分類、備註仍是手動讀的",
-                    "月營收實際 vs 法人：法人預估的月營收還沒讀（季度營收共識已有）",
-                    "興櫃（高明鐵、元澄半導體、瑞峰）：沒有法人、融資資料；日 K 從 2026-11-21 起累積"],
+        "pending": [
+            "分點：關鍵分點由一年逐日進出自動算出（每週重算），今天的動作只看得到進前 15 大的分點",
+            "法人共識：每日盤後同步年度、季度預估與預估日；部分分類與備註採人工讀取",
+            *(
+                [f"興櫃（{'、'.join(r['name'] for r in rows if r.get('market') == 'esb')}）：沒有法人、融資與本益比資料；日 K 自 2026-11-21 起累積"]
+                if any(r.get("market") == "esb" for r in rows) else []
+            ),
+        ],
     }
     out.mkdir(parents=True, exist_ok=True)
     (out / "data.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
