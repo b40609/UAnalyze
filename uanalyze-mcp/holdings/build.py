@@ -19,6 +19,7 @@ from . import alerts as al
 from .metrics import PRICE_DAYS, branch_metrics, chip_metrics, price_metrics, ua_metrics
 from .card import build_card
 from .portfolio import PRIVATE, load, other_portfolios, resolve_codes
+from .portfolio_review import build_portfolio_review
 from .store import Store
 
 HERE = Path(__file__).resolve().parent
@@ -144,13 +145,14 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
                               "text": f"{len(drops)} 檔單日跌 {abs(al.THRESHOLDS['big_drop_pct'])}% 以上（共 {len(rows)} 檔）",
                               "basis": "、".join(f"{a['name']} {a['text'].replace('單日跌 ', '')}" for a in drops),
                               "date": drops[0]["date"], "src": drops[0]["src"]})
+    review = build_portfolio_review(rows, store, mode="weights" if weights_only else "holdings", portfolio_meta=portfolio)
     data = {
         "title": title, "mode": "weights" if weights_only else "holdings", "nav": nav or [],
         "ua_notice": ua_notice(),
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "holdings_asof": asof, "ua_asof": next(iter(ua_now.values()), {}).get("_asof"),
         "last_trading_day": store.latest_date("prices"), "missing_codes": missing,
-        "portfolio": portfolio, "rows": rows,
+        "portfolio": portfolio, "review": review, "rows": rows,
         "changes": [a for a in all_alerts if a["level"] == "change"],
         "watch": [a for a in all_alerts if a["level"] == "watch"],
         "thresholds": al.THRESHOLDS,

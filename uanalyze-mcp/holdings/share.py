@@ -453,6 +453,9 @@ def build_share_data(name: str, holdings, store: Store, *, ua_dir: Path = UA_DIR
                                        m=r["m"], ind_cache=ind_cache)
             except Exception as e:
                 r["card"] = {"error": str(e)}
+    from .portfolio_review import build_portfolio_review
+    raw["review"] = build_portfolio_review(raw.get("rows", []), store, mode=raw.get("mode", "weights"),
+                                           portfolio_meta=raw.get("portfolio"))
     return sanitize_for_share(raw, public_only=public_only)
 
 

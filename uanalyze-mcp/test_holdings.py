@@ -439,6 +439,95 @@ except Exception:
     bad_lk_ok = True
 check("免密碼專屬連結頁：錯誤金鑰無法解密（GCM 驗證拒絕）", bad_lk_ok)
 
+# --- 組合診斷與行動決策層（holdings/portfolio_review.py） ---
+from holdings import portfolio_review as pr
+
+pr_st = Store(Path(tmp) / "pr.db")
+# 建立同產業全市場公開資料供多維度同業標竿對照測試
+pr_st.upsert("names", [
+    {"code": "9001", "market": "sii", "name": "弱勢虧損股"},
+    {"code": "9002", "market": "sii", "name": "強勢標竿甲"},
+    {"code": "9003", "market": "sii", "name": "強勢標竿乙"},
+    {"code": "9004", "market": "sii", "name": "融資爆衝股"},
+    {"code": "9005", "market": "sii", "name": "假低PE業外股"},
+])
+pr_st.upsert("revenue", [
+    {"code": "9001", "date": "2026-10", "revenue": 100, "yoy": -10.0, "mom": -5.0, "cum_yoy": -8.0, "industry": "電腦及週邊設備業", "src": U},
+    {"code": "9002", "date": "2026-10", "revenue": 500, "yoy": 40.0, "mom": 5.0, "cum_yoy": 35.0, "industry": "電腦及週邊設備業", "src": U},
+    {"code": "9003", "date": "2026-10", "revenue": 400, "yoy": 25.0, "mom": 3.0, "cum_yoy": 22.0, "industry": "電腦及週邊設備業", "src": U},
+    {"code": "9004", "date": "2026-10", "revenue": 300, "yoy": 30.0, "mom": 2.0, "cum_yoy": 28.0, "industry": "電腦及週邊設備業", "src": U},
+    {"code": "9005", "date": "2026-10", "revenue": 200, "yoy": 18.0, "mom": 1.0, "cum_yoy": 15.0, "industry": "電腦及週邊設備業", "src": U},
+])
+pr_st.upsert("per", [
+    {"code": "9001", "date": "2026-11-20", "pe": None, "pb": 1.1, "yield": 0.0, "src": U},
+    {"code": "9002", "date": "2026-11-20", "pe": 12.5, "pb": 2.1, "yield": 4.2, "src": U},
+    {"code": "9003", "date": "2026-11-20", "pe": 14.0, "pb": 1.9, "yield": 3.5, "src": U},
+    {"code": "9004", "date": "2026-11-20", "pe": 11.0, "pb": 1.8, "yield": 3.2, "src": U},
+    {"code": "9005", "date": "2026-11-20", "pe": 3.2, "pb": 1.0, "yield": 1.0, "src": U},
+])
+pr_st.upsert("insti", [
+    {"code": "9002", "date": "2026-11-20", "foreign_net": 1500, "trust": 300, "dealer": 0, "total": 1800, "src": U},
+    {"code": "9003", "date": "2026-11-20", "foreign_net": 800, "trust": 120, "dealer": 0, "total": 920, "src": U},
+    {"code": "9004", "date": "2026-11-20", "foreign_net": 900, "trust": 100, "dealer": 0, "total": 1000, "src": U},
+    {"code": "9005", "date": "2026-11-20", "foreign_net": 500, "trust": 0, "dealer": 0, "total": 500, "src": U},
+])
+pr_st.upsert("margin", [
+    {"code": "9002", "date": "2026-11-10", "margin": 1000, "short": 10, "src": U},
+    {"code": "9002", "date": "2026-11-20", "margin": 1020, "short": 10, "src": U},
+    {"code": "9004", "date": "2026-11-10", "margin": 1000, "short": 10, "src": U},
+    {"code": "9004", "date": "2026-11-20", "margin": 1400, "short": 10, "src": U},
+])
+
+sample_rows = [
+    {"code": "9001", "name": "弱勢虧損股", "market": "sii", "weight": 25.0,
+     "m": {"vs_ma240": {"v": -18.0}, "foreign_20d": {"v": -1200}, "margin_5d_pct": {"v": 25.0},
+           "revenue": {"cum_yoy": -8.0, "industry": "電腦及週邊設備業"}},
+     "card": {"ttm_eps": -2.5, "lynch": {"class": "轉機"}, "uncertainty": {"level": "極高"},
+              "fin": {"fcf": {"fcf": -500000}}, "kill_switches": [{"name": "轉盈進度落後", "hit": True}]}},
+    {"code": "2308", "name": "好股破年線", "market": "sii", "weight": 25.0,
+     "m": {"vs_ma240": {"v": -12.0}, "ma240": {"v": 1000.0}, "foreign_20d": {"v": -3000}, "yield": {"v": 4.2},
+           "revenue": {"cum_yoy": 35.0, "industry": "電子零組件業"}},
+     "card": {"ttm_eps": 30.0, "lynch": {"class": "快速成長"}, "uncertainty": {"level": "低"},
+              "dcf": {"implied": 12.0, "consensus_cagr": 35.0}, "forward": {"peg": 0.4},
+              "fin": {"cl_qoq": 20.0, "fcf": {"fcf": 1000000, "conversion": 80.0}},
+              "kill_switches": [{"name": "長線趨勢與外資同步轉弱", "hit": True}]}},
+    {"code": "7792", "name": "穩健核心股", "market": "otc", "weight": 25.0,
+     "m": {"vs_ma240": {"v": 15.0}, "ma240": {"v": 200.0}, "foreign_20d": {"v": 800}, "conc_20d": {"v": 5.0},
+           "yield": {"v": 4.5}, "revenue": {"cum_yoy": 28.0, "industry": "電機機械"}},
+     "card": {"ttm_eps": 12.0, "lynch": {"class": "快速成長"}, "uncertainty": {"level": "中"},
+              "dcf": {"implied": 10.0, "consensus_cagr": 25.0}, "forward": {"peg": 0.6},
+              "fin": {"cl_qoq": 15.0, "fcf": {"fcf": 300000, "conversion": 70.0}},
+              "kill_switches": []}},
+    {"code": "7415", "name": "興櫃黑箱股", "market": "esb", "weight": 25.0,
+     "m": {}, "card": {"lynch": {"class": "轉機"}, "uncertainty": {"level": "極高"}, "kill_switches": []}},
+]
+rv = pr.build_portfolio_review(sample_rows, pr_st, mode="weights")
+bmap = {b["key"]: [x["name"] for x in b["items"]] for b in rv["buckets"]}
+check("組合四桶分流：虧損→review、好股破年線→watch、全面強→core、興櫃→blind",
+      bmap["review"] == ["弱勢虧損股"] and bmap["watch"] == ["好股破年線"]
+      and bmap["core"] == ["穩健核心股"] and bmap["blind"] == ["興櫃黑箱股"])
+check("六構面組合健康條：固定 6 個獨立構面（含獲利品質／成長領先／趨勢／籌碼）",
+      len(rv["six_pillars"]) == 6 and {x["key"] for x in rv["six_pillars"]} == {"quality", "growth", "valuation", "trend", "chips", "visibility"})
+peers = rv["rebalance"]["peer_swaps"][0]["peers"]
+peer_codes = [p["code"] for p in peers]
+check("多維度同業公開標竿：排除原持股、排除融資暴增(9004)與極低假PE(9005)，保留強勢甲乙",
+      "9001" not in peer_codes and "9004" not in peer_codes and "9005" not in peer_codes
+      and peer_codes[:2] == ["9002", "9003"])
+check("30 天 If-Then 追蹤卡與壓力脆弱點完整且不含買賣推介禁語",
+      all(x["if_keep"] and x["if_warn"] for x in rv["matrix"])
+      and any(x["name"] == "興櫃黑箱股" for x in rv["stress"]["liquidity_blind"])
+      and any(x["name"] == "穩健核心股" for x in rv["stress"]["cushion"])
+      and not any(w in json.dumps(rv, ensure_ascii=False) for w in banned_words))
+# 合約負債季減但營收高成長（出貨認列）不誤殺進 review
+ship_row = {"code": "5288", "name": "出貨認列股", "market": "sii", "weight": 100.0,
+            "m": {"vs_ma240": {"v": -5.0}, "revenue": {"cum_yoy": 38.0, "industry": "電機機械"}},
+            "card": {"ttm_eps": 20.0, "lynch": {"class": "快速成長"}, "uncertainty": {"level": "中"},
+                     "fin": {"cl_qoq": -19.0, "fcf": {"fcf": 500000, "conversion": 75.0}},
+                     "kill_switches": [{"name": "在手訂單／預收轉弱", "hit": True}]}}
+ship_sc = pr.score_six_pillars(ship_row, pr_st)
+ship_bk, _, _ = pr.triage_row(ship_row, ship_sc)
+check("出貨認列防誤殺：合約負債季減但累計營收 +38% 歸入 watch 而非強制紅燈 review", ship_bk == "watch")
+
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok}/{len(results)} PASS")
 raise SystemExit(0 if ok == len(results) else 1)

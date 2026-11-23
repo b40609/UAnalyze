@@ -134,7 +134,57 @@ details.rawfold{margin-top:16px;border:1px solid var(--line);border-radius:8px;p
 details.rawfold summary{cursor:pointer;color:var(--accent);font-size:13px}
 .dhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .dhead .seg{margin-left:auto}
-@media (max-width:900px){.wrap{padding:16px}.stats{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}.kv{grid-template-columns:1fr}.vmwrap{margin-left:0}}
+/* 組合決策總覽 */
+.rv-wrap{margin-bottom:24px;display:flex;flex-direction:column;gap:16px}
+.rv-hero{background:var(--surface);border:1px solid var(--line2);border-radius:12px;padding:18px 20px}
+.rv-hero h2{margin:0 0 8px;font-size:16px;font-weight:600}
+.rv-hl{font-size:15px;line-height:1.6;margin:0 0 12px;font-weight:500}
+.rv-steps{margin:0;padding:0;list-style:none;font-size:13px;line-height:1.65;color:var(--text)}
+.rv-steps li{margin:4px 0}
+.rv-vitals{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:14px}
+.rv-v{background:var(--raised);border:1px solid var(--line);border-radius:9px;padding:10px 12px}
+.rv-v .vn{font-size:12px;color:var(--text2)}
+.rv-v .vv{font:600 18px/1.3 var(--mono);margin:2px 0}
+.rv-v .vv.good{color:var(--down)}.rv-v .vv.warn{color:var(--up)}
+.rv-v .vd{font-size:11px;color:var(--muted);line-height:1.4}
+.rv-p6{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 18px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.rv-p6i{font-size:12px}
+.rv-p6h{display:flex;justify-content:space-between;margin-bottom:4px;color:var(--text2)}
+.rv-pbar{display:flex;height:7px;border-radius:4px;overflow:hidden;background:var(--line)}
+.rv-pbar .bg{background:var(--down)}.rv-pbar .bn{background:var(--accent);opacity:.45}.rv-pbar .bw{background:var(--up)}.rv-pbar .bna{background:var(--line2)}
+.rv-buckets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.rv-b{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.rv-b.high{border-color:rgba(184,56,42,.35)}.rv-b.warn{border-color:rgba(154,100,18,.35)}.rv-b.good{border-color:rgba(44,118,80,.35)}
+.rv-bh{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px}
+.rv-bh b{font-size:14px}.rv-bh .meta{white-space:nowrap}
+.rv-bdesc{font-size:12px;color:var(--muted);margin:0 0 10px;line-height:1.45}
+.rv-items{display:flex;flex-direction:column;gap:6px}
+.rv-it{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--raised);cursor:pointer;transition:border-color .12s var(--ease)}
+.rv-it:hover{border-color:var(--accent)}
+.rv-ith{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:500}
+.rv-itr{font-size:12px;color:var(--text2);margin-top:3px;line-height:1.45}
+.rv-grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.rv-card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.rv-card h3{margin:0 0 8px;font-size:14px;font-weight:600}
+.rv-sub{font-size:12px;color:var(--muted);margin:0 0 10px;line-height:1.5}
+.rv-scroll{overflow-x:auto}
+table.rtable{min-width:0;width:100%;font-size:12px;border-collapse:collapse}
+table.rtable th,table.rtable td{height:auto;padding:6px 8px;white-space:normal;text-align:left;vertical-align:top;border-bottom:1px solid var(--line);line-height:1.45}
+table.rtable th{position:static;cursor:default;white-space:nowrap}
+table.rtable td.num,table.rtable th.num{text-align:right;white-space:nowrap}
+table.rtable tr.clk{cursor:pointer}table.rtable tr.clk:hover{background:var(--raised)}
+.pdot{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;font-size:11px;font-weight:600}
+.pdot.good{background:rgba(44,118,80,.14);color:var(--down)}
+.pdot.warn{background:rgba(184,56,42,.14);color:var(--up)}
+.pdot.neutral{background:var(--accent-weak);color:var(--accent)}
+.pdot.na{background:var(--raised);color:var(--muted);border:1px solid var(--line)}
+.peer-box{border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin-top:10px;background:var(--raised)}
+.peer-box:first-of-type{margin-top:0}
+.stress-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.stress-col{background:var(--raised);border:1px solid var(--line);border-radius:9px;padding:10px 12px}
+.stress-col h4{margin:0 0 6px;font-size:13px}
+.stress-col ul{margin:0;padding-left:16px;font-size:12px;line-height:1.55}
+@media (max-width:900px){.wrap{padding:14px}.stats{grid-template-columns:1fr 1fr}.grid2,.rv-buckets,.rv-grid2,.stress-grid{grid-template-columns:1fr}.rv-vitals{grid-template-columns:1fr 1fr}.rv-p6{grid-template-columns:1fr 1fr}.kv{grid-template-columns:1fr}.vmwrap{margin-left:0}}
 </style>
 </head>
 <body>
@@ -155,6 +205,8 @@ details.rawfold summary{cursor:pointer;color:var(--accent);font-size:13px}
   <p class="notice" id="notice" hidden></p>
 
   <section class="stats" id="stats"></section>
+
+  <section class="rv-wrap" id="review"></section>
 
   <section class="grid2">
     <div class="card">
@@ -273,8 +325,142 @@ function setViewMode(vm) {
   const tb = document.querySelector('.tablebox');
   if (tb) { tb.classList.toggle('compact', vm === 'plain'); tb.classList.toggle('std', vm === 'standard'); }
   if (!cols().some(c => c.k === sortK)) { sortK = 'weight'; sortDir = -1; }
+  renderReview();
   header(); body();
   if (openCode && $('#detail').classList.contains('open')) open(openCode);
+}
+
+function pDotHtml(p) {
+  if (!p) return '<span class="pdot na">–</span>';
+  const sym = {good: '強', warn: '弱', neutral: '中', na: '–'}[p.status] || '–';
+  const tip = (p.note || '').replace(/"/g, '&quot;');
+  return `<span class="pdot ${p.status}" title="${tip}">${sym}</span>`;
+}
+
+function renderReview() {
+  const el = $('#review');
+  const rv = DATA && DATA.review;
+  if (!el || !rv || !rv.buckets) { if (el) el.innerHTML = ''; return; }
+  const reb = rv.rebalance || {}, st = rv.stress || {};
+  const bBadge = k => ({
+    review: '<span class="badge high">優先檢視</span>',
+    watch: '<span class="badge warn">設條件緊盯</span>',
+    core: '<span class="badge good">核心穩健</span>',
+    blind: '<span class="badge">資訊盲區</span>',
+  })[k] || '';
+
+  const p6Html = `<div class="rv-p6">${(rv.six_pillars || []).map(p => `
+    <div class="rv-p6i">
+      <div class="rv-p6h"><span>${p.label}</span><span class="num">強 ${fmt(p.good_pct, 0)}% · 弱 ${fmt(p.warn_pct, 0)}%</span></div>
+      <div class="rv-pbar" title="${p.label}：強 ${p.good_pct}%／中 ${p.neutral_pct}%／弱 ${p.warn_pct}%／無資料 ${p.na_pct}%">
+        <span class="bg" style="width:${p.good_pct}%"></span>
+        <span class="bn" style="width:${p.neutral_pct}%"></span>
+        <span class="bw" style="width:${p.warn_pct}%"></span>
+        <span class="bna" style="width:${p.na_pct}%"></span>
+      </div>
+    </div>`).join('')}</div>`;
+
+  const vitalsHtml = viewMode === 'plain' ? '' : `<div class="rv-vitals">${(rv.vital_signs || []).map(x => `
+    <div class="rv-v">
+      <div class="vn">${x.name}</div>
+      <div class="vv ${x.status}">${x.value}</div>
+      <div class="vd">${x.note}</div>
+    </div>`).join('')}</div>`;
+
+  const heroHtml = `<div class="rv-hero">
+    <h2>組合診斷與行動總覽（看完這份報告能先做什麼）</h2>
+    <p class="rv-hl">${rv.headline}</p>
+    <ol class="rv-steps">${(rv.next_steps || []).map(s => `<li>${s}</li>`).join('')}</ol>
+    ${vitalsHtml}
+    ${p6Html}
+  </div>`;
+
+  const bucketsHtml = `<div class="rv-buckets">${(rv.buckets || []).map(b => `
+    <div class="rv-b ${b.tone}">
+      <div class="rv-bh"><b>${b.label}</b><span class="meta">${b.count} 檔 · ${fmt(b.weight, 1)}%</span></div>
+      <p class="rv-bdesc">${b.desc}</p>
+      <div class="rv-items">${b.items.length ? b.items.map(it => `
+        <div class="rv-it" data-code="${it.code || it.name}">
+          <div class="rv-ith"><span>${it.name} <span class="mut num">${it.code || ''}</span></span><span class="num">${fmt(it.weight, 1)}%</span></div>
+          <div class="rv-itr">${it.reason}</div>
+        </div>`).join('') : '<div class="empty" style="padding:4px 0;font-size:12px">目前無持股落在此區</div>'}</div>
+    </div>`).join('')}</div>`;
+
+  const peerBlock = (reb.peer_swaps || []).length ? (reb.peer_swaps || []).map(ps => `
+    <div class="peer-box">
+      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:6px;font-size:13px">
+        <span><b>${ps.source_name}</b>（${ps.industry}）同業公開標竿對照</span>
+        <span class="meta">原持股：累計營收 ${ps.source_metrics.cum_yoy == null ? '–' : sgn(ps.source_metrics.cum_yoy, 1, '%')} · PE ${ps.source_metrics.pe == null ? '–' : fmt(ps.source_metrics.pe, 1)} · 外資 20 日 ${ps.source_metrics.foreign_20d == null ? '–' : sgn(ps.source_metrics.foreign_20d, 0)} 張</span>
+      </div>
+      ${ps.peers.length ? `<div class="rv-scroll"><table class="rtable"><thead><tr><th>同業公開標竿</th><th class="num">累計營收年增</th><th class="num">本益比</th><th class="num">殖利率</th><th class="num">外資 20 日</th><th>多維亮點（非買進推薦）</th></tr></thead><tbody>${ps.peers.map(x => `
+        <tr><td><b>${x.name}</b> <span class="mut num">${x.code}</span></td><td class="num">${sgn(x.cum_yoy, 1, '%')}</td><td class="num">${fmt(x.pe, 1)}</td><td class="num">${x.yield == null ? '–' : fmt(x.yield, 1) + '%'}</td><td class="num">${x.foreign_20d == null ? '–' : sgn(x.foreign_20d, 0)}</td><td class="mut">${(x.tags || []).join(' · ')}</td></tr>`).join('')}</tbody></table></div>`
+      : '<div class="meta">此產業目前沒有同時通過成長、合理估值與法人籌碼門檻的公開標竿。</div>'}
+    </div>`).join('') : '<p class="meta">目前優先檢視區沒有具同產業分類之上市櫃標的需要對照。</p>';
+
+  const driftBlock = `<div class="rv-scroll"><table class="rtable"><thead><tr><th>行動分區</th><th class="num">目前佔比</th><th class="num">參考區間</th><th>說明</th></tr></thead><tbody>${(reb.drift || []).map(d => `
+    <tr><td>${d.group}</td><td class="num"><b>${fmt(d.now, 1)}%</b></td><td class="num">${d.ref}</td><td class="mut">${d.note}</td></tr>`).join('')}</tbody></table></div>
+    <p class="meta" style="margin-top:8px">${reb.what_if || ''}</p>`;
+
+  const filterBlock = `<ul style="margin:6px 0 0;padding-left:18px;font-size:12px;line-height:1.6">${(reb.role_gaps || []).map(x => `<li><b>組合缺口</b>：${x}</li>`).join('')}${(reb.swap_filters || []).map(x => `<li>${x}</li>`).join('')}</ul>`;
+
+  let rebHtml = '';
+  if (viewMode === 'plain') {
+    rebHtml = `<div class="rv-card">
+      <h3>如果要換股或調倉，該看哪幾個方向？</h3>
+      <p class="rv-sub">${reb.what_if || ''}</p>
+      ${filterBlock}
+      <details class="rawfold" style="margin-top:10px"><summary>展開：紅燈股的同產業公開標竿對照（成長 × 估值 × 籌碼，非買進推薦）</summary><div style="margin-top:10px">${peerBlock}</div></details>
+    </div>`;
+  } else {
+    rebHtml = `<div class="rv-grid2">
+      <div class="rv-card"><h3>倉位風險預算與調倉試算</h3><p class="rv-sub">比對目前配置與均衡風險上限，避免高不確定與資訊盲區過度集中在單一面向</p>${driftBlock}</div>
+      <div class="rv-card"><h3>組合缺口與換股 4 條濾網</h3><p class="rv-sub">以獲利品質、成長領先、估值下檔、趨勢籌碼四軸同步把關，不只看本益比</p>${filterBlock}</div>
+    </div>
+    <div class="rv-card"><h3>優先檢視股 × 同產業公開標竿對照池</h3><p class="rv-sub">從本機全市場公開資料（月營收＋交易所本益比／殖利率＋三大法人 20 日＋融資 5 日）自動篩出多維度體質較強的同業樣本，僅供研究對比，非買進推薦。</p>${peerBlock}</div>`;
+  }
+
+  const ifThenRows = (rv.matrix || []).map(it => `
+    <tr class="clk" data-code="${it.code || it.name}">
+      <td style="white-space:nowrap"><b>${it.name}</b> <span class="mut num">${fmt(it.weight, 1)}%</span></td>
+      <td style="white-space:nowrap">${bBadge(it.bucket)}</td>
+      <td>${it.if_keep}</td>
+      <td>${it.if_warn}</td>
+    </tr>`).join('');
+  const ifThenTable = `<div class="rv-scroll"><table class="rtable"><thead><tr><th>持股</th><th>分流</th><th>續抱／轉強條件（If…）</th><th>減碼／警戒檢視線（If…）</th></tr></thead><tbody>${ifThenRows}</tbody></table></div>`;
+  const ifThenHtml = viewMode === 'plain'
+    ? `<div class="rv-card"><details open><summary style="cursor:pointer;font-weight:600;font-size:14px">未來 30 天紀律追蹤卡（每檔要盯的轉強線與警戒線）</summary><div style="margin-top:10px">${ifThenTable}</div></details></div>`
+    : `<div class="rv-card"><h3>未來 30 天 If-Then 紀律追蹤卡（破除等解套陷阱）</h3><p class="rv-sub">點任一列可展開完整個股體檢卡與 K 線圖</p>${ifThenTable}</div>`;
+
+  let proHtml = '';
+  if (viewMode === 'pro') {
+    const pCols = rv.pillar_labels || [];
+    const mRows = (rv.matrix || []).map(it => `
+      <tr class="clk" data-code="${it.code || it.name}">
+        <td style="white-space:nowrap"><b>${it.name}</b> <span class="mut num">${it.code || ''}</span></td>
+        <td style="white-space:nowrap">${bBadge(it.bucket)}</td>
+        <td class="num">${fmt(it.weight, 1)}%</td>
+        ${pCols.map(c => `<td style="text-align:center">${pDotHtml(it.pillars && it.pillars[c.key])}</td>`).join('')}
+        <td class="num">${it.gm_now == null ? '–' : fmt(it.gm_now, 1) + '%'}</td>
+        <td class="num">${it.vol60 == null ? '–' : fmt(it.vol60, 0) + '%'}</td>
+        <td class="num">${it.avg_val20_m == null ? '–' : fmt(it.avg_val20_m, 0) + 'M'}</td>
+      </tr>`).join('');
+    const sList = xs => xs && xs.length ? `<ul>${xs.map(x => `<li><b>${x.name}</b>（${fmt(x.weight, 1)}%）：${x.why}</li>`).join('')}</ul>` : '<p class="meta">無</p>';
+    proHtml = `<div class="rv-card">
+      <h3>全持股 6 構面橫向熱圖矩陣（移到燈號上看具體數據證據）</h3>
+      <div class="rv-scroll"><table class="rtable"><thead><tr><th>持股</th><th>分流</th><th class="num">比重</th>${pCols.map(c => `<th style="text-align:center">${c.label}</th>`).join('')}<th class="num">單季毛利</th><th class="num">60日波動</th><th class="num">日均量額</th></tr></thead><tbody>${mRows}</tbody></table></div>
+    </div>
+    <div class="rv-card">
+      <h3>大盤急跌 20% 情境壓力脆弱點分組</h3>
+      <div class="stress-grid">
+        <div class="stress-col"><h4>流動性／資訊黑箱脆弱點</h4>${sList(st.liquidity_blind)}</div>
+        <div class="stress-col"><h4>獲利薄弱／高波動脆弱點</h4>${sList(st.earnings_vol)}</div>
+        <div class="stress-col"><h4>估值／殖利率相對緩衝墊</h4>${sList(st.cushion)}</div>
+      </div>
+    </div>`;
+  }
+
+  el.innerHTML = heroHtml + bucketsHtml + rebHtml + ifThenHtml + proHtml + `<p class="meta" style="margin:0">${rv.disclaimer || ''}</p>`;
+  el.querySelectorAll('[data-code]').forEach(node => { node.onclick = () => open(node.dataset.code); });
 }
 
 function header() {
