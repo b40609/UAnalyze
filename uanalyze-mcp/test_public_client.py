@@ -80,9 +80,19 @@ def test_reporter_no_fabricated_defaults():
          mock.patch.object(c, "get_per_share_valuation", lambda code: {"stock_name": "萬潤", "metrics": {}}):
         out = rep.generate_scorecard("6187")
     assert "資料不足" in out, out[:200]
+    # 無法人預估時，不給買賣評級，顯示「無法人預估，看體檢卡」
+    with mock.patch.object(ur, "get_realtime_quote", lambda code: quote):
+        card_no_cons = rep.generate_scorecard("6187")
+        memo_no_cons = rep.generate_institutional_report("6187")
+        card_custom = rep.generate_scorecard("6187", custom_growth_1_5=15.0)
+    for doc in (card_no_cons, memo_no_cons):
+        assert "無法人預估，看體檢卡" in doc, doc[:300]
+        for banned in ("強力買進", "分批布局", "中立觀望", "逢高調節"):
+            assert banned not in doc, f"無法人預估不應出現評級 {banned}"
+    assert "無法人預估，看體檢卡" not in card_custom, "使用者指定成長率時應保留 DCF 評級"
     src_text = Path(ur.__file__).read_text(encoding="utf-8")
     assert "18.0" not in src_text and "else 1.0" not in src_text
-    print("PASS 3: 評分卡不再用 18% 與 EPS 1.0 頂替；缺 EPS 時回「資料不足」")
+    print("PASS 3: 評分卡不再用 18% 與 EPS 1.0 頂替；缺 EPS 回「資料不足」；無法人預估不給買賣評級，改寫「無法人預估，看體檢卡」")
 
 
 def test_screener_and_factory():

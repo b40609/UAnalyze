@@ -59,19 +59,30 @@ class UAnalyzeReporter:
                      if src == "public" else "- 數字未經獨立核對")
         return lines
 
+    def _has_consensus(self, consensus: dict) -> bool:
+        avg_2026 = (consensus or {}).get("consensus_avg_eps_2026")
+        avg_2027 = (consensus or {}).get("consensus_avg_eps_2027")
+        return bool(avg_2026 and avg_2027 and avg_2026 > 0)
+
     def _resolve_growth(self, custom, consensus, val_data, base_param):
         """回傳 (成長率%, 來源說明)；沒有依據時回 (None, 原因)。不再使用寫死的預設成長率。"""
         if custom is not None:
             return round(float(custom), 2), "使用者指定"
-        avg_2026 = consensus.get("consensus_avg_eps_2026")
-        avg_2027 = consensus.get("consensus_avg_eps_2027")
-        if avg_2026 and avg_2027 and avg_2026 > 0:
+        if self._has_consensus(consensus):
+            avg_2026 = consensus.get("consensus_avg_eps_2026")
+            avg_2027 = consensus.get("consensus_avg_eps_2027")
             raw = ((avg_2027 / avg_2026) - 1.0) * 100
             return round(min(max(raw, -20.0), 32.0), 2), "法人預估共識 2026→2027（上限 32%、下限 -20%）"
         hist = val_data.get("eps_ttm_growth_pct")
         if hist is not None:
             return round(min(max(hist, -20.0), 32.0), 2), "歷史近四季 EPS 年增率（非法人預估；上限 32%、下限 -20%）"
         return None, "沒有法人預估，也算不出歷史 EPS 成長率"
+
+    def _resolve_rating(self, dcf: dict, custom_growth_1_5, consensus: dict) -> tuple[str, bool]:
+        """沒有法人預估（且未自行指定成長率）時，不給買賣評級，避免跟體檢卡打架。"""
+        if custom_growth_1_5 is not None or self._has_consensus(consensus):
+            return dcf.get("rating", "評估中"), True
+        return "無法人預估，看體檢卡", False
 
     def _insufficient(self, stock_code, stock_name, reason):
         return (f"## {stock_code} {stock_name}：資料不足，不做估值\n\n- 原因：{reason}\n"
@@ -147,14 +158,18 @@ class UAnalyzeReporter:
 
         # 6. 編寫標準評分卡
         card = []
+        rating_str, has_rating = self._resolve_rating(dcf, custom_growth_1_5, consensus)
         fair_val_str = _safe_val(dcf.get('fair_value'), '元')
         upside_str = _safe_pct(dcf.get('upside_potential_pct'))
         limit_down_str = "【跌停鎖死】" if rt_quote.get("is_limit_down") else ""
-        card.append(f"# 【量化決策評分卡】{stock_code} {stock_name} ({dcf.get('rating', '評估中')})")
+        card.append(f"# 【量化決策評分卡】{stock_code} {stock_name} ({rating_str})")
         card.append(f"**即時現貨行情**：{price} 元 ({rt_quote.get('change_pct', 0.0):+}% {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
         if price_warning_str:
             card.append(f"> **[PRICE GUARD ALERT]** {price_warning_str}")
-        card.append(f"**模型核心**：正規化自由現金流/本業EPS折現 × 二維敏感度 | **DCF 合理價值**：{fair_val_str} | **潛在空間**：{upside_str}")
+        if has_rating:
+            card.append(f"**模型核心**：正規化自由現金流/本業EPS折現 × 二維敏感度 | **DCF 合理價值**：{fair_val_str} | **潛在空間**：{upside_str}")
+        else:
+            card.append(f"**評級狀態**：無法人預估，不給買賣評級（請看個股體檢卡 `holdings.card`） | **歷史外推試算價值（僅供參考）**：{fair_val_str}")
         card.append("")
 
         card.append("---")
@@ -177,7 +192,9 @@ class UAnalyzeReporter:
         card.append(f"- **折現率 (WACC)**：{custom_discount}% | **永續成長率**：2.0%")
         card.append(f"- **現金流結構拆解**：前5年現值 {_safe_val(dcf.get('pv_1_5'), '元')} | 6~10年現值 {_safe_val(dcf.get('pv_6_10'), '元')} | 終值現值 {_safe_val(dcf.get('pv_terminal'), '元')} (終值佔比: {_safe_pct(dcf.get('terminal_share_pct'))})")
         card.append(f"- **市場隱含預期 (Reverse DCF)**：當前市價 {price} 元隱含未來 5 年複合年成長率為 **{_safe_pct(dcf.get('implied_market_g1_pct'))}**")
-        if dcf.get('implied_market_g1_pct') is not None and dcf['implied_market_g1_pct'] < growth_1_5:
+        if not has_rating:
+            card.append("  ▶ **估值判定**：無法人預估，不以歷史成長率外推給評級，請看個股體檢卡。")
+        elif dcf.get('implied_market_g1_pct') is not None and dcf['implied_market_g1_pct'] < growth_1_5:
             card.append(f"  ▶ **Alpha 機會判定**：市場定價隱含成長率 ({_safe_pct(dcf['implied_market_g1_pct'])}) 低於假設成長率 ({growth_1_5}%，{growth_source})，可能被低估（假設成立才成立）。")
         else:
             card.append(f"  ▶ **風險預警**：市場定價隱含高成長預期，安全邊際相對受限。")
@@ -258,6 +275,7 @@ class UAnalyzeReporter:
 
 
         memo = []
+        rating_str, has_rating = self._resolve_rating(dcf, custom_growth_1_5, consensus)
         fair_val_str = _safe_val(dcf.get('fair_value'), '元')
         upside_str = _safe_pct(dcf.get('upside_potential_pct'))
         limit_down_str = "【跌停鎖死】" if rt_quote.get("is_limit_down") else ""
@@ -265,12 +283,18 @@ class UAnalyzeReporter:
         memo.append(f"**即時現貨行情**：{price} 元 ({rt_quote.get('change_pct', 0.0):+}% {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
         if price_warning_str:
             memo.append(f"> **[PRICE GUARD ALERT]** {price_warning_str}")
-        memo.append(f"**審查機構**：多空對沖基金投審會 | **評級定調**：{dcf.get('rating', '評估中')} | **DCF 基準合理價**：{fair_val_str} | **市價折溢價**：{upside_str}")
+        if has_rating:
+            memo.append(f"**審查機構**：多空對沖基金投審會 | **評級定調**：{rating_str} | **DCF 基準合理價**：{fair_val_str} | **市價折溢價**：{upside_str}")
+        else:
+            memo.append(f"**審查機構**：多空對沖基金投審會 | **評級定調**：{rating_str} | **歷史外推試算價（僅供參考）**：{fair_val_str}")
         memo.append("")
         memo.append("---")
         memo.append("## 一、 投資論點與核心變更邊界 (Investment Thesis & Falsification Criteria)")
         memo.append(f"1. **核心假說**：{stock_name} 具備產業定價權與技術護城河，核心本業獲利基底為 {_safe_val(base_param, '元/股')}。")
-        memo.append(f"2. **市場隱含預期 vs 實際動能**：市價目前僅反映 {_safe_pct(dcf.get('implied_market_g1_pct'))} 的 5 年年化成長，低於假設成長率 {growth_1_5}%（{growth_source}）。")
+        if has_rating:
+            memo.append(f"2. **市場隱含預期 vs 實際動能**：市價目前僅反映 {_safe_pct(dcf.get('implied_market_g1_pct'))} 的 5 年年化成長，低於假設成長率 {growth_1_5}%（{growth_source}）。")
+        else:
+            memo.append(f"2. **市場隱含預期**：市價隱含 5 年年化成長率 {_safe_pct(dcf.get('implied_market_g1_pct'))}（無法人預估，不做估值評級，請看體檢卡）。")
         memo.append("3. **反證證偽條件 (Exit Triggers)**：")
         memo.append("   - 若連續兩季合約負債金額出現 > 15% 衰退且未轉化為營業收入。")
         memo.append("   - 若單季營業利益率跌破近四季低點且同業毛利率未見同步下滑（代表競爭力流失而非產業系統風險）。")
