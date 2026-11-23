@@ -1,0 +1,251 @@
+"""多代理投委會「紅藍軍辯論＋單一勝負手（Key Debate / The Crux）」模組（模組 C）。
+
+功能：
+1. 讀取本機 private/data/ic_debates.json（gitignore）中經買方三角色（多方分析師 / 空方做空研究員 / 風控長）
+   審理並附一手數據出處的結構化辯論紀要。
+2. 尚未審理的持股自動提供透明的「數據爭議初稿（mode='data_draft'）」，絕不留空白、也絕不冒充 AI 辯論。
+3. 提供 CLI（`python -X utf8 -m holdings.debate <代號>`）：
+   - 若設定 GEMINI_API_KEY，優先走 Gemini 4 Hydrogen（無權限/429/403 才退 Gemini 3.8 Flash，思考程度固定 high 以上）
+     執行真實三角色投委會紅藍軍交鋒並寫回 private/data/ic_debates.json。
+   - 支援 `--import-json <檔案>` 匯入經人工／子代理查證的辯論紀要。
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from .portfolio import PRIVATE
+
+DEBATES_PATH = PRIVATE / "data" / "ic_debates.json"
+
+BANNED_PHRASES = ("強力買進", "建議買進", "建議賣出", "停損價", "買進訊號", "賣出訊號", "目標價")
+
+
+def load_debates(path: Path = DEBATES_PATH) -> dict[str, dict]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw.get("stocks", raw) if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_debates(stocks: dict[str, dict], path: Path = DEBATES_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"updated_at": dt.datetime.now().isoformat(timespec="seconds"), "stocks": stocks}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _mv(m: dict | None, k: str):
+    x = (m or {}).get(k)
+    return x.get("v") if isinstance(x, dict) else None
+
+
+def build_data_draft(row: dict, risk_info: dict | None = None) -> dict[str, Any]:
+    """對尚未跑過 AI 紅藍軍辯論的個股，從現有本機數據組出透明的「數據爭議初稿」。"""
+    m = row.get("m") or {}
+    c = row.get("card") or {}
+    dcf = c.get("dcf") or {}
+    fin = c.get("fin") or {}
+    fcf = fin.get("fcf") or {}
+    cyc = fin.get("cycle") or {}
+    rev = c.get("revenue") or m.get("revenue") or {}
+    cls = (c.get("lynch") or {}).get("class") or "未分類"
+    ind = rev.get("industry") or ("興櫃" if row.get("market") == "esb" else "未分類")
+
+    bull, bear = [], []
+    if rev.get("cum_yoy") is not None and rev["cum_yoy"] > 0:
+        bull.append({"point": f"累計月營收年增 {rev['cum_yoy']:+.1f}%，營收動能維持擴張", "cite": f"公開月營收 {rev.get('date') or ''}"})
+    elif rev.get("cum_yoy") is not None and rev["cum_yoy"] < 0:
+        bear.append({"point": f"累計月營收年減 {rev['cum_yoy']:+.1f}%，成長動能轉弱", "cite": f"公開月營收 {rev.get('date') or ''}"})
+
+    if dcf.get("implied") is not None and dcf.get("consensus_cagr") is not None:
+        gap = round(dcf["consensus_cagr"] - dcf["implied"], 1)
+        if gap >= 10:
+            bull.append({"point": f"反推 DCF 隱含成長僅 {dcf['implied']}%，明顯低於法人預估 {dcf['consensus_cagr']}%", "cite": "反推 DCF 模型"})
+        elif gap <= -10:
+            bear.append({"point": f"股價隱含成長 {dcf['implied']}% 高於法人預估 {dcf['consensus_cagr']}%，估值容錯率偏低", "cite": "反推 DCF 模型"})
+
+    if fcf.get("fcf") is not None:
+        if fcf["fcf"] > 0:
+            bull.append({"point": f"近四季自由現金流為正（轉化率 {fcf.get('conversion')}%），獲利有真實現金支撐", "cite": f"MOPS 季財報 {fin.get('quarter') or ''}"})
+        else:
+            bear.append({"point": f"近四季自由現金流為負（{fcf['fcf'] / 1e5:.1f} 億），持續消耗現金或高資本支出", "cite": f"MOPS 季財報 {fin.get('quarter') or ''}"})
+
+    if "警戒" in (cyc.get("stage") or ""):
+        bear.append({"point": f"存貨循環亮起「{cyc['stage']}」（{cyc.get('basis', '')}）", "cite": f"MOPS 季財報 {fin.get('quarter') or ''}"})
+
+    vs240, f20 = _mv(m, "vs_ma240"), _mv(m, "foreign_20d")
+    if vs240 is not None and vs240 < 0:
+        bear.append({"point": f"股價位處年線之下（{vs240:+.1f}%）" + (f"，近 20 日外資賣超 {f20:+,.0f} 張" if f20 and f20 < 0 else ""), "cite": "證交所／櫃買日 K 與籌碼"})
+    elif vs240 is not None and vs240 >= 0:
+        bull.append({"point": f"股價站穩年線之上（{vs240:+.1f}%），長線趨勢維持多頭結構", "cite": "證交所／櫃買日 K"})
+
+    if not bull:
+        bull.append({"point": "目前公開量化數據缺乏明顯多方優勢訊號，需搭配法說或產業一手資訊判斷", "cite": "本機公開資料庫"})
+    if not bear:
+        bear.append({"point": "目前未見重大量化紅燈，主要留意總體修正與跨持股高相關帶來的系統性波動", "cite": "本機公開資料庫"})
+
+    risk_note = "一般常態追蹤"
+    if risk_info:
+        risk_note = f"對本組合總風險貢獻 {risk_info['risk_pct']}%（原始權重 {risk_info['weight_norm']}%，60 日波動 {risk_info['vol60']}%，平均相關 {risk_info['avg_corr']:+.2f}）"
+    elif row.get("market") == "esb":
+        risk_note = "興櫃流動性與資訊揭露有限，宜嚴控總倉位上限"
+
+    stance = "資料不足（初稿）" if row.get("market") == "esb" else ("空方訊號較強（初稿）" if len(bear) > len(bull) else "多空分歧（初稿）")
+    key_debate = (
+        f"{row['name']}（{cls}）目前數據面主要拉鋸在於：「{bull[0]['point']}」與「{bear[0]['point']}」何者主導未來兩季走勢。"
+    )
+    return {
+        "mode": "data_draft",
+        "asof": dt.date.today().isoformat(),
+        "theme_tags": [ind],
+        "stance": stance,
+        "key_debate": key_debate,
+        "bull": bull[:3],
+        "bear": bear[:3],
+        "risk_officer": {"verdict": "依倉位上限與條件追蹤", "note": risk_note, "cite": "跨持股風險分解"},
+        "the_crux": {
+            "metric": "下季財報毛利率、自由現金流與月營收年增方向",
+            "timeline": "未來 1～2 個月月營收與下季季報",
+            "bull_trigger": "累計營收維持成長且守穩關鍵均線／法人轉買",
+            "bear_trigger": "營收年增轉負或基本面證偽條件續亮紅燈",
+        },
+    }
+
+
+def attach_debates(rows: list[dict], debates: dict[str, dict],
+                   analytics: dict | None = None) -> list[dict]:
+    """將紅藍軍辯論（正式審理或數據初稿）掛載進每檔 row['debate'] 並回傳精選摘要清單。"""
+    rc_map = {x["code"]: x for x in ((analytics or {}).get("risk_contrib") or [])}
+    summary_list = []
+    for r in rows:
+        code = r.get("code")
+        rc = rc_map.get(code) if code else None
+        if code and code in debates:
+            db = dict(debates[code])
+            db["mode"] = db.get("mode") or "ic_debate"
+            # 即時注入本組合專屬的動態風險貢獻數據（讓同一檔在不同朋友的組合裡顯示各自真實風險占比！）
+            if rc:
+                ro = dict(db.get("risk_officer") or {})
+                w_desc = (
+                    f"上市櫃權重 {rc['weight_norm']}%（全組合原比重 {rc['raw_weight']}%）"
+                    if abs(rc["weight_norm"] - rc["raw_weight"]) >= 0.5
+                    else f"在本組合佔權重 {rc['weight_norm']}%"
+                )
+                ro["portfolio_risk"] = f"{w_desc}，實際製造 {rc['risk_pct']}% 總波動風險（60 日波動 {rc['vol60']}%，與他股均相關 {rc['avg_corr']:+.2f}）"
+                db["risk_officer"] = ro
+        else:
+            db = build_data_draft(r, rc)
+        r["debate"] = db
+        summary_list.append({
+            "code": code,
+            "name": r["name"],
+            "weight": r.get("weight", 0.0),
+            "mode": db["mode"],
+            "stance": db.get("stance", ""),
+            "theme_tags": db.get("theme_tags") or [],
+            "key_debate": db.get("key_debate", ""),
+            "bull": db.get("bull") or [],
+            "bear": db.get("bear") or [],
+            "risk_officer": db.get("risk_officer") or {},
+            "the_crux": db.get("the_crux") or {},
+            "asof": db.get("asof", ""),
+        })
+    return summary_list
+
+
+def _call_gemini_debate(prompt: str, api_key: str) -> dict:
+    """依個人規則直呼 Gemini API：優先 gemini-4-hydrogen，無權限/429/403 退 gemini-3.8-flash，思考程度 high。"""
+    models = ("gemini-4-hydrogen", "gemini-3.8-flash")
+    last_err = None
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        body = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingLevel": "HIGH"},
+            },
+        }).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                j = json.loads(resp.read().decode("utf-8"))
+                txt = j["candidates"][0]["content"]["parts"][-1]["text"]
+                return json.loads(txt)
+        except urllib.error.HTTPError as e:
+            last_err = f"{model} HTTP {e.code}"
+            if e.code in (403, 404, 429):
+                continue
+            raise
+    raise RuntimeError(f"Gemini API 調用失敗：{last_err}")
+
+
+def run_debate_for_code(code: str, store=None) -> dict:
+    """為單一代號執行 AI 多代理投委會紅藍軍辯論並寫回 private/data/ic_debates.json。"""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("未設定環境變數 GEMINI_API_KEY；可設定後重跑，或用 --import-json 匯入辯論結果。")
+    from .card import build_card
+    from .store import Store
+
+    st = store or Store()
+    card = build_card(code, st)
+    prompt = (
+        "你是頂級買方基金的投資委員會（由多方分析師、空方做空研究員、風控長三人組成）。"
+        "請根據以下真實財務、估值與籌碼 JSON，用繁體中文（台灣用語）輸出嚴格 JSON 物件，欄位包含："
+        "theme_tags(陣列,2-3個真實產業敘事標籤), stance(短句如'多空高度分歧'/'空方佔優'/'多方佔優'), "
+        "key_debate(一句直擊市場核心矛盾), bull(陣列3項,{point,cite}), bear(陣列3項,{point,cite}), "
+        "risk_officer({verdict,note,cite}), the_crux({metric,timeline,bull_trigger,bear_trigger})。"
+        "嚴禁使用買進、賣出、目標價、停損價等推介禁語，嚴禁編造 JSON 外數字。\n\n"
+        + json.dumps(card, ensure_ascii=False)[:12000]
+    )
+    out = _call_gemini_debate(prompt, api_key)
+    out["mode"] = "ic_debate"
+    out["asof"] = dt.date.today().isoformat()
+    all_d = load_debates()
+    all_d[code] = out
+    save_debates(all_d)
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="多代理投委會紅藍軍辯論管理工具")
+    ap.add_argument("codes", nargs="*", help="要執行 AI 投委會辯論的股票代號")
+    ap.add_argument("--import-json", help="從指定 JSON 檔合併匯入投委會辯論紀要")
+    ap.add_argument("--list", action="store_true", help="列出目前已收錄的投委會辯論清單")
+    a = ap.parse_args(argv)
+
+    if a.import_json:
+        inc = json.loads(Path(a.import_json).read_text(encoding="utf-8"))
+        inc_stocks = inc.get("stocks", inc)
+        cur = load_debates()
+        cur.update(inc_stocks)
+        save_debates(cur)
+        print(f"已匯入 {len(inc_stocks)} 檔投委會辯論至 {DEBATES_PATH}（累計 {len(cur)} 檔）")
+        return 0
+
+    if a.list or not a.codes:
+        cur = load_debates()
+        print(f"目前收錄 {len(cur)} 檔投委會紅藍軍辯論（{DEBATES_PATH}）：")
+        for c, v in cur.items():
+            print(f"  {c}: [{v.get('stance', '')}] {v.get('key_debate', '')[:50]}...")
+        return 0
+
+    for code in a.codes:
+        res = run_debate_for_code(code)
+        print(f"完成 {code} 投委會紅藍軍辯論：[{res.get('stance')}] {res.get('key_debate')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

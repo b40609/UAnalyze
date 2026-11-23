@@ -621,6 +621,55 @@ with _patch.object(urep_mod, "get_realtime_quote", return_value={"current_price"
 check("B3 修正：IC Memo 二維敏感度矩陣實際輸出數據列且不含寫死護城河吹捧",
       "| **10%** | 150.0 元 (15.0%) |" in memo_txt and "具備產業定價權與技術護城河" not in memo_txt)
 
+# 8. 2026 模組 A（PCA 隱性共振 X 光＋風險貢獻＋跨產業主題重疊）與模組 B（急跌段＋降共振劇本）
+from holdings import analytics as an_mod, debate as db_mod
+an_rows = list(xr_in) + [
+    {"code": "7999", "name": "興櫃矽光", "market": "esb", "weight": 15.0, "m": {}, "card": {}},
+]
+mock_debates = {
+    "1001": {
+        "mode": "ic_debate", "asof": "2026-11-23", "theme_tags": ["矽光子 / CPO", "AI 資料中心"],
+        "stance": "多空高度分歧", "key_debate": "測試核心爭議：高本益比能否靠量產兌現。",
+        "bull": [{"point": "月營收年增 40%", "cite": "公開月營收"}],
+        "bear": [{"point": "本益比處 5 年上緣", "cite": "BWIBBU"}],
+        "risk_officer": {"verdict": "單檔倉位警戒", "note": "波動偏高", "cite": "風險分解"},
+        "the_crux": {"metric": "下季毛利率", "timeline": "下季法說", "bull_trigger": "毛利率 > 30%", "bear_trigger": "毛利率 < 25%"},
+    },
+    "7999": {"mode": "ic_debate", "theme_tags": ["矽光子 / CPO"], "stance": "資料不足", "key_debate": "興櫃早期驗證。", "bull": [], "bear": [], "risk_officer": {}, "the_crux": {}},
+}
+an = an_mod.compute_portfolio_analytics(an_rows, xr_st, debates=mock_debates, review=rv_full)
+rc_sum = sum(x["risk_pct"] for x in an.get("risk_contrib", []))
+cpo_cluster = next((t for t in an.get("theme_clusters", []) if t["theme"] == "矽光子 / CPO"), None)
+extra_p = (an.get("replay_meta") or {}).get("extra_preset") or {}
+extra_w_sum = sum((extra_p.get("weights") or {}).values())
+
+check("2026 模組 A：PCA 有效獨立押注數與第一主成分解釋變異比計算合理",
+      an.get("eligible_count") == 3 and 1.0 <= an.get("effective_bets", 0) <= 3.0 and 40.0 <= an.get("pc1_var_pct", 0) <= 100.0)
+check("2026 模組 A：邊際風險貢獻比（risk_pct）總和約 100% 且列出波動與均相關",
+      99.0 <= rc_sum <= 101.0 and len(an.get("risk_contrib", [])) == 3 and all(x.get("vol60", 0) > 0 for x in an["risk_contrib"]))
+check("2026 模組 A：高共振連線（edges）抓出甲×乙（corr > 0.95）與大跌條件傳染",
+      bool(an.get("edges")) and an["edges"][0]["corr"] > 0.95 and an["edges"][0]["code_a"] == "1001" and an["edges"][0]["code_b"] == "1002")
+check("2026 模組 A：跨產業隱性敘事重疊（theme_clusters）納入興櫃並加總權重",
+      cpo_cluster is not None and cpo_cluster["count"] == 2 and abs(cpo_cluster["weight"] - 55.0) < 0.2)
+check("2026 模組 B：replay_meta 產出降共振＋20% 現金劇本（總和約 100%）",
+      extra_p.get("id") == "de_correlate" and (extra_p.get("weights") or {}).get("CASH") == 20.0 and 99.0 <= extra_w_sum <= 101.0)
+
+# 9. 2026 模組 C（多代理投委會紅藍軍辯論掛載、動態風險注入、初稿退回與合規禁語檢查）
+db_rows = [dict(r) for r in an_rows]
+db_summary = db_mod.attach_debates(db_rows, mock_debates, analytics=an)
+db_1001 = next(x for x in db_rows if x["code"] == "1001")["debate"]
+db_1002 = next(x for x in db_rows if x["code"] == "1002")["debate"]
+check("2026 模組 C：已收錄個股掛載正式 ic_debate 並動態注入本組合專屬風險占比",
+      db_1001["mode"] == "ic_debate" and "總波動風險" in (db_1001.get("risk_officer") or {}).get("portfolio_risk", ""))
+check("2026 模組 C：未收錄個股自動生成透明 data_draft 初稿且含單一勝負手",
+      db_1002["mode"] == "data_draft" and bool(db_1002.get("bull")) and bool(db_1002.get("bear")) and bool((db_1002.get("the_crux") or {}).get("metric")))
+all_db_txt = json.dumps(db_summary, ensure_ascii=False)
+real_debates = db_mod.load_debates()
+if real_debates:
+    all_db_txt += json.dumps(real_debates, ensure_ascii=False)
+check("2026 模組 C：投委會辯論與本機 ic_debates.json 嚴格不含買賣推介禁語",
+      not any(w in all_db_txt for w in db_mod.BANNED_PHRASES))
+
 
 def test_holdings_all_checks():
     failed = [name for name, cond in results if not cond]

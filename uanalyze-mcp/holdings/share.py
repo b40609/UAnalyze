@@ -167,10 +167,10 @@ _LINK_UNLOCK_TEMPLATE = """<!doctype html>
 <style>
 :root{--bg:#f6f6f4;--text:#686d75;--sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif}
 @media (prefers-color-scheme:dark){:root{--bg:#141517;--text:#8e949d}}
-body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);text-align:center}
+body.unlock-shell{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);text-align:center}
 </style>
 </head>
-<body>
+<body class="unlock-shell">
 <p id="msg">載入中…</p>
 <script>
 (() => {
@@ -198,6 +198,9 @@ async function unlock() {
     const buf = await crypto.subtle.decrypt({name: 'AES-GCM', iv: b64(BLOB.iv)}, key, b64(BLOB.ct));
     const html = new TextDecoder('utf-8').decode(buf);
     try { localStorage.setItem(STORE_KEY, k); } catch (e) {}
+    if (document.readyState === 'loading') {
+      await new Promise(r => document.addEventListener('DOMContentLoaded', r, {once: true}));
+    }
     document.open();
     document.write(html);
     document.close();
@@ -234,7 +237,7 @@ _UNLOCK_TEMPLATE = """<!doctype html>
 :root{--bg:#f6f6f4;--surface:#ffffff;--line:rgba(28,30,33,.14);--text:#1c1e21;--muted:#686d75;--accent:#22477a;--err:#b8382a;--sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif}
 @media (prefers-color-scheme:dark){:root{--bg:#141517;--surface:#1b1c1f;--line:rgba(230,232,235,.15);--text:#e7e8ea;--muted:#8e949d;--accent:#8fb0dc;--err:#e06a5a}}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--text);font:15px/1.5 var(--sans)}
+body.unlock-shell{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--text);font:15px/1.5 var(--sans)}
 .box{width:min(380px,100%);background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:28px 24px;box-shadow:0 4px 20px rgba(0,0,0,.04)}
 h1{font-size:18px;font-weight:600;margin:0 0 6px}
 p.sub{margin:0 0 18px;font-size:13px;color:var(--muted)}
@@ -250,7 +253,7 @@ button.primary:disabled{opacity:.6;cursor:wait}
 .msg.err{color:var(--err)}
 </style>
 </head>
-<body>
+<body class="unlock-shell">
 <main class="box">
   <h1>存取驗證</h1>
   <p class="sub">此報告已於瀏覽器端加密保護，請輸入專屬密碼開啟。</p>
@@ -306,6 +309,9 @@ async function openWith(pw, save) {
       if (save) localStorage.setItem(STORE_KEY, pw.trim());
       else localStorage.removeItem(STORE_KEY);
     } catch (e) {}
+    if (document.readyState === 'loading') {
+      await new Promise(r => document.addEventListener('DOMContentLoaded', r, {once: true}));
+    }
     document.open();
     document.write(html);
     document.close();

@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 
 from . import alerts as al
+from .analytics import compute_portfolio_analytics
+from .debate import attach_debates, load_debates
 from .metrics import PRICE_DAYS, branch_metrics, chip_metrics, price_metrics, ua_metrics
 from .card import build_card
 from .portfolio import PRIVATE, load, other_portfolios, resolve_codes
@@ -152,13 +154,16 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
                               "basis": "、".join(f"{a['name']} {a['text'].replace('單日跌 ', '')}" for a in drops),
                               "date": drops[0]["date"], "src": drops[0]["src"]})
     review = build_portfolio_review(rows, store, mode="weights" if weights_only else "holdings", portfolio_meta=portfolio)
+    debates_raw = load_debates() if with_cards else {}
+    analytics = compute_portfolio_analytics(rows, store, debates=debates_raw, review=review)
+    debates_list = attach_debates(rows, debates_raw, analytics=analytics)
     data = {
         "title": title, "mode": "weights" if weights_only else "holdings", "nav": nav or [],
         "ua_notice": ua_notice(),
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "holdings_asof": asof, "ua_asof": next(iter(ua_now.values()), {}).get("_asof"),
         "last_trading_day": store.latest_date("prices"), "missing_codes": missing,
-        "portfolio": portfolio, "review": review, "rows": rows,
+        "portfolio": portfolio, "analytics": analytics, "debates": debates_list, "review": review, "rows": rows,
         "changes": [a for a in all_alerts if a["level"] == "change"],
         "watch": [a for a in all_alerts if a["level"] == "watch"],
         "thresholds": al.THRESHOLDS,

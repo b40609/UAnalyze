@@ -23,8 +23,8 @@
   --text:#e7e8ea;--text2:#a9adb3;--muted:#767a80;--accent:#8fb0dc;--accent-weak:rgba(143,176,220,.10);
   --up:#e06a5a;--down:#5fb487;--warn:#d6a24a;--warn-weak:rgba(214,162,74,.12);}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans)}
-.wrap{max-width:1600px;margin:0 auto;padding:24px 32px 48px}
+body{margin:0;padding:0;display:block;text-align:left;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans)}
+.wrap{width:100%;max-width:1600px;margin:0 auto;padding:24px 32px 48px}
 header{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:24px}
 h1{font-size:20px;font-weight:500;margin:0}
 .meta{color:var(--muted);font:12px/1.5 var(--mono)}
@@ -207,7 +207,46 @@ table.rtable tr.clk{cursor:pointer}table.rtable tr.clk:hover{background:var(--ra
 .sb-sl{display:flex;flex-direction:column;gap:3px;font-size:12px}
 .sb-slh{display:flex;justify-content:space-between;align-items:center;gap:6px}
 .sb-sl input[type=range]{width:100%;accent-color:var(--accent);margin:0}
-@media (max-width:900px){.wrap{padding:14px}.stats{grid-template-columns:1fr 1fr}.grid2,.rv-buckets,.rv-grid2,.stress-grid{grid-template-columns:1fr}.rv-vitals,.xray-kpis,.sb-kpis{grid-template-columns:1fr 1fr}.rv-p6{grid-template-columns:1fr 1fr}.kv{grid-template-columns:1fr}.vmwrap{margin-left:0}}
+/* 2026 A+B+C 旗艦主舞台：共振網路圖、雙層水下回撤沙盒、多代理投委會紅藍軍辯論 */
+.theme-strip{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 12px}
+.theme-pill{display:inline-block;padding:6px 10px;border-radius:8px;border:1px solid rgba(184,56,42,.32);background:rgba(184,56,42,.07);font-size:12px;line-height:1.5;color:var(--text)}
+.theme-pill b{color:var(--up)}
+.net-grid{display:grid;grid-template-columns:1.15fr 1fr;gap:14px;align-items:start;margin-top:10px}
+.net-box{background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.net-box svg{width:100%;height:auto;display:block}
+.net-node{cursor:pointer}
+.net-node circle{transition:stroke-width .15s var(--ease),opacity .15s var(--ease)}
+.rc-list{display:flex;flex-direction:column;gap:7px}
+.rc-row{font-size:12px}
+.rc-top{display:flex;justify-content:space-between;gap:8px;margin-bottom:3px}
+.rc-bars{display:flex;flex-direction:column;gap:2px}
+.rc-b{height:5px;border-radius:3px;background:var(--line)}
+.rc-b i{display:block;height:100%;border-radius:3px}
+.rc-b.w i{background:var(--muted);opacity:.65}
+.rc-b.r i{background:var(--accent)}
+.rc-b.r.over i{background:var(--up)}
+.sb-bar-row{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin:8px 0 10px}
+.ic-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:10px}
+.ic-card{background:var(--raised);border:1px solid var(--line2);border-radius:11px;padding:14px 16px;display:flex;flex-direction:column;gap:8px}
+.ic-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.ic-title{font-size:14px;font-weight:600;cursor:pointer;color:var(--text)}
+.ic-title:hover{color:var(--accent);text-decoration:underline}
+.ic-tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px}
+.ic-tag{font-size:11px;padding:1px 6px;border-radius:5px;background:var(--accent-weak);color:var(--accent)}
+.ic-q{font-size:13px;line-height:1.55;margin:0;padding:8px 10px;border-left:3px solid var(--accent);background:var(--surface);border-radius:0 7px 7px 0;font-weight:500}
+.ic-sides{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.ic-side{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:12px}
+.ic-side.bull{border-top:2px solid var(--down)}.ic-side.bear{border-top:2px solid var(--up)}
+.ic-side h4{margin:0 0 6px;font-size:12px;font-weight:600}
+.ic-side.bull h4{color:var(--down)}.ic-side.bear h4{color:var(--up)}
+.ic-side ul{margin:0;padding-left:15px;line-height:1.5}
+.ic-side li{margin:4px 0}
+.ic-cite{display:inline-block;font:10px var(--mono);color:var(--muted);margin-left:4px}
+.ic-crux{background:var(--warn-weak);border:1px solid rgba(154,100,18,.28);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.5}
+.ic-ro{font-size:12px;color:var(--text2);line-height:1.5;border-top:1px dashed var(--line);padding-top:7px}
+details.legacy-fold{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 16px}
+details.legacy-fold summary{cursor:pointer;font-size:14px;font-weight:600;color:var(--text)}
+@media (max-width:900px){.wrap{padding:14px}.stats{grid-template-columns:1fr 1fr}.grid2,.rv-buckets,.rv-grid2,.stress-grid,.net-grid,.ic-grid,.ic-sides{grid-template-columns:1fr}.rv-vitals,.xray-kpis,.sb-kpis{grid-template-columns:1fr 1fr}.rv-p6{grid-template-columns:1fr 1fr}.kv{grid-template-columns:1fr}.vmwrap{margin-left:0}}
 </style>
 </head>
 <body>
@@ -265,7 +304,7 @@ table.rtable tr.clk{cursor:pointer}table.rtable tr.clk:hover{background:var(--ra
 
 <aside class="detail" id="detail" aria-hidden="true"></aside>
 
-<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js" integrity="sha384-OK7vELvjHdhUFi31JYioPIcRHTROLdcDa6ZsNWgvgLaKj+9JqhU0Ad8g4wz3CXjA" crossorigin="anonymous"></script>
+<script async src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js" integrity="sha384-OK7vELvjHdhUFi31JYioPIcRHTROLdcDa6ZsNWgvgLaKj+9JqhU0Ad8g4wz3CXjA" crossorigin="anonymous"></script>
 <script>
 const DATA = /*__DATA__*/null;
 const $ = s => document.querySelector(s);
@@ -360,7 +399,81 @@ function pDotHtml(p) {
   return `<span class="pdot ${p.status}" title="${esc(p.note || '')}">${sym}</span>`;
 }
 
-let sbWeights = null, sbActivePreset = 'orig';
+let sbWeights = null, sbActivePreset = 'orig', sbWindow = 'all', netSelected = null;
+
+function corrNetworkSvg(an) {
+  if (!an || !an.codes || an.codes.length < 2) return '';
+  const n = an.codes.length, W = 440, H = 310, cx = W / 2, cy = H / 2, R = n <= 8 ? 112 : 124;
+  const rcMap = {}; (an.risk_contrib || []).forEach(x => rcMap[x.code] = x);
+  const pos = an.codes.map((c, i) => {
+    const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+    return {code: c, name: an.names[i], x: cx + R * Math.cos(ang), y: cy + R * Math.sin(ang), rc: rcMap[c] || {}};
+  });
+  const edges = (an.edges || []).filter(e => e.corr >= 0.32).slice(0, 18);
+  const edgeSvg = edges.map(e => {
+    const a = pos[e.i], b = pos[e.j]; if (!a || !b) return '';
+    const hi = netSelected && (a.code === netSelected || b.code === netSelected);
+    const dim = netSelected && !hi;
+    const sw = Math.max(1.2, (e.corr - 0.25) * 7.5);
+    const col = e.corr >= 0.55 ? 'var(--up)' : e.corr >= 0.42 ? 'var(--warn)' : 'var(--accent)';
+    const op = dim ? 0.12 : (hi ? 0.95 : 0.55);
+    return `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${col}" stroke-width="${sw.toFixed(1)}" stroke-opacity="${op}"><title>${esc(e.a)} × ${esc(e.b)}：相關 +${e.corr.toFixed(2)}${e.tail_drop_pct != null ? `｜大跌日平均連坐 ${e.tail_drop_pct}%` : ''}</title></line>`;
+  }).join('');
+  const nodeSvg = pos.map(p => {
+    const r = Math.max(13, Math.min(24, 11 + Math.sqrt(p.rc.risk_pct || 10) * 1.9));
+    const over = (p.rc.risk_diff || 0) >= 3.0;
+    const isSel = netSelected === p.code;
+    const fill = over ? 'rgba(184,56,42,.16)' : 'var(--surface)';
+    const stroke = isSel ? 'var(--accent)' : (over ? 'var(--up)' : 'var(--line2)');
+    return `<g class="net-node" data-net="${esc(p.code)}">
+      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2.6 : 1.5}"/>
+      <text x="${p.x.toFixed(1)}" y="${(p.y + 3).toFixed(1)}" text-anchor="middle" font-size="${n > 14 ? 9 : 10}" font-weight="600" fill="var(--text)">${esc(p.name.slice(0, 4))}</text>
+      <title>${esc(p.name)}（${esc(p.code)}）：權重 ${p.rc.weight_norm ?? '–'}% → 風險貢獻 ${p.rc.risk_pct ?? '–'}%（60日波動 ${p.rc.vol60 ?? '–'}%）</title>
+    </g>`;
+  }).join('');
+  let focusNote = '點擊任一節點查看與它高度共振的綁定持股；紅框代表風險貢獻高於原始權重。';
+  if (netSelected) {
+    const idx = an.codes.indexOf(netSelected);
+    if (idx >= 0) {
+      const partners = edges.filter(e => e.i === idx || e.j === idx).slice(0, 4).map(e => {
+        const other = e.i === idx ? e.b : e.a;
+        return `<b>${esc(other)}</b> (+${e.corr.toFixed(2)}${e.co_drop_prob != null ? `，大跌同跌 ${e.co_drop_prob}%` : ''})`;
+      });
+      focusNote = `<b>${esc(an.names[idx])}</b> 高度共振夥伴：${partners.length ? partners.join('、') : '與其他持股共振度相對低（分散效果較佳）'}`;
+    }
+  }
+  return `<div class="net-box">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px">
+      <b style="font-size:13px">跨持股共振網路圖（線越粗越紅＝越容易一跌全跌）</b>
+      ${netSelected ? '<button type="button" class="toggle" id="net-clr" style="font-size:11px;color:var(--accent);background:none;border:0;cursor:pointer">清除選取</button>' : ''}
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="跨持股共振網路圖">${edgeSvg}${nodeSvg}</svg>
+    <p class="meta" id="net-focus" style="margin:4px 0 0">${focusNote}</p>
+  </div>`;
+}
+
+function riskContribBlock(an) {
+  if (!an || !an.risk_contrib || !an.risk_contrib.length) return '';
+  const items = an.risk_contrib.slice(0, 8);
+  const mx = Math.max(...items.map(x => Math.max(x.weight_norm, x.risk_pct)), 20);
+  return `<div class="net-box">
+    <b style="font-size:13px">真實風險貢獻 vs 原始權重（抓出吃掉最多波動的元兇）</b>
+    <p class="meta" style="margin:3px 0 8px">灰條＝資金權重比｜藍／紅條＝實際製造的組合波動貢獻比（紅色代表超標放大風險）</p>
+    <div class="rc-list">${items.map(x => {
+      const over = x.risk_diff >= 2.5;
+      return `<div class="rc-row">
+        <div class="rc-top">
+          <span><b>${esc(x.name)}</b> <span class="mut">波動 ${fmt(x.vol60, 0)}% · 均相關 ${x.avg_corr.toFixed(2)}</span></span>
+          <span class="num">${fmt(x.weight_norm, 1)}% → <b class="${over ? 'up' : ''}">${fmt(x.risk_pct, 1)}%</b></span>
+        </div>
+        <div class="rc-bars">
+          <div class="rc-b w"><i style="width:${(x.weight_norm / mx * 100).toFixed(1)}%"></i></div>
+          <div class="rc-b r ${over ? 'over' : ''}"><i style="width:${(x.risk_pct / mx * 100).toFixed(1)}%"></i></div>
+        </div>
+      </div>`;
+    }).join('')}</div>
+  </div>`;
+}
 
 function corrHeatmapSvg(xray) {
   if (!xray || !xray.labels || !xray.matrix || xray.labels.length < 2) return '';
@@ -391,36 +504,43 @@ function corrHeatmapSvg(xray) {
   return `<div class="corr-wrap"><svg viewBox="0 0 ${W} ${H}" style="width:${Math.min(W, 820)}px" role="img" aria-label="跨持股相關係數熱圖">${cells}</svg></div>`;
 }
 
-function xrayBlock(xray) {
+function xrayBlock(xray, an) {
   if (!xray || !xray.n_stocks) return '';
-  const enbCls = xray.enb_weighted <= 2.5 ? 'warn' : xray.enb_weighted >= 5 ? 'good' : '';
-  const topHtml = (xray.top_pairs || []).length ? `<div class="rv-scroll"><table class="rtable"><thead><tr><th>高共振持股配對</th><th class="num">全期相關</th><th class="num">大跌日相關</th><th class="num">大跌日同跌</th><th class="num">重疊日數</th></tr></thead><tbody>${xray.top_pairs.map(p => `
-    <tr><td><b>${esc(p.a_name)}</b> × <b>${esc(p.b_name)}</b></td><td class="num"><span class="${p.corr >= 0.5 ? 'up' : ''}">${p.corr >= 0 ? '+' : ''}${p.corr.toFixed(2)}</span></td><td class="num">${p.tail_corr == null ? '–' : (p.tail_corr >= 0 ? '+' : '') + p.tail_corr.toFixed(2)}</td><td class="num">${p.codrop_pct == null ? '–' : fmt(p.codrop_pct, 0) + '%'}</td><td class="num mut">${p.days}</td></tr>`).join('')}</tbody></table></div>` : '';
-  const divHtml = (xray.diversifiers || []).length ? `<p class="meta" style="margin:8px 0 0">相對低相關配對：${xray.diversifiers.map(p => `${esc(p.a_name)}×${esc(p.b_name)} (${p.corr.toFixed(2)})`).join('、')}</p>` : '';
-  return `<div class="rv-card">
-    <h3>跨持股隱性共振 X 光（有效獨立押注數 ENB · 零 AI 成本真實日 K 實算）</h3>
-    <p class="rv-hl" style="font-size:14px;margin:0 0 8px">${esc(xray.summary)}</p>
+  const enb = (an && an.effective_bets) || xray.enb_weighted;
+  const enbCls = enb <= 2.5 ? 'warn' : enb >= 5 ? 'good' : '';
+  const themes = (an && an.theme_clusters) || [];
+  const themeHtml = themes.length ? `<div class="theme-strip">${themes.slice(0, 4).map(t =>
+    `<span class="theme-pill">隱性主題重疊：<b>${esc(t.theme)}</b> ${t.count} 檔（${fmt(t.weight, 1)}%：${esc(t.members.join('、'))}）</span>`
+  ).join('')}</div>` : '';
+  const topHtml = (xray.top_pairs || []).length ? `<div class="rv-scroll" style="margin-top:10px"><table class="rtable"><thead><tr><th>高共振持股配對</th><th class="num">全期相關</th><th class="num">大跌日相關</th><th class="num">大跌日同跌機率</th><th class="num">重疊日數</th></tr></thead><tbody>${xray.top_pairs.map(p => `
+    <tr><td><b>${esc(p.a_name)}</b> × <b>${esc(p.b_name)}</b></td><td class="num"><span class="${p.corr >= 0.45 ? 'up' : ''}">${p.corr >= 0 ? '+' : ''}${p.corr.toFixed(2)}</span></td><td class="num">${p.tail_corr == null ? '–' : (p.tail_corr >= 0 ? '+' : '') + p.tail_corr.toFixed(2)}</td><td class="num">${p.codrop_pct == null ? '–' : fmt(p.codrop_pct, 0) + '%'}</td><td class="num mut">${p.days}</td></tr>`).join('')}</tbody></table></div>` : '';
+  const divHtml = (xray.diversifiers || []).length ? `<p class="meta" style="margin:8px 0 0">相對低相關分散配對：${xray.diversifiers.map(p => `${esc(p.a_name)}×${esc(p.b_name)} (${p.corr.toFixed(2)})`).join('、')}</p>` : '';
+  return `<div class="rv-card" id="xray-card">
+    <h3>A｜跨持股「隱性共振 X 光」（打破假分散餅圖）</h3>
+    <p class="rv-hl" style="font-size:14px;margin:0 0 8px">${esc(xray.summary)}${an && an.pc1_var_pct ? ` 第一大共同景氣因子單獨解釋了整包持股 ${fmt(an.pc1_var_pct, 1)}% 的每日波動。` : ''}</p>
+    ${themeHtml}
     <div class="xray-kpis">
-      <div class="kpi-mini"><div class="kn">加權有效獨立押注</div><div class="kv2 ${enbCls}">${fmt(xray.enb_weighted, 1)} 檔</div><div class="kd">實際持有 ${xray.n_stocks} 檔上市櫃</div></div>
-      <div class="kpi-mini"><div class="kn">等權近似押注數</div><div class="kv2">${fmt(xray.enb_equal, 1)} 檔</div><div class="kd">假設平均配重時之獨立度</div></div>
-      <div class="kpi-mini"><div class="kn">平均兩兩相關係數</div><div class="kv2 ${xray.avg_corr >= 0.35 ? 'warn' : ''}">${xray.avg_corr.toFixed(2)}</div><div class="kd">越接近 1 越容易同漲同跌</div></div>
+      <div class="kpi-mini"><div class="kn">有效獨立押注數（ENB）</div><div class="kv2 ${enbCls}">${fmt(enb, 1)} 檔</div><div class="kd">表面持有 ${xray.n_stocks} 檔上市櫃</div></div>
+      <div class="kpi-mini"><div class="kn">第一共同因子解釋力</div><div class="kv2 ${an && an.pc1_var_pct >= 45 ? 'warn' : ''}">${an && an.pc1_var_pct != null ? fmt(an.pc1_var_pct, 1) + '%' : '–'}</div><div class="kd">越高代表越像押在同一張單</div></div>
+      <div class="kpi-mini"><div class="kn">平均兩兩相關係數</div><div class="kv2 ${xray.avg_corr >= 0.35 ? 'warn' : ''}">${xray.avg_corr.toFixed(2)}</div><div class="kd">組合年化波動 ${an && an.port_vol_pct != null ? fmt(an.port_vol_pct, 1) + '%' : '–'}</div></div>
       <div class="kpi-mini"><div class="kn">高共振配對（>= 0.50）</div><div class="kv2 ${xray.high_corr_pairs > 0 ? 'warn' : 'good'}">${xray.high_corr_pairs} 組</div><div class="kd">大盤修正期最易同步回撤</div></div>
     </div>
-    ${topHtml}${divHtml}
-    ${viewMode === 'plain' ? '' : corrHeatmapSvg(xray)}
+    ${an && an.codes ? `<div class="net-grid">${corrNetworkSvg(an)}${riskContribBlock(an)}</div>` : ''}
+    ${viewMode === 'plain' ? '' : topHtml + divHtml + corrHeatmapSvg(xray)}
   </div>`;
 }
 
-function evalSandbox(sb, xray, simWeights) {
+function evalSandbox(sb, xray, simWeights, startIdx = 0) {
   const S = sb.series, T = sb.dates.length;
+  const s0 = Math.max(0, Math.min(startIdx, T - 20));
   const origW = S.map(s => s.weight);
   const simW = S.map(s => Number(simWeights[s.code] ?? s.weight));
   const origTotal = origW.reduce((a, b) => a + b, 0) || 100;
   const simTotal = simW.reduce((a, b) => a + b, 0);
   const runCurve = (ws, baseTotal) => {
-    const eq = [100];
-    const rets = [];
-    for (let t = 1; t < T; t++) {
+    const eq = [100], ddArr = [0], rets = [];
+    let peak = 100, mdd = 0;
+    for (let t = s0 + 1; t < T; t++) {
       let availW = 0, weightedRet = 0;
       for (let i = 0; i < S.length; i++) {
         const p0 = S[i].prices[t - 1], p1 = S[i].prices[t];
@@ -429,29 +549,29 @@ function evalSandbox(sb, xray, simWeights) {
           weightedRet += (ws[i] / baseTotal) * (p1 / p0 - 1);
         }
       }
-      // 若當日部分晚上市持股無價，只按已上市部位正規化，保留真實現金比例
       const activeTotal = Math.max(availW, baseTotal);
       const r = availW > 0 ? (weightedRet * baseTotal / activeTotal) : 0;
       rets.push(r);
-      eq.push(eq[eq.length - 1] * (1 + r));
+      const nv = eq[eq.length - 1] * (1 + r);
+      eq.push(nv);
+      if (nv > peak) peak = nv;
+      const dd = (nv / peak - 1) * 100;
+      ddArr.push(dd);
+      if (dd < mdd) mdd = dd;
     }
-    let peak = eq[0], mdd = 0;
-    for (const v of eq) { if (v > peak) peak = v; const dd = v / peak - 1; if (dd < mdd) mdd = dd; }
     const totRet = (eq[eq.length - 1] / eq[0] - 1) * 100;
     const mean = rets.reduce((a, b) => a + b, 0) / Math.max(1, rets.length);
     const variance = rets.reduce((a, r) => a + (r - mean) ** 2, 0) / Math.max(1, rets.length - 1);
     const annVol = Math.sqrt(variance * 252) * 100;
     const annRet = (Math.pow(eq[eq.length - 1] / eq[0], 252 / Math.max(1, rets.length)) - 1) * 100;
     const sharpe = annVol > 0.1 ? (annRet - 1.5) / annVol : 0;
-    return {eq, totRet, mdd: mdd * 100, annVol, sharpe};
+    return {eq, ddArr, totRet, mdd, annVol, sharpe};
   };
-  const baseDenom = Math.max(origTotal, simTotal, 100);
+  const baseDenom = Math.max(origTotal, simTotal);
   const oRes = runCurve(origW, origTotal);
   const sRes = runCurve(simW, baseDenom);
-  // 即時重算加權 ENB
   let enbSim = null;
   if (xray && xray.labels && xray.matrix) {
-    const idx = {}; xray.labels.forEach((l, i) => idx[l.code] = i);
     const ws = xray.labels.map(l => Math.max(0, Number(simWeights[l.code] ?? l.weight)));
     const wSum = ws.reduce((a, b) => a + b, 0);
     if (wSum > 0) {
@@ -463,70 +583,107 @@ function evalSandbox(sb, xray, simWeights) {
       enbSim = 1 / Math.max(1e-6, q);
     }
   }
-  const cashPct = Math.max(0, baseDenom - simTotal);
-  return {orig: oRes, sim: sRes, cashPct, simTotal, enbOrig: xray ? xray.enb_weighted : null, enbSim};
+  const cashPct = baseDenom > 0 ? Math.max(0, (baseDenom - simTotal) / baseDenom * 100) : 0;
+  return {dates: sb.dates.slice(s0), orig: oRes, sim: sRes, cashPct, simTotal, enbOrig: xray ? xray.enb_weighted : null, enbSim};
 }
 
-function sandboxChartSvg(dates, oEq, sEq) {
-  const W = 720, H = 190, L = 44, R = 16, T = 16, B = 24, PW = W - L - R, PH = H - T - B;
+function sandboxChartSvg(dates, oEq, sEq, oDd, sDd) {
+  const W = 720, H = 268, L = 46, R = 16, T1 = 16, H1 = 136, GAP = 26, T2 = T1 + H1 + GAP, H2 = 66, PW = W - L - R;
   const all = oEq.concat(sEq);
   let mn = Math.min(...all), mx = Math.max(...all);
   if (mx - mn < 1) { mn -= 1; mx += 1; }
   const px = i => L + (i / Math.max(1, dates.length - 1)) * PW;
-  const py = v => T + (1 - (v - mn) / (mx - mn)) * PH;
-  const pathOf = arr => arr.map((v, i) => `${i === 0 ? 'M' : 'L'}${px(i).toFixed(1)},${py(v).toFixed(1)}`).join('');
-  const yTicks = [mn, (mn + mx) / 2, mx];
-  const grid = yTicks.map(v => `<line x1="${L}" y1="${py(v).toFixed(1)}" x2="${W - R}" y2="${py(v).toFixed(1)}" stroke="var(--line)" stroke-width="1"/><text x="${L - 6}" y="${(py(v) + 4).toFixed(1)}" text-anchor="end" font-size="10" font-family="var(--mono)" fill="var(--muted)">${fmt(v, 0)}</text>`).join('');
-  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="反事實調倉歷史淨值對比">
-    ${grid}
-    <path d="${pathOf(oEq)}" fill="none" stroke="var(--muted)" stroke-width="1.6" stroke-dasharray="4 3"/>
-    <path d="${pathOf(sEq)}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>
-    <text x="${L}" y="${H - 6}" font-size="10" font-family="var(--mono)" fill="var(--muted)">20${esc(dates[0])}</text>
-    <text x="${W - R}" y="${H - 6}" text-anchor="end" font-size="10" font-family="var(--mono)" fill="var(--muted)">20${esc(dates[dates.length - 1])}</text>
+  const py1 = v => T1 + (1 - (v - mn) / (mx - mn)) * H1;
+  const pathOf = (arr, pyFn) => arr.map((v, i) => `${i === 0 ? 'M' : 'L'}${px(i).toFixed(1)},${pyFn(v).toFixed(1)}`).join('');
+  const g1 = [mn, (mn + mx) / 2, mx].map(v => `<line x1="${L}" y1="${py1(v).toFixed(1)}" x2="${W - R}" y2="${py1(v).toFixed(1)}" stroke="var(--line)" stroke-width="1"/><text x="${L - 6}" y="${(py1(v) + 4).toFixed(1)}" text-anchor="end" font-size="10" font-family="var(--mono)" fill="var(--muted)">${fmt(v, 0)}</text>`).join('');
+
+  const minDd = Math.min(-5, ...oDd, ...sDd);
+  const py2 = v => T2 + (v / minDd) * H2;
+  const ddArea = `${pathOf(sDd, py2)} L${px(dates.length - 1).toFixed(1)},${T2} L${L},${T2} Z`;
+  const g2 = [0, minDd / 2, minDd].map(v => `<line x1="${L}" y1="${py2(v).toFixed(1)}" x2="${W - R}" y2="${py2(v).toFixed(1)}" stroke="var(--line)" stroke-width="1"/><text x="${L - 6}" y="${(py2(v) + 3).toFixed(1)}" text-anchor="end" font-size="9" font-family="var(--mono)" fill="var(--muted)">${fmt(v, 0)}%</text>`).join('');
+
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="反事實調倉歷史淨值與水下回撤對比">
+    <text x="${L}" y="11" font-size="10" fill="var(--text2)">淨值曲線（起點 100）：灰虛線＝原組合｜藍實線＝調整後</text>
+    ${g1}
+    <path d="${pathOf(oEq, py1)}" fill="none" stroke="var(--muted)" stroke-width="1.6" stroke-dasharray="4 3"/>
+    <path d="${pathOf(sEq, py1)}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>
+    <text x="${L}" y="${T2 - 7}" font-size="10" fill="var(--text2)">水下回撤曲線（Drawdown %，越淺越抗跌）</text>
+    ${g2}
+    <path d="${ddArea}" fill="var(--accent)" fill-opacity="0.14"/>
+    <path d="${pathOf(oDd, py2)}" fill="none" stroke="var(--up)" stroke-opacity="0.65" stroke-width="1.3" stroke-dasharray="3 3"/>
+    <path d="${pathOf(sDd, py2)}" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
+    <text x="${L}" y="${H - 4}" font-size="10" font-family="var(--mono)" fill="var(--muted)">20${esc(dates[0])}</text>
+    <text x="${W - R}" y="${H - 4}" text-anchor="end" font-size="10" font-family="var(--mono)" fill="var(--muted)">20${esc(dates[dates.length - 1])}</text>
   </svg>`;
 }
 
-function sandboxBlock(sb) {
+function allSandboxPresets(sb, an) {
+  const base = (sb.presets || []).slice();
+  const extra = an && an.replay_meta && an.replay_meta.extra_preset;
+  if (extra && !base.some(p => p.id === extra.id)) base.push(extra);
+  return base;
+}
+
+function sandboxBlock(sb, an) {
   if (!sb || !sb.series || sb.series.length < 2) return '';
   if (!sbWeights) { sbWeights = {}; sb.series.forEach(s => sbWeights[s.code] = s.weight); sbActivePreset = 'orig'; }
-  const slidersHtml = viewMode === 'plain' ? '' : `<div class="sb-sliders" id="sb-sliders">${sb.series.map(s => `
+  const presets = allSandboxPresets(sb, an);
+  const slidersHtml = `<div class="sb-sliders" id="sb-sliders">${sb.series.map(s => `
     <div class="sb-sl">
       <div class="sb-slh"><span>${esc(s.name)} <span class="mut">${esc(s.code)}</span></span><span class="num" id="sb-v-${esc(s.code)}">${fmt(sbWeights[s.code] ?? s.weight, 1)}%</span></div>
       <input type="range" min="0" max="50" step="0.5" value="${sbWeights[s.code] ?? s.weight}" data-sb="${esc(s.code)}">
     </div>`).join('')}</div>`;
+  const winBtns = [['all', '近 2 年'], ['1y', '近 1 年'], ['6m', '近 6 月'], ['crash', '最近急跌段']].map(([id, lbl]) =>
+    `<button type="button" data-win="${id}" aria-pressed="${sbWindow === id}">${lbl}</button>`).join('');
   return `<div class="rv-card" id="sb-card">
-    <h3>反事實調倉沙盒（What-If Replay · 純瀏覽器即時歷史重播）</h3>
-    <p class="rv-sub">以本機真實日 K（${esc(sb.from)} ～ ${esc(sb.to)}，涵蓋上市櫃比重 ${fmt(sb.covered_weight, 1)}%）即時對比「原配置（灰虛線）vs 你調整後的配置（藍實線）」，未配滿比重自動視為現金。純歷史回測模擬，非未來報酬保證。</p>
-    <div class="sb-presets" id="sb-presets">${(sb.presets || []).map(p => `<button type="button" data-pre="${esc(p.id)}" class="${sbActivePreset === p.id ? 'on' : ''}" title="${esc(p.desc)}">${esc(p.label)}</button>`).join('')}</div>
+    <h3>B｜即時「反事實調倉沙盒」（拖拉權重，直接重播崩盤最大回撤差多少）</h3>
+    <p class="rv-sub">用本機真實日 K（${esc(sb.from)} ～ ${esc(sb.to)}，涵蓋上市櫃 ${fmt(sb.covered_weight, 1)}%）即時重播「原組合（灰虛線）vs 你改完的組合（藍實線）」淨值與水下回撤；未配滿比重自動視為現金。純歷史模擬，非未來報酬保證。</p>
+    <div class="sb-bar-row">
+      <div class="sb-presets" id="sb-presets" style="margin:0">${presets.map(p => `<button type="button" data-pre="${esc(p.id)}" class="${sbActivePreset === p.id ? 'on' : ''}" title="${esc(p.desc)}">${esc(p.label)}</button>`).join('')}</div>
+      <div class="seg" id="sb-wins" role="group" aria-label="回測區間">${winBtns}</div>
+    </div>
     <div class="sb-kpis" id="sb-kpis"></div>
     <div class="sb-chart" id="sb-chart"></div>
-    ${slidersHtml}
+    ${viewMode === 'plain' ? `<details class="rawfold" style="margin-top:8px"><summary>手動微調各持股權重滑桿</summary>${slidersHtml}</details>` : slidersHtml}
   </div>`;
 }
 
+function sandboxStartIdx(sb, an) {
+  const T = sb.dates.length;
+  if (sbWindow === '6m') return Math.max(0, T - 125);
+  if (sbWindow === '1y') return Math.max(0, T - 250);
+  if (sbWindow === 'crash') {
+    const cf = an && an.replay_meta ? an.replay_meta.crash_from : null;
+    if (cf != null && cf < T - 15) return cf;
+    return Math.max(0, T - 90);
+  }
+  return 0;
+}
+
 function updateSandboxUi() {
-  const rv = DATA && DATA.review, sb = rv && rv.sandbox;
+  const rv = DATA && DATA.review, sb = rv && rv.sandbox, an = DATA && DATA.analytics;
   if (!sb || !$('#sb-kpis') || !sbWeights) return;
-  const res = evalSandbox(sb, rv.xray, sbWeights);
+  const res = evalSandbox(sb, rv.xray, sbWeights, sandboxStartIdx(sb, an));
   const diffStr = (d, unit, invertGood = false) => {
     if (Math.abs(d) < 0.05) return '<span class="mut">持平</span>';
     const good = invertGood ? d < 0 : d > 0;
     return `<span class="${good ? 'down' : 'up'}">${d > 0 ? '+' : ''}${fmt(d, 1)}${unit}</span>`;
   };
   $('#sb-kpis').innerHTML = `
-    <div class="kpi-mini"><div class="kn">期間累積報酬</div><div class="kv2">${fmt(res.sim.totRet, 1)}%</div><div class="kd">原 ${fmt(res.orig.totRet, 1)}%（${diffStr(res.sim.totRet - res.orig.totRet, '%')}）</div></div>
+    <div class="kpi-mini"><div class="kn">區間累積報酬</div><div class="kv2">${fmt(res.sim.totRet, 1)}%</div><div class="kd">原 ${fmt(res.orig.totRet, 1)}%（${diffStr(res.sim.totRet - res.orig.totRet, '%')}）</div></div>
     <div class="kpi-mini"><div class="kn">最大回撤（MDD）</div><div class="kv2">${fmt(res.sim.mdd, 1)}%</div><div class="kd">原 ${fmt(res.orig.mdd, 1)}%（${diffStr(res.sim.mdd - res.orig.mdd, '%')}）</div></div>
     <div class="kpi-mini"><div class="kn">年化波動率</div><div class="kv2">${fmt(res.sim.annVol, 1)}%</div><div class="kd">原 ${fmt(res.orig.annVol, 1)}%（${diffStr(res.sim.annVol - res.orig.annVol, '%', true)}）</div></div>
     <div class="kpi-mini"><div class="kn">夏普比（Sharpe）</div><div class="kv2">${fmt(res.sim.sharpe, 2)}</div><div class="kd">原 ${fmt(res.orig.sharpe, 2)}</div></div>
     <div class="kpi-mini"><div class="kn">有效押注 / 現金</div><div class="kv2">${res.enbSim == null ? '–' : fmt(res.enbSim, 1) + ' 檔'}</div><div class="kd">現金部位 ${fmt(res.cashPct, 1)}%</div></div>`;
-  $('#sb-chart').innerHTML = sandboxChartSvg(sb.dates, res.orig.eq, res.sim.eq);
+  $('#sb-chart').innerHTML = sandboxChartSvg(res.dates, res.orig.eq, res.sim.eq, res.orig.ddArr, res.sim.ddArr);
 }
 
 function bindSandboxEvents() {
-  const rv = DATA && DATA.review, sb = rv && rv.sandbox;
+  const rv = DATA && DATA.review, sb = rv && rv.sandbox, an = DATA && DATA.analytics;
   if (!sb || !$('#sb-card')) return;
+  const presets = allSandboxPresets(sb, an);
   $('#sb-card').querySelectorAll('#sb-presets button').forEach(b => b.onclick = () => {
-    const pre = (sb.presets || []).find(x => x.id === b.dataset.pre);
+    const pre = presets.find(x => x.id === b.dataset.pre);
     if (!pre) return;
     sbActivePreset = pre.id;
     sbWeights = Object.assign({}, pre.weights);
@@ -539,6 +696,11 @@ function bindSandboxEvents() {
     });
     updateSandboxUi();
   });
+  $('#sb-card').querySelectorAll('#sb-wins button').forEach(b => b.onclick = () => {
+    sbWindow = b.dataset.win;
+    $('#sb-card').querySelectorAll('#sb-wins button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+    updateSandboxUi();
+  });
   $('#sb-card').querySelectorAll('input[data-sb]').forEach(inp => inp.oninput = () => {
     sbActivePreset = 'custom';
     $('#sb-card').querySelectorAll('#sb-presets button').forEach(x => x.classList.remove('on'));
@@ -548,6 +710,50 @@ function bindSandboxEvents() {
     updateSandboxUi();
   });
   updateSandboxUi();
+}
+
+function debateCardHtml(db, compact = false, inDrawer = false) {
+  if (!db) return '';
+  const isFull = db.mode === 'ic_debate';
+  const modeTag = isFull ? '<span class="badge good">投委會紅藍軍審理</span>' : '<span class="badge">數據爭議初稿</span>';
+  const tags = (db.theme_tags || []).map(t => `<span class="ic-tag">${esc(t)}</span>`).join('');
+  const liSide = xs => (xs || []).slice(0, compact ? 1 : 3).map(x => `<li>${esc(x.point)}<span class="ic-cite">[${esc(x.cite || '')}]</span></li>`).join('');
+  const crux = db.the_crux || {}, ro = db.risk_officer || {};
+  return `<div class="ic-card">
+    <div class="ic-head">
+      <div>
+        <div class="ic-title"${inDrawer ? ' style="cursor:default"' : ` data-code="${esc(db.code || db.name)}"`}>${esc(db.name || '')} <span class="mut num">${esc(db.code || '')}</span>${db.weight != null ? ` · <span class="num">${fmt(db.weight, 1)}%</span>` : ''}${inDrawer ? '' : ' <span class="mut" style="font-size:11px;font-weight:400">▸ 看體檢</span>'}</div>
+        <div class="ic-tags">${modeTag}${tags}</div>
+      </div>
+      <span class="badge ${db.stance && db.stance.includes('空方') ? 'high' : db.stance && db.stance.includes('多方') ? 'good' : 'warn'}">${esc(db.stance || '審理中')}</span>
+    </div>
+    <p class="ic-q"><b>核心爭議（Key Debate）</b>：${esc(db.key_debate)}</p>
+    <div class="ic-sides">
+      <div class="ic-side bull"><h4>多方基本面分析師</h4><ul>${liSide(db.bull)}</ul></div>
+      <div class="ic-side bear"><h4>空方做空研究員</h4><ul>${liSide(db.bear)}</ul></div>
+    </div>
+    <div class="ic-crux">
+      <b>決定勝負的單一關鍵變數（The Crux）</b>：${esc(crux.metric || '–')}
+      ${crux.timeline ? `<div class="meta" style="margin-top:2px">開獎時間窗：${esc(crux.timeline)}</div>` : ''}
+      ${compact ? '' : `<div style="margin-top:4px;font-size:11px"><span class="down">● 多方勝出：</span>${esc(crux.bull_trigger || '–')}<br><span class="up">● 空方勝出：</span>${esc(crux.bear_trigger || '–')}</div>`}
+    </div>
+    <div class="ic-ro">
+      <b>風控長裁決</b>：${esc(ro.verdict || '–')} — ${esc(ro.note || '')}
+      ${ro.portfolio_risk ? `<div class="meta" style="margin-top:2px">${esc(ro.portfolio_risk)}</div>` : ''}
+    </div>
+  </div>`;
+}
+
+function debateSectionBlock(list) {
+  if (!list || !list.length) return '';
+  const show = list.slice(0, viewMode === 'pro' ? 12 : 8);
+  const fullCnt = list.filter(x => x.mode === 'ic_debate').length;
+  return `<div class="rv-card">
+    <h3>C｜AI 投委會「紅藍軍辯論與單一勝負手」（取代機械式紅綠燈）</h3>
+    <p class="rv-sub">由多方分析師、空方做空研究員與風控長三方交鋒，直指每檔市場真正拉鋸的核心爭議與決定勝負的單一關鍵數字（已收錄 ${fullCnt} 檔深度審理；點股名可開 K 線與完整財報）。</p>
+    <div class="ic-grid">${show.map(db => debateCardHtml(db, viewMode === 'plain')).join('')}</div>
+    ${list.length > show.length ? `<p class="meta" style="margin:8px 0 0">其餘 ${list.length - show.length} 檔請點擊下方總表任一列於抽屜檢視。</p>` : ''}
+  </div>`;
 }
 
 function renderReview() {
@@ -678,8 +884,20 @@ function renderReview() {
     </div>`;
   }
 
-  el.innerHTML = heroHtml + xrayBlock(rv.xray) + sandboxBlock(rv.sandbox) + bucketsHtml + rebHtml + ifThenHtml + proHtml + `<p class="meta" style="margin:0">${esc(rv.disclaimer || '')}</p>`;
+  const an = DATA && DATA.analytics;
+  const legacySec = `<details class="legacy-fold" ${viewMode === 'pro' ? 'open' : ''}>
+    <summary>展開：傳統多面向檢核、四桶分流、同業公開標竿與 30 天追蹤卡</summary>
+    <div style="display:flex;flex-direction:column;gap:14px;margin-top:12px">
+      ${heroHtml}${bucketsHtml}${rebHtml}${ifThenHtml}${proHtml}
+    </div>
+  </details>`;
+  el.innerHTML = xrayBlock(rv.xray, an) + sandboxBlock(rv.sandbox, an) + debateSectionBlock(DATA.debates) + legacySec + `<p class="meta" style="margin:0">${esc(rv.disclaimer || '')}</p>`;
   el.querySelectorAll('[data-code]').forEach(node => { node.onclick = () => open(node.dataset.code); });
+  el.querySelectorAll('[data-net]').forEach(node => {
+    node.onclick = () => { netSelected = (netSelected === node.dataset.net) ? null : node.dataset.net; renderReview(); };
+  });
+  const netClr = el.querySelector('#net-clr');
+  if (netClr) netClr.onclick = () => { netSelected = null; renderReview(); };
   bindSandboxEvents();
 }
 
@@ -868,11 +1086,12 @@ function open(code) {
     </div>
     <div class="sec"><h2>來源</h2>${[...new Set(Object.values(m).filter(o => o && typeof o === 'object' && o.src).map(o => o.src).concat(m.revenue ? [m.revenue.src] : []))].map(s => `<div class="srcline">${esc(s)}</div>`).join('')}</div>`;
 
+  const debateDrawer = r.debate ? `<div class="sec"><h2>AI 投委會紅藍軍辯論與單一勝負手</h2>${debateCardHtml(Object.assign({code: r.code, name: r.name, weight: r.weight}, r.debate), false, true)}</div>` : '';
   let bodyHtml = '';
   if (viewMode === 'plain') {
-    bodyHtml = plainCardSec(c, r, m) + `<div class="sec"><h2>提醒</h2><div class="alist" id="dal"></div></div>` + chartBlock;
+    bodyHtml = debateDrawer + plainCardSec(c, r, m) + `<div class="sec"><h2>提醒</h2><div class="alist" id="dal"></div></div>` + chartBlock;
   } else if (viewMode === 'standard') {
-    bodyHtml = chartBlock + cardSec(c, 'standard') + `<div class="sec"><h2>提醒</h2><div class="alist" id="dal"></div></div>`
+    bodyHtml = debateDrawer + chartBlock + cardSec(c, 'standard') + `<div class="sec"><h2>提醒</h2><div class="alist" id="dal"></div></div>`
       + `<div class="sec"><h2>核心行情與籌碼</h2><div class="kv">
         ${kv('收盤／日漲跌', `${fmt(v(m, 'close'), 2)} (${sgn(v(m, 'chg1d'), 2, '%')})`)}${kv('距年線（240 日）', sgn(v(m, 'vs_ma240'), 1, '%'))}
         ${kv('外資 5 日／20 日（張）', `${sgn(v(m, 'foreign_5d'), 0)} / ${sgn(v(m, 'foreign_20d'), 0)}`)}${kv('融資 5 日變化', sgn(v(m, 'margin_5d_pct'), 1, '%'))}
@@ -880,7 +1099,7 @@ function open(code) {
       </div></div>`
       + `<details class="rawfold"><summary>展開分點明細、優分析原始預估與資料來源</summary>${branchBlock}${uaRawBlock}</details>`;
   } else {
-    bodyHtml = chartBlock + cardSec(c, 'pro') + `<div class="sec"><h2>提醒</h2><div class="alist" id="dal"></div></div>` + techChipBlock + branchBlock + uaRawBlock;
+    bodyHtml = debateDrawer + chartBlock + cardSec(c, 'pro') + `<div class="sec"><h2>提醒</h2><div class="alist" id="dal"></div></div>` + techChipBlock + branchBlock + uaRawBlock;
   }
 
   d.innerHTML = `
