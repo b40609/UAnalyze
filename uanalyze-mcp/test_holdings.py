@@ -303,6 +303,83 @@ check("季財報補充：存銷比與去年同季比較、合約負債季增、F
       and fs["fcf"]["conversion"] == -12.5 and fs["fcf"]["capex_to_rev"] == 7.0)
 check("季財報補充：沒有財報資料時回 None", cd.fin_section(fst, "2330") is None)
 
+# ── 專家模型與三版本呈現（2026-11-23） ────────────────────────────────
+est = Store(":memory:")
+est.upsert("names", [{"code": "6187", "market": "otc", "name": "萬潤"},
+                     {"code": "2330", "market": "sii", "name": "台積電"},
+                     {"code": "3037", "market": "sii", "name": "欣興"}])
+est.upsert("revenue", [
+    {"code": "6187", "date": "2026-10", "revenue": 978004, "yoy": 217.7, "mom": -15.7, "cum_yoy": 68.6, "industry": "其他電子業", "src": U},
+    {"code": "9001", "date": "2026-10", "revenue": 100000, "yoy": 10.0, "mom": 1.0, "cum_yoy": 12.0, "industry": "其他電子業", "src": U},
+    {"code": "9002", "date": "2026-10", "revenue": 100000, "yoy": 20.0, "mom": 2.0, "cum_yoy": 24.0, "industry": "其他電子業", "src": U},
+    {"code": "9003", "date": "2026-10", "revenue": 100000, "yoy": 30.0, "mom": 3.0, "cum_yoy": 36.0, "industry": "其他電子業", "src": U},
+])
+per_rows = []
+base_day = dt.date(2025, 1, 1)
+for i in range(150):
+    d_iso = (base_day + dt.timedelta(days=i)).isoformat()
+    per_rows.append({"code": "6187", "date": d_iso, "pe": 15.0 + i * 0.1, "pb": 2.0 + i * 0.02, "yield": 2.0, "src": U})
+latest_per_d = per_rows[-1]["date"]
+for code, pe_v, pb_v in [("9001", 12.0, 1.5), ("9002", 18.0, 2.5), ("9003", 24.0, 3.5)]:
+    per_rows.append({"code": code, "date": latest_per_d, "pe": pe_v, "pb": pb_v, "yield": 3.0, "src": U})
+est.upsert("per", per_rows)
+px_rows = [{"code": "6187", "date": (base_day + dt.timedelta(days=i)).isoformat(),
+            "open": 500 + i, "high": 520 + i, "low": 480 + i, "close": 500 + i, "volume": 1000, "src": U} for i in range(40)]
+est.upsert("prices", px_rows)
+est.upsert("fin", [
+    {"code": "6187", "date": "2025Q3", "revenue": 1000, "cogs": 500, "net_parent": 200, "inventory": 1000, "contract_liab": 200, "src": U},
+    {"code": "6187", "date": "2025Q4", "revenue": 1100, "cogs": 550, "net_parent": 220, "inventory": 1050, "contract_liab": 210, "src": U},
+    {"code": "6187", "date": "2026Q1", "revenue": 1300, "cogs": 650, "net_parent": 260, "inventory": 1100, "contract_liab": 250, "src": U},
+    {"code": "6187", "date": "2026Q2", "revenue": 1500, "cogs": 750, "net_parent": 300, "inventory": 1150, "contract_liab": 300, "src": U},
+    {"code": "6187", "date": "2026Q3", "revenue": 2000, "cogs": 1000, "net_parent": 400, "inventory": 1200, "contract_liab": 180,
+     "ocf_ttm": 500, "capex_ttm": -600, "fcf_ttm": -100, "fcf_period": "2025Q4～2026Q3", "src": U},
+])
+
+ib = cd.industry_benchmark(est, "其他電子業")
+check("同產業中位數：累計營收年增與本益比中位數計算正確",
+      ib is not None and ib["count"] == 4 and ib["cum_yoy_median"] == 30.0 and ib["pe_median"] == 21.0)
+check("同產業中位數：樣本不足 3 家回 None", cd.industry_benchmark(est, "不存在產業") is None)
+pbp = cd.pb_position(est, "6187")
+check("淨值比歷史位置：近 5 年百分位與四分位完整", pbp is not None and pbp["zone"] == "歷史上緣" and pbp["p10"] < pbp["median"] < pbp["p90"])
+
+cyc_up = cd.inventory_cycle(est.series("fin", "6187", 8))
+check("存貨循環：存貨年增 > 5% 且存銷比下降 → 主動補貨／擴張期", cyc_up is not None and "主動補貨" in cyc_up["stage"])
+cyc_warn = cd.inventory_cycle([
+    {"date": "2025Q3", "revenue": 1000, "inventory": 1000}, {"date": "2025Q4", "revenue": 1000, "inventory": 1000},
+    {"date": "2026Q1", "revenue": 1000, "inventory": 1100}, {"date": "2026Q2", "revenue": 1000, "inventory": 1200},
+    {"date": "2026Q3", "revenue": 1000, "inventory": 1500}])
+check("存貨循環：存貨大增且存銷比上升 → 庫存堆積警戒", cyc_warn is not None and "警戒" in cyc_warn["stage"])
+cyc_dn = cd.inventory_cycle([
+    {"date": "2025Q3", "revenue": 1000, "inventory": 2000}, {"date": "2025Q4", "revenue": 1000, "inventory": 1800},
+    {"date": "2026Q1", "revenue": 1000, "inventory": 1600}, {"date": "2026Q2", "revenue": 1000, "inventory": 1500},
+    {"date": "2026Q3", "revenue": 1000, "inventory": 1300}])
+check("存貨循環：存貨與存銷比同步下降 → 庫存去化期", cyc_dn is not None and "去化" in cyc_dn["stage"])
+
+card_nocons = cd.build_card("6187", est, ua={"eps": {"2022": 3, "2023": 5, "2024": 10, "2025": 15}, "q_eps": {"25Q4": 4, "26Q1": 5, "26Q2": 6, "26Q3": 7}, "est_date": None, "src": U},
+                            m={"vs_ma240": {"v": -5.0}, "foreign_20d": {"v": -200}, "margin_5d_pct": {"v": 3.0}})
+check("不確定性等級：無法人預估＋負 FCF 觸發高不確定性", card_nocons["uncertainty"]["level"] in ("高", "極高") and len(card_nocons["uncertainty"]["reasons"]) >= 2)
+ff = card_nocons["football"]
+check("估值足球場：無法人預估仍有 52 週／歷史 PE／PB／同業 PE／基準 DCF 區間",
+      ff is not None and len(ff["bars"]) >= 4 and any(b["kind"] == "dcf_base" for b in ff["bars"]))
+sens = card_nocons["sensitivity"]
+check("二維敏感度矩陣：5×5 且 WACC 越高數值越低、成長越高數值越高",
+      sens is not None and len(sens["rows"]) == 5 and sens["rows"][0][2]["val"] > sens["rows"][4][2]["val"]
+      and sens["rows"][2][0]["val"] < sens["rows"][2][4]["val"])
+check("證偽條件：合約負債大減與跌破年線＋外資賣超皆觸發",
+      any(k["name"] == "在手訂單／預收轉弱" and k["hit"] for k in card_nocons["kill_switches"])
+      and any(k["name"] == "長線趨勢與外資同步轉弱" and k["hit"] for k in card_nocons["kill_switches"]))
+check("白話重點版：含 5 大面向與一句白話結論",
+      len(card_nocons["plain"]["pillars"]) == 5 and bool(card_nocons["plain"]["headline"]))
+
+banned_words = ("強力買進", "建議買進", "建議賣出", "停損價", "買進訊號", "賣出訊號")
+for mode_name in ("plain", "standard", "pro"):
+    md_out = cd.to_markdown(card_nocons, mode=mode_name)
+    check(f"三版本 Markdown（{mode_name}）：含免責聲明且不含買賣推介禁語",
+          "免責聲明" in md_out and not any(w in md_out for w in banned_words))
+check("專業版 Markdown 含敏感度矩陣與證偽條件，白話版不含 WACC",
+      "敏感度矩陣" in cd.to_markdown(card_nocons, "pro") and "證偽條件" in cd.to_markdown(card_nocons, "pro")
+      and "WACC" not in cd.to_markdown(card_nocons, "plain"))
+
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok}/{len(results)} PASS")
 raise SystemExit(0 if ok == len(results) else 1)

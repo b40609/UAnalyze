@@ -159,10 +159,105 @@ def pe_position(store: Store, code: str, years: int = 5) -> dict | None:
     cur = rows[-1]["pe"]
     pct = round(sum(1 for p in pes if p <= cur) / len(pes) * 100)
     qs = statistics.quantiles(pes, n=10)
+    q4 = statistics.quantiles(pes, n=4)
     zone = "歷史下緣" if pct <= 20 else "歷史上緣" if pct >= 80 else "中間區間"
-    return {"pe": cur, "pct": pct, "zone": zone, "p10": round(qs[0], 1), "median": round(statistics.median(pes), 1),
-            "p90": round(qs[-1], 1), "from": rows[0]["date"], "to": rows[-1]["date"], "days": len(pes),
+    return {"pe": cur, "pct": pct, "zone": zone, "p10": round(qs[0], 1), "p25": round(q4[0], 1),
+            "median": round(statistics.median(pes), 1), "p75": round(q4[2], 1), "p90": round(qs[-1], 1),
+            "from": rows[0]["date"], "to": rows[-1]["date"], "days": len(pes),
             "src": "TWSE BWIBBU／TPEx peQryStock 個股每日本益比（近四季 EPS 計算）"}
+
+
+def pb_position(store: Store, code: str, years: int = 5) -> dict | None:
+    """近 N 年股價淨值比歷史位置（景氣循環、資產、轉機股特別有參考價值）。"""
+    rows = store.db.execute("SELECT date, pb, src FROM per WHERE code=? AND date>=? ORDER BY date",
+                            (code, (dt.date.today() - dt.timedelta(days=365 * years)).isoformat())).fetchall()
+    pbs = [r["pb"] for r in rows if r["pb"] and r["pb"] > 0]
+    if len(pbs) < 120 or not rows[-1]["pb"]:
+        return None
+    cur = rows[-1]["pb"]
+    pct = round(sum(1 for p in pbs if p <= cur) / len(pbs) * 100)
+    qs = statistics.quantiles(pbs, n=10)
+    q4 = statistics.quantiles(pbs, n=4)
+    zone = "歷史下緣" if pct <= 20 else "歷史上緣" if pct >= 80 else "中間區間"
+    return {"pb": cur, "pct": pct, "zone": zone, "p10": round(qs[0], 2), "p25": round(q4[0], 2),
+            "median": round(statistics.median(pbs), 2), "p75": round(q4[2], 2), "p90": round(qs[-1], 2),
+            "from": rows[0]["date"], "to": rows[-1]["date"], "days": len(pbs),
+            "src": "TWSE BWIBBU／TPEx peQryStock 個股每日股價淨值比"}
+
+
+def industry_benchmark(store: Store, industry: str | None) -> dict | None:
+    """用本機全市場 revenue 與 per 表算同產業中位數（累計營收年增、單月年增、本益比、淨值比）。"""
+    if not industry:
+        return None
+    rev_date = store.latest_date("revenue")
+    if not rev_date:
+        return None
+    rev_rows = store.db.execute(
+        "SELECT code, yoy, cum_yoy FROM revenue WHERE date=? AND industry=?",
+        (rev_date, industry)).fetchall()
+    if len(rev_rows) < 3:
+        return None
+    codes = [r["code"] for r in rev_rows]
+    yoys = [r["yoy"] for r in rev_rows if r["yoy"] is not None]
+    cyoys = [r["cum_yoy"] for r in rev_rows if r["cum_yoy"] is not None]
+    per_date = store.latest_date("per")
+    pes, pbs = [], []
+    if per_date and codes:
+        ph = ",".join("?" * len(codes))
+        for r in store.db.execute(f"SELECT pe, pb FROM per WHERE date=? AND code IN ({ph})", [per_date, *codes]):
+            if r["pe"] is not None and 0 < r["pe"] < 200:
+                pes.append(r["pe"])
+            if r["pb"] is not None and 0 < r["pb"] < 50:
+                pbs.append(r["pb"])
+    return {
+        "industry": industry, "count": len(codes), "rev_date": rev_date, "per_date": per_date,
+        "yoy_median": round(statistics.median(yoys), 1) if yoys else None,
+        "cum_yoy_median": round(statistics.median(cyoys), 1) if cyoys else None,
+        "pe_median": round(statistics.median(pes), 1) if len(pes) >= 3 else None,
+        "pb_median": round(statistics.median(pbs), 2) if len(pbs) >= 3 else None,
+        "pe_count": len(pes),
+        "src": f"本機全市場月營收（{rev_date}）與交易所本益比（{per_date or '—'}）同產業中位數（{len(codes)} 家）",
+    }
+
+
+def inventory_cycle(rows: list[dict]) -> dict | None:
+    """依方法庫第 16 節（存貨與存銷比變化方向）判讀短期存貨循環位置（以近 5 季計算）。"""
+    if len(rows) < 5:
+        return None
+    last, yago, prev = rows[-1], rows[-5], rows[-2]
+    if not (last.get("inventory") and last.get("revenue") and yago.get("inventory") and yago.get("revenue")):
+        return None
+    r_now = round(last["inventory"] / last["revenue"], 2)
+    r_yago = round(yago["inventory"] / yago["revenue"], 2)
+    r_yoy = round(r_now - r_yago, 2)
+    inv_yoy = round((last["inventory"] / yago["inventory"] - 1) * 100, 1)
+    inv_qoq = round((last["inventory"] / prev["inventory"] - 1) * 100, 1) if prev.get("inventory") else None
+    rev_yoy = round((last["revenue"] / yago["revenue"] - 1) * 100, 1)
+    ratios = [r["inventory"] / r["revenue"] for r in rows[-5:] if r.get("inventory") and r.get("revenue")]
+    r_min, r_max = (min(ratios), max(ratios)) if ratios else (r_now, r_now)
+    near_low = (r_max - r_min > 0.05) and (r_now <= r_min + (r_max - r_min) * 0.25)
+
+    if inv_yoy > 5 and r_yoy <= 0.02:
+        stage = "主動補貨／擴張期"
+        desc = "存貨增加但存銷比持平或下降，出貨與需求跑得比備貨快（方法庫第 16 節階段 1～2）"
+    elif inv_yoy > 5 and r_yoy > 0.02:
+        stage = "庫存堆積警戒"
+        desc = "存貨增加且存銷比同步走升，備貨快於銷售，需留意需求放緩或庫存過剩（階段 3 警訊）"
+    elif inv_yoy <= -5 and r_yoy < -0.02:
+        fast = "（去化加速）" if inv_qoq is not None and inv_qoq <= -5 else ""
+        stage = f"庫存去化期{fast}"
+        desc = "存貨減少且存銷比下降，公司正在清庫存（階段 4～5，接近尾聲時觀察營收是否止穩）"
+    elif near_low or (inv_yoy <= 5 and rev_yoy > 0):
+        stage = "庫存低檔／見底修復"
+        desc = "存貨水位偏低或止跌，存銷比處近 5 季低緣（階段 6，觀察是否啟動補庫）"
+    else:
+        stage = "常態震盪"
+        desc = "存貨與存銷比變動幅度不大，未出現明顯堆積或大幅去化"
+    return {
+        "stage": stage, "desc": desc, "inv_yoy": inv_yoy, "inv_qoq": inv_qoq,
+        "rev_yoy": rev_yoy, "ratio_now": r_now, "ratio_yoy": r_yoy,
+        "basis": f"{last['date']} 存貨年增 {inv_yoy:+}%、單季營收年增 {rev_yoy:+}%、存銷比 {r_now}（比去年同季 {r_yoy:+}）",
+    }
 
 
 def judge(cls: str, implied: float | None, cons: float | None, past: float | None, rev_yoy: float | None,
@@ -347,14 +442,427 @@ def fin_section(store: Store, code: str) -> dict | None:
                       "capex_to_rev": _r(-last["capex_ttm"], rev4) if rev4 else None}
     else:
         out["fcf_note"] = last["fcf_period"]
+    out["cycle"] = inventory_cycle(rows)
     return out
 
 
-def build_card(code: str, store: Store | None = None, ua: dict | None = None, m: dict | None = None) -> dict:
+# ── 專家級擴充：不確定性、估值足球場、敏感度矩陣、證偽條件、白話重點 ────────
+
+def uncertainty_rating(c: dict, m: dict | None = None) -> dict:
+    """借鏡 Morningstar Uncertainty Rating：依客觀因子評定「低／中／高／極高」，提醒安全邊際寬窄。"""
+    cls = (c.get("lynch") or {}).get("class", "無法判斷")
+    d = c.get("dcf") or {}
+    has_cons = d.get("consensus_cagr") is not None
+    score, reasons = 0, []
+    if not has_cons:
+        score += 2
+        reasons.append("沒有近期法人預估（或超過半年未更新），成長假設只能對照歷史與同業基準線")
+    if cls == "景氣循環":
+        score += 2
+        reasons.append("屬景氣循環股，獲利隨週期大幅波動")
+    elif cls in ("轉機", "無法判斷"):
+        score += 3
+        reasons.append(f"屬{cls}股，獲利基期不穩或資料不足")
+    if (c.get("core_check") or {}).get("flag"):
+        score += 1
+        reasons.append(f"業外佔 EPS 超過 20%（{c['core_check']['non_op_pct']}%），本業獲利純度需扣掉一次性項目")
+    fcf = (c.get("fin") or {}).get("fcf")
+    if fcf:
+        if fcf["fcf"] <= 0:
+            score += 1
+            reasons.append("近四季自由現金流為負（可能正值擴產或營運現金流偏弱）")
+        elif fcf.get("conversion") is not None and fcf["conversion"] < 50:
+            score += 1
+            reasons.append(f"自由現金流佔淨利僅 {fcf['conversion']}%（低於 50%）")
+    if c.get("market") == "esb":
+        score += 2
+        reasons.append("屬興櫃股票，缺乏完整日 K、籌碼與歷史本益比資料")
+
+    if score == 0:
+        level, note = "低", "獲利與共識資料較完整、波動較小，模型區間參考度較高"
+    elif score <= 2:
+        level, note = "中", "存在部分不確定因子，估值請以區間看待，不要盯死單一數字"
+    elif score <= 4:
+        level, note = "高", "不確定因子較多，按專業機構原則需拉寬安全邊際，並重視季報與營收追蹤"
+    else:
+        level, note = "極高", "缺乏共識或屬高波動類型，DCF 僅供情境試算，改以營收、現金流與關鍵里程碑為主"
+    return {"level": level, "score": score, "reasons": reasons or ["近期法人共識、本業純度與基本面資料齊全"], "note": note}
+
+
+def valuation_football_field(c: dict, store: Store, m: dict | None = None) -> dict | None:
+    """估值足球場（Football Field）：並排多組客觀估值區間與目前股價，取代單一目標價。"""
+    close = c.get("close")
+    if not close or close <= 0:
+        return None
+    cls = (c.get("lynch") or {}).get("class")
+    d = c.get("dcf") or {}
+    p = c.get("pe_pos") or {}
+    pb = c.get("pb_pos") or {}
+    ind = c.get("industry_bench") or {}
+    fwd = c.get("forward") or {}
+    bars = []
+
+    def add_bar(bid, label, lo, mid, hi, note, kind):
+        vals = sorted([x for x in (lo, mid, hi) if x is not None and x > 0])
+        if len(vals) < 2:
+            return
+        lo_v, hi_v = round(vals[0], 1), round(vals[-1], 1)
+        mid_v = round(mid, 1) if (mid is not None and lo_v <= mid <= hi_v) else round((lo_v + hi_v) / 2, 1)
+        bars.append({"id": bid, "label": label, "low": lo_v, "mid": mid_v, "high": hi_v, "note": note, "kind": kind})
+
+    # 1. 近 52 週實際股價區間
+    px = store.series("prices", c["code"], 250)
+    if len(px) >= 20:
+        lows = [r["low"] if r.get("low") else r["close"] for r in px if r.get("close")]
+        highs = [r["high"] if r.get("high") else r["close"] for r in px if r.get("close")]
+        if lows and highs:
+            add_bar("w52", "近 52 週股價", min(lows), (min(lows) + max(highs)) / 2, max(highs),
+                    f"近 {len(px)} 交易日實際高低點（{round(min(lows), 1)}～{round(max(highs), 1)} 元）", "price")
+
+    # 推算與交易所本益比一致的現時 EPS
+    eps_cur = (close / p["pe"]) if (p.get("pe") and p["pe"] > 0) else (c.get("ttm_eps") if (c.get("ttm_eps") or 0) > 0 else None)
+
+    # 2. 近 5 年本益比區間換算價
+    if p.get("zone") and eps_cur and eps_cur > 0:
+        note = (f"景氣循環股反看（下緣常在獲利高峰）；近 5 年 PE 10～90 分位 {p['p10']}～{p['p90']} 倍"
+                if cls == "景氣循環" else f"近 5 年 PE 10～90 分位（{p['p10']}～{p['p90']} 倍，中位 {p['median']} 倍）× 現時 EPS {eps_cur:.2f}")
+        add_bar("pe5y", "近 5 年本益比區間", p["p10"] * eps_cur, p["median"] * eps_cur, p["p90"] * eps_cur, note, "hist")
+
+    # 3. 近 5 年股價淨值比區間換算價
+    if pb.get("zone") and pb.get("pb") and pb["pb"] > 0:
+        bvps = close / pb["pb"]
+        add_bar("pb5y", "近 5 年淨值比區間", pb["p10"] * bvps, pb["median"] * bvps, pb["p90"] * bvps,
+                f"近 5 年 PB 10～90 分位（{pb['p10']}～{pb['p90']} 倍，中位 {pb['median']} 倍）× 淨值 {bvps:.1f} 元", "hist")
+
+    # 4. 同產業本益比中位數對照
+    if ind.get("pe_median") and eps_cur and eps_cur > 0:
+        pm = ind["pe_median"]
+        add_bar("ind_pe", f"同業本益比（{ind['industry']}）", pm * 0.8 * eps_cur, pm * eps_cur, pm * 1.2 * eps_cur,
+                f"產業中位數 {pm} 倍 ±20%（共 {ind['pe_count']} 家正獲利同業）", "peer")
+
+    # 5. 預估本益比區間（有近期法人預估時）
+    if d.get("consensus_cagr") is not None and fwd.get("eps") and fwd["eps"] > 0:
+        fe = fwd["eps"]
+        if p.get("p25") and p.get("p75"):
+            add_bar("fpe", "法人預估本益比區間", p["p25"] * fe, p["median"] * fe, p["p75"] * fe,
+                    f"{fwd['how']} {fe} × 近 5 年 PE 25～75 分位（{p['p25']}～{p['p75']} 倍）", "cons")
+        elif ind.get("pe_median"):
+            pm = ind["pe_median"]
+            add_bar("fpe", "法人預估本益比區間", pm * 0.85 * fe, pm * fe, pm * 1.15 * fe,
+                    f"{fwd['how']} {fe} × 同業中位數 {pm} 倍 ±15%", "cons")
+
+    # 6. 情境 DCF（保守／基準／樂觀）
+    base = d.get("base_eps")
+    if cls != "轉機" and base and base > 0:
+        g2 = (d.get("g6_10") or 2.0) / 100.0
+        if d.get("consensus_cagr") is not None:
+            gm = max(-10.0, min(35.0, d["consensus_cagr"]))
+            glo, ghi = max(-15.0, gm - 8.0), min(40.0, gm + 8.0)
+            note = f"法人共識 {d['consensus_cagr']}% 為基準（保守 g={glo:.0f}%/WACC 11% ～ 樂觀 g={ghi:.0f}%/WACC 9%）"
+            kind = "dcf_cons"
+        else:
+            cands = [x for x in (d.get("past_cagr"), (c.get("revenue") or {}).get("cum_yoy"), ind.get("cum_yoy_median")) if x is not None]
+            gm = max(-5.0, min(18.0, statistics.median(cands))) if cands else 5.0
+            glo, ghi = max(-10.0, gm - 6.0), min(25.0, gm + 6.0)
+            note = f"無法人預估：以歷史／同業基準線中位 {gm:.1f}% 試算（保守 WACC 11% ～ 樂觀 9%，僅供參考非目標價）"
+            kind = "dcf_base"
+        add_bar("dcf", "情境 DCF 區間",
+                dcf_value(base, glo / 100.0, g2, 0.11, GT),
+                dcf_value(base, gm / 100.0, g2, 0.10, GT),
+                dcf_value(base, ghi / 100.0, g2, 0.09, GT), note, kind)
+
+    if not bars:
+        return None
+    all_lo = min([close] + [b["low"] for b in bars])
+    all_hi = max([close] + [b["high"] for b in bars])
+    # 避免單一極端高估條壓扁整張圖，繪圖上限夾在現價 3 倍內（原值照常印在文字裡）
+    axis_hi = min(all_hi, max(close * 3.0, min(b["high"] for b in bars) * 1.4))
+    axis_lo = max(0.0, all_lo * 0.9)
+    axis_hi = max(axis_hi * 1.05, close * 1.15)
+    return {"current": round(close, 2), "min": round(axis_lo, 1), "max": round(axis_hi, 1), "bars": bars}
+
+
+def dcf_sensitivity(c: dict) -> dict | None:
+    """專業操盤版：WACC（8%～12%）× 第 1～5 年成長率（5 檔）二維敏感度矩陣。"""
+    cls = (c.get("lynch") or {}).get("class")
+    d = c.get("dcf") or {}
+    base, close = d.get("base_eps"), c.get("close")
+    if cls == "轉機" or not base or base <= 0 or not close or close <= 0:
+        return None
+    g2 = (d.get("g6_10") or 2.0) / 100.0
+    anchor = d.get("consensus_cagr") if d.get("consensus_cagr") is not None else (
+        d.get("implied") if d.get("implied") is not None else (d.get("past_cagr") if d.get("past_cagr") is not None else 10.0))
+    center = int(round(max(-5.0, min(35.0, anchor)) / 5.0) * 5)
+    growths = [center - 10, center - 5, center, center + 5, center + 10]
+    waccs = [8, 9, 10, 11, 12]
+    rows = []
+    for w in waccs:
+        r_row = []
+        for g in growths:
+            val = round(dcf_value(base, g / 100.0, g2, w / 100.0, GT), 1)
+            diff = round((val / close - 1) * 100, 1)
+            r_row.append({"val": val, "diff_pct": diff})
+        rows.append(r_row)
+    has_cons = d.get("consensus_cagr") is not None
+    return {
+        "waccs": waccs, "growths": growths, "rows": rows, "base_eps": base, "g6_10": d.get("g6_10") or 2.0,
+        "has_consensus": has_cons,
+        "note": (f"以每股參數 {base}、第 6～10 年 {d.get('g6_10') or 2:.0f}%、永續 2% 試算；"
+                 + ("成長軸以法人預估為中心" if has_cons else "無法人預估，成長軸僅以市場隱含／歷史成長展開試算，非目標價")),
+    }
+
+
+def kill_switches(c: dict, m: dict | None = None) -> list[dict]:
+    """買方機構證偽條件（Kill Switch）：列出原假設失效的具體觀察線與目前數值，不寫買賣字眼。"""
+    cls = (c.get("lynch") or {}).get("class", "無法判斷")
+    rev = c.get("revenue") or {}
+    fn = c.get("fin") or {}
+    d = c.get("dcf") or {}
+    p = c.get("pe_pos") or {}
+    vs_ma240 = _mv(m, "vs_ma240")
+    f20 = _mv(m, "foreign_20d")
+    mg5 = _mv(m, "margin_5d_pct")
+    out = []
+
+    def add(name, rule, current, hit):
+        out.append({"name": name, "rule": rule, "current": current, "hit": hit})
+
+    cy = rev.get("cum_yoy")
+    if cls in ("快速成長", "穩健成長"):
+        add("營收動能失速", "累計月營收年增轉負（< 0%）",
+            f"{rev.get('month', '')} 累計年增 {cy:+}%" if cy is not None else "無月營收",
+            bool(cy is not None and cy < 0))
+        cl_qoq = fn.get("cl_qoq")
+        add("在手訂單／預收轉弱", "合約負債季減超過 15% 且未見營收同步放大",
+            f"最新季增 {cl_qoq:+}%" if cl_qoq is not None else "未揭露或無資料",
+            bool(cl_qoq is not None and cl_qoq <= -15))
+        if d.get("consensus_cagr") is not None:
+            add("成長預期高於法人共識", "反推 DCF 市場隱含成長高於法人預估 10 個百分點以上",
+                f"隱含 {d.get('implied')}% vs 法人 {d['consensus_cagr']}%" if d.get("implied") is not None else "無",
+                bool(d.get("implied") is not None and d["implied"] - d["consensus_cagr"] >= 10))
+        else:
+            add("缺乏近期法人追蹤", "超過半年無法人預估更新，改盯單月營收與季財報",
+                f"最近預估日 {(c.get('ua') or {}).get('est_date') or '無'}", True)
+    elif cls == "景氣循環":
+        cyc = fn.get("cycle")
+        add("庫存堆積警戒", "存貨年增 > 5% 且存銷比同步走升（階段 3 高峰警訊）",
+            f"{cyc['stage']}（{cyc['basis']}）" if cyc else "季財報不足 5 季",
+            bool(cyc and "警戒" in cyc["stage"]))
+        add("低本益比高峰陷阱", "本益比落至近 5 年第 20 百分位以下（常對應獲利高峰而非便宜）",
+            f"第 {p['pct']} 百分位（{p['pe']} 倍）" if p.get("zone") else "無本益比歷史",
+            bool(p.get("zone") and p["pct"] <= 20))
+        add("營收年增反轉", "累計月營收年增轉負（< 0%）",
+            f"{rev.get('month', '')} 累計年增 {cy:+}%" if cy is not None else "無月營收",
+            bool(cy is not None and cy < 0))
+    elif cls == "轉機":
+        ttm = c.get("ttm_eps")
+        add("轉盈進度落後", "近四季 EPS 仍未轉正（<= 0）",
+            f"近四季 EPS {ttm}" if ttm is not None else "無資料",
+            bool(ttm is not None and ttm <= 0))
+        fcf = fn.get("fcf")
+        add("現金流未改善", "近四季自由現金流仍為負值",
+            f"{fcf['fcf']:,.0f} 仟元（{fcf['period']}）" if fcf else "無資料",
+            bool(fcf and fcf["fcf"] <= 0))
+        add("散戶融資過熱", "融資餘額 5 日暴增 >= 20%",
+            f"融資 5 日 {mg5:+}%" if mg5 is not None else "無融資資料",
+            bool(mg5 is not None and mg5 >= 20))
+    else:
+        ttm = c.get("ttm_eps")
+        add("獲利轉虧", "近四季 EPS 轉為負數", f"近四季 EPS {ttm}" if ttm is not None else "無資料",
+            bool(ttm is not None and ttm <= 0))
+        add("營收衰退", "累計月營收年增轉負", f"累計年增 {cy:+}%" if cy is not None else "無月營收",
+            bool(cy is not None and cy < 0))
+
+    # 共通技術與籌碼破位線
+    add("長線趨勢與外資同步轉弱", "股價跌破年線（240 日均線）且外資近 20 日賣超",
+        f"距年線 {vs_ma240:+}%、外資 20 日 {f20:+,} 張" if (vs_ma240 is not None and f20 is not None) else "日 K 或法人資料不足",
+        bool(vs_ma240 is not None and vs_ma240 < 0 and f20 is not None and f20 < 0))
+    return out
+
+
+def plain_view(c: dict, m: dict | None = None) -> dict:
+    """完全小白版：30 秒白話摘要＋5 大面向狀態燈號＋好消息／要注意（嚴格不含買賣字眼）。"""
+    cls = (c.get("lynch") or {}).get("class", "無法判斷")
+    d = c.get("dcf") or {}
+    p = c.get("pe_pos") or {}
+    rev = c.get("revenue") or {}
+    unc = c.get("uncertainty") or {"level": "高"}
+    fn = c.get("fin") or {}
+    checks = {x["name"]: x for x in (c.get("checks") or [])}
+
+    cls_plain = {
+        "快速成長": "高速成長型公司", "穩健成長": "穩健成長型公司", "緩慢成長": "成熟慢速型公司",
+        "景氣循環": "景氣循環型公司（獲利大起大落）", "轉機": "虧轉盈觀察中的轉機公司",
+        "無法判斷": "資料還不夠齊全的公司",
+    }.get(cls, cls)
+
+    # 價位溫度
+    imp, cons = d.get("implied"), d.get("consensus_cagr")
+    if cls == "轉機":
+        temp, temp_why = "難以用本益比估", "公司近兩年曾虧損，要看能不能穩定轉賺錢"
+    elif cls == "景氣循環":
+        if p.get("zone") == "歷史下緣":
+            temp, temp_why = "循環高檔警戒", "循環股本益比很低時，常代表景氣在高峰附近"
+        elif p.get("zone") == "歷史上緣":
+            temp, temp_why = "循環谷底區", "循環股本益比偏高時，常在獲利低谷附近，需搭配庫存與報價看"
+        else:
+            temp, temp_why = "循環中間區", "本益比在近 5 年中間，配合存貨循環與報價觀察"
+    elif imp is not None and cons is not None:
+        gap = cons - imp
+        if gap >= 10:
+            temp, temp_why = "相對偏低區", f"股價隱含成長 {imp}%，低於分析師預期 {cons}%"
+        elif gap <= -10:
+            temp, temp_why = "相對偏貴區", f"股價已反映 {imp}% 成長，高於分析師預期 {cons}%"
+        else:
+            temp, temp_why = "合理中間區", f"股價隱含成長 {imp}%，和分析師預期 {cons}% 接近"
+    elif p.get("zone"):
+        mp = {"歷史下緣": ("歷史偏低區", f"本益比比過去 5 年多數時候便宜（第 {p['pct']} 百分位），但缺分析師預估"),
+              "歷史上緣": ("歷史偏貴區", f"本益比比過去 5 年多數時候貴（第 {p['pct']} 百分位），且缺分析師預估"),
+              "中間區間": ("歷史中間區", f"本益比落在過去 5 年中間（第 {p['pct']} 百分位），缺分析師預估")}
+        temp, temp_why = mp[p["zone"]]
+    else:
+        temp, temp_why = "較難估算", "缺少近期分析師預估與足夠的歷史本益比"
+
+    # 5 大面向狀態（good / neutral / warn / na）
+    def st(ok):
+        return "good" if ok is True else "warn" if ok is False else "na"
+
+    # 1. 賺錢能力
+    c_prof, c_core = checks.get("近四季獲利為正", {}), checks.get("本業為主", {})
+    if c_prof.get("ok") is False:
+        p1 = ("warn", "最近四季還在虧錢")
+    elif c_prof.get("ok") is True and c_core.get("ok") is False:
+        p1 = ("neutral", "有賺錢，但有超過兩成來自業外，本業純度要再確認")
+    elif c_prof.get("ok") is True:
+        p1 = ("good", f"最近四季有賺錢（{c_prof.get('value', '')}）")
+    else:
+        p1 = ("na", "缺獲利資料")
+
+    # 2. 成長動能
+    cy = rev.get("cum_yoy")
+    c_gr = checks.get("法人預估成長 10% 以上", {})
+    if cy is not None and cy > 0 and c_gr.get("ok") is True:
+        p2 = ("good", f"今年累計營收成長 {cy:+}%，分析師也預估能成長 {cons}%")
+    elif cy is not None and cy > 0:
+        p2 = ("neutral", f"今年累計營收比去年增加 {cy:+}%" + ("，但沒有近期分析師預估" if cons is None else ""))
+    elif cy is not None and cy <= 0:
+        p2 = ("warn", f"今年累計營收比去年減少 {abs(cy):.1f}%")
+    else:
+        p2 = ("na", "缺月營收資料")
+
+    # 3. 價位高低
+    if temp in ("相對偏低區", "歷史偏低區"):
+        p3 = ("good", temp_why)
+    elif temp in ("相對偏貴區", "歷史偏貴區", "循環高檔警戒"):
+        p3 = ("warn", temp_why)
+    elif temp in ("合理中間區", "歷史中間區", "循環中間區", "循環谷底區"):
+        p3 = ("neutral", temp_why)
+    else:
+        p3 = ("na", temp_why)
+
+    # 4. 大戶態度
+    c_f, c_m = checks.get("外資近 20 日買超", {}), checks.get("主力近 20 日集中", {})
+    if c_f.get("ok") is True and c_m.get("ok") is True:
+        p4 = ("good", "近一個月外資與主要大戶偏向買進")
+    elif c_f.get("ok") is False and c_m.get("ok") is False:
+        p4 = ("warn", "近一個月外資與主要大戶偏向賣出")
+    elif c_f.get("ok") is None and c_m.get("ok") is None:
+        p4 = ("na", "沒有法人與大戶進出資料")
+    else:
+        p4 = ("neutral", "外資與大戶動向分歧，沒有明顯一致方向")
+
+    # 5. 財務與風險安全
+    c_mg, c_ma = checks.get("融資沒有暴增", {}), checks.get("股價在年線之上", {})
+    fcf = fn.get("fcf")
+    warns = []
+    if c_mg.get("ok") is False:
+        warns.append("近期借錢買股（融資）暴增")
+    if fcf and fcf["fcf"] <= 0:
+        warns.append("近四季自由現金流為負")
+    if c_ma.get("ok") is False:
+        warns.append("股價目前在長期均線（年線）下方")
+    if unc["level"] in ("高", "極高"):
+        warns.append(f"估值不確定性{unc['level']}")
+    if not warns:
+        p5 = ("good", "融資平穩、股價在年線上，無明顯紅燈")
+    elif len(warns) >= 2:
+        p5 = ("warn", "；".join(warns[:2]))
+    else:
+        p5 = ("neutral", warns[0])
+
+    pillars = [
+        {"name": "賺錢能力", "status": p1[0], "text": p1[1]},
+        {"name": "成長動能", "status": p2[0], "text": p2[1]},
+        {"name": "價位高低", "status": p3[0], "text": p3[1]},
+        {"name": "大戶態度", "status": p4[0], "text": p4[1]},
+        {"name": "安全與風險", "status": p5[0], "text": p5[1]},
+    ]
+
+    good, watch = [], []
+    if c_prof.get("ok") is True:
+        good.append(f"近四季有賺錢（{c_prof['value']}）")
+    if cy is not None and cy > 0:
+        good.append(f"今年累計營收年增 {cy:+}%")
+    if cons is not None and cons >= 10:
+        good.append(f"分析師預估未來獲利年化成長 {cons}%")
+    if p3[0] == "good":
+        good.append(f"價位落在{temp}（{temp_why}）")
+    if c_f.get("ok") is True:
+        good.append("外資近 20 日站在買方")
+    if fn.get("cl_qoq") is not None and fn["cl_qoq"] >= 10:
+        good.append(f"客戶先付的訂金（合約負債）單季增加 {fn['cl_qoq']:+}%")
+
+    if unc["level"] in ("高", "極高"):
+        watch.append(f"這檔不確定性{unc['level']}：{unc['reasons'][0]}")
+    if c_prof.get("ok") is False:
+        watch.append("最近四季處於虧損狀態")
+    if cy is not None and cy < 0:
+        watch.append(f"今年累計營收比去年少 {abs(cy):.1f}%")
+    if p3[0] == "warn":
+        watch.append(f"價位偏緊：{temp_why}")
+    if c_ma.get("ok") is False:
+        watch.append("股價跌破年線，長線趨勢偏弱")
+    if c_f.get("ok") is False:
+        watch.append("外資近 20 日站在賣方")
+    if c_mg.get("ok") is False:
+        watch.append("短線融資增加太快，籌碼較凌亂")
+    if fn.get("cycle") and "警戒" in fn["cycle"]["stage"]:
+        watch.append(f"庫存偏高訊號：{fn['cycle']['stage']}")
+
+    headline = f"屬於{cls_plain}，目前價位在「{temp}」，資料不確定性「{unc['level']}」。"
+    if good:
+        headline += f"亮點是{good[0]}；"
+    if watch:
+        headline += f"主要需留意{watch[0]}。"
+    return {
+        "headline": headline, "valuation_temp": temp, "valuation_why": temp_why,
+        "pillars": pillars, "good": good[:3], "watch": watch[:3],
+    }
+
+
+def build_card(code: str, store: Store | None = None, ua: dict | None = None, m: dict | None = None,
+               ind_cache: dict | None = None) -> dict:
     store = store or Store()
     c = _card(code, store, ua)
+    ind = c.get("industry")
+    if ind:
+        if ind_cache is not None:
+            if ind not in ind_cache:
+                ind_cache[ind] = industry_benchmark(store, ind)
+            c["industry_bench"] = ind_cache[ind]
+        else:
+            c["industry_bench"] = industry_benchmark(store, ind)
+    else:
+        c["industry_bench"] = None
+    c["pb_pos"] = pb_position(store, code)
     c["fin"] = fin_section(store, code)
-    return add_checks(c, m)
+    add_checks(c, m)
+    c["uncertainty"] = uncertainty_rating(c, m)
+    c["football"] = valuation_football_field(c, store, m)
+    c["sensitivity"] = dcf_sensitivity(c)
+    c["kill_switches"] = kill_switches(c, m)
+    c["plain"] = plain_view(c, m)
+    return c
 
 
 def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict:
@@ -437,14 +945,43 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict
     return card
 
 
-def to_markdown(c: dict) -> str:
-    L = [f"## {c['code']} {c['name']} 體檢卡（{c['generated']}）", ""]
+def to_markdown(c: dict, mode: str = "standard") -> str:
+    """產出三種讀者版本體檢卡：plain（完全小白）、standard（一般散戶）、pro（專業操盤手）。皆不含買賣字眼。"""
+    na = lambda x: "—" if x is None else x
+    disclaimer = "※ 免責聲明：本卡片純屬公開歷史資料與量化公式之客觀呈現，不含任何買進、賣出或目標價建議，投資決策請自行獨立判斷。"
+
+    if mode == "plain":
+        pl = c.get("plain") or {}
+        unc = c.get("uncertainty") or {}
+        L = [f"## {c['code']} {c['name']} 白話重點卡（{c['generated']}）", ""]
+        if c.get("close"):
+            L.append(f"- 最新收盤：{c['close']} 元（{c['close_date']}）｜價位溫度：**{pl.get('valuation_temp', '—')}**｜不確定性：**{unc.get('level', '—')}**")
+        L += ["", f"**30 秒重點**：{pl.get('headline', c.get('summary') or '資料不足')}", "", "**五大面向燈號**"]
+        icon = {"good": "● 佳", "neutral": "◐ 中", "warn": "▲ 留意", "na": "－ 缺資料"}
+        for p in pl.get("pillars") or []:
+            L.append(f"- [{icon.get(p['status'], '－')}] **{p['name']}**：{p['text']}")
+        L += ["", "**好消息（最多 3 點）**"] + [f"- {x}" for x in (pl.get("good") or ["目前沒有明顯亮點項目"])]
+        L += ["", "**要注意的事（最多 3 點）**"] + [f"- {x}" for x in (pl.get("watch") or ["目前無明顯警訊"])]
+        ff = c.get("football")
+        if ff:
+            L += ["", f"**價位對照（目前股價 {ff['current']} 元）**"]
+            for b in ff["bars"][:3]:
+                L.append(f"- {b['label']}：{b['low']} ～ {b['high']} 元（中位 {b['mid']} 元）")
+        L += ["", disclaimer]
+        return "\n".join(L)
+
+    L = [f"## {c['code']} {c['name']} 體檢卡（{c['generated']}｜{'專業操盤版' if mode == 'pro' else '標準散戶版'}）", ""]
     if c.get("close"):
         L.append(f"- 收盤 {c['close']}（{c['close_date']}，{c['close_src']}）")
     if c.get("industry"):
-        L.append(f"- 產業：{c['industry']}")
+        ib = c.get("industry_bench")
+        ib_txt = f"（同產業 {ib['count']} 家：累計營收年增中位 {na(ib['cum_yoy_median'])}%、本益比中位 {na(ib['pe_median'])} 倍）" if ib else ""
+        L.append(f"- 產業：{c['industry']}{ib_txt}")
     ly = c["lynch"]
+    unc = c.get("uncertainty") or {}
     L.append(f"- 林區分類：**{ly['class']}**；依據：{'；'.join(ly['why'])}")
+    if unc:
+        L.append(f"- 不確定性等級：**{unc['level']}**（{unc['note']}；因子：{'；'.join(unc.get('reasons') or [])}）")
     for t in ly.get("tags", []):
         L.append(f"  - {t}")
     if c.get("summary"):
@@ -456,13 +993,18 @@ def to_markdown(c: dict) -> str:
             L += ["", "**反方論點**"] + [f"- {x}" for x in c["cons"] or ["（無）"]]
     L += ["", "**依方法判定**（只列方法的結果，買賣由你決定）"] + [f"- {v}" for v in c.get("verdict") or ["資料不足"]]
     d = c.get("dcf")
-    na = lambda x: "—" if x is None else x
+    ib = c.get("industry_bench") or {}
     if d and d.get("base_eps") is not None:
-        L += ["", "**反推 DCF**（折現率 10%、永續 2%）",
+        L += ["", "**反推 DCF × 四基準線對照**（折現率 10%、永續 2%）",
               f"- 每股參數 {d['base_eps']}（{d['base_how']}），第 6～10 年 {d['g6_10']:.0f}%",
               f"- 市場隱含第 1～5 年成長 {na(d['implied'])}%" + (f"（第 6～10 年改 2% 時 {d['implied_if_g6_10_2pct']}%）" if d.get('implied_if_g6_10_2pct') is not None else ""),
-              f"- 對照：法人預估年化 {na(d['consensus_cagr'])}%、過去 3 年實際 {na(d['past_cagr'])}%、"
-              f"最新累計營收年增 {(c.get('revenue') or {}).get('cum_yoy', '—')}%、產業中位數（待補）"]
+              f"- 四基準線：法人預估年化 {na(d['consensus_cagr'])}%｜過去 3 年實際 {na(d['past_cagr'])}%｜"
+              f"最新累計營收年增 {na((c.get('revenue') or {}).get('cum_yoy'))}%｜同產業中位數 {na(ib.get('cum_yoy_median'))}%"]
+    ff = c.get("football")
+    if ff:
+        L += ["", f"**估值足球場區間對照**（目前股價 {ff['current']} 元，非目標價）"]
+        for b in ff["bars"]:
+            L.append(f"- {b['label']}：{b['low']} ～ {b['high']} 元（中位 {b['mid']} 元；{b['note']}）")
     f = c.get("forward") or {}
     if f.get("fpe"):
         L.append(f"- 預估本益比 {f['fpe']} 倍（{f['how']} {f['eps']}）" + (f"，PEG {f['peg']}" if f.get("peg") else ""))
@@ -472,23 +1014,44 @@ def to_markdown(c: dict) -> str:
                  f"90 百分位 {p['p90']}；{p['from']}～{p['to']}，{p['src']}）")
     elif p:
         L.append(f"- 本益比河流圖：{p['note']}")
+    pb = c.get("pb_pos")
+    if pb and pb.get("zone"):
+        L.append(f"- 股價淨值比位置：{pb['pb']} 倍，近 5 年第 {pb['pct']} 百分位（10 百分位 {pb['p10']}、中位數 {pb['median']}、90 百分位 {pb['p90']}）")
     u = c.get("ua")
     if u:
         L.append(f"- 法人共識：{u['src']}；最近法人預估日 {u.get('est_date') or '無'}")
     fn = c.get("fin")
     if fn:
         L += ["", f"**季財報補充**（{fn['quarter']}，{fn['src']}；不進 10 項檢查）"]
+        if fn.get("cycle"):
+            L.append(f"- 存貨循環位置：**{fn['cycle']['stage']}**（{fn['cycle']['basis']}；{fn['cycle']['desc']}）")
         L.append("- 存銷比（期末存貨 ÷ 單季營收）：" + "、".join(f"{q} {na(v)}" for q, v in fn["inv_sales"])
                  + (f"；比去年同季 {fn['inv_sales_yoy']:+}" if fn.get("inv_sales_yoy") is not None else ""))
         L.append("- 合約負債佔單季營收：" + "、".join(f"{q} {na(v)}%" for q, v in fn["cl_pct"])
                  + (f"；合約負債季增 {fn['cl_qoq']:+}%" if fn.get("cl_qoq") is not None else ""))
-        f = fn.get("fcf")
-        if f:
-            L.append(f"- 自由現金流（{f['period']}）：{f['fcf']:,.0f} 仟元 = 營業現金流 {f['ocf']:,.0f} + 資本支出 {f['capex']:,.0f}；"
-                     "佔近四季淨利 " + (f"{f['conversion']}%" if f['conversion'] is not None else "不適用（近四季淨利 <= 0）")
-                     + "，資本支出佔營收 " + (f"{f['capex_to_rev']}%" if f['capex_to_rev'] is not None else "—"))
+        fc = fn.get("fcf")
+        if fc:
+            L.append(f"- 自由現金流（{fc['period']}）：{fc['fcf']:,.0f} 仟元 = 營業現金流 {fc['ocf']:,.0f} + 資本支出 {fc['capex']:,.0f}；"
+                     "佔近四季淨利 " + (f"{fc['conversion']}%" if fc['conversion'] is not None else "不適用（近四季淨利 <= 0）")
+                     + "，資本支出佔營收 " + (f"{fc['capex_to_rev']}%" if fc['capex_to_rev'] is not None else "—"))
         else:
             L.append(f"- 自由現金流：{fn.get('fcf_note') or '無'}")
+
+    if mode == "pro":
+        sens = c.get("sensitivity")
+        if sens:
+            L += ["", f"**二維 DCF 敏感度矩陣（WACC × 第 1～5 年成長率）**", f"- {sens['note']}",
+                  "| WACC \\ 成長率 | " + " | ".join(f"{g}%" for g in sens["growths"]) + " |",
+                  "| :--- | " + " | ".join(":---:" for _ in sens["growths"]) + " |"]
+            for w, row in zip(sens["waccs"], sens["rows"]):
+                L.append(f"| **{w}%** | " + " | ".join(f"{cell['val']} ({cell['diff_pct']:+}%)" for cell in row) + " |")
+        ks = c.get("kill_switches") or []
+        if ks:
+            L += ["", "**證偽條件（原假設失效檢查線）**"]
+            for k in ks:
+                tag = "【已觸發】" if k["hit"] else "【未觸發】"
+                L.append(f"- {tag} **{k['name']}**：{k['rule']}（現況：{k['current']}）")
+    L += ["", disclaimer]
     return "\n".join(L)
 
 
@@ -520,17 +1083,28 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("codes", nargs="+")
     ap.add_argument("--fetch", action="store_true", help="先補這幾檔的日 K、本益比歷史與優分析共識")
+    ap.add_argument("--mode", choices=["plain", "standard", "pro", "all"], default="standard",
+                    help="輸出版本：plain（白話重點）、standard（標準散戶）、pro（專業操盤）、all（三版都存檔）")
     a = ap.parse_args(argv)
     store = Store()
     if a.fetch:
         fetch_for(a.codes, store)
     CARD_DIR.mkdir(parents=True, exist_ok=True)
+    ind_cache: dict = {}
     for code in a.codes:
-        c = build_card(code, store, m=market_metrics(store, code))
-        md = to_markdown(c)
+        c = build_card(code, store, m=market_metrics(store, code), ind_cache=ind_cache)
         (CARD_DIR / f"{code}.json").write_text(json.dumps(c, ensure_ascii=False, indent=1), encoding="utf-8")
-        (CARD_DIR / f"{code}.md").write_text(md, encoding="utf-8")
-        print(md, "\n")
+        if a.mode == "all":
+            for m_name in ("plain", "standard", "pro"):
+                md = to_markdown(c, mode=m_name)
+                suffix = "" if m_name == "standard" else f".{m_name}"
+                (CARD_DIR / f"{code}{suffix}.md").write_text(md, encoding="utf-8")
+                print(md, "\n")
+        else:
+            md = to_markdown(c, mode=a.mode)
+            suffix = "" if a.mode == "standard" else f".{a.mode}"
+            (CARD_DIR / f"{code}{suffix}.md").write_text(md, encoding="utf-8")
+            print(md, "\n")
 
 
 if __name__ == "__main__":

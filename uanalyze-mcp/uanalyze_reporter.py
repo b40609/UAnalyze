@@ -193,7 +193,7 @@ class UAnalyzeReporter:
         card.append(f"- **現金流結構拆解**：前5年現值 {_safe_val(dcf.get('pv_1_5'), '元')} | 6~10年現值 {_safe_val(dcf.get('pv_6_10'), '元')} | 終值現值 {_safe_val(dcf.get('pv_terminal'), '元')} (終值佔比: {_safe_pct(dcf.get('terminal_share_pct'))})")
         card.append(f"- **市場隱含預期 (Reverse DCF)**：當前市價 {price} 元隱含未來 5 年複合年成長率為 **{_safe_pct(dcf.get('implied_market_g1_pct'))}**")
         if not has_rating:
-            card.append("  ▶ **估值判定**：無法人預估，不以歷史成長率外推給評級，請看個股體檢卡。")
+            card.append("  ▶ **估值判定**：無法人預估，不以歷史成長率外推給評級（不確定性：高）。改採反推 DCF 對照歷史／同業基準線，完整估值足球場與三版本（白話／標準／專業）請執行 `python -X utf8 -m holdings.card " + stock_code + " --mode all`。")
         elif dcf.get('implied_market_g1_pct') is not None and dcf['implied_market_g1_pct'] < growth_1_5:
             card.append(f"  ▶ **Alpha 機會判定**：市場定價隱含成長率 ({_safe_pct(dcf['implied_market_g1_pct'])}) 低於假設成長率 ({growth_1_5}%，{growth_source})，可能被低估（假設成立才成立）。")
         else:

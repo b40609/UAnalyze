@@ -76,6 +76,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     keyall = json.loads(key_f.read_text(encoding="utf-8")) if (key_f.exists() and out.is_relative_to(OUT)) else {"stocks": {}}
 
     rows = []
+    ind_cache: dict = {}
     for h in holdings:
         m: dict = {}
         if h.code:
@@ -101,7 +102,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         card = None
         if h.code and out.is_relative_to(OUT):
             try:
-                card = build_card(h.code, store, ua_now.get(h.code) or {} if ua_now else None, m=m)
+                card = build_card(h.code, store, ua_now.get(h.code) or {} if ua_now else None, m=m, ind_cache=ind_cache)
             except Exception as e:  # 體檢卡算不出來不擋總表
                 card = {"error": str(e)}
         mv = h.weight if weights_only else h.market_value(close)
