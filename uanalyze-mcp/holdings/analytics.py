@@ -296,70 +296,84 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
     }
 
 
+def _fmt_pct(v: float) -> str:
+    """比重格式化：整數不帶 .0，有小數保留 1 位，避免銀行家捨入（62.5→62、37.5→38）。"""
+    r = round(float(v), 1)
+    return f"{int(r)}%" if r.is_integer() else f"{r:.1f}%"
+
+
+def _is_esb_profitable(db: dict | None) -> bool:
+    """興櫃是否已有實質獲利：僅採信結構化財報欄位 esb_profit，絕不從 stance 文字關鍵字推測。"""
+    ep = (db or {}).get("esb_profit")
+    if not isinstance(ep, dict):
+        return False
+    eps = ep.get("eps")
+    return bool(ep.get("profitable") is True and eps is not None and float(eps) > 0 and ep.get("period") and ep.get("source"))
+
+
 def _plain_strength_score(row: dict, bucket: str, rc: dict | None) -> tuple[float, str]:
-    """依公開財報與籌碼給出客觀體質排序分數與一句簡評（用於同題材強弱對決，非買賣評級）。"""
+    """純依公開財報與商業化成熟度計算客觀體質排序分數與一句簡評（不靠分流桶灌分，非買賣評級）。"""
     c = row.get("card") or {}
     m = row.get("m") or {}
     fin = c.get("fin") or {}
     fcf = (fin.get("fcf") or {}).get("fcf")
+    fcf_conv = (fin.get("fcf") or {}).get("conversion")
     ttm = c.get("ttm_eps")
     rev = c.get("revenue") or m.get("revenue") or {}
     cum_yoy = rev.get("cum_yoy")
     db = row.get("debate") or {}
-    stance = db.get("stance") or ""
     market = row.get("market")
 
-    sc = 0.0
-    if bucket == "core":
-        sc += 45
-    elif bucket == "watch":
-        sc += 25
-    elif bucket == "blind":
-        sc += 10
-    else:
-        sc -= 15
-
     if market == "esb":
-        if db.get("role") == "moonshot":
-            sc += 12
-            note = "前瞻核心設計卡位（研發期）"
-        elif "獲利" in stance:
-            sc += 18
-            note = "興櫃但本業已賺錢、營收創高"
-        else:
-            sc -= 20
-            note = "興櫃且還在虧損、資料少"
-        return sc, note
+        ep = db.get("esb_profit") or {}
+        if _is_esb_profitable(db):
+            return 28.0, f"興櫃已獲利、{ep.get('period')}每股賺 {ep.get('eps')} 元，留意低流動性"
+        return -15.0, "興櫃早期研發且仍在虧損、資訊與流動性有限"
 
+    sc = 20.0  # 上市櫃公開資訊透明基礎分
     if ttm is not None:
-        if ttm >= 3.0:
-            sc += 20
+        if ttm >= 10.0:
+            sc += 26
+        elif ttm >= 3.0:
+            sc += 18
         elif ttm > 0.5:
             sc += 10
         elif ttm > 0:
-            sc -= 5
+            sc -= 8
         else:
-            sc -= 25
+            sc -= 30
     if fcf is not None:
-        sc += 12 if fcf > 0 else -12
+        if fcf > 0:
+            if fcf_conv is None or fcf_conv >= 60:
+                sc += 24
+            elif fcf_conv >= 40:
+                sc += 14
+            else:
+                sc += 4
+        else:
+            sc -= 20
     if cum_yoy is not None:
-        if cum_yoy >= 20:
+        if cum_yoy >= 25:
             sc += 10
+        elif cum_yoy >= 10:
+            sc += 6
         elif cum_yoy < 0:
             sc -= 10
     if rc and rc.get("vol60", 0) >= 80:
-        sc -= 8
+        sc -= 6
 
     if ttm is not None and ttm < 0:
-        note = "近一年還在虧損"
+        note = "近一年仍在虧損"
     elif ttm is not None and ttm <= 0.5 and fcf is not None and fcf < 0:
         note = "近一年幾乎沒賺、現金流出"
-    elif fcf is not None and fcf > 0 and (cum_yoy is None or cum_yoy >= 15):
-        note = "本業有賺錢、現金流穩"
+    elif fcf is not None and fcf > 0 and (fcf_conv is None or fcf_conv >= 60):
+        note = f"本業獲利、現金流轉化 {fcf_conv:.0f}%" if fcf_conv is not None else "本業獲利、現金流穩"
+    elif fcf is not None and fcf > 0 and fcf_conv >= 40:
+        note = f"本業獲利、現金流轉化 {fcf_conv:.0f}%"
     elif fcf is not None and fcf > 0:
-        note = "獲利與現金流較穩"
+        note = f"本業有獲利、現金轉化偏低 {fcf_conv:.0f}%"
     elif cum_yoy is not None and cum_yoy >= 20:
-        note = "營收高成長、現金偏緊"
+        note = "營收成長但現金流出"
     else:
         note = "體質中性、波動偏大"
     return sc, note
@@ -398,11 +412,15 @@ def _quick_sandbox_mdd(sandbox: dict | None, weights_override: dict[str, float] 
 
 def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict | None,
                           changes: list[dict] | None = None) -> dict[str, Any]:
-    """產出「1+3 行動導向決策劇本」：
-    - 3 組明確處理節奏（action_first 先決定去留與比重 / hold_watch 先別亂砍等開獎 / anchor 相對穩或抗震緩衝）
-    - 同題材體質強弱排序（回答重疊這麼多到底先看誰）
-    - 3 種用戶心態一鍵劇本（protect 怕再大跌 / upgrade 精簡重疊調體質 / wait 先不動看底線）
-    純白話、不含投顧下單禁詞、全動態由本組合真實數據生成。
+    """產出「1+3 行動導向決策劇本」（純客觀風險×波動分級，不為任何題材開特赦後門）：
+    - 4 組語意完全不矛盾的客觀分級：
+      * action_first：風險最高・待財報驗證（虧損、現金流出或興櫃未證實獲利一律納入）
+      * hold_watch：本業已有獲利・但有逆風或變數
+      * solid_high_vol：基本面較紮實・但股價波動仍大（例如剛上櫃高波動股，絕不放進低波動緩衝）
+      * cushion：低波動緩衝（僅真正低波動且低相關、具股息者進入）
+    - 同題材純財報體質排序（無分流桶灌分）
+    - 3 種用戶心態一鍵劇本（protect / upgrade / wait）
+    純白話、零買賣推介禁詞與同義詞、零討好或假設性個人操作語句。
     """
     if not rows:
         return {}
@@ -413,9 +431,8 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
     rc_list = an.get("risk_contrib") or []
     top_risk_code = rc_list[0]["code"] if rc_list else None
     rc_map = {x["code"]: x for x in rc_list}
-    cushion_codes = {x.get("code") or x.get("name") for x in ((rv.get("stress") or {}).get("cushion") or [])}
 
-    action_first, moonshot, hold_watch, anchor = [], [], [], []
+    action_first, hold_watch, solid_high_vol, cushion = [], [], [], []
     row_strength: dict[str, tuple[float, str]] = {}
 
     for r in rows:
@@ -428,63 +445,60 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
         m = r.get("m") or {}
         ttm = c.get("ttm_eps")
         yld = (m.get("yield") or {}).get("v") if isinstance(m.get("yield"), dict) else None
-        stance = db.get("stance") or ""
-        role = db.get("role") or ""
         s_val, s_note = _plain_strength_score(r, bkt, rc)
         row_strength[r["name"]] = (s_val, s_note)
 
         why = pl.get("why_watch") or "近期波動或基本面訊號需持續留意。"
         watch_next = pl.get("watch_next") or "看每月 10 號月營收與下季財報。"
 
-        # 分入 4 種實戰處理節奏（不把有真實技術護城河的早期前瞻卡位跟失血股混為一談）
-        is_loss_esb = (r.get("market") == "esb" and "獲利" not in stance and role != "moonshot")
+        # 純客觀風險分流：興櫃只採結構化財報欄位 esb_profit；虧損／現金流偏弱一律進 action_first
+        esb_profitable = _is_esb_profitable(db)
+        is_loss_esb = (r.get("market") == "esb" and not esb_profitable)
         is_low_vol_cushion = (rc is not None and rc.get("vol60", 99) <= 35 and rc.get("avg_corr", 1) <= 0.32 and (yld or 0) >= 3.0)
-        if role == "moonshot":
-            moonshot.append({
-                "code": r.get("code"), "name": r["name"], "weight": r.get("weight", 0.0),
-                "tag": "前瞻核心卡位", "why": why, "line": watch_next, "_sc": s_val,
-            })
-        elif bkt == "review" or is_loss_esb or (ttm is not None and ttm < 0):
+
+        if bkt == "review" or is_loss_esb or (ttm is not None and ttm < 0):
             if r.get("market") == "esb":
-                tag = "興櫃・還在虧損"
+                tag = "興櫃・早期研發虧損"
             elif r.get("code") == top_risk_code and rc and rc.get("risk_diff", 0) >= 2.0:
                 tag = "整包波動最大"
             elif ttm is not None and ttm < 0:
-                tag = "轉機・待本業轉盈"
+                tag = "轉機・季報仍虧損"
             else:
                 tag = "財務與波動偏高"
             action_first.append({
                 "code": r.get("code"), "name": r["name"], "weight": r.get("weight", 0.0),
                 "tag": tag, "why": why, "line": watch_next, "_sc": s_val,
             })
-        elif bkt == "core" or is_low_vol_cushion:
-            tag = "整包抗震緩衝" if is_low_vol_cushion else "基本面最強"
-            why_a = (
-                f"整包裡最抗震的一檔，波動明顯小於科技股，且近一年殖利率約 {yld:.1f}%。"
-                if is_low_vol_cushion else why
-            )
-            anchor.append({
+        elif is_low_vol_cushion:
+            cushion.append({
                 "code": r.get("code"), "name": r["name"], "weight": r.get("weight", 0.0),
-                "tag": tag, "why": why_a, "line": watch_next, "_sc": s_val,
+                "tag": "近 60 日低波動緩衝", "why": why, "line": watch_next, "_sc": s_val,
+            })
+        elif bkt == "core":
+            tag = "基本面較紮實・但波動大" if (rc and rc.get("vol60", 0) >= 50) else "基本面較紮實"
+            solid_high_vol.append({
+                "code": r.get("code"), "name": r["name"], "weight": r.get("weight", 0.0),
+                "tag": tag, "why": why, "line": watch_next, "_sc": s_val,
             })
         else:
+            # 採絕對門檻保持同一檔跨組合標籤一致
             if r.get("market") == "esb":
                 tag = "興櫃・已有獲利"
-            elif rc and rc.get("risk_diff", 0) >= 2.5:
-                tag = "本業穩・但晃動大"
+            elif rc and rc.get("vol60", 0) >= 70:
+                tag = "本業已賺・波動偏大"
             else:
-                tag = "本業未壞・等開獎"
+                tag = "本業已賺・有逆風"
             hold_watch.append({
                 "code": r.get("code"), "name": r["name"], "weight": r.get("weight", 0.0),
                 "tag": tag, "why": why, "line": watch_next, "_sc": s_val,
             })
 
     action_first.sort(key=lambda x: (x["_sc"], -x["weight"]))
-    moonshot.sort(key=lambda x: -x["weight"])
     hold_watch.sort(key=lambda x: (-x["weight"], -x["_sc"]))
-    anchor.sort(key=lambda x: (-x["_sc"], -x["weight"]))
+    solid_high_vol.sort(key=lambda x: (-x["_sc"], -x["weight"]))
+    cushion.sort(key=lambda x: (-x["_sc"], -x["weight"]))
 
-    # 同題材強弱排序（對重疊 >= 2 檔的主題排出體質高低，讓用戶知道重疊要精簡時先看誰）
+    # 同題材純財報體質排序（嚴格從尾部挑最弱，不給買賣指令）
     theme_rankings = []
     for cl in (an.get("theme_clusters") or [])[:3]:
         mems = []
@@ -493,10 +507,10 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
             mems.append({"name": nm, "score": sv, "note": sn})
         mems.sort(key=lambda x: -x["score"])
         chain = " ＞ ".join(f"{x['name']}（{x['note']}）" for x in mems)
-        weak_tail = [x["name"] for x in mems[1:] if x["score"] < mems[0]["score"] - 10]
+        weak_tail = [x["name"] for x in reversed(mems[1:]) if x["score"] < mems[0]["score"] - 10]
         tip = (
-            f"若不想把資金重複壓在「{cl['theme']}」，依目前財報體質排序可優先從 {'、'.join(weak_tail[:2])} 檢討比重。"
-            if weak_tail else f"這 {cl['count']} 檔走勢高度綁定，適合一起算在同一個題材總比重裡看。"
+            f"在「{cl['theme']}」內，目前財報體質或商業化成熟度相對落後的是{'、'.join(weak_tail[:2])}（比重計入上若跨多業務可能重複計算）。"
+            if weak_tail else f"這 {cl['count']} 檔走勢高度綁定，適合合併計算在同一個題材總比重裡檢視。"
         )
         theme_rankings.append({
             "theme": cl["theme"], "count": cl["count"], "weight": cl["weight"],
@@ -511,17 +525,18 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
 
     af_names = [x["name"] for x in action_first]
     af_w = round(sum(x["weight"] for x in action_first), 1)
-    ms_names = [x["name"] for x in moonshot]
-    ms_w = round(sum(x["weight"] for x in moonshot), 1)
     hw_names = [x["name"] for x in hold_watch]
-    an_names = [x["name"] for x in anchor]
-    total_n = len(rows)
+    shv_names = [x["name"] for x in solid_high_vol]
+    cush_names = [x["name"] for x in cushion]
 
-    # 組合缺口一句話
-    if not anchor:
-        gap_line = "你整包目前沒有半檔抗震防禦股（0 檔）。未來只要挪出資金，別再買同題材的熱門科技股，優先改看「跟 AI 走勢脫鉤、有穩定獲利與股息」的方向。"
+    # 組合低波動緩衝缺口一句話（純描述現況，不給買進方向指令）
+    if not cush_names and not shv_names:
+        gap_line = "這包目前沒有近 60 日低波動且與科技股低相關的緩衝部位（0 檔），遇大盤修正時整體跌幅容易同步放大。"
+    elif not cush_names:
+        gap_line = f"雖然{'、'.join(shv_names[:2])}本業訂單與獲利較紮實，但股價波動依然劇烈；這包目前缺乏真正低波動的緩衝底盤（0 檔）。"
     else:
-        gap_line = f"你整包目前有 {'、'.join(an_names[:2])} 撐住底盤；若未來要挪動資金，重點是分散掉過度集中的熱門題材，不要把所有資金壓在同一邊。"
+        extra = f"（{'、'.join(shv_names[:2])}本業紮實但屬高波動，不計入低波動緩衝）" if shv_names else ""
+        gap_line = f"目前近 60 日低波動緩衝部位只有{'、'.join(cush_names[:2])}{extra}；整包其餘比重仍高度受單一科技題材景氣連動。"
 
     # ── 心態 1：怕再大跌，想先降風險 ──
     mdd_hint = ""
@@ -531,48 +546,42 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
     p_steps = []
     if af_names:
         p_steps.append({
-            "title": f"先檢討波動最大／還沒靠財報轉穩的 {len(af_names)} 檔比重（{'、'.join(af_names[:4])}，共 {af_w:.0f}%）",
-            "detail": f"這幾檔目前現金流出或還在等本業轉盈、震盪最劇烈。如果再遇急跌會睡不著，先決定這裡最多願意承受多少比重（若先前高檔已先獲利降過成本、只剩底倉，就照底倉節奏盯開獎即可）{mdd_hint}。",
+            "title": f"先核對風險最高的 {len(af_names)} 檔比重（{'、'.join(af_names[:4])}，共 {_fmt_pct(af_w)}）",
+            "detail": f"這 {len(af_names)} 檔雖然各有題材或大廠合作，但客觀財報都還在虧損、毛利偏低或現金流出（含興櫃無漲跌停保護）。先確認這幾檔合計比重是否超過自己能承受的波動範圍{mdd_hint}。",
         })
     else:
         p_steps.append({
-            "title": "目前沒有嚴重財務失血股，降風險重點是「別把籌碼全壓在同一個題材」",
-            "detail": f"可適度調整波動最高個股的比重、保留部分現金緩衝{mdd_hint}。",
-        })
-    if ms_names:
-        p_steps.append({
-            "title": f"前瞻技術卡位用「能陪它跑長線的衛星比重」拿著（{'、'.join(ms_names[:2])}，目前 {ms_w:.0f}%）",
-            "detail": f"{'、'.join(ms_names[:2])} 勝在核心技術門檻與大廠結盟，目前還在研發期虧損很正常，不要拿本季獲利標準誤殺，只要確認比重在自己願意長放的範圍內即可。",
+            "title": "目前沒有財報嚴重失血股，降風險重點在控管同題材集中度",
+            "detail": f"可優先檢視波動貢獻最高個股的比重，並評估是否保留現金緩衝{mdd_hint}。",
         })
     if hw_names:
         p_steps.append({
-            "title": f"這 {len(hw_names)} 檔本業沒壞，先別在急跌時情緒亂砍（{'、'.join(hw_names[:4])}）",
-            "detail": "這幾檔都有真實獲利或大訂單撐腰，近期下跌主要是大盤修正或短期籌碼逆風，急著一起砍掉容易砍在低點，先不動、照下方開獎日盯數字就好。",
+            "title": f"這 {len(hw_names)} 檔本業已有獲利，先對照關鍵數字再評估（{'、'.join(hw_names[:5])}）",
+            "detail": "這幾檔都有真實獲利或大廠訂單，但也各有籌碼賣壓、存貨、成本競爭或興櫃流動性等具體變數；急跌日可先逐檔核對下方檢查條件，不必只看單日漲跌作判斷。",
         })
-    if len(p_steps) < 3:
-        p_steps.append({
-            "title": "挪出來的資金怎麼擺？先留現金或補防禦缺口",
-            "detail": gap_line,
-        })
+    p_steps.append({
+        "title": "檢視整包的低波動緩衝與現金比例",
+        "detail": gap_line,
+    })
 
     # ── 心態 2：想精簡重疊、調整體質 ──
     u_steps = []
     if theme_rankings:
         top_tr = theme_rankings[0]
         u_steps.append({
-            "title": f"同題材先分清產業鏈分工，別盲目重複押 {top_tr['count']} 檔：「{top_tr['theme']}」（共 {top_tr['weight']:.0f}%）",
-            "detail": f"各檔定位對照：{top_tr['ranking_text']}。{top_tr['tip']}",
+            "title": f"同題材集中度偏高（{top_tr['count']} 檔押在「{top_tr['theme']}」，共 {_fmt_pct(top_tr['weight'])}）",
+            "detail": f"純財報體質排序：{top_tr['ranking_text']}。{top_tr['tip']}",
         })
         if len(theme_rankings) >= 2 and theme_rankings[1]["count"] >= 3:
             tr2 = theme_rankings[1]
             u_steps.append({
-                "title": f"第二大重疊「{tr2['theme']}」也佔 {tr2['weight']:.0f}%（{tr2['count']} 檔）",
-                "detail": f"各檔定位對照：{tr2['ranking_text']}。同題材留下各環節最有護城河或體質最紮實的標的，比全部平均壓更能抗震。",
+                "title": f"第二大重疊「{tr2['theme']}」也達 {_fmt_pct(tr2['weight'])}（{tr2['count']} 檔）",
+                "detail": f"純財報體質排序：{tr2['ranking_text']}。{tr2['tip']}",
             })
     if af_names:
         u_steps.append({
-            "title": f"把「還在驗證期」與「本業已賺錢」的比重拉開（檢視 {'、'.join(af_names[:4])}）",
-            "detail": "還沒靠財報證明穩定賺錢或現金流還在流出的標的，當作衛星部位看待，把主要比重放在獲利與訂單最紮實的核心股上，整包體質會穩非常多。",
+            "title": f"把「尚未靠財報轉穩」與「本業已賺錢」的比重清楚區隔（{'、'.join(af_names[:4])}）",
+            "detail": "無論題材想像空間多大，還沒靠正式財報證明穩定獲利與正向現金流的公司，本質都屬於高風險部位，承受度需與成熟獲利股分開評估。",
         })
     peer_samples = []
     for ps in ((rv.get("rebalance") or {}).get("peer_swaps") or [])[:2]:
@@ -580,25 +589,38 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
             peer_samples.append(f"{pp['name']}（{ps['industry']}，今年營收 {pp['cum_yoy']:+.0f}%）")
     peer_note = f" 若想做功課比對同業體質，公開資料裡營收與獲利較強的對照樣本如：{'、'.join(peer_samples[:3])}（僅供研究對照，非推薦）。" if peer_samples else ""
     u_steps.append({
-        "title": "下一步調整方向：補齊組合最缺的那塊拼圖",
+        "title": "結構缺口盤點",
         "detail": gap_line + peer_note,
     })
 
     # ── 心態 3：先不想動，告訴我底線在哪 ──
+    profitable_all = cushion + solid_high_vol + hold_watch
+    prof_preview = profitable_all[:3]
+    prof_rest = [x["name"] for x in profitable_all[3:]]
+    prof_rest_note = f"；其餘 {len(prof_rest)} 檔（{'、'.join(prof_rest)}）的檢查條件請直接對照下方各股卡片" if prof_rest else ""
+
+    if action_first:
+        w_step2 = {
+            "title": f"把高風險標的的「重審底線」寫下來（{'、'.join(af_names[:4])}）",
+            "detail": "暫時不動可以，但題材再好也要有明確底線，避免無限期等待：" + "；".join(
+                f"{x['name']}：{x['line'].rstrip('。')}" for x in action_first[:4]
+            ) + "。",
+        }
+    else:
+        w_step2 = {
+            "title": f"把重點追蹤標的的「重審底線」寫下來（{'、'.join(hw_names[:3])}）",
+            "detail": "；".join(f"{x['name']}：{x['line'].rstrip('。')}" for x in hold_watch[:3]) + "。" if hold_watch else "按月追蹤各檔營收與季報即可。",
+        }
+
     w_steps = [
         {
-            "title": "先把 2 個最重要的「開獎日」設進手機行事曆",
-            "detail": "① 每月 10 號（看月營收有沒有續強，特別盯前瞻卡位與轉機股）；② 明年 3 月（第 4 季正式季報，確認庫存、毛利率與本業轉盈進度）。",
+            "title": "先把 2 個最重要的「定期檢查日」設進手機行事曆",
+            "detail": "① 每月 10 號（核對月營收有沒有續強，特別盯虧損轉機與早期研發股）；② 明年 3 月（第 4 季正式季報，確認毛利率、庫存消化與本業獲利進度）。",
         },
+        w_step2,
         {
-            "title": f"把高波動／轉機標的的「重審底線」先寫下來（{'、'.join((af_names or hw_names)[:3])}）",
-            "detail": "不想現在動沒關係，但要約好「破底線就不再硬抱」：" + "；".join(
-                f"{x['name']}：{x['line']}" for x in (action_first or hold_watch)[:3]
-            ),
-        },
-        {
-            "title": f"長線卡位與本業穩健股，照里程碑耐心等（{'、'.join([x['name'] for x in (moonshot + anchor + hold_watch)[:3]])}）",
-            "detail": "；".join(f"{x['name']}：{x['line']}" for x in (moonshot + anchor + hold_watch)[:3]) or "定期對照每月營收與季報即可。",
+            "title": f"全部 {len(profitable_all)} 檔本業已獲利標的，照關鍵指標定期檢查",
+            "detail": ("；".join(f"{x['name']}：{x['line'].rstrip('。')}" for x in prof_preview) + prof_rest_note + "。") if prof_preview else "定期對照每月營收與季報即可。",
         },
     ]
 
@@ -606,9 +628,9 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
     return {
         "groups": {
             "action_first": clean_grp(action_first),
-            "moonshot": clean_grp(moonshot),
             "hold_watch": clean_grp(hold_watch),
-            "anchor": clean_grp(anchor),
+            "solid_high_vol": clean_grp(solid_high_vol),
+            "cushion": clean_grp(cushion),
         },
         "gap_line": gap_line,
         "theme_rankings": theme_rankings,
@@ -617,8 +639,8 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
                 "id": "protect",
                 "label": "怕再大跌，想先降風險",
                 "headline": (
-                    f"先檢討波動最大／財報待驗證的 {len(af_names)} 檔比重（{'、'.join(af_names[:3])}，共 {af_w:.0f}%），前瞻卡位留衛星比例、本業沒壞的先別急著砍{mdd_hint}。"
-                    if af_names else f"重點是降低同題材過度集中、適度保留現金緩衝{mdd_hint}。"
+                    f"先核對風險最高的 {len(af_names)} 檔比重（{'、'.join(af_names[:3])}，共 {_fmt_pct(af_w)}），本業已獲利標的逐檔對照檢查條件，並盤點低波動緩衝缺口。"
+                    if af_names else "重點在控管同題材集中度，並評估低波動緩衝與現金比例。"
                 ),
                 "steps": p_steps[:3],
             },
@@ -626,14 +648,14 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
                 "id": "upgrade",
                 "label": "想精簡重疊、調整體質",
                 "headline": (
-                    f"先看清楚同題材各自的產業鏈分工，把主力比重留在護城河最硬的標的，並補上整包最缺的{'抗震防禦股' if not anchor else '低相關分散部位'}。"
+                    f"同題材先用純財報體質排序比較成熟度，把尚未穩定獲利的高風險部位與本業獲利股分開評估，並盤點{'低波動緩衝缺口' if not cush_names else '題材集中度'}。"
                 ),
                 "steps": u_steps[:3],
             },
             {
                 "id": "wait",
                 "label": "先不想動，告訴我底線在哪",
-                "headline": "現在不動作也行，但先約好開獎鬧鐘與失守底線，才不會從「再等等看」變成一路硬撐。",
+                "headline": "暫時不動也可以，但先記下定期檢查日與每檔重審底線，條件失守時才不會無限期硬撐。",
                 "steps": w_steps[:3],
             },
         ],

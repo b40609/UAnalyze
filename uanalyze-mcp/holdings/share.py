@@ -83,6 +83,15 @@ def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
         notes.append("資料範圍：本報告僅使用證交所、櫃買中心、公開資訊觀測站、集保與公開分點等 100% 公開資料")
     d["pending"] = notes
 
+    # 移除本機擁有人私有筆記（private/thesis.json），避免個人歷史操作或主觀理由混入給他人看的客觀報告
+    rv = d.get("review")
+    if isinstance(rv, dict):
+        for b in rv.get("buckets") or []:
+            for it in b.get("items") or []:
+                it.pop("thesis", None)
+        for it in rv.get("matrix") or []:
+            it.pop("thesis", None)
+
     if public_only:
         for r in d.get("rows", []):
             m = r.get("m") or {}

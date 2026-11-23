@@ -865,7 +865,8 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
     if not rows:
         return {}
 
-    thesis_map = load_thesis()
+    # 僅擁有人主表（mode='holdings'）載入本機私有買進筆記，避免混入他人組合頁
+    thesis_map = load_thesis() if mode == "holdings" else {}
     items = []
     for r in rows:
         scored = score_six_pillars(r, store)

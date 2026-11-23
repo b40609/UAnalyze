@@ -29,7 +29,25 @@ BANNED_PHRASES = (
     "強力買進", "建議買進", "建議賣出", "停損價", "買進訊號", "賣出訊號", "目標價",
     "減碼", "加碼", "攤平", "淘汰", "設上限", "轉現金", "轉強股",
     "收斂比例", "續抱", "出清", "汰弱", "降低持股", "收斂或換股",
+    "別再買", "優先改看", "分批處理", "分批判斷", "亂砍", "亂賣",
 )
+
+# 反討好／反個人操作臆測黑名單：禁止替虧損找藉口、豁免高風險或假設讀者歷史買賣紀錄
+SYCOPHANCY_PHRASES = (
+    "虧損很正常", "不要拿本季獲利誤殺", "別拿本季獲利誤殺",
+    "若先前高檔", "高檔波段已先獲利", "留底倉", "已提醒先賣",
+)
+
+
+def assert_clean_debate(obj: Any) -> None:
+    """執行期合規與反討好守門：寫入或匯入辯論資料前即刻阻擋禁語，不只依賴離線測試。"""
+    txt = json.dumps(obj, ensure_ascii=False)
+    hit_ban = [w for w in BANNED_PHRASES if w in txt]
+    if hit_ban:
+        raise ValueError(f"內容觸及合規禁語（{', '.join(hit_ban)}），拒絕寫入")
+    hit_syc = [w for w in SYCOPHANCY_PHRASES if w in txt]
+    if hit_syc:
+        raise ValueError(f"內容觸及討好或假設性緩頰禁語（{', '.join(hit_syc)}），拒絕寫入")
 
 
 def load_debates(path: Path = DEBATES_PATH) -> dict[str, dict]:
@@ -129,6 +147,8 @@ def build_data_draft(row: dict, risk_info: dict | None = None) -> dict[str, Any]
         "mode": "data_draft",
         "asof": dt.date.today().isoformat(),
         "theme_tags": [ind],
+        "industry_position": f"屬「{ind}」；尚未完成一手產業護城河與主要客戶深調，以下僅就公開財報與籌碼提供客觀初稿。",
+        "competitive_threats": "尚未完成同業競爭對手與商業化瓶頸查核，完整判斷前需先補充產業調查。",
         "stance": stance,
         "key_debate": key_debate,
         "bull": bull[:3],
@@ -180,6 +200,8 @@ def attach_debates(rows: list[dict], debates: dict[str, dict],
             "mode": db["mode"],
             "stance": db.get("stance", ""),
             "theme_tags": db.get("theme_tags") or [],
+            "industry_position": db.get("industry_position", ""),
+            "competitive_threats": db.get("competitive_threats", ""),
             "key_debate": db.get("key_debate", ""),
             "bull": db.get("bull") or [],
             "bear": db.get("bear") or [],
@@ -229,17 +251,25 @@ def run_debate_for_code(code: str, store=None) -> dict:
     st = store or Store()
     card = build_card(code, st)
     prompt = (
-        "你是頂級買方基金的投資委員會（由多方分析師、空方做空研究員、風控長三人組成）。"
+        "你是獨立、公正客觀的買方研究投委會（由多方分析師、空方做空研究員、風控長三人組成）。"
+        "必須主動同時剖析公司的「真實產業定位、技術護城河、市占與客戶」以及「主要競爭對手、量產瓶頸、財報與估值硬傷」，"
+        "絕不可只靠單季 EPS 盲殺，也絕不可因題材光環替虧損找藉口（嚴禁寫『虧損很正常』『不用看獲利』『假設已獲利減壓』等討好語氣）；"
+        "凡市場流傳『壟斷／獨家』宣稱，無全球市占證據須直接拆解並點名海內外競爭對手。"
         "請根據以下真實財務、估值與籌碼 JSON，用繁體中文（台灣用語）輸出嚴格 JSON 物件，欄位包含："
-        "theme_tags(陣列,2-3個真實產業敘事標籤), stance(短句如'多空高度分歧'/'空方佔優'/'多方佔優'), "
+        "theme_tags(陣列,2-3個真實產業敘事標籤), "
+        "industry_position(一句講清真實產業定位、核心技術護城河、市占與主要客戶), "
+        "competitive_threats(一句講清主要海內外競爭對手、技術量產瓶頸與商業化硬傷), "
+        "stance(短句如'多空高度分歧'/'空方佔優'/'多方佔優'/'高風險早期研發'), "
         "key_debate(一句直擊市場核心矛盾), bull(陣列3項,{point,cite}), bear(陣列3項,{point,cite}), "
-        "risk_officer({verdict,note,cite}), the_crux({metric,timeline,bull_trigger,bear_trigger})。"
+        "risk_officer({verdict,note,cite}), the_crux({metric,timeline,bull_trigger,bear_trigger}), "
+        "plain({why_watch,pro,con,watch_next}，全白話且零專業縮寫)。"
         "嚴禁使用買進、賣出、目標價、停損價等推介禁語，嚴禁編造 JSON 外數字。\n\n"
         + json.dumps(card, ensure_ascii=False)[:12000]
     )
     out = _call_gemini_debate(prompt, api_key)
     out["mode"] = "ic_debate"
     out["asof"] = dt.date.today().isoformat()
+    assert_clean_debate(out)
     all_d = load_debates()
     all_d[code] = out
     save_debates(all_d)
@@ -256,6 +286,7 @@ def main(argv=None):
     if a.import_json:
         inc = json.loads(Path(a.import_json).read_text(encoding="utf-8"))
         inc_stocks = inc.get("stocks", inc)
+        assert_clean_debate(inc_stocks)
         cur = load_debates()
         cur.update(inc_stocks)
         save_debates(cur)

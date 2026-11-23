@@ -837,6 +837,10 @@ function debateCardHtml(db, compact = false, inDrawer = false) {
       <span class="badge ${db.stance && db.stance.includes('空方') ? 'high' : db.stance && db.stance.includes('多方') ? 'good' : 'warn'}">${esc(db.stance || '觀察中')}</span>
     </div>
     <p class="ic-q"><b>市場核心爭議</b>：${esc(db.key_debate)}</p>
+    ${(db.industry_position || db.competitive_threats) ? `<div class="ic-ro" style="border-top:0;padding-top:0">
+      ${db.industry_position ? `<div><b>產業定位與護城河</b>：${esc(db.industry_position)}</div>` : ''}
+      ${db.competitive_threats ? `<div style="margin-top:3px"><b>競爭對手與硬傷</b>：${esc(db.competitive_threats)}</div>` : ''}
+    </div>` : ''}
     <div class="ic-sides">
       <div class="ic-side bull"><h4>偏多論點</h4><ul>${liSide(db.bull)}</ul></div>
       <div class="ic-side bear"><h4>偏空風險</h4><ul>${liSide(db.bear)}</ul></div>
@@ -929,9 +933,9 @@ function renderPlainReview(el, rv, an) {
       </li>`).join('')}</ol>
   </section>` : '';
 
-  // 3. 第 2 屏：全持股依實戰角色與處理節奏分組（先檢討比重 / 前瞻長線卡位 / 本業穩等開獎 / 抗震緩衝）
+  // 3. 第 2 屏：全持股依客觀風險與波動分 4 組（風險最高待財報驗證 / 本業已賺但有逆風 / 基本面較紮實但波動大 / 近60日低波動緩衝）
   const grps = pb.groups || {};
-  const g1 = grps.action_first || [], gm = grps.moonshot || [], g2 = grps.hold_watch || [], g3 = grps.anchor || [];
+  const g1 = grps.action_first || [], g2 = grps.hold_watch || [], g3 = grps.solid_high_vol || [], g4 = grps.cushion || [];
   const cardRow = (x, badgeCls, linePrefix) => `<div class="pl-wcard" data-code="${esc(x.code || x.name)}">
     <div class="pl-wh">
       <span class="pl-wn">${esc(x.name)} <span class="mut num" style="font-size:12px;font-weight:400">${fmt(x.weight, 1)}%</span></span>
@@ -941,28 +945,29 @@ function renderPlainReview(el, rv, an) {
     <p class="pl-line"><b>${linePrefix}</b>：${esc(x.line)}</p>
   </div>`;
 
+  const pctLbl = w => { const r = Math.round(w * 10) / 10; return Number.isInteger(r) ? `${r}%` : `${r.toFixed(1)}%`; };
   const g1W = g1.reduce((s, x) => s + (x.weight || 0), 0);
-  const gmW = gm.reduce((s, x) => s + (x.weight || 0), 0);
   const g2W = g2.reduce((s, x) => s + (x.weight || 0), 0);
   const g3W = g3.reduce((s, x) => s + (x.weight || 0), 0);
+  const g4W = g4.reduce((s, x) => s + (x.weight || 0), 0);
   const rhythmHtml = `<section class="pl-sec">
-    <h2>每檔怎麼分批處理（角色與輕重緩急排好）</h2>
+    <h2>每檔持股的風險分級與檢查條件</h2>
     ${g1.length ? `<div class="pl-grp">
-      <div class="pl-gh high"><span>優先檢討比重或去留（${g1.length} 檔）</span><span class="meta num">共 ${fmt(g1W, 0)}%</span></div>
-      <div class="pl-wlist">${g1.map(x => cardRow(x, 'high', '檢視底線')).join('')}</div>
-    </div>` : ''}
-    ${gm.length ? `<div class="pl-grp">
-      <div class="pl-gh moon"><span>前瞻技術卡位・用衛星比重陪跑里程碑（${gm.length} 檔）</span><span class="meta num">共 ${fmt(gmW, 0)}%</span></div>
-      <div class="pl-wlist">${gm.map(x => cardRow(x, '', '長線看里程碑')).join('')}</div>
+      <div class="pl-gh high"><span>風險最高・待財報驗證（${g1.length} 檔）</span><span class="meta num">共 ${pctLbl(g1W)}</span></div>
+      <div class="pl-wlist">${g1.map(x => cardRow(x, 'high', '重審底線')).join('')}</div>
     </div>` : ''}
     ${g2.length ? `<div class="pl-grp">
-      <div class="pl-gh mid"><span>本業沒壞・先別情緒亂砍，等開獎日（${g2.length} 檔）</span><span class="meta num">共 ${fmt(g2W, 0)}%</span></div>
-      <div class="pl-wlist">${g2.map(x => cardRow(x, 'warn', '開獎日看')).join('')}</div>
+      <div class="pl-gh mid"><span>本業已獲利・但有逆風或變數（${g2.length} 檔）</span><span class="meta num">共 ${pctLbl(g2W)}</span></div>
+      <div class="pl-wlist">${g2.map(x => cardRow(x, 'warn', '檢查日看')).join('')}</div>
+    </div>` : ''}
+    ${g3.length ? `<div class="pl-grp">
+      <div class="pl-gh moon"><span>基本面較紮實・但股價波動仍大（${g3.length} 檔）</span><span class="meta num">共 ${pctLbl(g3W)}</span></div>
+      <div class="pl-wlist">${g3.map(x => cardRow(x, 'warn', '定期檢查')).join('')}</div>
     </div>` : ''}
     <div class="pl-grp">
-      <div class="pl-gh good"><span>抗震緩衝／體質較穩（${g3.length} 檔）</span><span class="meta num">共 ${fmt(g3W, 0)}%</span></div>
-      ${g3.length ? `<div class="pl-wlist">${g3.map(x => cardRow(x, 'good', '定期確認')).join('')}</div>`
-        : `<div class="pl-gap-box"><b>目前 0 檔抗震防禦股</b>：${esc(pb.gap_line || '整包缺少低相關防禦緩衝，遇大跌時較容易同步下挫。')}</div>`}
+      <div class="pl-gh good"><span>近 60 日低波動緩衝（${g4.length} 檔）</span><span class="meta num">共 ${pctLbl(g4W)}</span></div>
+      ${g4.length ? `<div class="pl-wlist">${g4.map(x => cardRow(x, 'good', '定期檢查')).join('')}</div>`
+        : `<div class="pl-gap-box"><b>目前 0 檔低波動緩衝部位</b>：${esc(pb.gap_line || '整包缺少低相關緩衝，遇大跌時較容易同步下挫。')}</div>`}
     </div>
   </section>`;
 
@@ -989,7 +994,7 @@ function renderPlainReview(el, rv, an) {
     <summary>題材重疊強弱對照，以及每檔看好／擔心理由</summary>
     <div class="pl-fold-body">
       ${trList.length ? `<div class="pl-tlist" style="margin-bottom:12px">${trList.map(t =>
-        `<div class="pl-titem"><b>${esc(t.theme)}</b>（${t.count} 檔，共 ${fmt(t.weight, 0)}%）：${esc(t.ranking_text)}<div class="meta" style="margin-top:3px;font-family:var(--sans)">${esc(t.tip)}</div></div>`
+        `<div class="pl-titem"><b>${esc(t.theme)}</b>（${t.count} 檔，共 ${pctLbl(t.weight)}）：${esc(t.ranking_text)}<div class="meta" style="margin-top:3px;font-family:var(--sans)">${esc(t.tip)}</div></div>`
       ).join('')}</div>` : ''}
       <div class="pl-pc-list">${rows.map(r => {
         const pl = plainOf(r);

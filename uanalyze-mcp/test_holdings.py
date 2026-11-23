@@ -394,11 +394,15 @@ raw_share = {
     "changes": [{"rule": "big_drop", "level": "change"}],
     "watch": [{"rule": "ua_stale", "level": "watch"}],
     "pending": ["內部備註：高明鐵、元澄半導體、瑞峰"],
+    "review": {"buckets": [{"key": "review", "items": [{"code": "2308", "thesis": {"thesis": "個人私下備忘"}}]}],
+               "matrix": [{"code": "2308", "thesis": {"thesis": "個人私下備忘"}}]},
 }
 clean_full = sh.sanitize_for_share(raw_share, public_only=False)
-check("分享清理（完整版）：移除 nav、ua_notice 與他人清單內部備註",
+check("分享清理（完整版）：移除 nav、ua_notice、他人清單內部備註與個人 thesis 筆記",
       clean_full["nav"] == [] and clean_full["ua_notice"] is None and clean_full["shared"] is True
-      and not any("高明鐵" in p for p in clean_full["pending"]))
+      and not any("高明鐵" in p for p in clean_full["pending"])
+      and "thesis" not in clean_full["review"]["buckets"][0]["items"][0]
+      and "thesis" not in clean_full["review"]["matrix"][0])
 clean_pub = sh.sanitize_for_share(raw_share, public_only=True)
 check("分享清理（純公開版）：剔除優分析欄位與 ua_ 提醒",
       clean_pub["ua_asof"] is None and clean_pub["public_only"] is True
@@ -670,24 +674,56 @@ if real_debates:
 check("2026 模組 C：投委會辯論、組合診斷與本機 ic_debates.json 嚴格不含合規禁語及同義詞",
       not any(w in all_db_txt for w in db_mod.BANNED_PHRASES))
 if real_debates:
-    plain_jargon = ("ENB", "相關係數", "MDD", "Sharpe", "DCF", "FCF", "存銷比", "合約負債", "Crux", "Key Debate", "投委會", "風控長", "VIP", "王董", "Ryan")
+    plain_jargon = ("ENB", "相關係數", "MDD", "Sharpe", "DCF", "FCF", "存銷比", "合約負債", "Crux", "Key Debate", "投委會", "風控長", "VIP", "王董", "Ryan", "MRM", "PIC", "CPO", "HVDC", "PLTC", "NTC", "QFN", "WLP", "RDL", "CDU", "BIS", "MLCC")
     plain_all_txt = json.dumps({k: v.get("plain") for k, v in real_debates.items()}, ensure_ascii=False)
-    all_cross_leak = any(w in json.dumps(real_debates, ensure_ascii=False) for w in ("VIP", "王董", "Ryan", "高明鐵"))
+    full_deb_txt = json.dumps(real_debates, ensure_ascii=False)
+    all_cross_leak = any(w in full_deb_txt for w in ("VIP", "王董", "Ryan", "高明鐵"))
     check("2026 模組 C：本機 ic_debates.json 全部個股含純白話 plain 區塊且零黑話零跨人串台",
           all(bool(v.get("plain") and v["plain"].get("why_watch") and v["plain"].get("watch_next")) for v in real_debates.values())
           and not any(j in plain_all_txt for j in plain_jargon)
           and not all_cross_leak)
+    check("公正客觀門檻：本機 ic_debates.json 每檔皆備齊一手產業定位與競爭硬傷，且零討好／假設性緩頰詞",
+          all(bool(v.get("industry_position") and v.get("competitive_threats")) for v in real_debates.values())
+          and not any(w in full_deb_txt for w in db_mod.SYCOPHANCY_PHRASES))
 
-# 10. 1+3 行動導向決策劇本（3 種心態切換、3 組輕重緩急分群、同題材強弱排序、零合規禁詞）
+# 10. 1+3 行動導向決策劇本（3 種心態切換、4 組純客觀風險×波動分群、純財報同題材排序、零禁詞與零討好詞）
 pb_test = an_mod.build_action_playbook(db_rows, an, rv_full)
 pb_txt = json.dumps(pb_test, ensure_ascii=False)
-check("1+3 行動劇本：產出 3 種心態劇本且每種皆含 3 步具體做法與 4 組角色處理節奏分群",
+check("1+3 行動劇本：產出 3 種心態劇本且每種皆含 3 步具體做法與 4 組不矛盾分群（高波動不混入低波動緩衝）",
       len(pb_test.get("modes") or []) == 3
       and all(len(m.get("steps") or []) >= 2 for m in pb_test["modes"])
-      and set((pb_test.get("groups") or {}).keys()) == {"action_first", "moonshot", "hold_watch", "anchor"}
+      and set((pb_test.get("groups") or {}).keys()) == {"action_first", "hold_watch", "solid_high_vol", "cushion"}
       and bool(pb_test.get("theme_rankings")))
-check("1+3 行動劇本：嚴格不含合規禁詞與同義詞",
-      not any(w in pb_txt for w in db_mod.BANNED_PHRASES))
+check("1+3 行動劇本：嚴格不含合規禁詞、同義詞、賭博語「開獎日」與討好／假設性緩頰詞",
+      not any(w in pb_txt for w in db_mod.BANNED_PHRASES)
+      and not any(w in pb_txt for w in db_mod.SYCOPHANCY_PHRASES)
+      and "開獎" not in pb_txt)
+# P1-2 / P1-5 / P2-11 回歸測試：純財報排序不受分流桶灌分、興櫃不吃 stance 文字後門、執行期禁詞擋寫入
+tr_weak_test = an_mod.build_action_playbook([
+    {"code": "A1", "name": "高現金龍頭", "market": "sii", "weight": 25.0, "m": {"revenue": {"cum_yoy": 35.0}},
+     "card": {"ttm_eps": 30.0, "fin": {"fcf": {"fcf": 50000, "conversion": 78.0}}}, "debate": {"theme_tags": ["測試題材"], "plain": {}}},
+    {"code": "A2", "name": "核心但轉化低", "market": "sii", "weight": 25.0, "m": {"revenue": {"cum_yoy": 35.0}},
+     "card": {"ttm_eps": 12.0, "fin": {"fcf": {"fcf": 1000, "conversion": 35.0}}}, "debate": {"theme_tags": ["測試題材"], "plain": {}}},
+    {"code": "A3", "name": "虧損轉機股", "market": "sii", "weight": 25.0, "m": {"revenue": {"cum_yoy": -10.0}},
+     "card": {"ttm_eps": -2.0, "fin": {"fcf": {"fcf": -500, "conversion": None}}}, "debate": {"theme_tags": ["測試題材"], "plain": {}}},
+    {"code": "E1", "name": "興櫃無數字", "market": "esb", "weight": 25.0, "m": {}, "card": {},
+     "debate": {"theme_tags": ["測試題材"], "stance": "具獲利潛力", "plain": {}}},
+], {"theme_clusters": [{"theme": "測試題材", "count": 4, "weight": 100.0, "members": ["高現金龍頭", "核心但轉化低", "虧損轉機股", "興櫃無數字"]}],
+    "risk_contrib": [{"code": "A2", "vol60": 76.0, "avg_corr": 0.42, "risk_diff": 3.0}]},
+   {"matrix": [{"code": "A1", "bucket": "watch"}, {"code": "A2", "bucket": "core"}, {"code": "A3", "bucket": "review"}, {"code": "E1", "bucket": "blind"}]})
+tr_obj = (tr_weak_test.get("theme_rankings") or [{}])[0]
+check("P1-1／P1-2／P1-5 回歸：純財報排序高現金(watch)勝轉化低(core)、高波動core進solid_high_vol不進cushion、興櫃無esb_profit進action_first",
+      tr_obj.get("ranking_text", "").startswith("高現金龍頭")
+      and "虧損轉機股" in tr_obj.get("tip", "")
+      and any(x["code"] == "A2" for x in tr_weak_test["groups"]["solid_high_vol"])
+      and not any(x["code"] == "A2" for x in tr_weak_test["groups"]["cushion"])
+      and any(x["code"] == "E1" for x in tr_weak_test["groups"]["action_first"]))
+ban_blocked = False
+try:
+    db_mod.assert_clean_debate({"plain": {"why_watch": "虧損很正常，別再買其他股"}})
+except ValueError:
+    ban_blocked = True
+check("P2-11 回歸：debate.assert_clean_debate 執行期確實阻擋合規禁語與討好語", ban_blocked)
 
 
 def test_holdings_all_checks():
