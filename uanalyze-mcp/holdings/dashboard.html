@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>持股總表</title>
 <style>
 :root{
@@ -574,7 +575,9 @@ function init() {
   if (!DATA) { document.body.innerHTML = '<p style="padding:24px">沒有資料：請先跑 python -X utf8 -m holdings.build</p>'; return; }
   $('#title').textContent = DATA.title || '持股總表'; document.title = DATA.title || '持股總表';
   $('#nav').innerHTML = (DATA.nav || []).map(n => `<a href="${n.href}" style="color:var(--accent);margin-right:10px">${n.name}</a>`).join('');
-  $('#meta').textContent = `行情 ${DATA.last_trading_day}　持股清單 ${DATA.holdings_asof}　優分析 ${DATA.ua_asof || '未讀'}　產生 ${DATA.generated_at.replace('T', ' ')}`;
+  $('#nav').hidden = !(DATA.nav && DATA.nav.length);
+  const uaMeta = DATA.public_only ? '' : `　優分析 ${DATA.ua_asof || '未讀'}`;
+  $('#meta').textContent = `行情 ${DATA.last_trading_day}　持股清單 ${DATA.holdings_asof}${uaMeta}　產生 ${DATA.generated_at.replace('T', ' ')}`;
   if (DATA.ua_notice) { $('#notice').textContent = DATA.ua_notice; $('#notice').hidden = false; }
   stats();
   alertList($('#changes'), DATA.changes);

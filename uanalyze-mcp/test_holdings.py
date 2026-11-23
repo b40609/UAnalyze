@@ -380,6 +380,50 @@ check("專業版 Markdown 含敏感度矩陣與證偽條件，白話版不含 WA
       "敏感度矩陣" in cd.to_markdown(card_nocons, "pro") and "證偽條件" in cd.to_markdown(card_nocons, "pro")
       and "WACC" not in cd.to_markdown(card_nocons, "plain"))
 
+# --- 外部分享與前端加密（holdings/share.py） ---
+from holdings import share as sh
+raw_share = {
+    "title": "VIP 持股健檢", "mode": "weights",
+    "nav": [{"name": "Ryan", "href": "../index.html"}, {"name": "VIP", "href": "../VIP/index.html"}],
+    "ua_notice": "優分析登入已過期：執行 ua_sync --login",
+    "ua_asof": "2026-11-21", "last_trading_day": "2026-11-20", "holdings_asof": "2026-11-23",
+    "generated_at": "2026-11-23T14:00:00", "missing_codes": [], "portfolio": {"industries": [], "top": []},
+    "rows": [{"code": "2308", "name": "台達電", "market": "sii", "weight": 50.0,
+              "m": {"close": {"v": 900.0}, "ua_eps": {"2026f": 37.6}, "est_age": {"v": 5}, "fpe27": {"v": 17.0}},
+              "alerts": [{"rule": "ua_stale", "level": "watch"}, {"rule": "big_drop", "level": "change"}]}],
+    "changes": [{"rule": "big_drop", "level": "change"}],
+    "watch": [{"rule": "ua_stale", "level": "watch"}],
+    "pending": ["內部備註：高明鐵、元澄半導體、瑞峰"],
+}
+clean_full = sh.sanitize_for_share(raw_share, public_only=False)
+check("分享清理（完整版）：移除 nav、ua_notice 與他人清單內部備註",
+      clean_full["nav"] == [] and clean_full["ua_notice"] is None and clean_full["shared"] is True
+      and not any("高明鐵" in p for p in clean_full["pending"]))
+clean_pub = sh.sanitize_for_share(raw_share, public_only=True)
+check("分享清理（純公開版）：剔除優分析欄位與 ua_ 提醒",
+      clean_pub["ua_asof"] is None and clean_pub["public_only"] is True
+      and "ua_eps" not in clean_pub["rows"][0]["m"] and "fpe27" not in clean_pub["rows"][0]["m"]
+      and not any(a["rule"].startswith("ua_") for a in clean_pub["watch"]))
+
+sample_plain = "<!doctype html><html><body>SECRET_台達電_2308_900元</body></html>"
+enc_doc = sh.encrypt_html(sample_plain, "test-pass-9876", iterations=5000)
+check("前端加密頁：含 noindex 且完全不露出任何明文個股或代號",
+      "noindex" in enc_doc and "台達電" not in enc_doc and "2308" not in enc_doc and "AES-GCM" in enc_doc)
+import re as _re
+m_blob = _re.search(r"const BLOB = (\{.*?\});", enc_doc)
+blob_obj = json.loads(m_blob.group(1))
+check("前端加密頁：用正確密碼可完整還原明文",
+      sh.decrypt_payload(blob_obj, "test-pass-9876").decode("utf-8") == sample_plain)
+wrong_ok = False
+try:
+    sh.decrypt_payload(blob_obj, "wrong-pass")
+except Exception:
+    wrong_ok = True
+check("前端加密頁：錯誤密碼無法解密（GCM 驗證拒絕）", wrong_ok)
+check("隨機密碼與 slug 產生格式正確且具隨機性",
+      len(sh.generate_slug()) == 12 and len(sh.generate_password().split("-")) == 4
+      and sh.generate_password() != sh.generate_password())
+
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok}/{len(results)} PASS")
 raise SystemExit(0 if ok == len(results) else 1)

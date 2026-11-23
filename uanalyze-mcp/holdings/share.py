@@ -1,0 +1,509 @@
+"""匯出給朋友的互動報告（乾淨單檔＋前端 AES-256-GCM 密碼保護靜態站）。
+
+設計重點：
+1. 清理本機與他人資訊：移除頂部 Ryan/其他人的 nav 連結、優分析本機登入提醒與內部備註。
+2. 支援 --public-only：可選擇完全剔除優分析付費共識，只留 100% 公開資料。
+3. 前端 AES-256-GCM 加密（PBKDF2-HMAC-SHA256 600,000 次迭代）：
+   - 密碼與對應 slug 只存本機 private/share_config.json（gitignore，不進 git、不印在螢幕）。
+   - 靜態站（如 GitHub Pages）上完全不存明文，只有加密後的 HTML；每位朋友用不透明隨機 slug 網址。
+   - 瀏覽器端用原生 Web Crypto API 解密並載入完整互動儀表板（支援手機與電腦，可記住密碼）。
+
+用法（在 uanalyze-mcp 目錄）：
+  python -X utf8 -m holdings.share --init            # 建立/補齊 private/share_config.json（不印密碼）
+  python -X utf8 -m holdings.share --export          # 產出加密靜態站 + 乾淨單檔到 private/share/
+  python -X utf8 -m holdings.share --publish         # 匯出並推送加密靜態站到設定的 GitHub Pages repo
+  python -X utf8 -m holdings.share --publish-if-auto # 給 run_daily.ps1 排程用：僅在 auto_publish=true 時推送
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import datetime as dt
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+from .build import HERE, UA_DIR, build
+from .portfolio import PRIVATE, other_portfolios
+from .store import Store
+
+SHARE_DIR = PRIVATE / "share"
+SITE_DIR = SHARE_DIR / "site"
+FILES_DIR = SHARE_DIR / "files"
+REPO_CACHE_DIR = SHARE_DIR / "pages_repo"
+CONFIG_PATH = PRIVATE / "share_config.json"
+
+PBKDF2_ITERATIONS = 600_000
+# 易讀不混淆字元集（避開 0/O、1/I/l）
+_PW_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+
+
+def generate_password() -> str:
+    """產生 4 組 4 碼易輸入強密碼（約 79 bits 熵，手機也好打）。"""
+    groups = ["".join(secrets.choice(_PW_ALPHABET) for _ in range(4)) for _ in range(4)]
+    return "-".join(groups)
+
+
+def generate_slug() -> str:
+    """產生 12 碼不透明隨機路徑，避免網址暴露朋友姓名。"""
+    return secrets.token_hex(6)
+
+
+def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
+    """清理不應出現在外部分享報告中的本機／他人／內部資訊。"""
+    d = copy.deepcopy(data)
+    d["nav"] = []
+    d["ua_notice"] = None
+    d["shared"] = True
+    d["public_only"] = bool(public_only)
+
+    # 只保留針對此份清單有意義、不洩漏他人清單與本機實作細節的說明
+    notes = [
+        "分點：關鍵分點以過去一年逐日進出估算，當日動作僅含進入當日前 15 大買賣超的分點",
+    ]
+    esb_names = [r["name"] for r in d.get("rows", []) if r.get("market") == "esb"]
+    if esb_names:
+        notes.append(f"興櫃（{'、'.join(esb_names)}）：公開市場無三大法人、融資融券與本益比資料")
+    if public_only:
+        d["ua_asof"] = None
+        notes.append("資料範圍：本報告僅使用證交所、櫃買中心、公開資訊觀測站、集保與公開分點等 100% 公開資料")
+    d["pending"] = notes
+
+    if public_only:
+        for r in d.get("rows", []):
+            m = r.get("m") or {}
+            for k in list(m.keys()):
+                if k.startswith("ua_") or k.startswith("est_") or k in ("g27", "fpe26", "fpe27"):
+                    m.pop(k, None)
+            r["alerts"] = [a for a in r.get("alerts", []) if not str(a.get("rule", "")).startswith("ua_")]
+        d["changes"] = [a for a in d.get("changes", []) if not str(a.get("rule", "")).startswith("ua_")]
+        d["watch"] = [a for a in d.get("watch", []) if not str(a.get("rule", "")).startswith("ua_")]
+    return d
+
+
+def render_html(data: dict) -> str:
+    """將資料 dict 塞入 dashboard.html 模板，回傳完整單檔 HTML。"""
+    tpl = (HERE / "dashboard.html").read_text(encoding="utf-8")
+    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    return tpl.replace("/*__DATA__*/null", payload)
+
+
+def encrypt_payload(plaintext: bytes, password: str, *, iterations: int = PBKDF2_ITERATIONS) -> dict:
+    """以 PBKDF2-HMAC-SHA256 + AES-256-GCM 加密位元組，回傳可給 Web Crypto 解密的字典。"""
+    salt = os.urandom(16)
+    iv = os.urandom(12)
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=iterations)
+    key = kdf.derive(password.encode("utf-8"))
+    ct = AESGCM(key).encrypt(iv, plaintext, None)
+    return {
+        "v": 1,
+        "alg": "AES-256-GCM",
+        "kdf": "PBKDF2-SHA256",
+        "iter": iterations,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "iv": base64.b64encode(iv).decode("ascii"),
+        "ct": base64.b64encode(ct).decode("ascii"),
+    }
+
+
+def decrypt_payload(blob: dict, password: str) -> bytes:
+    """反向解密 encrypt_payload 產出（供離線驗證測試）。"""
+    salt = base64.b64decode(blob["salt"])
+    iv = base64.b64decode(blob["iv"])
+    ct = base64.b64decode(blob["ct"])
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=int(blob["iter"]))
+    key = kdf.derive(password.encode("utf-8"))
+    return AESGCM(key).decrypt(iv, ct, None)
+
+
+_UNLOCK_TEMPLATE = """<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<link rel="icon" href="data:,">
+<title>__PAGE_TITLE__</title>
+<style>
+:root{--bg:#f6f6f4;--surface:#ffffff;--line:rgba(28,30,33,.14);--text:#1c1e21;--muted:#686d75;--accent:#22477a;--err:#b8382a;--sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif}
+@media (prefers-color-scheme:dark){:root{--bg:#141517;--surface:#1b1c1f;--line:rgba(230,232,235,.15);--text:#e7e8ea;--muted:#8e949d;--accent:#8fb0dc;--err:#e06a5a}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--text);font:15px/1.5 var(--sans)}
+.box{width:min(380px,100%);background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:28px 24px;box-shadow:0 4px 20px rgba(0,0,0,.04)}
+h1{font-size:18px;font-weight:600;margin:0 0 6px}
+p.sub{margin:0 0 18px;font-size:13px;color:var(--muted)}
+label{display:block;font-size:13px;margin-bottom:6px;color:var(--muted)}
+input[type=password],input[type=text]{width:100%;height:42px;border:1px solid var(--line);border-radius:9px;padding:0 12px;background:var(--bg);color:var(--text);font:15px var(--sans)}
+input:focus{outline:2px solid var(--accent);outline-offset:1px}
+.row{display:flex;align-items:center;justify-content:space-between;margin:12px 0 16px;font-size:13px;color:var(--muted)}
+.row label{display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--muted)}
+.toggle{background:none;border:0;color:var(--accent);font:13px var(--sans);cursor:pointer;padding:0}
+button.primary{width:100%;height:42px;border:0;border-radius:9px;background:var(--accent);color:#fff;font:500 15px var(--sans);cursor:pointer}
+button.primary:disabled{opacity:.6;cursor:wait}
+.msg{margin:12px 0 0;font-size:13px;min-height:20px;color:var(--muted)}
+.msg.err{color:var(--err)}
+</style>
+</head>
+<body>
+<main class="box">
+  <h1>存取驗證</h1>
+  <p class="sub">此報告已於瀏覽器端加密保護，請輸入專屬密碼開啟。</p>
+  <form id="f" autocomplete="off">
+    <label for="pw">密碼</label>
+    <input id="pw" type="password" placeholder="請輸入密碼" autocomplete="current-password" autofocus required>
+    <div class="row">
+      <label><input id="rem" type="checkbox" checked>在此裝置記住密碼</label>
+      <button type="button" class="toggle" id="vis">顯示</button>
+    </div>
+    <button type="submit" class="primary" id="btn">解密開啟</button>
+    <div class="msg" id="msg" role="status" aria-live="polite"></div>
+  </form>
+</main>
+<script>
+(() => {
+'use strict';
+const BLOB = /*__BLOB__*/null;
+const STORE_KEY = 'ua_share_pw_' + (location.pathname || 'default');
+const $ = s => document.querySelector(s);
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+
+async function decrypt(pw) {
+  if (!window.crypto || !window.crypto.subtle) {
+    throw new Error('NO_WEBCRYPTO');
+  }
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey(
+    {name: 'PBKDF2', salt: b64(BLOB.salt), iterations: BLOB.iter, hash: 'SHA-256'},
+    baseKey,
+    {name: 'AES-GCM', length: 256},
+    false,
+    ['decrypt']
+  );
+  const buf = await crypto.subtle.decrypt({name: 'AES-GCM', iv: b64(BLOB.iv)}, key, b64(BLOB.ct));
+  return new TextDecoder('utf-8').decode(buf);
+}
+
+function setMsg(text, isErr) {
+  const el = $('#msg');
+  el.textContent = text;
+  el.className = 'msg' + (isErr ? ' err' : '');
+}
+
+async function openWith(pw, save) {
+  const btn = $('#btn');
+  btn.disabled = true;
+  setMsg('解密中，請稍候…', false);
+  try {
+    const html = await decrypt(pw.trim());
+    try {
+      if (save) localStorage.setItem(STORE_KEY, pw.trim());
+      else localStorage.removeItem(STORE_KEY);
+    } catch (e) {}
+    document.open();
+    document.write(html);
+    document.close();
+  } catch (e) {
+    btn.disabled = false;
+    if (e && e.message === 'NO_WEBCRYPTO') {
+      setMsg('此環境不支援瀏覽器加密（請透過 HTTPS 網址開啟，不要直接開本機檔案）。', true);
+    } else {
+      try { localStorage.removeItem(STORE_KEY); } catch (_) {}
+      setMsg('密碼錯誤或已更新，請重新輸入。', true);
+      $('#pw').focus();
+      $('#pw').select();
+    }
+  }
+}
+
+$('#vis').onclick = () => {
+  const inp = $('#pw');
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  $('#vis').textContent = show ? '隱藏' : '顯示';
+};
+
+$('#f').onsubmit = e => {
+  e.preventDefault();
+  const pw = $('#pw').value;
+  if (!pw.trim()) return;
+  openWith(pw, $('#rem').checked);
+};
+
+try {
+  const saved = localStorage.getItem(STORE_KEY);
+  if (saved) openWith(saved, true);
+} catch (e) {}
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def encrypt_html(plain_html: str, password: str, *, page_title: str = "存取驗證",
+                 iterations: int = PBKDF2_ITERATIONS) -> str:
+    """將完整互動 HTML 加密並封裝成前端自動解密的單頁 HTML。"""
+    blob = encrypt_payload(plain_html.encode("utf-8"), password, iterations=iterations)
+    blob_json = json.dumps(blob, ensure_ascii=True).replace("</", "<\\/")
+    return (_UNLOCK_TEMPLATE
+            .replace("__PAGE_TITLE__", page_title)
+            .replace("/*__BLOB__*/null", blob_json))
+
+
+_ROOT_INDEX_HTML = """<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>Private</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;font:14px system-ui,sans-serif;color:#777;background:#f6f6f4}</style>
+</head>
+<body><p>請透過專屬連結開啟。</p></body>
+</html>
+"""
+
+
+def load_or_init_config(config_path: Path = CONFIG_PATH, portfolio_names: list[str] | None = None,
+                        *, repo: str | None = None, enable_auto: bool = False) -> dict:
+    """讀取或初始化本機 private/share_config.json（自動為新清單補隨機 slug 與密碼）。"""
+    if config_path.exists():
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    else:
+        cfg = {
+            "repo": repo or "",
+            "branch": "main",
+            "base_url": "",
+            "auto_publish": False,
+            "portfolios": {},
+        }
+    changed = not config_path.exists()
+    if repo and (cfg.get("repo") != repo or not cfg.get("base_url")):
+        cfg["repo"] = repo
+        if "/" in repo:
+            owner, name = repo.split("/", 1)
+            cfg["base_url"] = f"https://{owner}.github.io/{name}"
+        changed = True
+    if enable_auto and not cfg.get("auto_publish"):
+        cfg["auto_publish"] = True
+        changed = True
+
+    names = portfolio_names if portfolio_names is not None else [n for n, _ in other_portfolios()]
+    ports = cfg.setdefault("portfolios", {})
+    for n in names:
+        if n not in ports:
+            ports[n] = {
+                "slug": generate_slug(),
+                "password": generate_password(),
+                "public_only": False,
+                "enabled": True,
+            }
+            changed = True
+    if changed:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg
+
+
+def build_share_data(name: str, holdings, store: Store, *, ua_dir: Path = UA_DIR,
+                     public_only: bool = False, out_tmp: Path | None = None) -> dict:
+    """為單一朋友清單建立並清理分享資料（不污染本機 dashboard）。"""
+    tmp = out_tmp or (SHARE_DIR / "_tmp" / name)
+    empty_ua = SHARE_DIR / "_empty_ua"
+    if public_only:
+        empty_ua.mkdir(parents=True, exist_ok=True)
+    # 傳入位於 private/dashboard 內的虛擬路徑才能觸發 build_card？檢查 build.py:103 out.is_relative_to(OUT)
+    # 直接使用現有 private/dashboard/<name>/data.json（當非 public_only 且已存在），否則用 build() 並補卡。
+    from .build import OUT, load_ua
+    from .card import build_card
+
+    if not public_only and (OUT / name / "data.json").exists():
+        raw = json.loads((OUT / name / "data.json").read_text(encoding="utf-8"))
+        return sanitize_for_share(raw, public_only=False)
+
+    raw = build(store=store, out=tmp, ua_dir=(empty_ua if public_only else ua_dir),
+                holdings=holdings, title=f"{name} 持股健檢", nav=[])
+    ua_now, _ = ({}, {}) if public_only else load_ua(ua_dir)
+    ind_cache: dict = {}
+    for r in raw.get("rows", []):
+        if r.get("code"):
+            try:
+                r["card"] = build_card(r["code"], store, None if public_only else (ua_now.get(r["code"]) or {}),
+                                       m=r["m"], ind_cache=ind_cache)
+            except Exception as e:
+                r["card"] = {"error": str(e)}
+    return sanitize_for_share(raw, public_only=public_only)
+
+
+def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
+               force_public_only: bool = False, site_dir: Path = SITE_DIR,
+               files_dir: Path = FILES_DIR) -> list[dict]:
+    """匯出加密靜態站（site_dir）與乾淨單檔（files_dir）。絕不印出密碼。"""
+    others = dict(other_portfolios())
+    cfg = load_or_init_config(config_path, list(others.keys()))
+    store = Store()
+    today_str = dt.date.today().isoformat()
+
+    site_dir.mkdir(parents=True, exist_ok=True)
+    files_dir.mkdir(parents=True, exist_ok=True)
+    (site_dir / "index.html").write_text(_ROOT_INDEX_HTML, encoding="utf-8")
+    (site_dir / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
+    (site_dir / ".nojekyll").write_text("", encoding="utf-8")
+
+    # 清除已停用或不在清單中的舊 slug 目錄
+    active_slugs = {
+        info["slug"] for name, info in cfg.get("portfolios", {}).items()
+        if info.get("enabled", True) and name in others
+    }
+    for child in site_dir.iterdir():
+        if child.is_dir() and child.name not in active_slugs:
+            shutil.rmtree(child)
+
+    results = []
+    base_url = (cfg.get("base_url") or "").rstrip("/")
+    for name, info in cfg.get("portfolios", {}).items():
+        if only and name != only:
+            continue
+        if not info.get("enabled", True) or name not in others:
+            continue
+        pub_only = bool(force_public_only or info.get("public_only"))
+        data = build_share_data(name, others[name], store, public_only=pub_only)
+        plain_html = render_html(data)
+
+        # 乾淨單檔（供偶爾私下直接傳檔）
+        plain_path = files_dir / f"{name}-{today_str}.html"
+        plain_path.write_text(plain_html, encoding="utf-8")
+
+        # 加密網頁（給密碼保護固定網址）
+        enc_html = encrypt_html(plain_html, info["password"])
+        slug_dir = site_dir / info["slug"]
+        slug_dir.mkdir(parents=True, exist_ok=True)
+        enc_path = slug_dir / "index.html"
+        enc_path.write_text(enc_html, encoding="utf-8")
+
+        url = f"{base_url}/{info['slug']}/" if base_url else f"/{info['slug']}/"
+        results.append({
+            "name": name,
+            "slug": info["slug"],
+            "url": url,
+            "public_only": pub_only,
+            "plain_file": str(plain_path),
+            "encrypted_file": str(enc_path),
+            "encrypted_kb": round(enc_path.stat().st_size / 1024, 1),
+        })
+    return results
+
+
+def _run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8")
+
+
+def publish_site(config_path: Path = CONFIG_PATH, *, force_public_only: bool = False) -> list[dict]:
+    """匯出並推送加密靜態站到設定的 GitHub Pages repo（只推密文，不用 force push）。"""
+    cfg = load_or_init_config(config_path)
+    repo = (cfg.get("repo") or "").strip()
+    if not repo:
+        raise RuntimeError(f"尚未在 {config_path} 設定 repo（例如 b40609/ua-reports）")
+    branch = cfg.get("branch") or "main"
+
+    results = export_all(config_path, force_public_only=force_public_only)
+
+    if not (REPO_CACHE_DIR / ".git").exists():
+        REPO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        _run(["gh", "repo", "clone", repo, str(REPO_CACHE_DIR)])
+        _run(["git", "checkout", "-B", branch], cwd=REPO_CACHE_DIR)
+    else:
+        _run(["git", "fetch", "origin"], cwd=REPO_CACHE_DIR)
+        heads = _run(["git", "branch", "-r"], cwd=REPO_CACHE_DIR).stdout
+        if f"origin/{branch}" in heads:
+            _run(["git", "checkout", "-B", branch, f"origin/{branch}"], cwd=REPO_CACHE_DIR)
+        else:
+            _run(["git", "checkout", "-B", branch], cwd=REPO_CACHE_DIR)
+
+    # 繼承主 repo 的個人 git 身分，避免套到公司全域設定
+    main_repo = PRIVATE.parent
+    for key in ("user.name", "user.email"):
+        r = subprocess.run(["git", "config", "--local", key], cwd=main_repo, capture_output=True, text=True, encoding="utf-8")
+        if r.returncode == 0 and r.stdout.strip():
+            _run(["git", "config", "--local", key, r.stdout.strip()], cwd=REPO_CACHE_DIR)
+
+    # 同步檔案（保留 .git）
+    for item in REPO_CACHE_DIR.iterdir():
+        if item.name == ".git":
+            continue
+        if item.is_dir():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+    for item in SITE_DIR.iterdir():
+        dst = REPO_CACHE_DIR / item.name
+        if item.is_dir():
+            shutil.copytree(item, dst)
+        else:
+            shutil.copy2(item, dst)
+
+    _run(["git", "add", "-A"], cwd=REPO_CACHE_DIR)
+    st = _run(["git", "status", "--porcelain"], cwd=REPO_CACHE_DIR)
+    if st.stdout.strip():
+        ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        _run(["git", "commit", "-m", f"chore: update encrypted reports ({ts})"], cwd=REPO_CACHE_DIR)
+        _run(["git", "push", "origin", branch], cwd=REPO_CACHE_DIR)
+    return results
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="匯出與發佈密碼保護互動報告")
+    ap.add_argument("--init", action="store_true", help="初始化或補齊 private/share_config.json")
+    ap.add_argument("--repo", help="指定 GitHub Pages repo（如 b40609/r-brief）")
+    ap.add_argument("--enable-auto", action="store_true", help="開啟 18:30 排程自動更新（auto_publish=true）")
+    ap.add_argument("--export", action="store_true", help="匯出加密站與乾淨單檔到 private/share/")
+    ap.add_argument("--publish", action="store_true", help="匯出並推送到 GitHub Pages repo")
+    ap.add_argument("--publish-if-auto", action="store_true", help="僅在 share_config.json auto_publish=true 時推送")
+    ap.add_argument("--public-only", action="store_true", help="只用 100%% 公開資料（剔除優分析共識）")
+    ap.add_argument("--only", help="只匯出指定清單名稱（如 VIP）")
+    a = ap.parse_args(argv)
+
+    if a.publish_if_auto:
+        if not CONFIG_PATH.exists():
+            return 0
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if not cfg.get("auto_publish"):
+            return 0
+        res = publish_site(CONFIG_PATH, force_public_only=a.public_only)
+        for r in res:
+            print(f"[auto-publish] {r['name']} -> {r['url']} ({r['encrypted_kb']} KB)")
+        return 0
+
+    if a.init or a.repo or a.enable_auto:
+        cfg = load_or_init_config(CONFIG_PATH, repo=a.repo, enable_auto=a.enable_auto)
+        print(f"設定檔已就緒：{CONFIG_PATH}（密碼已保存於檔案內，未印出）")
+        for n, info in cfg.get("portfolios", {}).items():
+            base = (cfg.get("base_url") or "").rstrip("/")
+            print(f"  - {n}: {base}/{info['slug']}/ (public_only={info.get('public_only', False)})")
+        if not (a.export or a.publish):
+            return 0
+
+    if a.publish:
+        res = publish_site(CONFIG_PATH, force_public_only=a.public_only)
+    else:
+        res = export_all(CONFIG_PATH, only=a.only, force_public_only=a.public_only)
+
+    for r in res:
+        mode_s = "純公開" if r["public_only"] else "完整研究（已加密）"
+        print(f"{r['name']} [{mode_s}] -> 網址：{r['url']}（加密頁 {r['encrypted_kb']} KB）｜單檔：{r['plain_file']}")
+    print(f"密碼請至本機設定檔查看或修改：{CONFIG_PATH}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
