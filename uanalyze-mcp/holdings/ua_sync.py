@@ -180,6 +180,51 @@ class UABrowser:
         self.st["login_ok"] = True
         self.st["last_ok"] = dt.datetime.now().isoformat(timespec="seconds")
 
+    def dismiss_overlays(self, wait_ms: int = 800) -> bool:
+        """關閉站內公告／每日新聞彈窗（如 .daily-news-overlay），避免遮擋搜尋框點擊。不碰驗證碼或登入頁。"""
+        overlay_sel = ".portal-modal-overlay, .daily-news-overlay, [role='dialog']"
+        try:
+            ov = self.page.locator(overlay_sel).first
+            if ov.count() == 0 or not ov.is_visible():
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+
+        # 依序嘗試彈窗內常見關閉鈕，最後才按 Escape 或點遮罩角落
+        close_sels = (
+            ".portal-modal-overlay button[aria-label*='close' i]",
+            ".portal-modal-overlay button[aria-label*='關閉']",
+            ".portal-modal-overlay [class*='close' i]",
+            ".daily-news-overlay button",
+            "[role='dialog'] button[aria-label*='close' i]",
+            "[role='dialog'] button[aria-label*='關閉']",
+            "[role='dialog'] [class*='close' i]",
+        )
+        for sel in close_sels:
+            try:
+                btn = self.page.locator(sel).first
+                if btn.count() > 0 and btn.is_visible():
+                    btn.click(timeout=2000)
+                    self.page.wait_for_timeout(wait_ms)
+                    if not self.page.locator(overlay_sel).first.is_visible():
+                        return True
+            except Exception:  # noqa: BLE001
+                continue
+        try:
+            self.page.keyboard.press("Escape")
+            self.page.wait_for_timeout(wait_ms)
+            if not self.page.locator(overlay_sel).first.is_visible():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            # 點擊遮罩左上角（多數 React portal modal 點 backdrop 會關閉）
+            self.page.mouse.click(8, 8)
+            self.page.wait_for_timeout(wait_ms)
+            return not self.page.locator(overlay_sel).first.is_visible()
+        except Exception:  # noqa: BLE001
+            return False
+
     def open(self, url: str, purpose: str, wait_ms: int = 4000) -> list[dict]:
         """開一頁，回傳這頁載入的 JSON 回應 [{url, status, body}]。"""
         self._pace()
@@ -195,14 +240,20 @@ class UABrowser:
             count_page(self.st)
             log_access(url, purpose)
         self._after(url)
+        self.dismiss_overlays()
         return self.got[n0:]
 
     def pick_stock(self, code: str, want: tuple[str, ...], timeout_s: int = 25) -> dict[str, dict]:
         """在頁面上方的股票搜尋框輸入代號並選取，等頁面自己要回 want 裡的資料。回傳 {名稱: body}。"""
         self._pace()
         n0 = len(self.got)
+        self.dismiss_overlays()
         box = self.page.locator("#stock-container-input")
-        box.click()
+        try:
+            box.click(timeout=10000)
+        except Exception:
+            self.dismiss_overlays()
+            box.click(timeout=15000)
         box.fill("")
         box.type(code, delay=120)
         opt = self.page.locator("[role=option]", has_text=code).first
@@ -321,6 +372,8 @@ def sync(codes: list[str] | None = None, log=print) -> dict:
                 log(f"  {c}：{'完成' if c in res else '沒拿到'}")
     except Blocked as e:
         err = str(e)
+    except Exception as e:  # noqa: BLE001  UI 改版／彈窗逾時等例外同樣記進 ua_state.json，避免靜默殘留舊狀態
+        err = f"{type(e).__name__}: {str(e).splitlines()[0][:180]}"
     if res:
         merge_snapshot(UA_DIR / f"{today}.json", today, res)
     st = load_state()

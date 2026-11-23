@@ -222,6 +222,49 @@ with tempfile.TemporaryDirectory() as tmp:
     check("優分析同步：寫入時保留人工讀的分類與備註", j2["stocks"]["1101"]["nav_class"] == "景氣循環"
           and j2["stocks"]["1101"]["note"] == "人工備註" and j2["stocks"]["1101"]["eps"]["2026f"] == 0.75)
 
+# 優分析同步：彈窗自動關閉與一般例外寫入 ua_state.json（不連網，純 mock）
+class _FakeBtn:
+    def __init__(self, visible, on_click):
+        self._v = visible
+        self._on = on_click
+    def count(self): return 1 if self._v else 0
+    def is_visible(self): return self._v
+    def click(self, timeout=None): self._on()
+
+class _FakeOverlayPage:
+    def __init__(self):
+        self.open = True
+    def locator(self, sel):
+        class _L:
+            def __init__(self, b): self.first = b
+        if "button" in sel or "close" in sel:
+            return _L(_FakeBtn(self.open, lambda: setattr(self, "open", False)))
+        return _L(_FakeBtn(self.open, lambda: None))
+    def wait_for_timeout(self, ms): pass
+
+_ub = ua.UABrowser()
+_ub.page = _FakeOverlayPage()
+check("優分析同步：偵測 daily-news-overlay 彈窗時會自動點關閉解除遮擋",
+      _ub.dismiss_overlays(wait_ms=0) is True and _ub.page.open is False)
+
+with tempfile.TemporaryDirectory() as tmp:
+    old_sf = ua.STATE_F
+    ua.STATE_F = Path(tmp) / "ua_state.json"
+    class _FailBrowser:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def open(self, *a): raise RuntimeError("daily-news-overlay blocked click")
+    old_cls = ua.UABrowser
+    ua.UABrowser = _FailBrowser
+    try:
+        ls = ua.sync(["2330"], log=lambda *_: None)
+        saved_st = json.loads(ua.STATE_F.read_text(encoding="utf-8"))
+        check("優分析同步：一般例外會記進 ua_state.json 的 last_sync.error",
+              bool(ls.get("error")) and "daily-news-overlay" in (saved_st.get("last_sync") or {}).get("error", ""))
+    finally:
+        ua.UABrowser = old_cls
+        ua.STATE_F = old_sf
+
 # ── M1 個股體檢卡 ─────────────────────────────────────────────────────
 from holdings import card as cd
 from holdings.portfolio import load_weights
