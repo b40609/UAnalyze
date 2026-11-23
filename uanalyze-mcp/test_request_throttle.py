@@ -10,8 +10,6 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
-os.environ["UANALYZE_MIN_INTERVAL"] = "0.3"
-os.environ["UANALYZE_REMOTE_ENABLED"] = "1"  # 測試全程以假 urlopen 取代，不會真的連線
 import uanalyze_client as uc
 
 
@@ -37,7 +35,8 @@ def main():
         return FakeResp(json.dumps({"data": [1]}).encode())
 
     c = uc.UAnalyzeClient(token="t")
-    with mock.patch.object(uc.UAnalyzeClient, "_http_cache_path", staticmethod(lambda u, h: tmp / (str(abs(hash(u))) + ".json"))):
+    with mock.patch.dict(os.environ, {"UANALYZE_MIN_INTERVAL": "0.3", "UANALYZE_REMOTE_ENABLED": "1"}), \
+         mock.patch.object(uc.UAnalyzeClient, "_http_cache_path", staticmethod(lambda u, h: tmp / (str(abs(hash(u))) + ".json"))):
         # 1. 節流：同主機 3 次請求至少間隔 0.3 秒
         reset(); os.environ["UANALYZE_HTTP_CACHE_TTL"] = "0"
         with mock.patch.object(uc.urllib.request, "urlopen", ok):
@@ -84,6 +83,10 @@ def main():
         assert "冷卻中" in r2["error"] and r3 == {"data": []} and len(calls) == 2
         print("PASS 逾時熔斷：同主機擋下、其他主機照常")
     print("全部通過")
+
+
+def test_request_throttle():
+    main()
 
 
 if __name__ == "__main__":

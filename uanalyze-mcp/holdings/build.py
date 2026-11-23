@@ -60,11 +60,13 @@ def ua_notice() -> str | None:
 
 def build(store: Store | None = None, today: dt.date | None = None, out: Path = OUT,
           ua_dir: Path = UA_DIR, holdings_csv: Path | None = None, holdings=None, title: str = "持股總表",
-          nav: list[dict] | None = None) -> dict:
+          nav: list[dict] | None = None, with_cards: bool | None = None) -> dict:
     """holdings 有給（其他人只有比重的持股）就用它，市值欄改放比重、不算損益。"""
     store = store or Store()
     today = today or dt.date.today()
     weights_only = holdings is not None
+    if with_cards is None:
+        with_cards = out.is_relative_to(OUT)
     if weights_only:
         asof = today.isoformat()
     else:
@@ -74,7 +76,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     state_f = out / "state.json"
     state = json.loads(state_f.read_text(encoding="utf-8")) if state_f.exists() else {"revenue": {}}
     key_f = PRIVATE / "data" / "key_branches.json"
-    keyall = json.loads(key_f.read_text(encoding="utf-8")) if (key_f.exists() and out.is_relative_to(OUT)) else {"stocks": {}}
+    keyall = json.loads(key_f.read_text(encoding="utf-8")) if (key_f.exists() and with_cards) else {"stocks": {}}
 
     rows = []
     ind_cache: dict = {}
@@ -101,14 +103,18 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         close = (m.get("close") or {}).get("v")
         m.update(ua_metrics(ua_now.get(h.code), ua_prev.get(h.code), close, today))
         card = None
-        if h.code and out.is_relative_to(OUT):
+        if h.code and with_cards:
             try:
-                card = build_card(h.code, store, ua_now.get(h.code) or {} if ua_now else None, m=m, ind_cache=ind_cache)
+                # 找不到當日快照時傳 None，讓 card.py 自動往回查最新有效快照（避免漏抓一天就降級為無法判斷）
+                ua_for_card = ua_now.get(h.code) if ua_now else None
+                card = build_card(h.code, store, ua_for_card, m=m, ind_cache=ind_cache)
             except Exception as e:  # 體檢卡算不出來不擋總表
                 card = {"error": str(e)}
         mv = h.weight if weights_only else h.market_value(close)
         rows.append({"code": h.code, "name": h.name, "market": h.market, "underlying_of": h.underlying_of,
-                     "kinds": h.kinds, "shares": h.shares, "mv": round(mv), "pnl": round(h.pnl(close)),
+                     "kinds": h.kinds, "shares": h.shares,
+                     "mv": round(mv, 4) if weights_only else round(mv),
+                     "pnl": round(h.pnl(close)),
                      "cost": round(h.cost()), "pnl_pct": h.pnl_pct(close), "margin_lots": sum(1 for x in h.lots if x.kind == "融資"),
                      "margin_mv": round(sum(((close or x.price) * x.shares) for x in h.lots if x.kind == "融資")),
                      "m": m, "card": card})

@@ -312,6 +312,59 @@ const TOOLS = [
       },
       required: ["stock_code"]
     }
+  },
+  {
+    name: "uanalyze_stock_card",
+    description: "（新版主力）產出單一專家底層 × 三版本個股體檢卡（林區分類、反推 DCF 四基準、估值足球場、不確定性等級、存貨循環、證偽條件；零買賣推介禁語）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股股票代號，例如 '2330'、'2308'、'6187'" },
+        mode: { type: "string", enum: ["plain", "standard", "pro"], description: "呈現版本：plain（白話重點）、standard（標準散戶）、pro（專業操盤），預設 standard" },
+        fetch: { type: "boolean", description: "是否先從公開來源補抓該股日 K、5 年本益比與季財報，預設 false（直接讀本機 market.db）" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_portfolio_review",
+    description: "（新版主力）讀取最新組合 6 構面診斷、四桶行動分診、跨持股共振 X 光（有效獨立押注數 ENB）、同業公開標竿與 30 天紀律追蹤卡",
+    inputSchema: {
+      type: "object",
+      properties: {
+        portfolio: { type: "string", description: "組合名稱，例如 'Ryan'、'VIP'、'王董'，預設 'Ryan'" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
+  },
+  {
+    name: "uanalyze_key_branches",
+    description: "（新版主力）查詢個股權證小哥量化關鍵分點、隔日沖分點、買賣均價、20 日擇時能力與 1 日／20 日籌碼集中度",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股股票代號，例如 '2330'、'6239'" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_market_screen",
+    description: "（新版主力）零外網、毫秒級查詢本機 market.db 全市場約 1,989 檔上市櫃股票（月營收年增、本益比、淨值比、殖利率、近 20 日外資買賣超）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        industry: { type: "string", description: "選填：產業別關鍵字，例如 '半導體'、'電子零組件'、'電機機械'" },
+        min_cum_yoy: { type: "number", description: "選填：累計月營收年增率下限 (%)" },
+        max_pe: { type: "number", description: "選填：本益比上限（僅含正本益比）" },
+        min_yield: { type: "number", description: "選填：殖利率下限 (%)" },
+        min_foreign_20d: { type: "number", description: "選填：外資近 20 日累計買超張數下限" },
+        limit: { type: "number", description: "最多回傳筆數（1～50），預設 20" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
   }
 ];
 
@@ -359,7 +412,7 @@ rl.on('line', async (line) => {
           protocolVersion: "2024-11-05",
           serverInfo: {
             name: "uanalyze-mcp",
-            version: "2.0.0"
+            version: "3.0.0"
           },
           capabilities: {
             tools: {}

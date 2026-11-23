@@ -17,3 +17,11 @@ if ($buildCode -eq 0 -and (Test-Path (Join-Path $repo 'private\share_config.json
     "share error: $_" | Out-File -Append -Encoding utf8 $log
   }
 }
+if ($buildCode -eq 0) {
+  try {
+    python -X utf8 -m holdings.notify *>> $log
+    "notify exit $LASTEXITCODE" | Out-File -Append -Encoding utf8 $log
+  } catch {
+    "notify error: $_" | Out-File -Append -Encoding utf8 $log
+  }
+}

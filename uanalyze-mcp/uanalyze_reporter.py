@@ -290,7 +290,7 @@ class UAnalyzeReporter:
         memo.append("")
         memo.append("---")
         memo.append("## 一、 投資論點與核心變更邊界 (Investment Thesis & Falsification Criteria)")
-        memo.append(f"1. **核心假說**：{stock_name} 具備產業定價權與技術護城河，核心本業獲利基底為 {_safe_val(base_param, '元/股')}。")
+        memo.append(f"1. **核心假說與獲利基底**：{stock_name} 當前估值採用的核心獲利基底為 {_safe_val(base_param, '元/股')}（是否具備護城河與定價權需搭配毛利率趨勢、同業比較與質化研究驗證）。")
         if has_rating:
             memo.append(f"2. **市場隱含預期 vs 實際動能**：市價目前僅反映 {_safe_pct(dcf.get('implied_market_g1_pct'))} 的 5 年年化成長，低於假設成長率 {growth_1_5}%（{growth_source}）。")
         else:
@@ -338,6 +338,7 @@ class UAnalyzeReporter:
             row_str = f"| **{wacc_label.replace('WACC_', '')}** |"
             for g_label, val in g_dict.items():
                 row_str += f" {val['fair_value']} 元 ({val['upside_pct']}%) |"
+            memo.append(row_str)
         memo.append("")
         memo.append("---")
         memo.extend(self._source_section(val_data, contracts, margins))

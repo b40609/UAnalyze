@@ -518,7 +518,7 @@ check("30 天 If-Then 追蹤卡與壓力脆弱點完整且不含買賣推介禁�
       and any(x["name"] == "興櫃黑箱股" for x in rv["stress"]["liquidity_blind"])
       and any(x["name"] == "穩健核心股" for x in rv["stress"]["cushion"])
       and not any(w in json.dumps(rv, ensure_ascii=False) for w in banned_words))
-# 合約負債季減但營收高成長（出貨認列）不誤殺進 review
+# 出貨認列防誤殺：合約負債季減但營收高成長（出貨認列）不誤殺進 review
 ship_row = {"code": "5288", "name": "出貨認列股", "market": "sii", "weight": 100.0,
             "m": {"vs_ma240": {"v": -5.0}, "revenue": {"cum_yoy": 38.0, "industry": "電機機械"}},
             "card": {"ttm_eps": 20.0, "lynch": {"class": "快速成長"}, "uncertainty": {"level": "中"},
@@ -528,6 +528,106 @@ ship_sc = pr.score_six_pillars(ship_row, pr_st)
 ship_bk, _, _ = pr.triage_row(ship_row, ship_sc)
 check("出貨認列防誤殺：合約負債季減但累計營收 +38% 歸入 watch 而非強制紅燈 review", ship_bk == "watch")
 
-ok = sum(1 for _, c in results if c)
-print(f"\n{ok}/{len(results)} PASS")
-raise SystemExit(0 if ok == len(results) else 1)
+# ── P0/P1/P2 迴歸與新功能測試（2026-11-23） ──
+# 1. B1：業外佔比 > 20% (core_check.flag=True) 必須在獲利品質扣分並附註，不可反手加分
+nonop_row = {"code": "8096", "name": "業外偏高股", "market": "sii", "weight": 20.0,
+             "m": {"revenue": {"cum_yoy": 5.0}},
+             "card": {"ttm_eps": 1.0, "core_check": {"year": 2025, "eps": 2.0, "core": 0.5, "non_op_pct": 75.0, "flag": True},
+                      "fin": {"fcf": {"fcf": -100000}}, "lynch": {"class": "穩健成長"}, "uncertainty": {"level": "高"}}}
+nonop_sc = pr.score_six_pillars(nonop_row, pr_st)
+check("B1 修正：core_check.flag=True 觸發獲利品質偏弱與業外提示（不再誤加分）",
+      nonop_sc["pillars"]["quality"]["status"] == "warn" and "業外" in nonop_sc["pillars"]["quality"]["note"])
+
+# 2. B5：weights_only 模式小比重（0.4%）不被 round(mv) 捨入歸零
+from holdings import build as hb_mod, portfolio as pf_mod
+with tempfile.TemporaryDirectory() as td_w:
+    td_p = Path(td_w)
+    st_w = Store(":memory:")
+    st_w.upsert("names", [{"code": "2330", "market": "sii", "name": "台積電"}, {"code": "2308", "market": "sii", "name": "台達電"}])
+    hs_w = [pf_mod.Holding(name="台積電", weight=99.6), pf_mod.Holding(name="台達電", weight=0.4)]
+    out_w = hb_mod.build(store=st_w, out=td_p, ua_dir=td_p / "empty", holdings=hs_w, title="比重精度測試", with_cards=False)
+    w_map = {x["code"]: x["weight"] for x in out_w["rows"]}
+    check("B5 修正：weights_only 模式 0.4% 小比重完整保留不歸零", abs(w_map["2308"] - 0.4) < 0.01 and abs(w_map["2330"] - 99.6) < 0.01)
+
+# 3. 2026 共振 X 光（ENB）與純前端反事實調倉沙盒
+xr_st = Store(":memory:")
+xr_rows_px = []
+base_d = dt.date(2025, 1, 2)
+for i in range(60):
+    d = (base_d + dt.timedelta(days=i)).isoformat()
+    # A 與 B 高度同漲同跌（相關接近 +1），C 與其反向（低相關）
+    step = (1.03 if i % 2 == 0 else 0.98)
+    inv_step = (0.98 if i % 2 == 0 else 1.03)
+    pa = 100.0 * (step ** (i // 2)) * (1 + (0.04 if i % 3 == 0 else -0.02))
+    pb = 50.0 * (step ** (i // 2)) * (1 + (0.04 if i % 3 == 0 else -0.02))
+    pc = 80.0 * (inv_step ** (i // 2)) * (1 + (-0.03 if i % 3 == 0 else 0.025))
+    xr_rows_px.append({"code": "1001", "date": d, "open": pa, "high": pa, "low": pa, "close": round(pa, 2), "volume": 1000, "src": U})
+    xr_rows_px.append({"code": "1002", "date": d, "open": pb, "high": pb, "low": pb, "close": round(pb, 2), "volume": 1000, "src": U})
+    xr_rows_px.append({"code": "1003", "date": d, "open": pc, "high": pc, "low": pc, "close": round(pc, 2), "volume": 1000, "src": U})
+xr_st.upsert("prices", xr_rows_px)
+xr_in = [
+    {"code": "1001", "name": "共振甲", "market": "sii", "weight": 40.0, "m": {}, "card": {}},
+    {"code": "1002", "name": "共振乙", "market": "sii", "weight": 40.0, "m": {}, "card": {}},
+    {"code": "1003", "name": "分散丙", "market": "sii", "weight": 20.0, "m": {}, "card": {}},
+]
+xr = pr.compute_correlation_xray(xr_in, xr_st)
+check("2026 共振 X 光：抓出高共振配對（甲×乙）與有效獨立押注 ENB",
+      xr.get("n_stocks") == 3 and xr["top_pairs"][0]["corr"] > 0.95 and 1.0 < xr["enb_weighted"] < 2.2)
+rv_full = pr.build_portfolio_review(xr_in, xr_st, mode="weights")
+sb = rv_full.get("sandbox") or {}
+check("2026 反事實調倉沙盒：輸出對齊收盤序列與 4 組一鍵預設情境",
+      len(sb.get("dates") or []) == 60 and len(sb.get("series") or []) == 3 and len(sb.get("presets") or []) == 4)
+
+# 4. watch 桶急迫度子標籤
+w_items = [x for b in rv["buckets"] if b["key"] == "watch" for x in b["items"]]
+check("watch 桶細分急迫度子標籤（sub_tag）", all(x.get("sub_tag") is not None for x in w_items))
+
+# 5. metrics.py ohlc 瘦身預算 ma60/ma240
+px_270 = [{"date": (dt.date(2025, 1, 1) + dt.timedelta(days=i)).isoformat(), "open": 100.0 + i * 0.1,
+           "high": 101.0 + i * 0.1, "low": 99.0 + i * 0.1, "close": 100.0 + i * 0.1, "volume": 500, "src": U} for i in range(270)]
+pm_270 = metrics.price_metrics(px_270)
+check("日 K ohlc 瘦身至最多 260 筆且預含 ma60 與 ma240",
+      len(pm_270["ohlc"]) == 260 and len(pm_270["ohlc"][-1]) == 7 and pm_270["ohlc"][-1][6] is not None)
+
+# 6. Telegram 例外推播格式化（無買賣禁語、無變化回 None）
+from holdings import notify as nf_mod
+check("Telegram 例外推播：無變化且無系統異常時回傳 None 不打擾",
+      nf_mod.format_message({"changes": [], "ua_notice": None}) is None)
+nf_msg = nf_mod.format_message({"last_trading_day": "2026-11-23", "ua_notice": None,
+                                "changes": [{"code": "2330", "name": "台積電", "text": "今天跌破年線"}],
+                                "review": {"buckets": rv["buckets"], "xray": xr}})
+check("Telegram 例外推播：包含變化與 ENB 且不含買賣禁語",
+      bool(nf_msg) and "台積電" in nf_msg and "有效獨立押注" in nf_msg and not any(w in nf_msg for w in banned_words))
+
+# 7. B3：uanalyze_reporter IC Memo 敏感度矩陣確有輸出資料列
+import uanalyze_reporter as urep_mod
+from unittest.mock import patch as _patch
+class _MockClient:
+    data_source = "public"
+    def get_per_share_valuation(self, c): return {"stock_name": "測試股", "metrics": {"每股EPS（近四季）": {"TTM": 10.0}}, "eps_ttm_growth_pct": 15.0}
+    def get_consensus_revisions(self, c): return {"consensus_avg_eps_2026": 10.0, "consensus_avg_eps_2027": 12.0}
+    def get_contract_liabilities(self, c): return {"latest_4_quarters": {}}
+    def get_revenue_and_margins(self, c): return {"latest_quarterly_margins": {}}
+    def get_dupont_analysis(self, c): return {"latest_dupont_factors": {}}
+    def get_pe_pb_bands(self, c): return {}
+    def get_comparison_pool(self, c): return {"main_industry": "測試業", "peers": []}
+    def get_crash_statistics(self, c): return {}
+    def calculate_advanced_dcf(self, **kw):
+        return {"fair_value": 150.0, "upside_potential_pct": 15.0, "rating": "觀察", "pv_1_5": 50.0, "pv_6_10": 40.0,
+                "pv_terminal": 60.0, "terminal_share_pct": 40.0, "implied_market_g1_pct": 12.0,
+                "sensitivity_matrix": {"WACC_10%": {"g1_15%": {"fair_value": 150.0, "upside_pct": 15.0}}}}
+with _patch.object(urep_mod, "get_realtime_quote", return_value={"current_price": 130.0, "stock_name": "測試股", "change_pct": 1.0, "source": "MOCK", "trade_time": "13:30"}):
+    memo_txt = urep_mod.UAnalyzeReporter(_MockClient()).generate_institutional_report("9999")
+check("B3 修正：IC Memo 二維敏感度矩陣實際輸出數據列且不含寫死護城河吹捧",
+      "| **10%** | 150.0 元 (15.0%) |" in memo_txt and "具備產業定價權與技術護城河" not in memo_txt)
+
+
+def test_holdings_all_checks():
+    failed = [name for name, cond in results if not cond]
+    assert not failed, f"Failed checks: {failed}"
+
+
+if __name__ == "__main__":
+    ok = sum(1 for _, c in results if c)
+    print(f"\n{ok}/{len(results)} PASS")
+    raise SystemExit(0 if ok == len(results) else 1)

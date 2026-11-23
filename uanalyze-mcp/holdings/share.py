@@ -428,34 +428,13 @@ def load_or_init_config(config_path: Path = CONFIG_PATH, portfolio_names: list[s
 
 def build_share_data(name: str, holdings, store: Store, *, ua_dir: Path = UA_DIR,
                      public_only: bool = False, out_tmp: Path | None = None) -> dict:
-    """為單一朋友清單建立並清理分享資料（不污染本機 dashboard）。"""
+    """為單一朋友清單建立並清理分享資料（不污染本機 dashboard，統一走 build(..., with_cards=True)）。"""
     tmp = out_tmp or (SHARE_DIR / "_tmp" / name)
     empty_ua = SHARE_DIR / "_empty_ua"
     if public_only:
         empty_ua.mkdir(parents=True, exist_ok=True)
-    # 傳入位於 private/dashboard 內的虛擬路徑才能觸發 build_card？檢查 build.py:103 out.is_relative_to(OUT)
-    # 直接使用現有 private/dashboard/<name>/data.json（當非 public_only 且已存在），否則用 build() 並補卡。
-    from .build import OUT, load_ua
-    from .card import build_card
-
-    if not public_only and (OUT / name / "data.json").exists():
-        raw = json.loads((OUT / name / "data.json").read_text(encoding="utf-8"))
-        return sanitize_for_share(raw, public_only=False)
-
     raw = build(store=store, out=tmp, ua_dir=(empty_ua if public_only else ua_dir),
-                holdings=holdings, title=f"{name} 持股健檢", nav=[])
-    ua_now, _ = ({}, {}) if public_only else load_ua(ua_dir)
-    ind_cache: dict = {}
-    for r in raw.get("rows", []):
-        if r.get("code"):
-            try:
-                r["card"] = build_card(r["code"], store, None if public_only else (ua_now.get(r["code"]) or {}),
-                                       m=r["m"], ind_cache=ind_cache)
-            except Exception as e:
-                r["card"] = {"error": str(e)}
-    from .portfolio_review import build_portfolio_review
-    raw["review"] = build_portfolio_review(raw.get("rows", []), store, mode=raw.get("mode", "weights"),
-                                           portfolio_meta=raw.get("portfolio"))
+                holdings=holdings, title=f"{name} 持股健檢", nav=[], with_cards=True)
     return sanitize_for_share(raw, public_only=public_only)
 
 

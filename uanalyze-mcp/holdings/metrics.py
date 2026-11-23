@@ -71,8 +71,16 @@ def price_metrics(prices: list[dict]) -> dict:
     out["from_high52"] = _v(pct(last["close"], hi), d, src)
     out["rsi14"] = _v(rsi(closes[-120:]), d, src)
     out["days"] = len(px)
-    out["ohlc"] = [[p["date"], p.get("open") or p["close"], p.get("high") or p["close"], p.get("low") or p["close"],
-                    p["close"]] for p in px[-CHART_DAYS - 239:]]  # 多帶 239 天，圖上每一天都畫得出年線
+    # 預先計算近 CHART_DAYS 每日的 60 日與 240 日均線，減少傳給前端的冗餘日 K 體積
+    start = max(0, len(px) - CHART_DAYS)
+    ohlc = []
+    for i in range(start, len(px)):
+        p = px[i]
+        m60 = round(sum(closes[i - 59:i + 1]) / 60, 2) if i >= 59 else None
+        m240 = round(sum(closes[i - 239:i + 1]) / 240, 2) if i >= 239 else None
+        ohlc.append([p["date"], p.get("open") or p["close"], p.get("high") or p["close"], p.get("low") or p["close"],
+                     p["close"], m60, m240])
+    out["ohlc"] = ohlc
     return out
 
 

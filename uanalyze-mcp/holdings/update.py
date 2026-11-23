@@ -120,9 +120,9 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     n = store.upsert("revenue", src.revenue())  # 全市場都存（一次兩張表），任何代號的體檢卡都用得到
     log(f"月營收完成：{n} 檔")
 
-    # 4. 集保大戶（每週五資料，只有最新一週）
-    n = store.upsert("tdcc", src.tdcc(codes))
-    log(f"集保完成：{n} 檔")
+    # 4. 集保大戶（每週五資料，全市場一次下載即存全市場，零額外請求）
+    n = store.upsert("tdcc", src.tdcc(None))
+    log(f"集保完成（全市場）：{n} 檔")
 
     # 5. 本益比歷史（河流圖）
     per_history(store, src, holdings, today, log=log)

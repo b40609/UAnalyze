@@ -17,13 +17,13 @@ from pathlib import Path
 from typing import Dict, List, Any, Optional
 
 try:
-    from .uanalyze_client import UAnalyzeClient
+    from .public_client import make_client
 except ImportError:
-    from uanalyze_client import UAnalyzeClient
+    from public_client import make_client
 
 class UAnalyzeTranscriptAnalyzer:
-    def __init__(self, client: Optional[UAnalyzeClient] = None):
-        self.client = client or UAnalyzeClient()
+    def __init__(self, client: Optional[Any] = None):
+        self.client = client or make_client()
 
         # 關鍵主題字典庫 (支援中英文關鍵字)
         self.keyword_taxonomy = {

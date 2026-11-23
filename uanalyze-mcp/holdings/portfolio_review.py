@@ -12,11 +12,16 @@
 """
 from __future__ import annotations
 
+import json
 import math
 import statistics
+from pathlib import Path
 from typing import Any
 
+from .portfolio import PRIVATE
 from .store import Store
+
+THESIS_PATH = PRIVATE / "thesis.json"
 
 PILLAR_META = [
     ("quality", "獲利品質"),
@@ -136,9 +141,10 @@ def score_six_pillars(row: dict, store: Store | None = None) -> dict[str, Any]:
             q_neg += 2
             q_notes.append(f"近四季虧損（EPS {ttm:.2f}）")
     cc = c.get("core_check") or {}
-    if cc.get("warn"):
+    if cc.get("flag") or cc.get("warn"):
         q_neg += 1
-        q_notes.append("業外佔比較高")
+        pct_s = f"（業外佔 {cc['non_op_pct']}%）" if cc.get("non_op_pct") is not None else ""
+        q_notes.append(f"業外佔比較高{pct_s}")
     elif cc.get("eps") is not None:
         q_pos += 1
     if fcf.get("fcf") is not None:
@@ -610,23 +616,275 @@ def find_peer_benchmarks(store: Store | None, industry: str | None, exclude_code
     return out
 
 
+def load_thesis(path: Path = THESIS_PATH) -> dict[str, dict]:
+    """讀取本機選填的原始買進理由活備忘錄（private/thesis.json，gitignore）。"""
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _pearson(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 20:
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    if sxx <= 1e-12 or syy <= 1e-12:
+        return None
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    return max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
+
+
+def compute_correlation_xray(rows: list[dict], store: Store | None, max_days: int = 500) -> dict:
+    """2026 新一代組合 X 光：用本機真實日 K 算跨持股相關矩陣、下跌日共同回撤與有效獨立押注數（ENB）。"""
+    if not store:
+        return {}
+    # 收集每個有足夠日 K 的上市櫃持股
+    px_map: dict[str, dict[str, float]] = {}
+    meta: list[dict] = []
+    for r in rows:
+        code = r.get("code")
+        if not code or r.get("market") == "esb":
+            continue
+        series = store.series("prices", code, max_days)
+        dmap = {p["date"]: p["close"] for p in series if p.get("close") and p["close"] > 0}
+        if len(dmap) >= 45:
+            px_map[code] = dmap
+            meta.append({"code": code, "name": r["name"], "weight": float(r.get("weight") or 0.0)})
+    n = len(meta)
+    if n < 2:
+        return {}
+
+    # 計算每日報酬字典 {code: {date: ret}}
+    ret_map: dict[str, dict[str, float]] = {}
+    all_dates_set: set[str] = set()
+    for m in meta:
+        code = m["code"]
+        ds = sorted(px_map[code].keys())
+        rm: dict[str, float] = {}
+        for i in range(1, len(ds)):
+            p0, p1 = px_map[code][ds[i - 1]], px_map[code][ds[i]]
+            if p0 > 0:
+                rm[ds[i]] = (p1 / p0) - 1.0
+        ret_map[code] = rm
+        all_dates_set.update(rm.keys())
+
+    # 找出組合共同最差 20% 下跌日（至少半數持股有交易的日子）
+    all_dates = sorted(all_dates_set)
+    mkt_rets: list[tuple[str, float]] = []
+    min_cov = max(2, n // 2)
+    for d in all_dates:
+        rs = [ret_map[m["code"]][d] for m in meta if d in ret_map[m["code"]]]
+        if len(rs) >= min_cov:
+            mkt_rets.append((d, sum(rs) / len(rs)))
+    mkt_rets.sort(key=lambda x: x[1])
+    tail_n = max(20, int(len(mkt_rets) * 0.2)) if mkt_rets else 0
+    tail_dates = {d for d, _ in mkt_rets[:tail_n]}
+
+    # 建立對稱相關矩陣與配對分析
+    matrix = [[1.0 if i == j else None for j in range(n)] for i in range(n)]
+    pair_corrs: list[float] = []
+    pairs_detail: list[dict] = []
+    for i in range(n):
+        ci, ni = meta[i]["code"], meta[i]["name"]
+        ri = ret_map[ci]
+        for j in range(i + 1, n):
+            cj, nj = meta[j]["code"], meta[j]["name"]
+            rj = ret_map[cj]
+            common = sorted(ri.keys() & rj.keys())
+            if len(common) < 40:
+                continue
+            xs = [ri[d] for d in common]
+            ys = [rj[d] for d in common]
+            rho = _pearson(xs, ys)
+            if rho is None:
+                continue
+            rho_r = round(rho, 2)
+            matrix[i][j] = matrix[j][i] = rho_r
+            pair_corrs.append(rho)
+            # 下跌日共同回撤（Tail Co-Movement）
+            t_common = [d for d in common if d in tail_dates]
+            tail_rho = None
+            codrop_pct = None
+            if len(t_common) >= 15:
+                tx = [ri[d] for d in t_common]
+                ty = [rj[d] for d in t_common]
+                tr = _pearson(tx, ty)
+                tail_rho = round(tr, 2) if tr is not None else None
+                both_down = sum(1 for a, b in zip(tx, ty) if a < 0 and b < 0)
+                codrop_pct = round(both_down / len(t_common) * 100, 0)
+            pairs_detail.append({
+                "a_code": ci, "a_name": ni, "b_code": cj, "b_name": nj,
+                "corr": rho_r, "tail_corr": tail_rho, "codrop_pct": codrop_pct,
+                "days": len(common),
+            })
+
+    if not pair_corrs:
+        return {}
+
+    avg_corr = round(sum(pair_corrs) / len(pair_corrs), 2)
+    # 有效獨立押注數（ENB）：等權近似 + 實際權重版 1 / (w^T Corr w)
+    enb_eq = round(n / max(1.0, 1.0 + (n - 1) * max(0.0, avg_corr)), 2)
+    w_sum = sum(m["weight"] for m in meta)
+    ws = [m["weight"] / w_sum if w_sum > 0 else 1.0 / n for m in meta]
+    quad = 0.0
+    for i in range(n):
+        for j in range(n):
+            c_ij = matrix[i][j] if matrix[i][j] is not None else avg_corr
+            quad += ws[i] * ws[j] * max(0.0, c_ij)
+    enb_weighted = round(1.0 / max(1e-6, quad), 2)
+
+    pairs_detail.sort(key=lambda x: -x["corr"])
+    top_pairs = pairs_detail[:6]
+    diversifiers = sorted(pairs_detail, key=lambda x: x["corr"])[:4]
+    high_corr_cnt = sum(1 for x in pairs_detail if x["corr"] >= 0.5)
+
+    # 組合白話 X 光結論
+    if enb_weighted <= 2.5 and n >= 4:
+        summary = (f"表面持有 {n} 檔上市櫃股，但平均相關係數高達 {avg_corr:.2f}（{high_corr_cnt} 組配對 >= 0.50），"
+                   f"加權有效獨立押注僅約 {enb_weighted:.1f} 檔（等權約 {enb_eq:.1f} 檔）——大盤急跌時容易同漲同跌。")
+    elif avg_corr >= 0.30:
+        summary = (f"{n} 檔上市櫃持股平均相關性 {avg_corr:.2f}，加權有效獨立押注約 {enb_weighted:.1f} 檔（等權約 {enb_eq:.1f} 檔），"
+                   f"仍存在明顯族群共振，新增或換股宜刻意挑低相關標的。")
+    else:
+        summary = f"{n} 檔上市櫃持股平均相關性 {avg_corr:.2f}，加權有效獨立押注約 {enb_weighted:.1f} 檔，分散度相對健康。"
+
+    return {
+        "n_stocks": n,
+        "avg_corr": avg_corr,
+        "enb_weighted": enb_weighted,
+        "enb_equal": enb_eq,
+        "high_corr_pairs": high_corr_cnt,
+        "summary": summary,
+        "labels": [{"code": m["code"], "name": m["name"], "weight": round(m["weight"], 1)} for m in meta],
+        "matrix": matrix,
+        "top_pairs": top_pairs,
+        "diversifiers": diversifiers,
+    }
+
+
+def build_sandbox_payload(rows: list[dict], store: Store | None, items: list[dict],
+                          max_days: int = 480) -> dict:
+    """產出給瀏覽器「純前端即時反事實調倉沙盒（What-If Replay）」的精簡對齊收盤價序列。"""
+    if not store:
+        return {}
+    item_by_code = {x["code"]: x for x in items if x.get("code")}
+    px_map: dict[str, dict[str, float]] = {}
+    chosen: list[dict] = []
+    for r in rows:
+        code = r.get("code")
+        if not code or r.get("market") == "esb":
+            continue
+        series = store.series("prices", code, max_days)
+        dmap = {p["date"]: round(p["close"], 2) for p in series if p.get("close") and p["close"] > 0}
+        if len(dmap) >= 40:
+            px_map[code] = dmap
+            it = item_by_code.get(code, {})
+            chosen.append({
+                "code": code,
+                "name": r["name"],
+                "bucket": it.get("bucket", "watch"),
+                "weight": round(float(r.get("weight") or 0.0), 2),
+            })
+    if len(chosen) < 2:
+        return {}
+
+    # 取至少一半持股有交易的共同時間軸，保留近 480 交易日
+    date_counts: dict[str, int] = {}
+    for dmap in px_map.values():
+        for d in dmap:
+            date_counts[d] = date_counts.get(d, 0) + 1
+    min_cov = max(2, (len(chosen) + 1) // 2)
+    dates = sorted(d for d, cnt in date_counts.items() if cnt >= min_cov)[-max_days:]
+    if len(dates) < 30:
+        return {}
+
+    # 建立前向填補後的精簡價格陣列（上市較晚者在上市前填 None，前端動態以有價持股正規化權重）
+    series_out = []
+    for ch in chosen:
+        dmap = px_map[ch["code"]]
+        arr = []
+        last_p = None
+        for d in dates:
+            p = dmap.get(d)
+            if p is not None:
+                last_p = p
+            arr.append(last_p)
+        series_out.append({
+            "code": ch["code"],
+            "name": ch["name"],
+            "bucket": ch["bucket"],
+            "weight": ch["weight"],
+            "prices": arr,
+        })
+
+    # 一鍵預設情境（不含任何買賣推介，純反事實歷史試算）
+    orig = {s["code"]: s["weight"] for s in series_out}
+    orig_sum = sum(orig.values()) or 100.0
+    # 情境 1：把紅燈區（review）清空轉現金
+    cut_review = {s["code"]: (0.0 if s["bucket"] == "review" else s["weight"]) for s in series_out}
+    # 情境 2：將紅燈區權重平均轉往核心／體質最佳前 3 檔（或留半數現金）
+    best_codes = [x["code"] for x in sorted(items, key=lambda x: (-x["_rank"][0], -x["_rank"][1], -x["weight"]))
+                  if x.get("code") in orig and x["bucket"] != "review"][:3]
+    review_w = sum(s["weight"] for s in series_out if s["bucket"] == "review")
+    shift_core = dict(cut_review)
+    if best_codes and review_w > 0:
+        add_each = round((review_w * 0.5) / len(best_codes), 2)
+        for bc in best_codes:
+            shift_core[bc] = round(shift_core.get(bc, 0.0) + add_each, 2)
+    # 情境 3：等權再平衡（測試去集中化效果）
+    eq_w = round(orig_sum / len(series_out), 2)
+    equal_wt = {s["code"]: eq_w for s in series_out}
+
+    return {
+        "dates": [d[2:] for d in dates],  # 精簡 YY-MM-DD 節省靜態頁體積
+        "from": dates[0],
+        "to": dates[-1],
+        "covered_weight": round(orig_sum, 1),
+        "series": series_out,
+        "presets": [
+            {"id": "orig", "label": "原配置", "desc": "還原目前持股權重", "weights": orig},
+            {"id": "cut_review", "label": "紅燈區轉現金", "desc": "將優先檢視區歸零改持現金（模擬降波動）", "weights": cut_review},
+            {"id": "shift_core", "label": "紅燈減半轉強股＋半數現金", "desc": "紅燈區一半轉向組合體質前 3 檔、一半留現金", "weights": shift_core},
+            {"id": "equal", "label": "等權分散試算", "desc": "所有上市櫃持股等權配置（對照集中度影響）", "weights": equal_wt},
+        ],
+    }
+
+
 def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
                            mode: str = "holdings", portfolio_meta: dict | None = None) -> dict:
-    """產出整包持股的 6 構面診斷、四桶分流、換股調倉框架、30 天追蹤卡與壓力脆弱點。"""
+    """產出整包持股的 6 構面診斷、四桶分流、共振 X 光、反事實調倉沙盒、換股框架與 30 天追蹤卡。"""
     if not rows:
         return {}
 
+    thesis_map = load_thesis()
     items = []
     for r in rows:
         scored = score_six_pillars(r, store)
         bucket, reason, warn_labels = triage_row(r, scored)
         if_keep, if_warn = build_if_then(r, scored, bucket)
         p = scored["pillars"]
-        # 透明排序鍵：用於組合內強弱梯度（不用作黑箱分數呈現）
+        # 透明排序鍵：用於組合內強弱梯度與桶內急迫度排序（不用作黑箱分數呈現）
         b_rank = {"core": 3, "watch": 2, "blind": 1, "review": 0}[bucket]
         g_cnt = sum(1 for k, _ in PILLAR_META[:5] if p[k]["status"] == "good")
         w_cnt = sum(1 for k, _ in PILLAR_META[:5] if p[k]["status"] == "warn")
+        # 解決 watch 桶擁擠：細分高急迫觀察 / 純技術籌碼逆風 / 中性追蹤
+        sub_tag = None
+        if bucket == "watch":
+            if w_cnt >= 2 or p["growth"]["status"] == "warn" or p["valuation"]["status"] == "warn":
+                sub_tag = "高急迫觀察"
+            elif p["trend"]["status"] == "warn" or p["chips"]["status"] == "warn":
+                sub_tag = "基本面穩·技術逆風"
+            else:
+                sub_tag = "中性追蹤"
         rev = (r.get("m") or {}).get("revenue") or {}
+        th = thesis_map.get(r.get("code") or "") or thesis_map.get(r["name"])
         items.append({
             "code": r.get("code"),
             "name": r["name"],
@@ -634,11 +892,13 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
             "industry": rev.get("industry") or ("興櫃" if r.get("market") == "esb" else "未分類"),
             "weight": r.get("weight", 0.0),
             "bucket": bucket,
+            "sub_tag": sub_tag,
             "reason": reason,
             "warn_labels": warn_labels,
             "pillars": p,
             "if_keep": if_keep,
             "if_warn": if_warn,
+            "thesis": th,
             "vol60": scored["vol60"],
             "dd60": scored["dd60"],
             "avg_val20_m": scored["avg_val20_m"],
@@ -664,11 +924,18 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
             "good_pct": w_good, "warn_pct": w_warn, "neutral_pct": w_neu, "na_pct": w_na,
         })
 
-    # ── 2. 四桶分組與權重 ──
+    # ── 2. 四桶分組與權重（桶內依急迫度與權重排序） ──
+    sub_order = {"高急迫觀察": 0, "基本面穩·技術逆風": 1, "中性追蹤": 2, None: 3}
     buckets = []
     bucket_weights: dict[str, float] = {}
     for bkey, blabel, btone, bdesc in BUCKET_META:
         members = [x for x in items if x["bucket"] == bkey]
+        if bkey == "watch":
+            members.sort(key=lambda x: (sub_order.get(x.get("sub_tag"), 3), x["_rank"][1], -x["weight"]))
+        elif bkey == "review":
+            members.sort(key=lambda x: (x["_rank"][1], -x["weight"]))
+        else:
+            members.sort(key=lambda x: (-x["_rank"][1], -x["weight"]))
         bw = round(sum(x["weight"] for x in members), 1)
         bucket_weights[bkey] = bw
         buckets.append({
@@ -837,6 +1104,10 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
     # ── 6. 強弱橫向矩陣排序（全持股 6 構面一覽） ──
     matrix = [{k: v for k, v in x.items() if k != "_rank"} for x in sorted(items, key=lambda x: (-x["_rank"][0], -x["_rank"][1], -x["weight"]))]
 
+    # ── 7. 2026 新一代組合 X 光（跨持股共振＋ENB）與純前端反事實調倉沙盒 ──
+    xray = compute_correlation_xray(rows, store)
+    sandbox = build_sandbox_payload(rows, store, items)
+
     return {
         "headline": headline,
         "next_steps": next_steps[:4],
@@ -844,6 +1115,8 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
         "vital_signs": vital_signs,
         "buckets": buckets,
         "matrix": matrix,
+        "xray": xray,
+        "sandbox": sandbox,
         "rebalance": {
             "drift": drift_rows,
             "what_if": what_if,
@@ -857,5 +1130,5 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
             "cushion": cushion,
         },
         "pillar_labels": [{"key": k, "label": l} for k, l in PILLAR_META],
-        "disclaimer": "※ 以上分流、風險預算與同產業公開標竿皆依公開市場多維度數據客觀運算，不含買進、賣出或個股推薦，調倉與換股決策請自行獨立判斷。",
+        "disclaimer": "※ 以上分流、共振 X 光、反事實試算與同產業公開標竿皆依公開市場多維度數據客觀運算，不含買進、賣出或個股推薦，調倉與換股決策請自行獨立判斷。",
     }

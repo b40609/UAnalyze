@@ -67,6 +67,10 @@ def main():
     print("PASS 5: SSL 憑證驗證開啟")
 
 
+def test_remote_guard():
+    main()
+
+
 if __name__ == "__main__":
     main()
     print("全部通過")
