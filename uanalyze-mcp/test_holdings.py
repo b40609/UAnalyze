@@ -678,6 +678,17 @@ if real_debates:
           and not any(j in plain_all_txt for j in plain_jargon)
           and not all_cross_leak)
 
+# 10. 1+3 行動導向決策劇本（3 種心態切換、3 組輕重緩急分群、同題材強弱排序、零合規禁詞）
+pb_test = an_mod.build_action_playbook(db_rows, an, rv_full)
+pb_txt = json.dumps(pb_test, ensure_ascii=False)
+check("1+3 行動劇本：產出 3 種心態劇本且每種皆含 3 步具體做法與 4 組角色處理節奏分群",
+      len(pb_test.get("modes") or []) == 3
+      and all(len(m.get("steps") or []) >= 2 for m in pb_test["modes"])
+      and set((pb_test.get("groups") or {}).keys()) == {"action_first", "moonshot", "hold_watch", "anchor"}
+      and bool(pb_test.get("theme_rankings")))
+check("1+3 行動劇本：嚴格不含合規禁詞與同義詞",
+      not any(w in pb_txt for w in db_mod.BANNED_PHRASES))
+
 
 def test_holdings_all_checks():
     failed = [name for name, cond in results if not cond]

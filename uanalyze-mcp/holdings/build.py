@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from . import alerts as al
-from .analytics import compute_portfolio_analytics
+from .analytics import build_action_playbook, compute_portfolio_analytics
 from .debate import attach_debates, load_debates
 from .metrics import PRICE_DAYS, branch_metrics, chip_metrics, price_metrics, ua_metrics
 from .card import build_card
@@ -157,14 +157,16 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     debates_raw = load_debates() if with_cards else {}
     analytics = compute_portfolio_analytics(rows, store, debates=debates_raw, review=review)
     debates_list = attach_debates(rows, debates_raw, analytics=analytics)
+    changes_list = [a for a in all_alerts if a["level"] == "change"]
+    playbook = build_action_playbook(rows, analytics, review, changes=changes_list)
     data = {
         "title": title, "mode": "weights" if weights_only else "holdings", "nav": nav or [],
         "ua_notice": ua_notice(),
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "holdings_asof": asof, "ua_asof": next(iter(ua_now.values()), {}).get("_asof"),
         "last_trading_day": store.latest_date("prices"), "missing_codes": missing,
-        "portfolio": portfolio, "analytics": analytics, "debates": debates_list, "review": review, "rows": rows,
-        "changes": [a for a in all_alerts if a["level"] == "change"],
+        "portfolio": portfolio, "analytics": analytics, "debates": debates_list, "playbook": playbook, "review": review, "rows": rows,
+        "changes": changes_list,
         "watch": [a for a in all_alerts if a["level"] == "watch"],
         "thresholds": al.THRESHOLDS,
         "pending": [

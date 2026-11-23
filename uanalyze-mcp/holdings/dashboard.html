@@ -286,7 +286,23 @@ details.pl-fold[open] summary::after{content:'收合 ▾'}
 .pl-pc-card .ph{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px;font-weight:600}
 .pl-pc-card p{margin:4px 0}
 .pl-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:10px 0}
-@media (max-width:900px){.wrap{padding:14px}.stats{grid-template-columns:1fr 1fr}.grid2,.rv-buckets,.rv-grid2,.stress-grid,.net-grid,.ic-grid,.ic-sides{grid-template-columns:1fr}.rv-vitals,.xray-kpis,.sb-kpis{grid-template-columns:1fr 1fr}.rv-p6{grid-template-columns:1fr 1fr}.kv{grid-template-columns:1fr}.vmwrap{margin-left:0}.pl-lamps,.pl-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
+/* 1+3 行動劇本互動主舞台 */
+.pl-moods{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:10px 0 12px}
+.pl-moods button{padding:10px 10px;border:1.5px solid var(--line2);border-radius:10px;background:var(--raised);color:var(--text);font:500 13px/1.35 var(--sans);cursor:pointer;text-align:left;transition:all .12s var(--ease)}
+.pl-moods button:hover{border-color:var(--accent)}
+.pl-moods button[aria-pressed="true"]{background:var(--accent-weak);border-color:var(--accent);color:var(--accent);font-weight:600}
+.pl-plan-hl{margin:0 0 10px;font-size:14px;font-weight:600;line-height:1.55;color:var(--text);padding:10px 12px;border-radius:9px;background:var(--raised);border-left:3px solid var(--accent)}
+.pl-steps{display:flex;flex-direction:column;gap:9px;margin:0;padding:0;list-style:none}
+.pl-step{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--raised)}
+.pl-step-n{flex:0 0 22px;height:22px;border-radius:50%;background:var(--accent);color:#fff;font:600 12px/22px var(--mono);text-align:center;margin-top:1px}
+.pl-step-t{font-size:14px;font-weight:600;line-height:1.45;color:var(--text);margin-bottom:3px}
+.pl-step-d{font-size:13px;line-height:1.55;color:var(--text2)}
+.pl-grp{margin-top:12px}
+.pl-grp:first-of-type{margin-top:0}
+.pl-gh{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:0 0 8px;font-size:14px;font-weight:600}
+.pl-gh.high{color:var(--up)}.pl-gh.mid{color:var(--warn)}.pl-gh.good{color:var(--down)}.pl-gh.moon{color:var(--accent)}
+.pl-gap-box{padding:10px 12px;border-radius:9px;background:var(--warn-weak);border:1px solid rgba(154,100,18,.28);font-size:13px;line-height:1.55;color:var(--text)}
+@media (max-width:900px){.wrap{padding:14px}.stats{grid-template-columns:1fr 1fr}.grid2,.rv-buckets,.rv-grid2,.stress-grid,.net-grid,.ic-grid,.ic-sides{grid-template-columns:1fr}.rv-vitals,.xray-kpis,.sb-kpis{grid-template-columns:1fr 1fr}.rv-p6{grid-template-columns:1fr 1fr}.kv{grid-template-columns:1fr}.vmwrap{margin-left:0}.pl-lamps,.pl-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}.pl-moods{grid-template-columns:1fr}}
 @media (max-width:360px){.pl-lamps,.pl-kpis{grid-template-columns:1fr}}
 </style>
 </head>
@@ -471,7 +487,7 @@ function pDotHtml(p) {
   return `<span class="pdot ${p.status}" title="${esc(p.note || '')}">${sym}</span>`;
 }
 
-let sbWeights = null, sbActivePreset = 'orig', sbWindow = 'all', netSelected = null;
+let sbWeights = null, sbActivePreset = 'orig', sbWindow = 'all', netSelected = null, plainMood = 'protect';
 
 function corrNetworkSvg(an) {
   if (!an || !an.codes || an.codes.length < 2) return '';
@@ -853,8 +869,9 @@ function renderPlainReview(el, rv, an) {
   const totalN = rows.length;
   const d = DATA.last_trading_day || '';
   const mmdd = d.length >= 10 ? `${parseInt(d.slice(5, 7), 10)}/${parseInt(d.slice(8, 10), 10)}` : d;
+  const pb = DATA.playbook || {};
 
-  // 1. 近期大事（把原本埋在第 8 屏的重大日跌／破年線直接拉到第一屏第一句）
+  // 1. 第 1 屏精簡現況頭條＋3 格狀態燈
   const changes = DATA.changes || [];
   const bigMany = changes.find(a => a.rule === 'big_drop_many');
   const bigSingles = changes.filter(a => a.rule === 'big_drop');
@@ -872,21 +889,14 @@ function renderPlainReview(el, rv, an) {
     if (brk.length) eventLine = `最近交易日（${mmdd}）${brk.map(a => a.name).join('、')} 剛跌破近一年平均價。`;
   }
 
-  // 2. 一句整包白話結論（把 X 光和主題重疊翻成人話，不放小數點與量化黑話）
   const themes = (an && an.theme_clusters) || [];
   const enbRaw = (an && an.effective_bets) || (rv.xray && rv.xray.enb_weighted) || totalN;
   const likeN = Math.max(1, Math.min(totalN, Math.round(enbRaw)));
   const topThemes = themes.slice(0, 2).map(t => t.theme).join('、');
-  let sumLine = '';
-  if (topThemes && likeN < totalN) {
-    sumLine = `${eventLine ? '原因不只是個別公司出事，而是' : ''}這包股票表面買了 ${totalN} 檔，但大多押在相關的幾個題材上（${topThemes}），實際走勢像只買了 ${likeN} 檔，所以容易一起大漲、一起大跌。`;
-  } else if (likeN < totalN) {
-    sumLine = `你目前持有 ${totalN} 檔股票，但彼此走勢高度接近，實際分散效果大約只像買了 ${likeN} 檔，大盤修正時容易同步震盪。`;
-  } else {
-    sumLine = `你目前持有 ${totalN} 檔股票，分散在不同產業方向，整體走勢沒有過度擠在單一題材。`;
-  }
+  const sumLine = (topThemes && likeN < totalN)
+    ? `${eventLine ? '原因不只是個別公司出事，而是' : ''}這包股票表面買了 ${totalN} 檔，大多押在相關的幾個題材上（${topThemes}），實際走勢像只買了 ${likeN} 檔，容易一起漲跌。`
+    : `你目前持有 ${totalN} 檔股票，實際分散效果大約像買了 ${likeN} 檔。`;
 
-  // 3. 三個純人話狀態燈（不丟量化數字）
   const dispText = (likeN <= 2 && totalN >= 4) || likeN * 2 <= totalN ? ['偏低', 'warn'] : (likeN * 3 < totalN * 2 ? ['普通', 'mid'] : ['不錯', 'good']);
   const pv = an && an.port_vol_pct;
   const volText = pv == null ? ['資料不足', 'mid'] : pv >= 40 ? ['很大', 'warn'] : pv >= 26 ? ['偏大', 'mid'] : ['相對平穩', 'good'];
@@ -903,98 +913,67 @@ function renderPlainReview(el, rv, an) {
     </div>
   </section>`;
 
-  // 4. 最該優先注意的 3 檔（依客觀風險狀態、不確定性與波動排序）
-  const bktMap = {}; (rv.matrix || []).forEach(it => { if (it.code || it.name) bktMap[it.code || it.name] = it.bucket; });
-  const rcList = (an && an.risk_contrib) || [];
-  const topRiskCode = rcList.length ? rcList[0].code : null;
-  const rcMap = {}; rcList.forEach(x => { rcMap[x.code] = x; });
-  const scoredRows = rows.map(r => {
-    const key = r.code || r.name;
-    const bkt = bktMap[key] || 'watch';
-    const rc = rcMap[r.code] || null;
-    const unc = (r.card && r.card.uncertainty && r.card.uncertainty.level) || '';
-    const hasDrop = (r.alerts || []).some(a => a.rule === 'big_drop');
-    const belowMa = (v(r.m, 'vs_ma240') ?? 0) < 0;
-    let sc = (bkt === 'review' ? 50 : bkt === 'blind' ? 36 : bkt === 'watch' ? 20 : 5);
-    if (unc === '極高') sc += 18; else if (unc === '高') sc += 8;
-    if (rc && rc.risk_diff > 1.5) sc += 16;
-    if (rc && rc.vol60 >= 75) sc += 8;
-    if (hasDrop) sc += 6;
-    if (belowMa) sc += 5;
-    if (r.market === 'esb' && r.debate && r.debate.stance && r.debate.stance.includes('獲利')) sc -= 12;
-    let tag = '近期波動大', extraWhy = '';
-    if (r.market === 'esb') tag = (r.debate && r.debate.stance && r.debate.stance.includes('獲利')) ? '興櫃資料少' : '興櫃・還在虧損';
-    else if (r.code && r.code === topRiskCode && rc && rc.risk_diff >= 2.0) tag = '整包波動最大';
-    else if (r.card && r.card.ttm_eps != null && r.card.ttm_eps < 0) tag = '近一年還在虧損';
-    else if (rc && rc.risk_diff >= 2.5) {
-      tag = '波動占比偏高';
-      extraWhy = '加上這檔與組合內多檔押在相同熱門題材，對整包晃動的影響偏高。';
-    }
-    else if (bkt === 'review') tag = '財務需緊盯';
-    else if (belowMa) tag = '跌破近一年均價';
-    return {r, sc, tag, extraWhy};
-  }).sort((a, b) => b.sc - a.sc);
+  // 2. 第 1 屏核心主舞台（1+3）：你現在最在意什麼？選一個直接看 3 步怎麼做
+  const modes = pb.modes || [];
+  const curMode = modes.find(m => m.id === plainMood) || modes[0];
+  const moodHtml = curMode ? `<section class="pl-sec" id="pl-playbook">
+    <h2>你現在最在意什麼？點一個直接看 3 步做法</h2>
+    <div class="pl-moods" id="pl-moods" role="group" aria-label="選擇目前最在意的事">${modes.map(m =>
+      `<button type="button" data-mood="${esc(m.id)}" aria-pressed="${m.id === curMode.id}">${esc(m.label)}</button>`
+    ).join('')}</div>
+    <p class="pl-plan-hl">${esc(curMode.headline)}</p>
+    <ol class="pl-steps">${(curMode.steps || []).map((s, idx) => `
+      <li class="pl-step">
+        <span class="pl-step-n">${idx + 1}</span>
+        <div><div class="pl-step-t">${esc(s.title)}</div><div class="pl-step-d">${esc(s.detail)}</div></div>
+      </li>`).join('')}</ol>
+  </section>` : '';
 
-  const top3 = scoredRows.slice(0, Math.min(3, scoredRows.length));
-  const topCodes = new Set(top3.map(x => x.r.code || x.r.name));
-  const plainOf = r => (r.debate && r.debate.plain) || {};
+  // 3. 第 2 屏：全持股依實戰角色與處理節奏分組（先檢討比重 / 前瞻長線卡位 / 本業穩等開獎 / 抗震緩衝）
+  const grps = pb.groups || {};
+  const g1 = grps.action_first || [], gm = grps.moonshot || [], g2 = grps.hold_watch || [], g3 = grps.anchor || [];
+  const cardRow = (x, badgeCls, linePrefix) => `<div class="pl-wcard" data-code="${esc(x.code || x.name)}">
+    <div class="pl-wh">
+      <span class="pl-wn">${esc(x.name)} <span class="mut num" style="font-size:12px;font-weight:400">${fmt(x.weight, 1)}%</span></span>
+      <span><span class="badge ${badgeCls}">${esc(x.tag)}</span><span class="cta-mini">▸ 詳情</span></span>
+    </div>
+    <p class="pl-line">${esc(x.why)}</p>
+    <p class="pl-line"><b>${linePrefix}</b>：${esc(x.line)}</p>
+  </div>`;
 
-  const watch3Html = `<section class="pl-sec">
-    <h2>最該優先注意的 ${top3.length} 檔</h2>
-    <div class="pl-wlist">${top3.map(({r, tag, extraWhy}) => {
-      const pl = plainOf(r);
-      const baseWhy = pl.why_watch || (r.card && r.card.plain && r.card.plain.watch && r.card.plain.watch[0]) || '近期波動或公開資料不確定性偏高。';
-      const why = (extraWhy && !baseWhy.includes('晃') && !baseWhy.includes('波動')) ? `${baseWhy} ${extraWhy}` : baseWhy;
-      const next = pl.watch_next || '看每月 10 號月營收與下季財報表現。';
-      return `<div class="pl-wcard" data-code="${esc(r.code || r.name)}">
-        <div class="pl-wh">
-          <span class="pl-wn">${esc(r.name)} <span class="mut num" style="font-size:12px;font-weight:400">${fmt(r.weight, 1)}%</span></span>
-          <span><span class="badge warn">${esc(tag)}</span><span class="cta-mini">▸ 詳情</span></span>
-        </div>
-        <p class="pl-line"><b>為什麼要注意</b>：${esc(why)}</p>
-        <p class="pl-line"><b>接下來看什麼</b>：${esc(next)}</p>
-      </div>`;
-    }).join('')}</div>
+  const g1W = g1.reduce((s, x) => s + (x.weight || 0), 0);
+  const gmW = gm.reduce((s, x) => s + (x.weight || 0), 0);
+  const g2W = g2.reduce((s, x) => s + (x.weight || 0), 0);
+  const g3W = g3.reduce((s, x) => s + (x.weight || 0), 0);
+  const rhythmHtml = `<section class="pl-sec">
+    <h2>每檔怎麼分批處理（角色與輕重緩急排好）</h2>
+    ${g1.length ? `<div class="pl-grp">
+      <div class="pl-gh high"><span>優先檢討比重或去留（${g1.length} 檔）</span><span class="meta num">共 ${fmt(g1W, 0)}%</span></div>
+      <div class="pl-wlist">${g1.map(x => cardRow(x, 'high', '檢視底線')).join('')}</div>
+    </div>` : ''}
+    ${gm.length ? `<div class="pl-grp">
+      <div class="pl-gh moon"><span>前瞻技術卡位・用衛星比重陪跑里程碑（${gm.length} 檔）</span><span class="meta num">共 ${fmt(gmW, 0)}%</span></div>
+      <div class="pl-wlist">${gm.map(x => cardRow(x, '', '長線看里程碑')).join('')}</div>
+    </div>` : ''}
+    ${g2.length ? `<div class="pl-grp">
+      <div class="pl-gh mid"><span>本業沒壞・先別情緒亂砍，等開獎日（${g2.length} 檔）</span><span class="meta num">共 ${fmt(g2W, 0)}%</span></div>
+      <div class="pl-wlist">${g2.map(x => cardRow(x, 'warn', '開獎日看')).join('')}</div>
+    </div>` : ''}
+    <div class="pl-grp">
+      <div class="pl-gh good"><span>抗震緩衝／體質較穩（${g3.length} 檔）</span><span class="meta num">共 ${fmt(g3W, 0)}%</span></div>
+      ${g3.length ? `<div class="pl-wlist">${g3.map(x => cardRow(x, 'good', '定期確認')).join('')}</div>`
+        : `<div class="pl-gap-box"><b>目前 0 檔抗震防禦股</b>：${esc(pb.gap_line || '整包缺少低相關防禦緩衝，遇大跌時較容易同步下挫。')}</div>`}
+    </div>
   </section>`;
 
-  // 5. 你其實押在哪幾個題材（純人話版 X 光）
-  const themeHtml = themes.length ? `<section class="pl-sec">
-    <h2>你的 ${totalN} 檔，其實集中在 ${Math.min(3, themes.length)} 個題材</h2>
-    <div class="pl-tlist">${themes.slice(0, 3).map(t =>
-      `<div class="pl-titem"><b>${esc(t.theme)}</b>（${t.count} 檔）：${esc(t.members.join('、'))}</div>`
-    ).join('')}</div>
-    <p class="meta" style="margin:8px 0 0;font-family:var(--sans);font-size:12px">同一組裡的股票通常會一起漲、一起跌。</p>
-    <button type="button" class="pl-switch-btn" id="pl-to-std">想看詳細數據與圖表？切到「標準散戶」▸</button>
-  </section>` : '';
-
-  // 6. 其餘持股一句話（手機友善卡片列表，不再用會截字的表格）
-  const others = scoredRows.filter(x => !topCodes.has(x.r.code || x.r.name));
-  const othersHtml = others.length ? `<section class="pl-sec">
-    <h2>其他 ${others.length} 檔一句話</h2>
-    <div class="pl-olist">${others.map(({r}) => {
-      const pl = plainOf(r);
-      const cp = (r.card && r.card.plain) || {};
-      const temp = cp.valuation_temp ? `<span class="badge">${esc(cp.valuation_temp)}</span>` : '';
-      const txt = pl.why_watch || pl.pro || '點開可看這檔的近況與走勢。';
-      const nxt = pl.watch_next ? ` 接下來看：${pl.watch_next}` : '';
-      return `<div class="pl-orow" data-code="${esc(r.code || r.name)}">
-        <div class="pl-oh">
-          <span><b>${esc(r.name)}</b> <span class="mut num" style="font-size:12px">${fmt(r.weight, 1)}%</span></span>
-          <span>${temp}<span class="cta-mini">▸ 詳情</span></span>
-        </div>
-        <p class="pl-ot">${esc(txt + nxt)}</p>
-      </div>`;
-    }).join('')}</div>
-  </section>` : '';
-
-  // 7. 底部三個預設收合區塊（保持白話頁手機 2～3 屏，展開也全零黑話）
+  // 4. 底部預設收合 3 塊（回頭試算 / 題材重疊強弱與正反理由 / 名詞小字典）
   const sb = rv && rv.sandbox;
   let sbFoldHtml = '';
   if (sb && sb.series && sb.series.length >= 2) {
     if (!sbWeights) { sbWeights = {}; sb.series.forEach(s => sbWeights[s.code] = s.weight); sbActivePreset = 'orig'; }
     const presets = allSandboxPresets(sb, an).filter(p => p.id !== 'shift_core');
     sbFoldHtml = `<details class="pl-fold" id="sb-card">
-      <summary>回頭試算：換個比重，過去最慘會跌多少？</summary>
+      <summary>回頭試算：如果換個比重，過去最慘會少跌多少？</summary>
       <div class="pl-fold-body">
         <p class="rv-sub" id="pl-sb-sum" style="margin-bottom:8px"></p>
         <div class="sb-presets" id="sb-presets">${presets.map(p => `<button type="button" data-pre="${esc(p.id)}" class="${sbActivePreset === p.id ? 'on' : ''}">${esc(p.label)}</button>`).join('')}</div>
@@ -1004,18 +983,24 @@ function renderPlainReview(el, rv, an) {
     </details>`;
   }
 
+  const trList = pb.theme_rankings || [];
+  const plainOf = r => (r.debate && r.debate.plain) || {};
   const proConFoldHtml = `<details class="pl-fold">
-    <summary>每一檔：看好的理由 vs 擔心的理由</summary>
-    <div class="pl-fold-body pl-pc-list">${rows.map(r => {
-      const pl = plainOf(r);
-      const inTop = topCodes.has(r.code || r.name);
-      return `<div class="pl-pc-card" data-code="${esc(r.code || r.name)}" style="cursor:pointer">
-        <div class="ph"><span>${esc(r.name)} <span class="mut num" style="font-size:12px;font-weight:400">${fmt(r.weight, 1)}%</span></span><span class="cta-mini">▸ 詳情</span></div>
-        <p><span class="down">● 看好：</span>${esc(pl.pro || '點開詳情查看公開財報資訊。')}</p>
-        <p><span class="up">● 擔心：</span>${esc(pl.con || '需留意整體市場波動。')}</p>
-        ${inTop ? '' : `<p><b>接下來看</b>：${esc(pl.watch_next || '每月 10 號月營收與下季財報。')}</p>`}
-      </div>`;
-    }).join('')}</div>
+    <summary>題材重疊強弱對照，以及每檔看好／擔心理由</summary>
+    <div class="pl-fold-body">
+      ${trList.length ? `<div class="pl-tlist" style="margin-bottom:12px">${trList.map(t =>
+        `<div class="pl-titem"><b>${esc(t.theme)}</b>（${t.count} 檔，共 ${fmt(t.weight, 0)}%）：${esc(t.ranking_text)}<div class="meta" style="margin-top:3px;font-family:var(--sans)">${esc(t.tip)}</div></div>`
+      ).join('')}</div>` : ''}
+      <div class="pl-pc-list">${rows.map(r => {
+        const pl = plainOf(r);
+        return `<div class="pl-pc-card" data-code="${esc(r.code || r.name)}" style="cursor:pointer">
+          <div class="ph"><span>${esc(r.name)} <span class="mut num" style="font-size:12px;font-weight:400">${fmt(r.weight, 1)}%</span></span><span class="cta-mini">▸ 詳情</span></div>
+          <p><span class="down">● 看好：</span>${esc(pl.pro || '點開詳情查看公開財報資訊。')}</p>
+          <p><span class="up">● 擔心：</span>${esc(pl.con || '需留意整體市場波動。')}</p>
+        </div>`;
+      }).join('')}</div>
+      <button type="button" class="pl-switch-btn" id="pl-to-std">想看完整數據、相關網路圖與財報細節？切到「標準散戶」▸</button>
+    </div>
   </details>`;
 
   const glossKeys = Object.keys(PLAIN_GLOSSARY).filter(k => k !== '價位溫度');
@@ -1027,8 +1012,12 @@ function renderPlainReview(el, rv, an) {
     </div>
   </details>`;
 
-  el.innerHTML = heroHtml + watch3Html + themeHtml + othersHtml + sbFoldHtml + proConFoldHtml + glossFoldHtml;
+  el.innerHTML = heroHtml + moodHtml + rhythmHtml + sbFoldHtml + proConFoldHtml + glossFoldHtml;
   el.querySelectorAll('[data-code]').forEach(node => { node.onclick = () => open(node.dataset.code); });
+  el.querySelectorAll('#pl-moods button').forEach(b => b.onclick = () => {
+    plainMood = b.dataset.mood;
+    renderPlainReview(el, rv, an);
+  });
   const toStd = el.querySelector('#pl-to-std');
   if (toStd) toStd.onclick = () => setViewMode('standard');
   el.querySelectorAll('#pl-glossbar button').forEach(b => b.onclick = () => {
