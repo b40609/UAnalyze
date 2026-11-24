@@ -644,6 +644,22 @@ function renderPkDcfTab() {
         ${chains.map(c => `<button class="chip ${!state.pkCustom && state.pkChainId === c.id ? 'active' : ''}" data-act="pkChain" data-arg="${esc(c.id)}">${esc(c.name.split('（')[0].slice(0, 12))}</button>`).join('')}
       </div>
       ${pkChain ? `<div class="muted" style="font-size:12px;margin-bottom:10px">${esc(pkChain.summary)} ｜ <b>週期特性</b>：${esc(pkChain.cyclical_risk)}</div>` : ''}
+      ${(() => {
+        if (!pkChain || !D.us_customers || !D.us_customers.ready) return '';
+        const linked = Object.values(D.us_customers.companies || {}).filter(c => (c.tw_chains || []).includes(pkChain.id));
+        if (!linked.length) return '';
+        const cs = D.us_customers.csp_summary || {};
+        const pills = linked.slice(0, 5).map(c => {
+          const val = c.group === 'csp'
+            ? `CAPEX $${c.capex_q_usd_m ? (c.capex_q_usd_m / 1000).toFixed(1) : '—'}B (${fmt(c.capex_yoy_pct, '%', true)})`
+            : `存銷比 ${c.inv_to_sales_ratio ?? '—'} (毛利 ${fmt(c.gross_margin_pct, '%')})`;
+          return `<span class="badge neu">${esc(c.ticker)} ${esc(val)}</span>`;
+        }).join(' ');
+        return `<div class="crux-box" style="margin-bottom:10px">
+          <div style="font-size:12px;font-weight:700;color:var(--accent);margin-bottom:4px">美股領先客戶校準（SEC EDGAR）｜${esc(cs.regime || '—')}（四大 CSP 單季 CAPEX $${cs.latest_capex_sum_usd_bn ?? '—'}B，YoY ${fmt(cs.yoy_pct, '%', true)}）</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">${pills}</div>
+        </div>`;
+      })()}
       <div class="table-scroll">
         <table>
           <thead><tr>
@@ -1023,6 +1039,150 @@ function renderFactorLabTab() {
   `;
 }
 
+function renderUsEventsTab() {
+  const us = D.us_customers;
+  const rd = D.earnings_radar;
+  const gv = D.governance;
+
+  // 1. 美股 7 大關鍵客戶（SEC EDGAR）
+  let usHtml = `<div class="panel"><h2>美股關鍵客戶 SEC EDGAR 領先指標（四大 CSP CAPEX × 晶片龍頭存銷比）</h2><div class="muted">本機尚未同步美股 SEC EDGAR 資料，請執行 <code>python -X utf8 -m holdings.us_supply_chain --sync</code>。</div></div>`;
+  if (us && us.ready) {
+    const cs = us.csp_summary || {};
+    const cspRows = (us.csp_companies || []).map(c => `
+      <tr>
+        <td class="left"><b>${esc(c.ticker)}</b> <span class="muted">${esc(c.name)}</span></td>
+        <td class="left">${esc(c.latest_fiscal_label)}</td>
+        <td class="num">${c.rev_q_usd_m != null ? (c.rev_q_usd_m / 1000).toFixed(2) : '—'}</td>
+        <td class="num ${clsNum(c.rev_yoy_pct)}">${fmt(c.rev_yoy_pct, '%', true)}</td>
+        <td class="num"><b>${c.capex_q_usd_m != null ? (c.capex_q_usd_m / 1000).toFixed(2) : '—'}</b></td>
+        <td class="num ${clsNum(c.capex_yoy_pct)}">${fmt(c.capex_yoy_pct, '%', true)}</td>
+        <td class="num ${clsNum(c.capex_qoq_pct)}">${fmt(c.capex_qoq_pct, '%', true)}</td>
+        <td class="num">${fmt(c.capex_intensity_pct, '%')}</td>
+      </tr>`).join('');
+    const chipRows = (us.chip_companies || []).map(c => `
+      <tr>
+        <td class="left"><b>${esc(c.ticker)}</b> <span class="muted">${esc(c.name)}</span></td>
+        <td class="left">${esc(c.latest_fiscal_label)}</td>
+        <td class="num">${c.rev_q_usd_m != null ? (c.rev_q_usd_m / 1000).toFixed(2) : '—'}</td>
+        <td class="num ${clsNum(c.rev_yoy_pct)}">${fmt(c.rev_yoy_pct, '%', true)}</td>
+        <td class="num">${fmt(c.gross_margin_pct, '%')}</td>
+        <td class="num">${c.inv_end_usd_m != null ? (c.inv_end_usd_m / 1000).toFixed(2) : '—'}</td>
+        <td class="num"><b>${c.inv_to_sales_ratio != null ? c.inv_to_sales_ratio.toFixed(3) : '—'}</b></td>
+        <td class="left">${esc(c.inv_signal || '—')}</td>
+      </tr>`).join('');
+    usHtml = `
+      <div class="panel">
+        <div class="panel-head">
+          <h2>美股關鍵客戶 SEC EDGAR 領先指標（單位：十億美元 USD Bn）</h2>
+          <span class="badge ok">${esc(cs.regime || '—')}</span>
+        </div>
+        <div class="kpi-row" style="margin-bottom:12px">
+          <div class="kpi"><div class="k-l">四大 CSP 單季 CAPEX 合計</div><div class="k-v">$${cs.latest_capex_sum_usd_bn ?? '—'}B</div><div class="k-s">MSFT + GOOGL + AMZN + META</div></div>
+          <div class="kpi"><div class="k-l">四大 CSP CAPEX 年增率</div><div class="k-v ${clsNum(cs.yoy_pct)}">${fmt(cs.yoy_pct, '%', true)}</div><div class="k-s">季增 ${fmt(cs.qoq_pct, '%', true)}</div></div>
+          <div class="kpi"><div class="k-l">已同步領先美股</div><div class="k-v">${Object.keys(us.companies || {}).length} 家</div><div class="k-s">官方 10-Q/10-K XBRL 單季還原</div></div>
+        </div>
+        <h3>四大雲端巨頭（CSP 資本支出斜率）</h3>
+        <div class="table-scroll" style="margin-bottom:14px">
+          <table>
+            <thead><tr><th class="left nosort">美股</th><th class="left nosort">期別</th><th class="nosort">營收($B)</th><th class="nosort">營收YoY</th><th class="nosort">CAPEX($B)</th><th class="nosort">CAPEX YoY</th><th class="nosort">CAPEX QoQ</th><th class="nosort">CAPEX/營收</th></tr></thead>
+            <tbody>${cspRows}</tbody>
+          </table>
+        </div>
+        <h3>AI 與先進封裝晶片龍頭（存貨與存銷比）</h3>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th class="left nosort">美股</th><th class="left nosort">期別</th><th class="nosort">營收($B)</th><th class="nosort">營收YoY</th><th class="nosort">毛利率</th><th class="nosort">存貨($B)</th><th class="nosort">存銷比</th><th class="left nosort">客觀判讀</th></tr></thead>
+            <tbody>${chipRows}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  // 2. S3 開獎夜去季節性 Z-Score 與細族群共振榜
+  let radarHtml = '';
+  if (rd && rd.ok) {
+    const chRes = (rd.chain_resonance || []).map(c =>
+      `<div style="margin-bottom:6px"><span class="badge ${c.strong_resonance ? 'ok' : 'neu'}">${c.strong_resonance ? '強共振 >=3' : '聯動 2 家'}</span> <b>${esc(c.name)}</b>（${c.hit_count}/${c.total_members}）：<span class="muted">${esc((c.stocks || []).join('、'))}</span></div>`
+    ).join('') || '<div class="muted">本期無明顯細鏈共振。</div>';
+    const zRows = (rd.rev_zscore_top || []).slice(0, 12).map(r => `
+      <tr>
+        <td class="left"><a href="javascript:void(0)" data-act="jumpDcf" data-arg="${esc(r.code)}"><b>${esc(r.code)}</b> ${esc(r.name)}</a></td>
+        <td class="left">${esc(r.industry)}</td>
+        <td class="num good"><b>+${r.z_score}</b></td>
+        <td class="num ${clsNum(r.yoy)}">${fmt(r.yoy, '%', true)}</td>
+        <td class="num ${clsNum(r.cum_yoy)}">${fmt(r.cum_yoy, '%', true)}</td>
+        <td class="num">${r.is_new_high ? '創高' : '—'}</td>
+        <td class="num">${fmt(r.pe)}</td>
+      </tr>`).join('');
+    const trapList = (rd.non_op_trap_isolated_top || []).slice(0, 6).map(t =>
+      `<span class="badge bad">${esc(t.code)} ${esc(t.name)} (PE ${fmt(t.pe)} / 純度 ${fmt(t.core_purity_pct, '%')})</span>`
+    ).join(' ');
+    radarHtml = `
+      <div class="panel">
+        <div class="panel-head">
+          <h2>S3 開獎夜事件轉折與細族群共振榜（月營收 ${esc(rd.rev_month || '—')} ｜ 季報 ${esc(rd.fin_quarter || '—')}）</h2>
+          <span class="badge neu">Z-Score 命中 ${rd.rev_zscore_total} 檔 ｜ 隔離業外陷阱 ${rd.non_op_trap_isolated_total} 檔</span>
+        </div>
+        <div class="grid-2" style="margin-bottom:12px">
+          <div class="kpi"><div class="k-l">細分供應鏈集體共振</div><div style="margin-top:6px;font-size:13px">${chRes}</div></div>
+          <div class="kpi"><div class="k-l">業外灌水假低 PE 隔離警示（抽樣）</div><div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${trapList || '<span class="muted">無</span>'}</div></div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th class="left nosort">代號名稱</th><th class="left nosort">產業</th><th class="nosort">月營收 Z-Score</th><th class="nosort">單月 YoY</th><th class="nosort">累計 YoY</th><th class="nosort">新高</th><th class="nosort">PE</th></tr></thead>
+            <tbody>${zRows}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  // 3. 董監高質押警戒 × 法說會／內部人轉讓行事曆
+  let govHtml = '';
+  if (gv && gv.ok) {
+    const plRows = (gv.high_pledge_alerts || []).slice(0, 10).map(p => `
+      <tr>
+        <td class="left"><a href="javascript:void(0)" data-act="jumpDcf" data-arg="${esc(p.code)}"><b>${esc(p.code)}</b> ${esc(p.name)}</a></td>
+        <td class="num bad"><b>${p.avg_pledge_pct}%</b></td>
+        <td class="num">${p.max_pledge_pct}%</td>
+        <td class="left">${esc(p.max_pledge_role || '—')}</td>
+        <td class="num">${p.high_pledge_count}</td>
+      </tr>`).join('') || '<tr><td colspan="5" class="muted">尚無高質押警戒資料（請執行 --sync-gov）</td></tr>';
+    const confList = (gv.upcoming_conferences || []).slice(0, 12).map(e =>
+      `<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:13px"><b>${esc(e.event_date)}</b> <a href="javascript:void(0)" data-act="jumpDcf" data-arg="${esc(e.code)}"><b>${esc(e.code)} ${esc(e.name)}</b></a> ｜ ${esc(e.title)} <span class="muted">${esc((e.detail || '').slice(0, 60))}</span></div>`
+    ).join('') || '<div class="muted">未來 30 日尚無法說會資料。</div>';
+    const trList = (gv.recent_insider_transfers || []).slice(0, 8).map(e =>
+      `<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:13px"><b>${esc(e.event_date)}</b> <b>${esc(e.code)} ${esc(e.name)}</b> ｜ ${esc(e.title)} <span class="muted">${esc(e.detail)}</span></div>`
+    ).join('') || '<div class="muted">近 7 日無內部人事前轉讓申報。</div>';
+
+    govHtml = `
+      <div class="panel">
+        <div class="panel-head">
+          <h2>全市場董監高質押警戒 × 近期法說與轉讓行事曆</h2>
+          <span class="badge neu">質押基準 ${esc(gv.pledge_ym || '—')}</span>
+        </div>
+        <div class="grid-2">
+          <div>
+            <h3>董監高質押警戒榜（>=40% 防急跌斷頭）</h3>
+            <div class="table-scroll">
+              <table>
+                <thead><tr><th class="left nosort">標的</th><th class="nosort">均設質%</th><th class="nosort">最高%</th><th class="left nosort">職稱</th><th class="nosort">>=50%人數</th></tr></thead>
+                <tbody>${plRows}</tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <h3>未來 30 日即將召開法說會（MOPS）</h3>
+            <div style="max-height:260px;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;margin-bottom:12px">${confList}</div>
+            <h3>近 7 日內部人事前轉讓申報</h3>
+            <div>${trList}</div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  return usHtml + radarHtml + govHtml;
+}
+
 function render() {
   if (!D) { document.getElementById('root').innerHTML = '無資料'; return; }
   const ol = D.optional_links || {};
@@ -1034,6 +1194,7 @@ function render() {
 
   const flReady = D.factor_lab && D.factor_lab.ready;
   const flCnt = flReady ? ((D.factor_lab.horizons['1Q'] && D.factor_lab.horizons['1Q'].periods_available) || 0) + ' 期' : '待同步';
+  const usCnt = (D.us_customers && D.us_customers.ready) ? Object.keys(D.us_customers.companies || {}).length + ' 美股' : '待同步';
 
   const tabs = [
     ['screen', '全市場選股與遺珠', D.meta.universe_size],
@@ -1041,6 +1202,7 @@ function render() {
     ['debate', '反討好思辨 × 論點時光機', ((D.ledger && D.ledger.total) || 0) + state.localLedger.length],
     ['regime', '全景體制與輪動', D.routing ? D.routing.primary_id : '—'],
     ['factor', '實證勝率實驗室', flCnt],
+    ['us_events', '美股連動 × 開獎與治理', usCnt],
   ].map(([k, lbl, cnt]) =>
     `<button class="nav-tab ${state.tab === k ? 'active' : ''}" data-tab="${esc(k)}" data-act="tab" data-arg="${esc(k)}">${lbl}<span class="cnt">${cnt}</span></button>`
   ).join('');
@@ -1049,12 +1211,13 @@ function render() {
     : state.tab === 'pk_dcf' ? renderPkDcfTab()
     : state.tab === 'debate' ? renderDebateTab()
     : state.tab === 'factor' ? renderFactorLabTab()
+    : state.tab === 'us_events' ? renderUsEventsTab()
     : renderRegimeTab();
 
   document.getElementById('root').innerHTML = `
     <header class="topbar">
       <div class="brand">
-        <h1>UAnalyze 5.0 全市場基本面選股與深度思辨工作檯${D.shared ? ' <span class="badge ok" style="vertical-align:middle">公開研究分享版</span>' : ''}</h1>
+        <h1>UAnalyze 5.5 全市場基本面選股與深度思辨工作檯${D.shared ? ' <span class="badge ok" style="vertical-align:middle">公開研究分享版</span>' : ''}</h1>
         <div class="sub">免持股零設定開箱即用 ｜ 季報 ${esc(D.meta.fin_market_latest || '—')} (${D.meta.fin_market_codes} 檔) ｜ 營收 ${esc(D.meta.rev_latest || '—')} ｜ 產出 ${esc(D.generated_at)}</div>
       </div>
       <div class="top-actions">

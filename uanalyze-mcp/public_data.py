@@ -26,16 +26,22 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-USER_AGENT = "UAnalyze-personal-client/0.2 (personal research; public data only)"
+_SEC_CONTACT = os.getenv("UANALYZE_SEC_CONTACT", "").strip()
+USER_AGENT = (
+    f"UAnalyze-Research/5.5 ({_SEC_CONTACT})"
+    if _SEC_CONTACT
+    else "UAnalyze-Research/5.5 (personal open-source research; github.com/b40609/UAnalyze)"
+)
 ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
                  "www.twse.com.tw", "opendata.tdcc.com.tw", "fubon-ebrokerdj.fbs.com.tw",
                  "data.gov.tw", "ws.ndc.gov.tw", "openapi.taifex.com.tw",
-                 "home.treasury.gov", "cdn.cboe.com"}
+                 "home.treasury.gov", "cdn.cboe.com", "data.sec.gov"}
 # www.twse.com.tw 常見說法是每 5 秒不超過 3 次【待驗證】，這裡取更保守的 3 秒一次。
 # 富邦 e01（MoneyDJ）分點頁：個人低頻讀取，3 秒一次。
+# data.sec.gov：SEC Fair Access Policy 上限 10 req/s，這裡取保守 0.25 秒一次。
 HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "fubon-ebrokerdj.fbs.com.tw": 3.0,
                      "data.gov.tw": 1.0, "ws.ndc.gov.tw": 1.0, "openapi.taifex.com.tw": 1.5,
-                     "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5}
+                     "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5, "data.sec.gov": 0.25}
 DEFAULT_MIN_INTERVAL = 2.0
 SNAPSHOT_TTL = 12 * 3600
 CACHE_DIR = Path(__file__).parent / "cache" / "public"
@@ -47,6 +53,7 @@ MOPS_INCOME_STATEMENT = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb04"
 MOPS_CASH_FLOW = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb05"
 MOPS_INCOME_SUMMARY = "https://mopsov.twse.com.tw/mops/web/ajax_t163sb04"
 MOPS_BALANCE_SUMMARY = "https://mopsov.twse.com.tw/mops/web/ajax_t163sb05"
+MOPS_CONFERENCE_CALENDAR = "https://mopsov.twse.com.tw/mops/web/ajax_t100sb02_1"
 MOPS_MONTHLY_REVENUE = "https://mopsov.twse.com.tw/nas/t21/{mkt}/t21sc03_{roc_year}_{month}_{kind}.html"
 
 
@@ -558,11 +565,21 @@ class PublicData:
         q["equity_parent"] = self._pick(bi, ("歸屬於母公司業主之權益合計", "歸屬於母公司業主之權益"), 0)
         q["equity_total"] = self._pick(bi, ("權益總計", "權益總額"), 0)
         q["total_assets"] = self._pick(bi, ("資產總計", "資產總額"), 0)
+        # 5.5 Stage B 補抓應收帳款（含關係人與票據）與不動產廠房設備（零額外請求）
+        ar_items = find_item(bi, "應收帳款淨額", "應收帳款－關係人淨額", "應收票據淨額", exclude=("其他應收款", "備抵"))
+        q["receivables"] = round(sum(v[0] for _, v in ar_items if v[0] is not None), 2) if ar_items else None
+        q["ppe"] = self._pick(bi, ("不動產、廠房及設備", "不動產、廠房及設備淨額"), 0)
         return q
 
-    # ── 自由現金流（現金流量表，年初至今累計） ──
+    # ── 自由現金流與折舊攤銷（現金流量表，年初至今累計） ──
 
-    CF_NAMES = {"ocf": ("營業活動之淨現金流入（流出）",), "capex": ("取得不動產、廠房及設備",)}
+    CF_NAMES = {
+        "ocf": ("營業活動之淨現金流入（流出）",),
+        "capex": ("取得不動產、廠房及設備",),
+        "depreciation": ("折舊費用", "折舊"),
+        "amortization": ("攤銷費用", "攤銷"),
+        "inv_cash_chg": ("存貨（增加）減少",),
+    }
 
     def cash_flow_ytd(self, code: str, roc_year: int, season: int) -> dict:
         html_text, meta = self._mops_post(MOPS_CASH_FLOW, code, roc_year, season)
@@ -578,14 +595,17 @@ class PublicData:
         return out
 
     def fcf_ttm(self, code: str, market: str | None = None) -> dict:
-        """近四季自由現金流 = 營業活動淨現金流 + 取得不動產、廠房及設備（負數）。單位仟元。
+        """近四季自由現金流與折舊攤銷（OCF + CAPEX，單位仟元）。
         近四季 = 今年累計 + 去年全年 − 去年同期累計；最新是 Q4 時直接用全年。"""
         market = market or self.market_of(code)
         y, s = self.latest_season(code, market)
         cur = self.cash_flow_ytd(code, y, s)
         parts = [cur]
+        dep_ttm = None
+        amort_ttm = None
         if s == 4:
             ocf, capex = cur["ocf"], cur["capex"]
+            dep_ttm, amort_ttm = cur.get("depreciation"), cur.get("amortization")
             period = f"{y + 1911} 全年"
         else:
             full = self.cash_flow_ytd(code, y - 1, 4)
@@ -595,10 +615,21 @@ class PublicData:
                 return {"value": None, "unit": "仟元", "note": "現金流量表缺營業活動或資本支出科目", "parts": parts}
             ocf = cur["ocf"] + full["ocf"] - cur["ocf_ly"]
             capex = cur["capex"] + full["capex"] - cur["capex_ly"]
+            if all(v is not None for v in (cur.get("depreciation"), full.get("depreciation"), cur.get("depreciation_ly"))):
+                dep_ttm = cur["depreciation"] + full["depreciation"] - cur["depreciation_ly"]
+            if all(v is not None for v in (cur.get("amortization"), full.get("amortization"), cur.get("amortization_ly"))):
+                amort_ttm = cur["amortization"] + full["amortization"] - cur["amortization_ly"]
             period = f"{y + 1911 - 1}Q{s + 1}～{y + 1911}Q{s}"
         if ocf is None or capex is None:
             return {"value": None, "unit": "仟元", "note": "現金流量表缺營業活動或資本支出科目", "parts": parts}
-        return {"value": ocf + capex, "ocf": ocf, "capex": capex, "unit": "仟元", "period": period,
+        dep_amort_ttm = (
+            round((dep_ttm or 0.0) + (amort_ttm or 0.0), 2)
+            if (dep_ttm is not None or amort_ttm is not None)
+            else None
+        )
+        return {"value": ocf + capex, "ocf": ocf, "capex": capex,
+                "depreciation_ttm": dep_ttm, "amortization_ttm": amort_ttm, "dep_amort_ttm": dep_amort_ttm,
+                "unit": "仟元", "period": period,
                 "note": "自由現金流 = 營業活動淨現金流 + 取得不動產、廠房及設備（未扣無形資產、租賃本金）",
                 "sources": [p["source"] for p in parts], "parts": parts}
 

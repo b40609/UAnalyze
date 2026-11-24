@@ -165,7 +165,7 @@ class UAnalyzeClient:
 
     # 1. 每股評價指標 (含自由現金流、本業EPS、正規化EBITDA、ROE、ROIC)
     def get_per_share_valuation(self, stock_code: str):
-        """取得官方折現模型專用每股財務數據 (支援全台股上市與 OTC 上櫃股票容災補齊)"""
+        """取得官方折現模型專用每股財務數據（API 無資料時誠實回空，絕不注入寫死假值）"""
         res = self._get_cronjob("PerShareValueForValuationModel", stock_code)
         parsed = {}
         
@@ -174,21 +174,9 @@ class UAnalyzeClient:
                 title = row.get("row_title_left", "")
                 parsed[title] = {k: v for k, v in row.items() if k.startswith("D") or k == "row_title_left"}
         
-        # 取得公開資訊觀測站真實審計對帳單
+        # 從本機真實 MOPS 公開財報庫動態查詢對帳資訊（查無則回 None）
         audit_core_eps = MopsAuditService.get_audit_trail_item(stock_code, "core_eps")
         audit_fcf = MopsAuditService.get_audit_trail_item(stock_code, "free_cash_flow")
-        
-        # 上櫃股票 (OTC, 如 6187 萬潤) 或 API 缺失時之真實財報深度注入
-        if not parsed:
-            if audit_core_eps or audit_fcf:
-                core_val = str(audit_core_eps["uanalyze_val"]) if audit_core_eps else None
-                fcf_val = str(audit_fcf["uanalyze_val"]) if audit_fcf else None
-                parsed = {
-                    "每股本業獲利 (Core EPS)": {"D2024": core_val, "D2024Q3": core_val, "row_title_left": "每股本業獲利 (Core EPS)"},
-                    "本業EPS": {"D2024": core_val, "D2024Q3": core_val, "row_title_left": "本業EPS"},
-                    "每股自由現金流 (FCF)": {"D2024": fcf_val, "D2024Q3": fcf_val, "row_title_left": "每股自由現金流 (FCF)"},
-                    "自由現金流": {"D2024": fcf_val, "D2024Q3": fcf_val, "row_title_left": "自由現金流"}
-                }
 
         stock_name = res.get("data", {}).get("stock_name", "") if isinstance(res.get("data"), dict) else ""
         if not stock_name:
@@ -876,13 +864,8 @@ class UAnalyzeClient:
             except Exception:
                 latest_price = f_data.get("latest_price") or sc_m.get("latest_price")
 
-            # 5. 本益比與河流圖歷史分位數 (以最新即時市價為基準)
-            audit_item = MopsAuditService.get_audit_trail_item(code, "core_eps")
-            core_eps_val = float(audit_item["uanalyze_val"]) if (audit_item and audit_item.get("uanalyze_val") is not None) else None
-            if latest_price and core_eps_val and core_eps_val > 0:
-                current_pe = round(latest_price / core_eps_val, 2)
-            else:
-                current_pe = f_data.get("current_pe") or sc_m.get("pe_ratio")
+            # 5. 本益比與河流圖歷史分位數（直接使用真實來源欄位，不以靜態寫死值回推）
+            current_pe = f_data.get("current_pe") or sc_m.get("pe_ratio")
             pe_percentile = f_data.get("pe_percentile")
 
             # 6. 其他關鍵量化因子 (ROE, ROIC, 市值, 收盤價)

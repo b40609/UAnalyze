@@ -23,7 +23,8 @@
 - 預設用 `uanalyze-mcp/public_client.py` 的 `PublicClient`（`make_client()` 決定），資料來自 `public_data.py`：TWSE、TPEx OpenAPI 與公開資訊觀測站。
 - 公開資料沒有：法人預估共識、本業 EPS、自由現金流、ROIC、河流圖歷史分位、法說逐字稿、期交所台指 VIX。這些欄位一律顯示「未揭露」或「無資料」，不准補數字。（註：崩盤漲跌統計已於 `holdings/crash.py` 以 TWSE／TPEx 官方歷史日收盤＋除權息／減資自算；4.0 五維全景體制感知已於 `holdings/regime.py` 串接國發會 6099、TWSE/TPEx、期交所 OpenAPI、美國財政部殖利率與 CBOE 官方 VIX 免費公開源；5.0 Stage 1 已於 `holdings/fundamentals.py` 串接 MOPS `ajax_t163sb04`／`ajax_t163sb05` 全市場單季彙總表與 `t21sc03` 多月營收建立免持股全市場基本面底座，ROIC 明確標註「投入資本近似」口徑，單股存貨與合約負債則採 Stage B 按需補抓 `t164sb03/05`）
 - 指標定義見 `public_client.py` 開頭（存銷比、存貨週轉天數、近四季 ROE），跟優分析的定義可能不同，等 Ryan 手動核對後再調整。
-- `mops_audit_service.py` 的手填對帳已停用（回 None）。`uanalyze_client.py` 的遠端路徑還留著舊的捏造備援（例如河流圖缺資料時用 EPS 10.0 硬造），打開遠端開關前必須先清掉。
+- `mops_audit_service.py` 已於 2026-11-24（5.5 路線 C）重構為直接從本機真實 MOPS 公開財報庫動態查詢（徹底移除手填寫死 `OFFICIAL_MOPS_MASTER_RECORDS`），並同步清除 `uanalyze_client.py` 遠端路徑之舊 `D2024Q3` 假值備援。
+- `public_data.py` 公開白名單於 2026-11-24（5.5 B1/B2）合法納入美國官方 `data.sec.gov`（SEC EDGAR 免費 XBRL API，0.25s 節流）與 MOPS 法說行事曆 `ajax_t100sb02_1`、TWSE/TPEx 董監質押與內部人轉讓 OpenAPI。
 
 ## 離線測試
 
@@ -40,4 +41,5 @@ python -X utf8 uanalyze-mcp/test_stage2_peers_valuation.py
 python -X utf8 uanalyze-mcp/test_stage3_research_workbench.py
 python -X utf8 uanalyze-mcp/test_stage4_factor_lab.py
 python -X utf8 uanalyze-mcp/test_ops_5_0.py
+python -X utf8 uanalyze-mcp/test_stage5_5_b1_b2_c.py
 ```

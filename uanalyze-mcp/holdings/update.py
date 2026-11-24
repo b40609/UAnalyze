@@ -192,6 +192,22 @@ def sync_research_base(
             summary["errors"].append(f"factor_lab: {e}")
             log(f"[5.0 增量] 因子實驗室公告日同步略過：{e}")
 
+    # 5. 5.5 B1 美股關鍵客戶 SEC EDGAR 增量（吃 12 小時快取，平日幾乎零耗時）
+    try:
+        from .us_supply_chain import sync_us_sec_customers
+        summary["us_sec"] = sync_us_sec_customers(store, log=log)
+    except Exception as e:
+        summary["errors"].append(f"us_sec: {e}")
+        log(f"[5.5 增量] 美股 SEC EDGAR 客戶同步略過：{e}")
+
+    # 6. 5.5 B2 全市場董監質押、內部人轉讓、法說會與除權息預告增量
+    try:
+        from .deep_events import sync_governance_and_events
+        summary["governance"] = sync_governance_and_events(store, today=today, log=log)
+    except Exception as e:
+        summary["errors"].append(f"governance: {e}")
+        log(f"[5.5 增量] 董監質押與公司行事曆同步略過：{e}")
+
     # 寫入最近一次研究底座同步狀態（供盤後例外推播揭露同步異常；無錯誤時自動清空）
     if state_path is not None:
         try:

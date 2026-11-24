@@ -746,6 +746,14 @@ def compare_peers(
         cycs = [f"{r['code']} {r['name']}(PE {r['pe']}/ROE {r['roe_ttm_pct']}%)" for r in rows if r.get("cyclical_peak_warning")]
         highlights.append(f"景氣循環高峰低 PE 警訊：{'、'.join(cycs)}，循環股應優先對照 PB 淨值比與存銷比方向，不宜直接跟成長股比 PE。")
 
+    us_anchor = None
+    if chain:
+        try:
+            from .us_supply_chain import get_us_anchor_for_chain
+            us_anchor = get_us_anchor_for_chain(store, chain["id"])
+        except Exception:
+            us_anchor = None
+
     return {
         "ok": True,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -757,6 +765,7 @@ def compare_peers(
             "key_drivers": chain.get("key_drivers", []),
             "cyclical_risk": chain.get("cyclical_risk", ""),
         } if chain else None,
+        "us_anchor": us_anchor,
         "title": chain["name"] if chain else (f"{target_code} 同產業相近規模同業 PK" if target_code else f"自訂 {len(rows)} 檔同業 PK 擂台"),
         "target_code": target_code,
         "peer_count": len(rows),
@@ -787,6 +796,20 @@ def format_peer_pk_markdown(res: dict[str, Any]) -> str:
             f"> **產業鏈脈絡**：{ch['summary']}",
             f"> **核心追蹤驅動因子**：{' ｜ '.join(ch['key_drivers'])}",
             f"> **週期特性與風險**：{ch['cyclical_risk']}",
+            "",
+        ]
+    ua = res.get("us_anchor")
+    if ua and ua.get("linked_customers"):
+        cust_str = " ｜ ".join(
+            f"{c['ticker']}({c['latest_fiscal_label']} "
+            + (f"CAPEX YoY {c['capex_yoy_pct']:+.1f}%" if c["group"] == "csp" and c.get("capex_yoy_pct") is not None
+               else f"存銷比 {c['inv_to_sales_ratio']}" if c.get("inv_to_sales_ratio") is not None else f"營收 YoY {c.get('rev_yoy_pct')}%")
+            + ")"
+            for c in ua["linked_customers"][:5]
+        )
+        L += [
+            f"> **美股領先客戶校準（SEC EDGAR）**：{ua['csp_regime']}（四大 CSP 單季 CAPEX 合計 {ua['csp_capex_sum_usd_bn']} 十億美元，YoY {na(ua.get('csp_capex_yoy_pct'), '%')}）",
+            f"> **本鏈對應客戶**：{cust_str}",
             "",
         ]
     L.append(

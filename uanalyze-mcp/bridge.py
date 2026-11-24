@@ -495,6 +495,153 @@ def handle_request():
             else:
                 print(format_factor_lab_markdown(rep, horizon=horizon if horizon == "all" else horizon.upper()))
 
+        elif tool_name == "uanalyze_us_customers":
+            from holdings.store import Store
+            from holdings.us_supply_chain import (
+                compute_us_customer_snapshot,
+                format_us_supply_chain_markdown,
+                sync_us_sec_customers,
+            )
+            do_sync = _parse_bool(args.get("sync"), False)
+            tickers_raw = (args.get("tickers") or "").strip()
+            tks = [x.strip().upper() for x in tickers_raw.split(",") if x.strip()] if tickers_raw else None
+            fmt = str(args.get("format", "markdown")).strip()
+            st = Store()
+            try:
+                if do_sync:
+                    sync_us_sec_customers(st, tickers=tks, log=lambda *_: None)
+                snap = compute_us_customer_snapshot(st)
+            finally:
+                st.db.close()
+            if fmt == "json":
+                print(json.dumps(snap, ensure_ascii=False))
+            else:
+                print(format_us_supply_chain_markdown(snap))
+
+        elif tool_name == "uanalyze_transcript_credibility":
+            import re as _re
+            from uanalyze_transcript_analyzer import UAnalyzeTranscriptAnalyzer
+            action = str(args.get("action") or "verify").strip().lower()
+            code = str(args.get("stock_code") or "").strip()
+            if not _re.fullmatch(r"\d{4,6}", code):
+                print(json.dumps({"ok": False, "error": f"stock_code 格式錯誤，須為 4～6 碼台股代號：{code}"}, ensure_ascii=False))
+                return
+            fmt = str(args.get("format", "markdown")).strip()
+            analyzer = UAnalyzeTranscriptAnalyzer()
+            if action in ("record", "extract_from_text"):
+                bq = str(args.get("base_quarter") or "").strip().upper()
+                if not _re.fullmatch(r"\d{4}Q[1-4]", bq):
+                    print(json.dumps({"ok": False, "error": f"base_quarter 格式須為 YYYYQ[1-4]：{bq}"}, ensure_ascii=False))
+                    return
+                if action == "record":
+                    entry = analyzer.record_guidance_claim(
+                        code, bq,
+                        rev_direction=str(args.get("rev_direction") or "up").strip(),
+                        gm_direction=str(args.get("gm_direction") or "up").strip(),
+                        inventory_stance=str(args.get("inventory_stance") or "normal").strip(),
+                        summary=str(args.get("summary") or "").strip(),
+                    )
+                    print(json.dumps({"ok": True, "recorded": entry}, ensure_ascii=False))
+                else:
+                    rec = analyzer.extract_claim_from_text(
+                        code, bq,
+                        str(args.get("custom_text") or ""),
+                        save=_parse_bool(args.get("save"), False),
+                    )
+                    print(json.dumps({"ok": True, "extracted": rec}, ensure_ascii=False))
+            else:
+                res = analyzer.verify_management_credibility(code)
+                if fmt == "json":
+                    print(json.dumps(res, ensure_ascii=False))
+                else:
+                    print(analyzer.format_credibility_markdown(res))
+
+        elif tool_name == "uanalyze_deep_structure":
+            import re as _re
+            from holdings.deep_events import (
+                analyze_stock_deep_structure,
+                format_deep_structure_markdown,
+                save_inventory_breakdown,
+                sync_stock_deep_fin,
+            )
+            from holdings.store import Store
+            code = str(args.get("stock_code") or "").strip()
+            if not _re.fullmatch(r"\d{4,6}", code):
+                print(json.dumps({"ok": False, "error": f"stock_code 格式錯誤，須為 4～6 碼台股代號：{code}"}, ensure_ascii=False))
+                return
+            do_fetch = _parse_bool(args.get("fetch"), False)
+            fmt = str(args.get("format", "markdown")).strip()
+            def _opt_float(v):
+                if v is None or v == "":
+                    return None
+                return float(v)
+            st = Store()
+            try:
+                if do_fetch:
+                    sync_stock_deep_fin(st, [code], log=lambda *_: None)
+                if args.get("quarter") and any(args.get(k) is not None for k in ("inv_raw", "inv_wip", "inv_fg")):
+                    q_lbl = str(args["quarter"]).strip().upper()
+                    if not _re.fullmatch(r"\d{4}Q[1-4]", q_lbl):
+                        print(json.dumps({"ok": False, "error": f"quarter 格式須為 YYYYQ[1-4]：{q_lbl}"}, ensure_ascii=False))
+                        return
+                    save_inventory_breakdown(
+                        st, code, q_lbl,
+                        inv_raw=_opt_float(args.get("inv_raw")),
+                        inv_wip=_opt_float(args.get("inv_wip")),
+                        inv_fg=_opt_float(args.get("inv_fg")),
+                        note=str(args.get("inv_note") or "財報附註匯入"),
+                    )
+                res = analyze_stock_deep_structure(st, code)
+            finally:
+                st.db.close()
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_deep_structure_markdown(res))
+
+        elif tool_name == "uanalyze_earnings_radar":
+            from holdings.deep_events import compute_earnings_night_radar, format_radar_markdown
+            from holdings.store import Store
+            limit = max(1, min(50, _parse_int(args.get("limit"), 15)))
+            exc_const = _parse_bool(args.get("exclude_construction"), True)
+            fmt = str(args.get("format", "markdown")).strip()
+            st = Store()
+            try:
+                res = compute_earnings_night_radar(st, limit=limit, exclude_construction=exc_const)
+            finally:
+                st.db.close()
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_radar_markdown(res))
+
+        elif tool_name == "uanalyze_governance_events":
+            from holdings.deep_events import (
+                format_governance_markdown,
+                query_governance_and_events,
+                sync_governance_and_events,
+            )
+            from holdings.store import Store
+            code = (args.get("stock_code") or "").strip() or None
+            do_sync = _parse_bool(args.get("sync"), False)
+            days_ahead = max(1, min(90, _parse_int(args.get("days_ahead"), 30)))
+            min_pledge = float(args["min_pledge_pct"]) if args.get("min_pledge_pct") is not None else 40.0
+            limit = max(1, min(50, _parse_int(args.get("limit"), 20)))
+            fmt = str(args.get("format", "markdown")).strip()
+            st = Store()
+            try:
+                if do_sync:
+                    sync_governance_and_events(st, log=lambda *_: None)
+                res = query_governance_and_events(
+                    st, code=code, days_ahead=days_ahead, min_pledge_pct=min_pledge, limit=limit
+                )
+            finally:
+                st.db.close()
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_governance_markdown(res))
+
         elif tool_name == "uanalyze_peer_matrix":
             from uanalyze_peer_analyzer import UAnalyzePeerAnalyzer
             analyzer = UAnalyzePeerAnalyzer()

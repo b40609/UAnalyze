@@ -51,33 +51,39 @@ class UAnalyzeTranscriptAnalyzer:
             ]
         }
 
-        # 情感詞庫字典 (多空信號與信心加權)
+        # 情感詞庫字典 (多空信號與信心加權，支援中英文法說逐字稿與簡報摘要)
         self.bullish_strong = [
-            "unprecedented", "tremendous", "surge", "breakout", "sold out", 
-            "record high", "highly confident", "robust acceleration", "triple digit", 
-            "outperform", "tight supply", "expanding aggressively"
+            "unprecedented", "tremendous", "surge", "breakout", "sold out",
+            "record high", "highly confident", "robust acceleration", "triple digit",
+            "outperform", "tight supply", "expanding aggressively",
+            "產能滿載", "供不應求", "倍數成長", "創歷史新高", "大幅上修", "訂單滿手"
         ]
         self.bullish_moderate = [
-            "solid", "strong", "positive", "increase", "resilient", "momentum", 
-            "ramp", "expand", "healthy", "on track", "exceed", "growth", 
-            "optimistic", "favorable", "upside", "better than expected"
+            "solid", "strong", "positive", "increase", "resilient", "momentum",
+            "ramp", "expand", "healthy", "on track", "exceed", "growth",
+            "optimistic", "favorable", "upside", "better than expected",
+            "逐季成長", "毛利率提升", "毛利率改善", "優於預期", "正向", "穩健成長", "擴產", "量產"
         ]
         self.bearish_strong = [
-            "collapse", "severe", "slump", "sharp decline", "massive cancellation", 
-            "cut guidance", "impaired", "freeze capex", "crash", "plunge"
+            "collapse", "severe", "slump", "sharp decline", "massive cancellation",
+            "cut guidance", "impaired", "freeze capex", "crash", "plunge",
+            "大幅下修", "砍單", "暫停擴產", "庫存過高", "需求急凍"
         ]
         self.bearish_moderate = [
-            "headwind", "soften", "sluggish", "digestion", "weakness", "delay", 
-            "cautious", "uncertainty", "drop", "drag", "pressure", "downside", 
-            "slower", "slight decrease", "challenging", "conservative", "lower"
+            "headwind", "soften", "sluggish", "digestion", "weakness", "delay",
+            "cautious", "uncertainty", "drop", "drag", "pressure", "downside",
+            "slower", "slight decrease", "challenging", "conservative", "lower",
+            "保守", "觀望", "承壓", "遞延", "庫存去化", "毛利率下滑", "逆風", "放緩", "能見度低"
         ]
         self.confidence_firm = [
-            "we expect", "we are confident", "clearly", "definitely", "committed", 
-            "on track", "high visibility", "we firmly believe", "guarantee"
+            "we expect", "we are confident", "clearly", "definitely", "committed",
+            "on track", "high visibility", "we firmly believe", "guarantee",
+            "明確", "如期", "有信心", "確定"
         ]
         self.confidence_hesitant = [
-            "hard to predict", "might", "maybe", "depends on", "volatile", 
-            "low visibility", "unpredictable", "it remains to be seen", "difficult to say"
+            "hard to predict", "might", "maybe", "depends on", "volatile",
+            "low visibility", "unpredictable", "it remains to be seen", "difficult to say",
+            "仍待觀察", "不確定", "難以預測", "視客戶"
         ]
 
         # 台灣衛星廠對應之龍頭鏈映射表 (當衛星廠在 GIDP 無直接逐字稿時，提供產業外溢連動)
@@ -151,9 +157,9 @@ class UAnalyzeTranscriptAnalyzer:
         visibility_items = []
         financial_guidance = []
 
-        capex_patterns = [r"\bcapex\b", r"capital expenditure", r"invest heavily", r"investment from", r"capacity expansion", r"new fab"]
-        visibility_patterns = [r"backlog", r"visibility", r"lead time", r"order", r"ramp-up", r"ramp up", r"pipeline", r"sold out", r"tight supply"]
-        financial_patterns = [r"guidance", r"expect.*revenue", r"gross margin", r"operating margin", r"basis points", r"sequential increase"]
+        capex_patterns = [r"\bcapex\b", r"capital expenditure", r"invest heavily", r"investment from", r"capacity expansion", r"new fab", r"資本支出", r"擴產", r"建廠", r"新廠"]
+        visibility_patterns = [r"backlog", r"visibility", r"lead time", r"order", r"ramp-up", r"ramp up", r"pipeline", r"sold out", r"tight supply", r"訂單", r"能見度", r"滿載", r"排單", r"交期"]
+        financial_patterns = [r"guidance", r"expect.*revenue", r"gross margin", r"operating margin", r"basis points", r"sequential increase", r"毛利率", r"營益率", r"營收", r"指引", r"展望"]
 
         for idx, line in enumerate(lines):
             l_lower = line.lower()
@@ -184,17 +190,17 @@ class UAnalyzeTranscriptAnalyzer:
         # 判定 CAPEX 戰略屬性
         capex_summary = "持平維持"
         capex_text_all = " ".join([c["text"] for c in capex_items]).lower()
-        if any(w in capex_text_all for w in ["significantly higher", "increase", "heavily", "expansion", "growth"]):
+        if any(w in capex_text_all for w in ["significantly higher", "increase", "heavily", "expansion", "growth", "擴產", "上修", "建廠", "加碼投資"]):
             capex_summary = "積極擴張 (Expansionary)"
-        elif any(w in capex_text_all for w in ["cut", "reduce", "cautious", "lower", "disciplined"]):
+        elif any(w in capex_text_all for w in ["cut", "reduce", "cautious", "lower", "disciplined", "下修", "縮減", "保守", "暫緩"]):
             capex_summary = "審慎縮減 (Conservative)"
 
         # 判定能見度長度
         vis_summary = "維持常態 (1~2 季度)"
         vis_text_all = " ".join([v["text"] for v in visibility_items]).lower()
-        if any(w in vis_text_all for w in ["beyond 2026", "2027", "full year", "several quarters", "multi-year", "sold out"]):
+        if any(w in vis_text_all for w in ["beyond 2026", "2027", "full year", "several quarters", "multi-year", "sold out", "滿載", "年底", "明年", "供不應求"]):
             vis_summary = "極高 (排單至下半年或未來年度)"
-        elif any(w in vis_text_all for w in ["soft", "low visibility", "short lead time", "sluggish"]):
+        elif any(w in vis_text_all for w in ["soft", "low visibility", "short lead time", "sluggish", "短單", "能見度低", "保守", "去化"]):
             vis_summary = "偏低 (短期訂單為主)"
 
         return {
@@ -497,17 +503,349 @@ class UAnalyzeTranscriptAnalyzer:
                 md.append(f"- **[{q_item['type']} - 行號 {q_item['line_no']}]**：\n  {q_item['text']}")
 
         md.append("\n---")
-        md.append("## 五、 買方投委會決策意涵 (Institutional Takeaways)")
+        md.append("## 五、 買方研究觀察重點 (Objective Research Takeaways)")
         score = sent["net_sentiment_score"]
         if score >= 15.0 and "積極擴張" in guid["capex_stance"]:
-            takeaway = "管理層展現極高戰略擴張意志，且供需缺口持續擴大，配合高強度關鍵字放量，處於獲利主升段或成長擴張期。適合順勢續抱或逢回加碼。"
+            takeaway = "管理層展現強烈擴張口吻，後續須以 1～2 季實際月營收年增、毛利率與資本支出兌現度進行反覆交叉驗證，防範過度樂觀預期落空。"
         elif score < 0 or "審慎縮減" in guid["capex_stance"]:
-            takeaway = "管理層口吻趨於謹慎，透露庫存消化或終端需求雜訊，資本支出轉向防禦，建議嚴控安全邊際，靜待存銷比明確反轉信號。"
+            takeaway = "管理層口吻趨於謹慎，透露庫存消化或終端需求雜訊，資本支出轉向防禦，重點追蹤後續存銷比與訂單能見度是否出現明確止穩訊號。"
         else:
-            takeaway = "營運維持穩健節奏，重點觀察後續季度訂單轉化為營業收入之進度，以及毛利率是否受到折舊或新製程稀釋衝擊。"
-        md.append(f"> **結論**：{takeaway}")
+            takeaway = "營運口吻維持穩健節奏，重點觀察後續季度訂單轉化為營業收入之進度，以及毛利率是否受到折舊或新製程稀釋衝擊。"
+        md.append(f"> **客觀摘要**：{takeaway}")
+        md.append("\n*免責聲明：本法說語意與指引核對結果僅供客觀研究參考，不構成任何投資推介或買賣建議。*")
 
         return "\n".join(md)
+
+    # ── 5.5 B1 升級：管理層言行兌現度帳本與財報自動交叉核驗 ──────────────────
+
+    @staticmethod
+    def _default_ledger_path() -> Path:
+        return Path(__file__).resolve().parent.parent / "private" / "data" / "guidance_ledger.json"
+
+    @classmethod
+    def load_guidance_claims(cls, path: Optional[Path] = None) -> List[Dict[str, Any]]:
+        p = path or cls._default_ledger_path()
+        if not p.exists():
+            return []
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            return obj if isinstance(obj, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _next_quarters(base_q: str, count: int = 2) -> List[str]:
+        m = re.fullmatch(r"(\d{4})Q([1-4])", str(base_q or "").strip().upper())
+        if not m:
+            return []
+        y, s = int(m.group(1)), int(m.group(2))
+        out: List[str] = []
+        for _ in range(count):
+            y, s = (y, s + 1) if s < 4 else (y + 1, 1)
+            out.append(f"{y}Q{s}")
+        return out
+
+    @staticmethod
+    def _yoy_quarter(q: str) -> Optional[str]:
+        m = re.fullmatch(r"(\d{4})Q([1-4])", str(q or "").strip().upper())
+        return f"{int(m.group(1)) - 1}Q{m.group(2)}" if m else None
+
+    @classmethod
+    def record_guidance_claim(
+        cls,
+        stock_code: str,
+        base_quarter: str,
+        *,
+        rev_direction: str = "up",
+        gm_direction: str = "up",
+        inventory_stance: str = "normal",
+        summary: str = "",
+        source_note: str = "法說會指引",
+        path: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """記錄管理層於 base_quarter 法說會提出之未來 1～2 季指引方向（同股同季 upsert、原子寫入、UUID 編號）。"""
+        import datetime as _dt
+        import uuid as _uuid
+        p = path or cls._default_ledger_path()
+        claims = cls.load_guidance_claims(p)
+        code = str(stock_code).strip()
+        bq = str(base_quarter).strip().upper()
+        if not re.fullmatch(r"\d{4}Q[1-4]", bq):
+            raise ValueError(f"base_quarter 格式須為 YYYYQ[1-4]，收到：{base_quarter}")
+        existing = next((c for c in claims if str(c.get("code", "")).strip() == code and str(c.get("base_quarter", "")).strip().upper() == bq), None)
+        entry = {
+            "id": existing["id"] if existing and existing.get("id") else f"gc_{code}_{bq}_{_uuid.uuid4().hex[:8]}",
+            "code": code,
+            "base_quarter": bq,
+            "rev_direction": rev_direction if rev_direction in ("up", "flat", "down") else "up",
+            "gm_direction": gm_direction if gm_direction in ("up", "flat", "down") else "up",
+            "inventory_stance": inventory_stance,
+            "summary": summary.strip(),
+            "source_note": source_note,
+            "recorded_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        }
+        if existing is not None:
+            claims = [entry if c is existing else c for c in claims]
+        else:
+            claims.append(entry)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = p.with_suffix(p.suffix + ".tmp")
+        tmp_p.write_text(json.dumps(claims, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_p, p)
+        return entry
+
+    def extract_claim_from_text(
+        self, stock_code: str, base_quarter: str, custom_text: str, *, save: bool = False, path: Optional[Path] = None
+    ) -> Dict[str, Any]:
+        """從法說會逐字稿或新聞摘要自動萃取結構化指引方向（營收／毛利／庫存），可選存檔至 guidance_ledger。"""
+        res = self.analyze_full_transcript(stock_code, custom_text=custom_text)
+        sent_score = res["sentiment"]["net_sentiment_score"]
+        txt = custom_text.lower()
+        rev_dir = "up" if (sent_score >= 5 or any(w in txt for w in ("revenue growth", "sequential increase", "營收成長", "逐季成長", "創高"))) else (
+            "down" if (sent_score <= -5 or any(w in txt for w in ("revenue decline", "營收下滑", "衰退", "砍單"))) else "flat"
+        )
+        gm_dir = "up" if any(w in txt for w in ("margin expansion", "higher gross margin", "gross margin improve", "毛利率提升", "毛利率改善", "毛利上揚")) else (
+            "down" if any(w in txt for w in ("margin pressure", "margin compression", "dilut", "毛利率下滑", "毛利承壓", "折舊稀釋")) else "flat"
+        )
+        inv_st = "digesting" if any(w in txt for w in ("inventory correction", "de-stock", "digestion", "去庫存", "庫存調整")) else (
+            "replenish" if any(w in txt for w in ("replenish", "build inventory", "補庫存", "備料")) else "normal"
+        )
+        summary = (
+            f"語意得分 {sent_score}｜CAPEX {res['guidance']['capex_stance']}｜"
+            f"能見度 {res['guidance']['order_visibility_stance']}"
+        )
+        if save:
+            return self.record_guidance_claim(
+                stock_code, base_quarter, rev_direction=rev_dir, gm_direction=gm_dir,
+                inventory_stance=inv_st, summary=summary, source_note="法說逐字稿自動萃取", path=path
+            )
+        return {
+            "code": str(stock_code).strip(),
+            "base_quarter": str(base_quarter).strip().upper(),
+            "rev_direction": rev_dir,
+            "gm_direction": gm_dir,
+            "inventory_stance": inv_st,
+            "summary": summary,
+            "nlp": res,
+        }
+
+    @classmethod
+    def verify_management_credibility(
+        cls,
+        stock_code: str,
+        *,
+        store=None,
+        claims: Optional[List[Dict[str, Any]]] = None,
+        path: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """管理層言行兌現度交叉核驗：將 base_quarter 法說指引對照本機 fin_market/fin 後續 1～2 季真實財報。"""
+        owned = False
+        if store is None:
+            try:
+                from holdings.store import Store
+            except ImportError:
+                from .holdings.store import Store
+            store = Store()
+            owned = True
+        try:
+            code = str(stock_code).strip()
+            nm = (store.names().get(code) or {}).get("name", code)
+            fm_rows = store.series("fin_market", code, 16)
+            fin_rows = store.series("fin", code, 16)
+            fm_by_q = {r["date"]: r for r in fm_rows}
+            fin_by_q = {r["date"]: r for r in fin_rows}
+            all_qs = sorted(fm_by_q.keys())
+
+            target_claims = [
+                c for c in (claims if claims is not None else cls.load_guidance_claims(path))
+                if str(c.get("code", "")).strip() == code
+            ]
+            if not target_claims:
+                return {
+                    "ok": True, "code": code, "name": nm, "checked_count": 0,
+                    "overall_rating": "尚未建立該股法說指引紀錄",
+                    "results": [],
+                    "note": "可透過 record_guidance_claim 或傳入法說逐字稿自動萃取並登錄後再核驗。",
+                }
+
+            verified_list: List[Dict[str, Any]] = []
+            pass_total = 0
+            eval_total = 0
+
+            for cl in target_claims:
+                bq = str(cl.get("base_quarter", "")).strip().upper()
+                base_r = fm_by_q.get(bq)
+                # 嚴格只核對基準季後相鄰之第 1、2 季，絕不跳季誤比
+                expected_next = cls._next_quarters(bq, count=2)
+                follow_qs = [q for q in expected_next if q in fm_by_q]
+                if not base_r or not follow_qs:
+                    verified_list.append({
+                        **cl,
+                        "status": "pending",
+                        "verdict": "待後續相鄰季報公告後核驗",
+                        "follow_quarters": follow_qs,
+                        "checks": [],
+                    })
+                    continue
+
+                checks: List[Dict[str, Any]] = []
+                base_rev = base_r.get("revenue_q")
+                base_gm = (
+                    round(base_r["gross_q"] / base_rev * 100.0, 2)
+                    if (base_rev and base_rev > 0 and base_r.get("gross_q") is not None)
+                    else None
+                )
+                last_fq = follow_qs[-1]
+                fut_r = fm_by_q[last_fq]
+                fut_rev = fut_r.get("revenue_q")
+                fut_gm = (
+                    round(fut_r["gross_q"] / fut_rev * 100.0, 2)
+                    if (fut_rev and fut_rev > 0 and fut_r.get("gross_q") is not None)
+                    else None
+                )
+
+                # 1. 核驗營收方向：優先改採後續季單季 YoY（排除 Q4→Q1 淡旺季失真），無去年同季基期才退回季對季並加註
+                yoy_rates: List[float] = []
+                for fq in follow_qs:
+                    fr = fm_by_q[fq]
+                    ly_q = cls._yoy_quarter(fq)
+                    ly_r = fm_by_q.get(ly_q) if ly_q else None
+                    if fr.get("revenue_q") is not None and ly_r and ly_r.get("revenue_q") and ly_r["revenue_q"] > 0:
+                        yoy_rates.append((fr["revenue_q"] - ly_r["revenue_q"]) / ly_r["revenue_q"] * 100.0)
+
+                if yoy_rates:
+                    avg_yoy = round(sum(yoy_rates) / len(yoy_rates), 1)
+                    exp_rev = cl.get("rev_direction", "up")
+                    if exp_rev == "up":
+                        hit = avg_yoy >= 3.0
+                    elif exp_rev == "down":
+                        hit = avg_yoy <= -3.0
+                    else:
+                        hit = abs(avg_yoy) <= 8.0
+                    checks.append({
+                        "metric": "營收 YoY 兌現（排除季節性）",
+                        "promised": exp_rev,
+                        "actual": f"後續均年增 {avg_yoy:+.1f}%（{'/'.join(follow_qs)} vs 去年同季）",
+                        "fulfilled": hit,
+                    })
+                else:
+                    fut_revs = [fm_by_q[q]["revenue_q"] for q in follow_qs if fm_by_q[q].get("revenue_q") is not None]
+                    if base_rev and base_rev > 0 and fut_revs:
+                        avg_fut_rev = sum(fut_revs) / len(fut_revs)
+                        rev_chg_pct = round((avg_fut_rev - base_rev) / base_rev * 100.0, 1)
+                        exp_rev = cl.get("rev_direction", "up")
+                        if exp_rev == "up":
+                            hit = rev_chg_pct >= 2.0
+                        elif exp_rev == "down":
+                            hit = rev_chg_pct <= -2.0
+                        else:
+                            hit = abs(rev_chg_pct) <= 8.0
+                        checks.append({
+                            "metric": "營收兌現（無去年同季基期，採季比）",
+                            "promised": exp_rev,
+                            "actual": f"{rev_chg_pct:+.1f}%（{bq} → {'/'.join(follow_qs)}）",
+                            "fulfilled": hit,
+                        })
+
+                # 2. 核驗毛利率方向（後續最新季毛利率 vs 基準季）
+                if base_gm is not None and fut_gm is not None:
+                    gm_diff = round(fut_gm - base_gm, 2)
+                    exp_gm = cl.get("gm_direction", "flat")
+                    if exp_gm == "up":
+                        hit_gm = gm_diff >= 0.3
+                    elif exp_gm == "down":
+                        hit_gm = gm_diff <= -0.3
+                    else:
+                        hit_gm = abs(gm_diff) <= 1.5
+                    checks.append({
+                        "metric": "毛利率兌現",
+                        "promised": exp_gm,
+                        "actual": f"{gm_diff:+.2f} 個百分點（{base_gm}% → {fut_gm}%）",
+                        "fulfilled": hit_gm,
+                    })
+
+                # 3. 若有 Stage B 存貨資料且曾表態去庫存，核驗後續存貨是否下降
+                if cl.get("inventory_stance") == "digesting" and bq in fin_by_q and last_fq in fin_by_q:
+                    bi = fin_by_q[bq].get("inventory")
+                    fi = fin_by_q[last_fq].get("inventory")
+                    if bi and fi is not None:
+                        inv_chg = round((fi - bi) / abs(bi) * 100.0, 1)
+                        checks.append({
+                            "metric": "去庫存兌現",
+                            "promised": "庫存下降",
+                            "actual": f"{inv_chg:+.1f}%（{bq} → {last_fq}）",
+                            "fulfilled": inv_chg <= -2.0,
+                        })
+
+                hits = sum(1 for ck in checks if ck["fulfilled"])
+                tot = len(checks)
+                pass_total += hits
+                eval_total += tot
+                if tot == 0:
+                    verdict = "資料缺席無法核對"
+                    status = "insufficient"
+                elif hits == tot:
+                    verdict = f"高度兌現（{hits}/{tot} 項達標）"
+                    status = "fulfilled"
+                elif hits > 0:
+                    verdict = f"部分兌現（{hits}/{tot} 項達標）"
+                    status = "partial"
+                else:
+                    verdict = f"言過其實警示（0/{tot} 項達標，管理層口吻與財報背離）"
+                    status = "missed"
+
+                verified_list.append({
+                    **cl,
+                    "status": status,
+                    "verdict": verdict,
+                    "follow_quarters": follow_qs,
+                    "checks": checks,
+                })
+
+            rate = round(pass_total / eval_total * 100.0, 1) if eval_total > 0 else None
+            if rate is None:
+                overall = "尚無已完成後續季報之可核對紀錄"
+            elif rate >= 75.0:
+                overall = f"言行高度一致（歷史兌現率 {rate}%）"
+            elif rate >= 45.0:
+                overall = f"言行中等偏分歧（歷史兌現率 {rate}%，須折價看待樂觀指引）"
+            else:
+                overall = f"言行落差偏大警示（歷史兌現率僅 {rate}%，對管理層口頭展望應從嚴驗證）"
+
+            return {
+                "ok": True,
+                "code": code,
+                "name": nm,
+                "checked_count": len(verified_list),
+                "fulfillment_rate_pct": rate,
+                "overall_rating": overall,
+                "results": verified_list,
+                "disclaimer": "免責聲明：管理層言行兌現度由歷史法說指引與後續官方財報確定性對照產生，僅供客觀研究，不構成任何投資推介。",
+            }
+        finally:
+            if owned:
+                store.db.close()
+
+    @classmethod
+    def format_credibility_markdown(cls, res: Dict[str, Any]) -> str:
+        L = [
+            f"# UAnalyze 5.5 法說會管理層言行兌現度檢驗｜{res['code']} {res['name']}",
+            f"> **總體信譽評估**：**{res['overall_rating']}**（共核對 {res['checked_count']} 筆法說紀錄）",
+            "",
+        ]
+        if not res.get("results"):
+            L.append(res.get("note", "尚無紀錄。"))
+            return "\n".join(L)
+        for item in res["results"]:
+            L.append(f"### 基準季 `{item['base_quarter']}`｜判定：**{item['verdict']}**")
+            if item.get("summary"):
+                L.append(f"- 當時法說摘要：{item['summary']}")
+            for ck in item.get("checks") or []:
+                mark = "【兌現】" if ck["fulfilled"] else "【未達標】"
+                L.append(f"  - {mark} {ck['metric']}（指引 `{ck['promised']}`）：實際 {ck['actual']}")
+            L.append("")
+        L.append(f"*{res.get('disclaimer', '')}*")
+        return "\n".join(L)
 
 if __name__ == "__main__":
     analyzer = UAnalyzeTranscriptAnalyzer()

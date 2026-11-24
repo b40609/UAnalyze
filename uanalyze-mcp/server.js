@@ -586,6 +586,83 @@ const TOOLS = [
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
     }
+  },
+  {
+    name: "uanalyze_us_customers",
+    description: "（5.5 B1 美股領先指標）直連美國 SEC EDGAR 免費官方 XBRL 公開 API，精準還原四大 CSP（MSFT/GOOGL/AMZN/META）單季 CAPEX 斜率與三大晶片龍頭（NVDA/AMD/AVGO）存銷比，作為台股 AI 伺服器／CoWoS／水冷／CCL 供應鏈景氣校準",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sync: { type: "boolean", description: "是否先從 SEC EDGAR 更新最新 10-Q/10-K（吃 12 小時快取），預設 false" },
+        tickers: { type: "string", description: "選填：指定美股代號（逗號分隔，如 'MSFT,NVDA'），留空為全部 7 家" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
+  },
+  {
+    name: "uanalyze_transcript_credibility",
+    description: "（5.5 B1 法說言行兌現度）記錄或從中英文法說逐字稿自動萃取管理層指引方向，並自動拿本機 fin_market/fin 後續 1～2 季真實財報對答案，檢驗管理層言行一致性與歷史兌現率",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["verify", "record", "extract_from_text"], description: "動作：verify（核驗兌現度，預設）、record（手動登記指引）、extract_from_text（從法說文字自動萃取並存檔）" },
+        stock_code: { type: "string", description: "台股股票代號" },
+        base_quarter: { type: "string", description: "record/extract_from_text 必填：法說基準季（如 '2026Q1'）" },
+        rev_direction: { type: "string", enum: ["up", "flat", "down"], description: "record 選填：管理層對營收方向指引" },
+        gm_direction: { type: "string", enum: ["up", "flat", "down"], description: "record 選填：管理層對毛利率方向指引" },
+        inventory_stance: { type: "string", enum: ["normal", "digesting", "replenish"], description: "record 選填：庫存狀態表態" },
+        summary: { type: "string", description: "record 選填：法說摘要" },
+        custom_text: { type: "string", description: "extract_from_text 必填：中英文法說逐字稿或摘要全文" },
+        save: { type: "boolean", description: "extract_from_text 選填：是否存檔至本機指引帳本，預設 true" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_deep_structure",
+    description: "（5.5 B2 Stage B 財報結構深剖）深度拆解個股存貨結構（支援財報附註原料／WIP／製成品匯入）、合約負債季增、應收週轉天數 DSO（塞貨偵測）與 CAPEX／折舊攤銷時滯壓力曲線及 EBITDA 估算",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股股票代號，例如 '2330'、'6187'" },
+        fetch: { type: "boolean", description: "是否先向 MOPS 按需補抓該股精細財報（永久快取），預設 false" },
+        quarter: { type: "string", description: "選填：匯入附註存貨三細項之季別（如 '2026Q3'）" },
+        inv_raw: { type: "number", description: "選填：附註原料存貨（仟元）" },
+        inv_wip: { type: "number", description: "選填：附註在製品 WIP（仟元）" },
+        inv_fg: { type: "number", description: "選填：附註製成品（仟元）" },
+        inv_note: { type: "string", description: "選填：附註來源說明" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_earnings_radar",
+    description: "（5.5 B2 S3 開獎夜事件轉折榜）全市場去季節性月營收 Z-Score 轉強榜（濾除營建交屋與業外陷阱）＋ 16 條細分供應鏈 >=3 家集體共振偵測 ＋ 季報三率雙升費用飛輪真爆發 vs 業外灌水假低 PE 隔離池",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "最多顯示筆數（1～50），預設 15" },
+        exclude_construction: { type: "boolean", description: "是否濾除單季交屋波動大之建材營造，預設 true" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
+  },
+  {
+    name: "uanalyze_governance_events",
+    description: "（5.5 B2 治理與公司行事曆）全市場或單股董監高質押警戒、每日內部人事前轉讓申報、未來 30 日上市櫃法說會行事曆（含簡報檔名）與除權除息預告表",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "選填：查詢指定單股治理質押與近期事件；留空查全市場總覽" },
+        sync: { type: "boolean", description: "是否先從 TWSE/TPEx/MOPS 免費公開端點同步最新資料，預設 false" },
+        days_ahead: { type: "number", description: "行事曆往後查詢天數（1～90），預設 30" },
+        min_pledge_pct: { type: "number", description: "全市場高質押警戒門檻（%），預設 40" },
+        limit: { type: "number", description: "每類事件最多顯示筆數（1～50），預設 20" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
   }
 ];
 
@@ -635,7 +712,7 @@ rl.on('line', async (line) => {
           protocolVersion: "2024-11-05",
           serverInfo: {
             name: "uanalyze-mcp",
-            version: "5.0.0"
+            version: "5.5.0"
           },
           capabilities: {
             tools: {}

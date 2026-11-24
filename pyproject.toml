@@ -1,7 +1,7 @@
 [project]
 name = "uanalyze-workbench"
-version = "5.0.0"
-description = "台股本機買方級免持股全市場基本面選股、同業 PK、反討好思辨與 Point-in-Time 勝率實驗室工作檯"
+version = "5.5.0"
+description = "台股本機買方級免持股全市場基本面選股、美股 SEC 供應鏈連動、同業 PK、反討好思辨與 Point-in-Time 勝率實驗室工作檯"
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=42.0.0",
@@ -16,4 +16,4 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["uanalyze-mcp"]
-python_files = ["test_holdings.py", "test_crash.py", "test_regime_4_0.py", "test_fundamentals_stage1.py", "test_stage2_peers_valuation.py", "test_stage3_research_workbench.py", "test_stage4_factor_lab.py", "test_public_data.py", "test_public_client.py", "test_remote_guard.py", "test_request_throttle.py"]
+python_files = ["test_holdings.py", "test_crash.py", "test_regime_4_0.py", "test_fundamentals_stage1.py", "test_stage2_peers_valuation.py", "test_stage3_research_workbench.py", "test_stage4_factor_lab.py", "test_ops_5_0.py", "test_stage5_5_b1_b2_c.py", "test_public_data.py", "test_public_client.py", "test_remote_guard.py", "test_request_throttle.py"]

@@ -158,6 +158,24 @@ def build_research_payload(
     except Exception as e:
         factor_lab = {"ready": False, "error": f"因子勝率實驗室計算異常：{e}"}
 
+    # 5.5 B1/B2：美股關鍵客戶連動、開獎夜事件轉折榜與董監質押／法說行事曆（均零外網容錯，不外洩本機異常細節）
+    us_customers = None
+    try:
+        from .us_supply_chain import compute_us_customer_snapshot
+        us_customers = compute_us_customer_snapshot(store)
+    except Exception:
+        us_customers = {"ready": False, "error": "本機美股 SEC EDGAR 資料暫時不可用"}
+
+    earnings_radar = None
+    governance_events = None
+    try:
+        from .deep_events import compute_earnings_night_radar, query_governance_and_events
+        earnings_radar = compute_earnings_night_radar(store, limit=15)
+        governance_events = query_governance_and_events(store, today=today, days_ahead=30, limit=15)
+    except Exception:
+        earnings_radar = None
+        governance_events = None
+
     # 產出精簡全市場焦點統計摘要（供 research_data.json 與 5.0 盤後推播使用，不重掃 SQLite）
     # 代表例優先排除單季交屋認列波動劇烈的「建材營造」與循環低 PE 警訊股，total_matched 仍保留完整命中數
     highlights: dict[str, Any] = {}
@@ -203,7 +221,7 @@ def build_research_payload(
     ]
 
     return {
-        "version": "5.0.0",
+        "version": "5.5.0",
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "meta": meta,
         "optional_links": optional_links,
@@ -216,6 +234,9 @@ def build_research_payload(
                        for k, v in STRATEGIES.items()},
         "highlights": highlights,
         "chains": chains_slim,
+        "us_customers": us_customers,
+        "earnings_radar": earnings_radar,
+        "governance": governance_events,
         "q_revs": _collect_share_map(store),
         "ind_growth": ind_growth,
         "ledger": ledger_audit,

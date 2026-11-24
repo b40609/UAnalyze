@@ -149,6 +149,8 @@ def test_sync_research_base_orchestration_and_fault_isolation():
                 patch("holdings.fundamentals.sync_market_revenue_history", side_effect=fake_rev),
                 patch("holdings.regime.sync_regime_data", side_effect=fake_reg),
                 patch("holdings.factor_lab.sync_factor_lab_data", side_effect=fake_fl),
+                patch("holdings.us_supply_chain.sync_us_sec_customers", return_value={"total_rows": 0, "errors": []}),
+                patch("holdings.deep_events.sync_governance_and_events", return_value={"pledge": 0, "errors": []}),
                 patch("holdings.update._has_pending_factor_deadline", return_value=[]),
             ):
                 res = upd.sync_research_base(st, dt.date(2026, 11, 24), log=lambda *_: None, state_path=sync_st_p)
@@ -167,6 +169,8 @@ def test_sync_research_base_orchestration_and_fault_isolation():
                 patch("holdings.fundamentals.sync_market_revenue_history", return_value={"fetched": 0}),
                 patch("holdings.regime.sync_regime_data", side_effect=fake_reg),
                 patch("holdings.factor_lab.sync_factor_lab_data", side_effect=fake_fl),
+                patch("holdings.us_supply_chain.sync_us_sec_customers", return_value={"total_rows": 0, "errors": []}),
+                patch("holdings.deep_events.sync_governance_and_events", return_value={"pledge": 0, "errors": []}),
                 patch("holdings.update._has_pending_factor_deadline", return_value=["2026Q3"]),
             ):
                 res2 = upd.sync_research_base(st, dt.date(2026, 11, 24), log=lambda *_: None, state_path=sync_st_p)

@@ -8,7 +8,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from uanalyze_client import UAnalyzeClient
 from public_client import make_client
-from mops_audit_service import MopsAuditService
 
 # 確保 Windows 下 stdout 支援 utf-8
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):

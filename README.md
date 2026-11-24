@@ -1,6 +1,6 @@
-# UAnalyze 台股個人研究與持股決策工作檯
+# UAnalyze 5.5 台股全市場基本面選股、美股供應鏈連動與深度思辨工作檯
 
-一套本機優先（Local-First）的台股研究與持股決策系統：整合 **TWSE／TPEx／MOPS／集保／公開券商分點** 與 **個人優分析瀏覽器低頻共識同步**，提供三種專業度切換的個股體檢卡、整包持股 6 構面診斷、跨持股隱性共振 X 光（有效獨立押注數 ENB）、即時反事實調倉沙盒、以及支援 Claude／Cursor 的 MCP 3.0 伺服器。
+一套本機優先（Local-First）、免持股 CSV 開箱即用的台股買方級研究系統：整合 **TWSE／TPEx／MOPS／集保／公開券商分點／美國 SEC EDGAR XBRL** 與選用之個人優分析共識，提供全市場 1,940+ 檔基本面多策略選股、16 條細分供應鏈同業 PK、美股四大 CSP CAPEX 與晶片龍頭存銷比校準、反討好紅藍軍思辨室、Point-in-Time 因子勝率實驗室、開獎夜去季節性轉折榜、董監質押／法說行事曆，以及支援 Claude／Cursor 的 **MCP 5.5（35 工具）** 伺服器。
 
 > **隱私設計**：所有個人持股明細、SQLite 資料庫（`market.db`）、優分析瀏覽器登入設定檔與分享金鑰，一律只存在你電腦本機的 `private/` 資料夾（已列入 `.gitignore`），**不會上傳到 GitHub，協作者之間也彼此看不到對方的持股或帳號**。
 
@@ -17,7 +17,7 @@
 | **整包持股健檢儀表板（M2）** | **立即可用** | 單頁離線互動 HTML：跨持股隱性共振 X 光（PCA 有效獨立押注數與大跌日同跌率）、雙層水下回撤反事實調倉沙盒（What-If 滑桿）、四桶行動分流與每日 16 項異動提醒。 |
 | **量化關鍵分點與隔日沖** | **立即可用** | 依過去一年逐日券商分點進出，自動算出每檔買低賣高、具備 20 日擇時能力的關鍵分點與隔日沖常客（補齊優分析無分點籌碼的缺口）。 |
 | **優分析法人共識自動帶入** | **選用（需個人帳號）** | 在本機 Edge 手動登入一次你自己的優分析付費帳號，盤後循序低頻（每檔間隔 15～45 秒）讀取年度／季度法人 EPS 共識與上下修，自動併入體檢卡與估值模型。 |
-| **AI Agent 對話研究（MCP 3.0）** | **立即可用** | 掛載 `uanalyze-mcp/server.js` 到 Claude Desktop、Claude Code 或 Cursor，直接用自然語言問個股體檢、篩選或組合診斷。 |
+| **AI Agent 對話研究（MCP 5.5）** | **立即可用（35 工具）** | 掛載 `uanalyze-mcp/server.js` 到 Claude Desktop、Claude Code 或 Cursor，直接用自然語言執行全市場選股、美股 SEC 客戶校準、法說言行兌現核驗、供應鏈 PK、反討好思辨與組合診斷。 |
 | **崩盤漲跌統計全市場排序（M3）** | **立即可用** | 以 TWSE／TPEx 官方歷史收盤＋官方除權息／減資表精算 4 次（2008／2011／2015／2018）或 6 次（加 2020／2022）崩盤後 1 年還原反彈，提供**全市場 1,900+ 檔降冪排序**、大盤三分回檔進度（-9%／-18%／-27%）、歷史 4 中 3 勝率＋單次扭曲排除與獨立互動網頁（補齊優分析只能單檔看的缺口）。 |
 | **4.0 五維全景體制與動態策略路由** | **立即可用** | 100% 免費官方公開源（國發會 6099／TWSE／TPEx／期交所／美財政部／CBOE VIX）合成五維全景雷達（含 Jump Model 防假切換體制、除權息還原市場寬度分與 30+ 產業 RRG 輪動），自動路由 P1～P6 優分析劇本、標紅封鎖陷阱模組，並輸出 ±20% 門檻梯度、差一項遺珠（Near-Misses）與 Walk-Forward 歷史參數回測實證。 |
 | **4.0 商業模式本體論與白盒因果 DCF** | **立即可用** | 內建五大台股商業模式指標有效性字典（辨識設備股存貨天數／循環股低 PE 誤判陷阱），並為 DCF 加上參數定錨理由、終值比重、ΔWACC／Δg1／Δg2 邊際彈性模擬、同業 Base-Rate 現實檢驗與 Critic 反詰關卡。 |
@@ -25,6 +25,8 @@
 | **5.0 細分供應鏈同業 PK × 互動估值沙盒** | **立即可用（Stage 2）** | 內建 16 條台股實戰細分產業鏈（CoWoS 設備、水冷散熱、高階 CCL/PCB、ABF、CPO、AI 伺服器、重電、記憶體循環等），支援題材詞／單股自動配對／自訂 2～8 檔並排 PK（池內營收市占消長、毛利×週轉四象限、杜邦拆解、龍頭 vs 二線定位、銅銀油 +20% 壓測），搭配互動式反推 DCF 驅動因子沙盒與兩業務分段（SOTP）TAM 飽和度檢驗。 |
 | **5.0 反討好紅藍軍思辨 × 論點時光機 × `research.html`** | **立即可用（Stage 3）** | 零持股開箱即用之單頁離線主工作檯 `private/dashboard/research.html`（五分頁打通選股／供應鏈 PK × DCF 滑桿／反討好紅藍軍思辨室／全景體制／實證勝率實驗室；有本機持股檔才自動顯示持股外掛），內建單股多空交鋒、雙股二選一 PK、蘇格拉底反詰（先站對立面挑刺）與免綁持股研究論點時光機（自動以最新財報驗收證偽線）。 |
 | **5.0 Point-in-Time 因子與策略勝率實驗室** | **立即可用（Stage 4）** | 嚴格對齊台股法定財報公告日後首個交易日，零前視偏差截斷歷史財報＋官方除權息／減資還原報酬，橫向實證全市場等權基準、未排雷高 ROE、排雷 ROIC 護城河、三率雙升、營業費用飛輪、F-Score 防禦與業外／循環低 PE 警戒池於 1Q／2Q／4Q 持有期之真實勝率、超額 Alpha 與踩雷率。 |
+| **5.5 美股 SEC EDGAR 連動 × 法說言行兌現（B1）** | **立即可用** | 直連美國 SEC EDGAR 免費官方 XBRL API，自動還原四大 CSP（MSFT/GOOGL/AMZN/META）單季 CAPEX 斜率與晶片龍頭（NVDA/AMD/AVGO）存銷比，直接校準台股供應鏈；並升級法說會引擎支援中英文指引萃取與後續 1～2 季財報自動對答案。 |
+| **5.5 財報深剖 × 開獎夜轉折 × 董監法說（B2）** | **立即可用** | Stage B 補齊應收天數 DSO、CAPEX／折舊時滯壓力曲線、EBITDA 與可選附註存貨三細項；內建全市場月營收去季節性 Z-Score 與細鏈共振開獎榜，以及 TWSE/TPEx/MOPS 董監高質押警戒、內部人轉讓事前申報、法說會與除權息行事曆。 |
 
 ---
 
@@ -167,6 +169,8 @@ python -X utf8 -m holdings.build
 | 5.0 零持股同步全市場公開行情籌碼與 6～12 季財報＋多月營收 | `python -X utf8 -m holdings.update --market-only` ＋ `python -X utf8 -m holdings.fundamentals --sync --quarters 6 --months 13` |
 | 5.0 Point-in-Time 因子與策略勝率實驗室（斷點續抓＋多期消融回測） | `python -X utf8 -m holdings.factor_lab --sync --quarters 16 --run` |
 | 5.0 建置免持股統一研究工作檯（`private/dashboard/research.html`） | `python -X utf8 -m holdings.workbench` |
+| 5.5 美股 7 大關鍵客戶 SEC EDGAR 同步與景氣報告（B1） | `python -X utf8 -m holdings.us_supply_chain --sync` |
+| 5.5 開獎夜 Z-Score 轉折榜／財報深剖／董監質押與法說行事曆（B2） | `python -X utf8 -m holdings.deep_events --sync-gov` / `--radar` / `--deep 2330 --fetch` / `--gov` |
 | 5.0 反討好思辨（單股／雙股 PK／蘇格拉底反詰／論點時光機） | `python -X utf8 -m holdings.research_lab debate 3324` / `h2h 3017 3324` / `challenge 3324 --thesis "..."` / `ledger audit` |
 | 5.0 細分供應鏈同業 PK 擂台（16 條產業鏈／任意 2～8 檔） | `python -X utf8 -m holdings.peers --query 水冷` / `--codes 3017,3324,3653` / `--list-chains` |
 | 5.0 互動式反推 DCF 驅動因子沙盒與兩業務分段（SOTP）估值 | `python -X utf8 -m holdings.valuation --code 3324 --rev-cagr 20 --delta-gm 2.5` |

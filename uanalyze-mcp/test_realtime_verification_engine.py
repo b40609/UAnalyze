@@ -127,7 +127,7 @@ def run_acceptance_tests():
     metrics = val_res.get("metrics", {})
     print(f"  ● 萬潤 (6187) 每股指標項目數: {len(metrics)} 項")
     print(f"  ● 包含核心指標: {list(metrics.keys())}")
-    print(f"  ● 官方對帳審計軌跡: core_eps={val_res.get('audit_trail', {}).get('core_eps', {}).get('uanalyze_val')} 元")
+    print(f"  ● 官方對帳審計軌跡: core_eps={val_res.get('audit_trail', {}).get('core_eps', {}).get('system_val')} 元")
     assert "error" not in val_res or val_res.get("error") != "No valuation data available", "萬潤評價指標不得回傳空錯誤"
     assert len(metrics) > 0, "萬潤評價指標解析不得為空"
 
