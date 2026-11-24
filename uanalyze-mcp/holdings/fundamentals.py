@@ -851,6 +851,16 @@ def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[s
         if pe_val is None and px_now.get(c) and (fn_m.get("ttm_eps") or 0) > 0:
             pe_val = round(px_now[c] / fn_m["ttm_eps"], 1)
 
+        # 反推 DCF 隱含 5 年複合成長率（標準 WACC=10%、永續=2%；護城河／規格升級／設備採 g2=5%，其餘 g2=2%）
+        implied_g_val = None
+        eps_for_dcf = fn_m.get("ttm_eps")
+        if (eps_for_dcf is None or eps_for_dcf <= 0) and px_now.get(c) and pe_val and pe_val > 0:
+            eps_for_dcf = round(px_now[c] / pe_val, 4)
+        if px_now.get(c) and eps_for_dcf and eps_for_dcf > 0:
+            from .ontology import _implied_growth_for_r
+            g2_def = 0.05 if bm["id"] in ("moat_heavy_capex", "spec_upgrade_mfg", "custom_equipment", "asset_light_design_retail") else 0.02
+            implied_g_val = _implied_growth_for_r(px_now[c], eps_for_dcf, g2_def, 0.10, 0.02)
+
         # 景氣循環高峰低 PE 高 ROE 警訊（方法庫第 17 節：循環股獲利高點時 PE 最低、ROE 最高）
         roe_v = fn_m.get("roe_ttm_pct")
         cyclical_peak_warning = bool(
@@ -870,6 +880,7 @@ def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[s
             "price": px_now.get(c),
             "ret_20d": ret20_map.get(c),
             "pe": pe_val,
+            "implied_g_pct": implied_g_val,
             "pb": round(pm["pb"], 2) if pm.get("pb") is not None else None,
             "yield": round(pm["yield"], 2) if pm.get("yield") is not None else None,
             "foreign_20d": f20_map.get(c),
@@ -943,14 +954,13 @@ def compute_stock_fundamental_profile(store: Store, code: str) -> dict[str, Any]
 STRATEGIES: dict[str, dict[str, Any]] = {
     "three_margins_up": {
         "name": "三率雙升／三升＋本業純度排雷（全市場）",
-        "desc": "毛利率與營益率較去年同季同步擴張、本業獲利純度 >= 80%（排除業外灌水假低 PE）、累計營收雙位數成長且估值合理。",
+        "desc": "毛利率與營益率較去年同季同步擴張、本業獲利純度 >= 80%（排除業外灌水假低 PE）、累計營收雙位數成長（不設靜態 PE 硬上限，並陳反推 DCF 隱含成長對照）。",
         "default_sort": "om_yoy_pp",
         "rules": [
             {"key": "gm_yoy_pp", "label": "毛利率年增(點)", "op": ">=", "threshold": 1.0, "unit": "點"},
             {"key": "om_yoy_pp", "label": "營益率年增(點)", "op": ">=", "threshold": 1.0, "unit": "點"},
             {"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"},
             {"key": "cum_yoy", "label": "累計月營收年增", "op": ">=", "threshold": 10.0, "unit": "%"},
-            {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 28.0, "unit": "倍", "positive_only": True},
         ],
     },
     "opex_flywheel": {
@@ -966,25 +976,23 @@ STRATEGIES: dict[str, dict[str, Any]] = {
     },
     "roic_moat": {
         "name": "高 ROIC／ROE 護城河選股（全市場版 ALT+5）",
-        "desc": "投入資本近似 ROIC >= 12%、ROE >= 15%、毛利率 >= 25%、本業純度 >= 80%、估值 <= 25 倍。",
+        "desc": "投入資本近似 ROIC >= 12%、ROE >= 15%、毛利率 >= 25%、本業純度 >= 80%（不設靜態 PE 硬上限，並陳反推 DCF 隱含成長對照）。",
         "default_sort": "roic_approx_pct",
         "rules": [
             {"key": "roic_approx_pct", "label": "ROIC(投入資本近似)", "op": ">=", "threshold": 12.0, "unit": "%"},
             {"key": "roe_ttm_pct", "label": "TTM ROE", "op": ">=", "threshold": 15.0, "unit": "%"},
             {"key": "gross_margin_q", "label": "最新單季毛利率", "op": ">=", "threshold": 25.0, "unit": "%"},
             {"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"},
-            {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 25.0, "unit": "倍", "positive_only": True},
         ],
     },
     "revenue_breakout": {
         "name": "月營收爆發＋族群共振（事件驅動）",
-        "desc": "單月年增 >= 25%、累計年增 >= 15%、單月高於累計 >= 5 個百分點（營收加速）、本業獲利且估值未失控。",
+        "desc": "單月年增 >= 25%、累計年增 >= 15%、單月高於累計 >= 5 個百分點（營收加速），不設靜態 PE 硬上限並附反推 DCF 隱含成長對照。",
         "default_sort": "yoy",
         "rules": [
             {"key": "yoy", "label": "單月營收年增", "op": ">=", "threshold": 25.0, "unit": "%"},
             {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
             {"key": "rev_accel", "label": "營收加速差(單月-累計)", "op": ">=", "threshold": 5.0, "unit": "%"},
-            {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 30.0, "unit": "倍", "positive_only": True},
         ],
     },
     "forensic_turnaround": {
@@ -1001,13 +1009,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
     },
     "cheat_tool": {
         "name": "作弊工具全市場兩段式（存銷比反轉／無細項時自動採 Stage A 成長＋營益擴張）",
-        "desc": "對已有精細存貨與合約負債之標的檢驗存銷比見頂反轉與合約負債成長；全市場其餘標的先以 Stage A 條件篩出候選池供按需補抓。",
+        "desc": "對已有精細存貨與合約負債之標的檢驗存銷比見頂反轉與合約負債成長；全市場其餘標的先以 Stage A 條件篩出候選池供按需補抓（不設靜態 PE 硬上限）。",
         "default_sort": "cum_yoy",
         "rules": [
             {"key": "cum_yoy", "label": "累計月營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
             {"key": "om_yoy_pp", "label": "營益率年增(點)", "op": ">=", "threshold": 0.5, "unit": "點"},
             {"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"},
-            {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 28.0, "unit": "倍", "positive_only": True},
         ],
     },
     "order_visibility": {
@@ -1226,7 +1233,7 @@ def format_fundamental_screen_markdown(res: dict[str, Any]) -> str:
     L += ["", f"## 二、通過標準門檻之全市場名單（顯示前 {len(rows)} 檔／共 {res['passed_count']} 檔）"]
     if rows:
         L += [
-            "| 代號 | 名稱 | 產業 | 累計營收年增 | 毛利率(YoY) | 營益率(YoY) | 費用稀釋 | ROE / ROIC近似 | 本業純度 | F-Score | PE | 外資20日(張) |",
+            "| 代號 | 名稱 | 產業 | 累計營收年增 | 毛利率(YoY) | 營益率(YoY) | 費用稀釋 | ROE / ROIC近似 | 本業純度 | F-Score | PE(隱含5Y成長) | 外資20日(張) |",
             "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",
         ]
         for x in rows:
@@ -1236,7 +1243,8 @@ def format_fundamental_screen_markdown(res: dict[str, Any]) -> str:
             rr_s = f"{na(x.get('roe_ttm_pct'), '%')} / {na(x.get('roic_approx_pct'), '%')}"
             pur_s = f"{x['core_purity_pct']}%{'▲業外' if x.get('non_op_trap') else ''}" if x.get("core_purity_pct") is not None else "—"
             fs_s = f"{x['f_score']}/{x['f_score_max']}" if x.get("f_score") is not None else "—"
-            pe_s = f"{na(x.get('pe'))}{'▲循環低PE' if x.get('cyclical_peak_warning') else ''}"
+            ig_s = f"({x['implied_g_pct']}%)" if x.get("implied_g_pct") is not None else ""
+            pe_s = f"{na(x.get('pe'))}{ig_s}{'▲循環低PE' if x.get('cyclical_peak_warning') else ''}"
             L.append(
                 f"| {x['code']} | {x['name']} | {x['industry']} | {na(x.get('cum_yoy'), '%')} | "
                 f"{gm_s} | {om_s} | {opx_s} | {rr_s} | {pur_s} | {fs_s} | {pe_s} | {na(x.get('foreign_20d'))} |"

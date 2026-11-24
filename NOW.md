@@ -25,6 +25,7 @@
 - 指標定義見 `public_client.py` 開頭（存銷比、存貨週轉天數、近四季 ROE），跟優分析的定義可能不同，等 Ryan 手動核對後再調整。
 - `mops_audit_service.py` 已於 2026-11-24（5.5 路線 C）重構為直接從本機真實 MOPS 公開財報庫動態查詢（徹底移除手填寫死 `OFFICIAL_MOPS_MASTER_RECORDS`），並同步清除 `uanalyze_client.py` 遠端路徑之舊 `D2024Q3` 假值備援。
 - `public_data.py` 公開白名單於 2026-11-24（5.5 B1/B2）合法納入美國官方 `data.sec.gov`（SEC EDGAR 免費 XBRL API，0.25s 節流）與 MOPS 法說行事曆 `ajax_t100sb02_1`、TWSE/TPEx 董監質押與內部人轉讓 OpenAPI。
+- 2026-11-24 依 Ryan 決議移除 `holdings/fundamentals.py`、`holdings/router.py`、`holdings/crash.py` 預設選股中之「靜態 PE 硬上限」與「外資 20 日絕對張數硬門檻」，改於全市場寬表內建並陳「反推 DCF 隱含 5 年成長率（`implied_g_pct`）」；其餘全系統 14 項隱藏漏洞與四層防呆架構待拍板項目見 `docs/系統邏輯全面稽核與透明化架構報告-2026-11-24.md`。
 
 ## 離線測試
 

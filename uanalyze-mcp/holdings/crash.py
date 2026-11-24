@@ -687,12 +687,12 @@ def compute_crash_ranking(
             warn_reasons.append("無正本益比且累計營收明顯衰退")
         zombie_warning = bool(warn_reasons)
 
-        # 林區三大條件客觀檢驗
+        # 林區三大條件客觀檢驗（不設靜態 PE 硬上限，僅要求正獲利防虧損殭屍股＋累計營收正成長）
         cond1_tech = industry in TECH_UPSTREAM_INDUSTRIES
         cond2_hist = (valid_events >= min_valid) and (hit_rate is not None and hit_rate >= 75.0) and (not spike_skew)
         cond2_deep = deeper and (not zombie_warning)
-        pe_reasonable = pe is not None and pe > 0 and (pe <= 25.0 or (ind_pe is not None and pe <= ind_pe))
-        cond3_fund = (cum_yoy is not None and cum_yoy > 0) and pe_reasonable
+        pe_positive = pe is not None and pe > 0
+        cond3_fund = (cum_yoy is not None and cum_yoy > 0) and pe_positive
 
         if valid_events < min_valid:
             status = "歷史樣本不足"

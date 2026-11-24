@@ -188,13 +188,16 @@ for idx in range(120):
         code = "2327"
     ind = ["半導體業", "電子零組件業", "電腦及週邊設備業", "電機機械", "金融保險業"][idx % 5]
     names_rows.append({"code": code, "market": "sii", "name": f"測試股{code}"})
-    # 設計一批通過 P1（cum_yoy>=20, yoy>=15, pe<=22, price>=30）與一批僅差一項遺珠
+    # 設計一批通過 P1（cum_yoy>=20, yoy>=15, price>=30，且驗證高 PE 28.8 與外資賣超不被靜態硬門檻誤殺）與一批僅差一項遺珠
     if idx < 15:
-        cy, yy, pe_v, pb_v, yld_v, f20 = 35.0 + idx, 25.0 + idx, 16.0, 2.5, 3.0, 1200.0
+        cy, yy = 35.0 + idx, 25.0 + idx
+        pe_v = 28.8 if idx == 1 else 16.0
+        f20 = -1580.0 if idx == 1 else 1200.0
+        pb_v, yld_v = 2.5, 3.0
         px_base = 120.0
     elif idx < 25:
-        # 差一項遺珠：PE 23.0 略高於 22.0，其他全過
-        cy, yy, pe_v, pb_v, yld_v, f20 = 40.0, 30.0, 23.0, 2.8, 2.5, 800.0
+        # 差一項遺珠：單月年增 13.5% 略低於 15.0% 門檻，其他全過
+        cy, yy, pe_v, pb_v, yld_v, f20 = 40.0, 13.5, 26.1, 2.8, 2.5, -600.0
         px_base = 100.0
     else:
         cy, yy, pe_v, pb_v, yld_v, f20 = -5.0 + (idx % 20), -8.0 + (idx % 15), 14.0, 1.1, 5.2, -300.0

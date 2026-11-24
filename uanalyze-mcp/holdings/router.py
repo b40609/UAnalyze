@@ -144,7 +144,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         "trigger_desc": "國發會景氣紅燈高檔，加權指數撐在高位但站上 20MA 比例偏低或櫃買明顯落後（Pink Zone 背離）。",
         "active_modules": [
             "賣出時機與利多出盡檢驗（營收高點但存銷比翻升、反推 DCF 隱含成長 > 30%）",
-            "高現金殖利率＋合理本益比＋外資實際買超防禦標竿",
+            "高現金殖利率＋營收穩健正成長防禦標竿（並陳反推 DCF 與法人動向對照）",
             "組合共振 X 光檢核（檢視 ENB 有效獨立押注數是否偏低、避免假分散）",
         ],
         "blocked_traps": [
@@ -154,7 +154,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             },
         ],
         "param_adjustments": [
-            "收緊估值門檻（本益比上限下調、反推 DCF 安全邊際要求提高、WACC +0.5%）",
+            "收緊估值安全邊際要求（反推 DCF 安全邊際提高、WACC +0.5%）",
         ],
     },
     "P0": {
@@ -162,7 +162,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         "name": "穩健多頭成長輪動劇本（常態基準）",
         "trigger_desc": "景氣平穩擴張、大盤未觸及急殺門檻且市場寬度健康無顯著背離。",
         "active_modules": [
-            "成長與評價平衡篩選（累計營收雙位數成長＋合理本益比＋外資 20 日買超）",
+            "成長與品質平衡篩選（累計與單月營收成長＋本業純度，並陳反推 DCF 隱含成長與法人動向）",
             "RRG 領先與改善象限強勢細產業聚焦",
             "ROIC 護城河與反推 DCF 隱含成長基準檢核",
         ],
@@ -271,15 +271,16 @@ def _load_full_market_universe(store: Store) -> tuple[list[dict[str, Any]], dict
     return universe, meta
 
 
-def _playbook_rules(playbook_id: str) -> tuple[str, list[dict[str, Any]], str]:
-    """回傳各劇本對應的全市場本機量化篩選規則（交由 screen_with_perturbation 執行）。"""
+def _playbook_rules(playbook_id: str, *, has_fin_market: bool = False) -> tuple[str, list[dict[str, Any]], str]:
+    """回傳各劇本對應的全市場本機量化篩選規則（交由 screen_with_perturbation 執行）。
+    不預設寫死靜態 PE 硬上限或外資 20 日絕對張數門檻，改以營收成長與本業品質篩選，並於輸出並陳反推 DCF 隱含成長與法人動向。
+    """
     if playbook_id == "P1":
         return (
-            "P1 急殺恐慌錯殺基本面篩選（高營收成長 × 合理估值 × 股價門檻 × 非長期轉空）",
+            "P1 急殺恐慌錯殺基本面篩選（高營收雙增 × 最低股價防呆，不設靜態 PE 與外資硬門檻）",
             [
                 {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 20.0, "unit": "%"},
                 {"key": "yoy", "label": "單月營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
-                {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 22.0, "unit": "倍", "positive_only": True},
                 {"key": "price", "label": "最低股價防呆", "op": ">=", "threshold": 30.0, "unit": "元"},
             ],
             "cum_yoy",
@@ -297,57 +298,67 @@ def _playbook_rules(playbook_id: str) -> tuple[str, list[dict[str, Any]], str]:
         )
     if playbook_id == "P3":
         return (
-            "P3 月營收雙成長加速篩選（單月與累計雙高成長 × 營收正加速 × 合理估值）",
+            "P3 月營收雙成長加速篩選（單月與累計雙高成長 × 營收正加速）",
             [
                 {"key": "yoy", "label": "單月營收年增", "op": ">=", "threshold": 25.0, "unit": "%"},
                 {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
                 {"key": "rev_accel", "label": "營收加速差(單月-累計)", "op": ">=", "threshold": 5.0, "unit": "%"},
-                {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 28.0, "unit": "倍", "positive_only": True},
+                {"key": "price", "label": "最低股價防呆", "op": ">=", "threshold": 25.0, "unit": "元"},
             ],
             "yoy",
         )
     if playbook_id == "P4":
+        if has_fin_market:
+            return (
+                "P4 季報重估與三率本業純度篩選（營收成長 × 三率擴張 × 本業純度 >= 80%，不綁靜態 PE 與外資張數）",
+                [
+                    {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
+                    {"key": "gm_yoy_pp", "label": "毛利率年增(點)", "op": ">=", "threshold": 0.5, "unit": "點"},
+                    {"key": "om_yoy_pp", "label": "營益率年增(點)", "op": ">=", "threshold": 0.5, "unit": "點"},
+                    {"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"},
+                ],
+                "om_yoy_pp",
+            )
         return (
-            "P4 季報重估與成長品質篩選（營收雙增 × 合理 PE × 外資近 20 日買超）",
+            "P4 季報重估與成長品質篩選（營收雙增 × 最低股價防呆，不綁靜態 PE 與外資張數）",
             [
                 {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
                 {"key": "yoy", "label": "單月營收年增", "op": ">=", "threshold": 10.0, "unit": "%"},
-                {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 22.0, "unit": "倍", "positive_only": True},
-                {"key": "foreign_20d", "label": "外資近 20 日買超", "op": ">=", "threshold": 500.0, "unit": "張"},
+                {"key": "price", "label": "最低股價防呆", "op": ">=", "threshold": 25.0, "unit": "元"},
             ],
             "cum_yoy",
         )
     if playbook_id == "P5":
         return (
-            "P5 財報空窗籌碼與前瞻動能篩選（外資＋投信同步買超 × 營收高成長）",
+            "P5 財報空窗前瞻動能篩選（雙月營收高成長 × 最低股價防呆，依投信認養度排序）",
             [
                 {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
-                {"key": "foreign_20d", "label": "外資近 20 日買超", "op": ">=", "threshold": 500.0, "unit": "張"},
-                {"key": "trust_20d", "label": "投信近 20 日買超", "op": ">=", "threshold": 100.0, "unit": "張"},
-                {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 30.0, "unit": "倍", "positive_only": True},
+                {"key": "yoy", "label": "單月營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
+                {"key": "price", "label": "最低股價防呆", "op": ">=", "threshold": 25.0, "unit": "元"},
             ],
             "trust_20d",
         )
     if playbook_id == "P6":
         return (
-            "P6 過熱背離期防禦品質篩選（高現金殖利率 × 保守 PE × 營收穩健 × 外資買超）",
+            "P6 過熱背離期防禦品質篩選（高現金殖利率 × 營收穩健正成長）",
             [
                 {"key": "yield", "label": "現金殖利率下限", "op": ">=", "threshold": 4.0, "unit": "%"},
-                {"key": "pe", "label": "保守本益比上限", "op": "<=", "threshold": 16.0, "unit": "倍", "positive_only": True},
                 {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 5.0, "unit": "%"},
-                {"key": "foreign_20d", "label": "外資近 20 日買超", "op": ">=", "threshold": 300.0, "unit": "張"},
+                {"key": "price", "label": "最低股價防呆", "op": ">=", "threshold": 25.0, "unit": "元"},
             ],
             "yield",
         )
     # P0 常態穩健多頭
+    p0_rules: list[dict[str, Any]] = [
+        {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
+        {"key": "yoy", "label": "單月營收年增", "op": ">=", "threshold": 10.0, "unit": "%"},
+        {"key": "price", "label": "最低股價防呆", "op": ">=", "threshold": 25.0, "unit": "元"},
+    ]
+    if has_fin_market:
+        p0_rules.append({"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"})
     return (
-        "P0 穩健多頭成長輪動篩選（營收雙位數成長 × 合理估值 × 外資 20 日買超）",
-        [
-            {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
-            {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 24.0, "unit": "倍", "positive_only": True},
-            {"key": "foreign_20d", "label": "外資近 20 日買超", "op": ">=", "threshold": 300.0, "unit": "張"},
-            {"key": "price", "label": "最低股價防呆", "op": ">=", "threshold": 25.0, "unit": "元"},
-        ],
+        "P0 穩健多頭成長輪動篩選（營收雙增 × 本業純度，並陳反推 DCF 隱含成長對照）",
+        p0_rules,
         "cum_yoy",
     )
 
@@ -409,7 +420,8 @@ def run_router(
     universe, meta = _load_full_market_universe(store)
 
     # 1. 執行主劇本對應之全市場彈性篩選
-    screen_title, rules, sort_key = _playbook_rules(routing["primary_id"])
+    has_fm = (meta.get("fin_market_codes", 0) > 0)
+    screen_title, rules, sort_key = _playbook_rules(routing["primary_id"], has_fin_market=has_fm)
     # 針對 P1，篩掉完全缺價格或低於防呆線但保留完整分布
     pert = screen_with_perturbation(universe, rules, tighten_pct=0.20, relax_pct=0.20, max_near_misses=8)
     passed = list(pert["passed"])
@@ -434,7 +446,7 @@ def run_router(
     # 3. 若有日曆疊加劇本（如 P3 月營收窗或 P4 季報窗），補充族群集體加速亮點
     overlay_highlights: list[dict[str, Any]] = []
     for ov_id in routing["overlay_ids"]:
-        ov_title, ov_rules, ov_sort = _playbook_rules(ov_id)
+        ov_title, ov_rules, ov_sort = _playbook_rules(ov_id, has_fin_market=has_fm)
         ov_pert = screen_with_perturbation(universe, ov_rules, tighten_pct=0.20, relax_pct=0.20, max_near_misses=5)
         ov_passed = sorted(
             ov_pert["passed"],
@@ -560,14 +572,15 @@ def format_router_markdown(res: dict[str, Any]) -> str:
     L += ["", f"### 通過標準門檻之領先名單（前 {len(ps['top_matches'])} 檔）"]
     if ps["top_matches"]:
         L += [
-            "| 代號 | 名稱 | 產業 | 商業模式原型 | 現價 | 累計營收年增 | 單月年增 | PE | PB | 殖利率 | 外資 20 日(張) |",
+            "| 代號 | 名稱 | 產業 | 商業模式原型 | 現價 | 累計營收年增 | 單月年增 | PE(隱含5Y成長) | PB | 殖利率 | 外資 20 日(張) |",
             "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for x in ps["top_matches"]:
+            ig_s = f"({x['implied_g_pct']}%)" if x.get("implied_g_pct") is not None else ""
             L.append(
                 f"| {x['code']} | {x['name']} | {x['industry']} | {x['business_model'][:10]} | "
                 f"{na(x['price'])} | {na(x['cum_yoy'], '%')} | {na(x['yoy'], '%')} | "
-                f"{na(x['pe'])} | {na(x['pb'])} | {na(x['yield'], '%')} | {na(x['foreign_20d'])} |"
+                f"{na(x['pe'])}{ig_s} | {na(x['pb'])} | {na(x['yield'], '%')} | {na(x['foreign_20d'])} |"
             )
     else:
         L.append("- 標準門檻下目前 0 檔全數通過，請直接參考下方放寬梯度與「差一項遺珠（Near-Misses）」進行產業判斷。")

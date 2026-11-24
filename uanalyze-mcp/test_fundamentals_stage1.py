@@ -271,6 +271,16 @@ res_excl = fnd.screen_market_fundamentals(st, strategy="custom", max_pe=15.0, ex
 check("exclude_non_op_trap=True 精準剔除低 PE 業外灌水 9901",
       "9901" not in [r["code"] for r in res_excl["rows"]] and "9902" in [r["code"] for r in res_excl["rows"]])
 
+# 驗證解除預設靜態 PE 上限與外資 20 日硬門檻：高成長股 PE 31.5 倍且外資賣超仍入選，並附 implied_g_pct
+st.upsert("per", [{"code": "2330", "date": "2026-11-23", "pe": 31.5, "pb": 6.5, "yield": 1.8, "src": "test"}])
+st.upsert("insti", [{"code": "2330", "date": "2026-11-23", "foreign_net": -5000, "trust": 1200, "dealer": 300, "total": -3500, "src": "test"}])
+res_moat_hi_pe = fnd.screen_market_fundamentals(st, strategy="roic_moat")
+r2330_hi = next((r for r in res_moat_hi_pe["rows"] if r["code"] == "2330"), None)
+check("解除預設靜態 PE 與外資硬門檻：PE 31.5 且外資賣超之高 ROIC 龍頭不被誤殺，且自動產出 implied_g_pct",
+      r2330_hi is not None and r2330_hi.get("implied_g_pct") is not None)
+st.upsert("per", [{"code": "2330", "date": "2026-11-23", "pe": 20.0, "pb": 6.5, "yield": 1.8, "src": "test"}])
+st.upsert("insti", [{"code": "2330", "date": "2026-11-23", "foreign_net": 5000, "trust": 1200, "dealer": 300, "total": 6500, "src": "test"}])
+
 md_screen = fnd.format_fundamental_screen_markdown(res_3m)
 md_prof = fnd.format_stock_profile_markdown(prof_2330_9)
 all_md = md_screen + "\n" + md_prof
