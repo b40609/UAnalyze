@@ -157,39 +157,91 @@ def forward_eps(ua: dict) -> tuple[float | None, str]:
     return None, ""
 
 
+def _resolve_per_samples(rows: list, field: str) -> tuple[list[float], str, str, str] | None:
+    """從 per 歷史列解析可用於河流圖百分位之樣本序列。
+
+    支援兩種合格口徑：
+    1) 日頻歷史：有效正值樣本 >= 120 筆，且非「少數月份日資料 + 長期月底抽樣」混合；
+    2) 月底抽樣歷史：涵蓋時間跨度 >= 36 個月且至少 36 個不重複月份各具月底正值（將每個月收斂為 1 筆，避免近月日資料稀釋 5 年分布）。
+    回傳 (samples, from_date, to_date, sampling_mode) 或 None。
+    """
+    if not rows or not rows[-1][field] or rows[-1][field] <= 0:
+        return None
+    valid = [(r["date"], float(r[field])) for r in rows if r[field] is not None and r[field] > 0]
+    if not valid:
+        return None
+
+    by_ym: dict[str, tuple[str, float, int]] = {}
+    for d_iso, val in valid:
+        ym = d_iso[:7]
+        prev = by_ym.get(ym)
+        cnt = (prev[2] + 1) if prev else 1
+        by_ym[ym] = (d_iso, val, cnt)
+
+    d_first = dt.date.fromisoformat(valid[0][0])
+    d_last = dt.date.fromisoformat(valid[-1][0])
+    span_months = (d_last.year - d_first.year) * 12 + (d_last.month - d_first.month)
+    counts_per_m = [cnt for _, _, cnt in by_ym.values()]
+    med_per_m = statistics.median(counts_per_m) if counts_per_m else 0
+
+    if len(valid) >= 120 and (med_per_m >= 5 or len(by_ym) < 30):
+        return [v for _, v in valid], valid[0][0], valid[-1][0], "daily"
+
+    if span_months >= 36 and len(by_ym) >= 36:
+        monthly_vals = [by_ym[ym][1] for ym in sorted(by_ym.keys())]
+        return monthly_vals, valid[0][0], valid[-1][0], "monthly"
+
+    return None
+
+
 def pe_position(store: Store, code: str, years: int = 5) -> dict | None:
     rows = store.db.execute("SELECT date, pe, src FROM per WHERE code=? AND date>=? ORDER BY date",
                             (code, (dt.date.today() - dt.timedelta(days=365 * years)).isoformat())).fetchall()
-    pes = [r["pe"] for r in rows if r["pe"] and r["pe"] > 0]
-    if len(pes) < 120 or not rows[-1]["pe"]:
-        return {"note": f"本益比歷史不足（{len(pes)} 天）或目前虧損，沒有河流圖位置"} if rows else None
-    cur = rows[-1]["pe"]
+    resolved = _resolve_per_samples(rows, "pe")
+    if resolved is None:
+        if not rows:
+            return None
+        pes_cnt = sum(1 for r in rows if r["pe"] and r["pe"] > 0)
+        return {"note": f"本益比歷史不足（{pes_cnt} 筆）或目前虧損，沒有河流圖位置"}
+    pes, d_from, d_to, sampling = resolved
+    cur = float(rows[-1]["pe"])
     pct = round(sum(1 for p in pes if p <= cur) / len(pes) * 100)
     qs = statistics.quantiles(pes, n=10)
     q4 = statistics.quantiles(pes, n=4)
     zone = "歷史下緣" if pct <= 20 else "歷史上緣" if pct >= 80 else "中間區間"
+    src_label = (
+        f"TWSE BWIBBU_d／TPEx peQryDate 全市場月底抽樣（{len(pes)} 個月）"
+        if sampling == "monthly"
+        else "TWSE BWIBBU／TPEx peQryStock 個股每日本益比（近四季 EPS 計算）"
+    )
     return {"pe": cur, "pct": pct, "zone": zone, "p10": round(qs[0], 1), "p25": round(q4[0], 1),
             "median": round(statistics.median(pes), 1), "p75": round(q4[2], 1), "p90": round(qs[-1], 1),
-            "from": rows[0]["date"], "to": rows[-1]["date"], "days": len(pes),
-            "src": "TWSE BWIBBU／TPEx peQryStock 個股每日本益比（近四季 EPS 計算）"}
+            "from": d_from, "to": d_to, "days": len(pes), "sampling": sampling,
+            "src": src_label}
 
 
 def pb_position(store: Store, code: str, years: int = 5) -> dict | None:
     """近 N 年股價淨值比歷史位置（景氣循環、資產、轉機股特別有參考價值）。"""
     rows = store.db.execute("SELECT date, pb, src FROM per WHERE code=? AND date>=? ORDER BY date",
                             (code, (dt.date.today() - dt.timedelta(days=365 * years)).isoformat())).fetchall()
-    pbs = [r["pb"] for r in rows if r["pb"] and r["pb"] > 0]
-    if len(pbs) < 120 or not rows[-1]["pb"]:
+    resolved = _resolve_per_samples(rows, "pb")
+    if resolved is None:
         return None
-    cur = rows[-1]["pb"]
+    pbs, d_from, d_to, sampling = resolved
+    cur = float(rows[-1]["pb"])
     pct = round(sum(1 for p in pbs if p <= cur) / len(pbs) * 100)
     qs = statistics.quantiles(pbs, n=10)
     q4 = statistics.quantiles(pbs, n=4)
     zone = "歷史下緣" if pct <= 20 else "歷史上緣" if pct >= 80 else "中間區間"
+    src_label = (
+        f"TWSE BWIBBU_d／TPEx peQryDate 全市場月底抽樣（{len(pbs)} 個月）"
+        if sampling == "monthly"
+        else "TWSE BWIBBU／TPEx peQryStock 個股每日股價淨值比"
+    )
     return {"pb": cur, "pct": pct, "zone": zone, "p10": round(qs[0], 2), "p25": round(q4[0], 2),
             "median": round(statistics.median(pbs), 2), "p75": round(q4[2], 2), "p90": round(qs[-1], 2),
-            "from": rows[0]["date"], "to": rows[-1]["date"], "days": len(pbs),
-            "src": "TWSE BWIBBU／TPEx peQryStock 個股每日股價淨值比"}
+            "from": d_from, "to": d_to, "days": len(pbs), "sampling": sampling,
+            "src": src_label}
 
 
 def industry_benchmark(store: Store, industry: str | None) -> dict | None:

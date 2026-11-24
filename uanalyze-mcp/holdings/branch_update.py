@@ -43,7 +43,7 @@ def analyze(store: Store, code: str, date: str) -> dict:
         by_branch[bid] = [dict(r) for r in store.db.execute(
             "SELECT * FROM br_daily WHERE code=? AND branch_id=? AND date>=? AND date<=? ORDER BY date",
             (code, bid, start, date))]
-    keys = br.find_key_branches(by_branch, names, store.series("prices", code, 400))
+    keys = br.find_key_branches(by_branch, names, store.adjusted_prices(code, 400))
     return {"candidates": len(names), "branches": keys}
 
 

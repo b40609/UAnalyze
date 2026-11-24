@@ -30,6 +30,9 @@
   2. 全市場選股與路由器預設隔離「營建一次性交屋脈衝暴衝」；將 `電子通路業` 獨立為 `tech_distributor`、串聯 `peers.py` 16 條供應鏈圖譜與 `ontology.py`（單一真相源 `CYCLICAL_CODES_MAP`）、對齊 `us_supply_chain.py` 美股 SEC 錨點鍵名；修補 `non_op_trap` 負數邊界與滿手現金生息好公司區辨；低 `fin` 覆蓋率時強制區隔 Stage A 待補抓與 Stage B 已驗證名單。
   3. 建立 `Store.unified_prices`／`adjusted_prices` 消滅非持股價格孤島並導入官方除權息減資還原均線與分點擇時；補齊純公開版 `card.py` 林區分類、估值足球場與 5×5 敏感度矩陣；`crash.py` 導入 2012 年後新掛牌分齡雙軌制（`emerging_growth_rows`）；`factor_lab.py` 強制 `point_in_time=True` 零前視偏差、`backtest.py` 納入谷底有報價而 1 年後失聯樣本 `-100%` 歸零下界稽核。
   4. 根目錄建立 `AGENTS.md`、`CLAUDE.md`、`.mcp.json` 強制揭露「選股漏斗透明帳本（`funnel_summary`）」並收斂舊入口至 5.0 引擎；新增四層自動化不變量稽核閘門 `uanalyze-mcp/test_system_invariants.py`（掛入 `run_daily.ps1`）。
+  5. 2026-11-24 完成 5.5 A＋B＋C 補齊與實測驗證：
+     - **A（離線前端與核心引擎對齊）**：`build.py`（`line 88`）與 `branch_update.py`（`line 46`）技術指標與分點擇時改採 `Store.adjusted_prices(...)` 除權息減資還原價（持股 `mv`/`pnl` 維持真實未還原收盤）；`workbench.py`／`research_workbench.html` 補齊 `implied_g_pct`、`exclConst` 營建預設隔離、選股漏斗透明帳本（`funnel_summary`）、`Near-Misses`、雙軌 DCF（軌道 A 會計 EPS vs 軌道 B ROIC 再投資校準 `1 - (g ÷ ROIC)`＋淨現金調整）及美股 7 巨頭 SEC 錨點呈現；`crash.py`／`crash_dashboard.html` 導入 2012 後新掛牌分齡雙軌（`emerging_growth_rows`）；`card.py` 新增月底抽樣 5 年 PE／PB 河流圖相容邏輯（跨度 `>= 36` 月且樣本 `>= 36`）；四份 HTML 模板全面對齊行動端 WebKit 底線並通過 Playwright WebKit（iPhone 15）4 頁實測（0 溢位、0 小字、0 JS 錯誤）。
+     - **B＋C（公開資料底座補齊至 `2026-11-24`）**：`revenue` 擴充至 36 個月（`69,866` 列、`1,989` 檔、`2023-11`～`2026-10`）；`market_quotes` 補齊至 65 交易日（`127,575` 列、`2,000` 檔、`2026-08-19`～`2026-11-24`，60MA 寬度正常輸出 `8.3%`）；`per` 補齊 61 個月底全市場抽樣（`180,881` 列、`2,037` 檔、`2021-11-30`～`2026-11-24`，`>= 500` 檔天數 `81` 天，驗證 `3017`/`6187` 河流圖與足球場完整）；Stage B 聯集 136 檔完成 `40` 檔齊備（`fin` `57` 檔、`fin_detail` `40` 檔，含 `3017`/`6187`/`3324`/`2308`/`2360`/重電 6 檔等），`7856` 查無 5 季全期損益表，其餘 `95` 檔因 `mopsov.twse.com.tw` 連續出現 `WinError 10054` 遠端斷線而依限流紅線中止，待冷卻後可以 `UANALYZE_PUBLIC_MIN_INTERVAL=10 python -X utf8 -m holdings.deep_events --deep <代號> --fetch` 分批續補。
 
 ## 離線測試
 

@@ -166,6 +166,25 @@ with tempfile.TemporaryDirectory() as tmp:
     check("無 holdings-*.csv 建置 research.html 成功且自動隱藏個人持股外掛",
           out1.exists() and '"has_holdings":false' in html1 and "3017" in html1 and "3324" in html1)
 
+    # 驗證 _slim_stock_row 含 ig / con / roic / bm / eps，highlights 含 funnel_summary，且美股 SEC 錨點可正常掛載
+    slim_sample = wb._slim_stock_row({
+        "code": "3017", "name": "奇鋐", "industry": "電腦及週邊設備業", "business_model_id": "spec_upgrade_mfg",
+        "business_model": "規格升級製造", "price": 1400.0, "pe": 25.0, "implied_g_pct": 18.5,
+        "is_construction": False, "roic_approx_pct": 24.0, "ttm_eps": 56.0,
+    })
+    st.upsert("us_sec_facts", [
+        {"ticker": "NVDA", "end_date": "2026-07-26", "fiscal_label": "2026Q2 (FY27Q2)", "form": "10-Q",
+         "rev_q": 30000.0, "capex_q": 1000.0, "cogs_q": 7500.0, "inv_end": 6500.0, "inv_fg": 2500.0,
+         "capex_intensity_pct": 3.3, "inv_to_sales_ratio": 0.217, "filed": "2026-08-28", "src": "test"},
+    ])
+    payload_check = wb.build_research_payload(st, private_dir=priv_no_hold, ledger_path=led_f, factor_lab_min_coverage=10)
+    check("workbench payload 補齊雙軌 DCF 與漏斗欄位（ig/con/roic/bm/eps/funnel_summary/us_customers）",
+          "ig" in slim_sample and slim_sample["ig"] == 18.5 and slim_sample["con"] == 0
+          and all(k in slim_sample for k in ("roic", "bm", "eps"))
+          and "funnel_summary" in (payload_check["highlights"].get("three_margins_up") or {})
+          and payload_check["us_customers"]["ready"] is True
+          and "liquid_cooling" in payload_check["us_customers"]["companies"]["NVDA"]["tw_chains"])
+
     priv_with_hold = Path(tmp) / "priv_hold"
     (priv_with_hold / "dashboard").mkdir(parents=True)
     (priv_with_hold / "holdings-2026-11-24.csv").write_text("帳戶,名稱,類別,市價,均價,股數,損益,報酬率%\nA,奇鋐,現股,1400,1000,1000,400000,40\n", encoding="utf-8")
@@ -200,6 +219,16 @@ check("research_workbench.html 符合 OmniKit 行動端 WebKit 工程底線（�
       and "font-size:16px" in tpl_html
       and "overscroll-behavior:contain" in tpl_html
       and "touch-action:pan-y" in tpl_html)
+
+presets_block = tpl_html.split("const STRATEGY_PRESETS = {")[1].split("};")[0]
+check("research_workbench.html 具備漏斗透明帳本、營建隔離、雙軌 DCF 函式且已移除預設 PE 硬上限",
+      "exclConst" in tpl_html
+      and "選股漏斗透明帳本" in tpl_html
+      and "Near-Misses" in tpl_html
+      and "dcfFcfCalibratedBreakdown" in tpl_html
+      and "impliedGrowthFcfCalibrated" in tpl_html
+      and "排除營建交屋脈衝" in tpl_html
+      and "k: 'pe'" not in presets_block)
 
 # CLI --help 防呆
 for mod_name, mod in [("research_lab", rl), ("workbench", wb)]:

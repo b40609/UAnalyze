@@ -101,10 +101,19 @@ tbody tr:hover{background:var(--raised)}
 tbody tr.hl{background:var(--accent-weak)}
 
 .badge{display:inline-block;padding:2px 7px;border-radius:6px;font-size:11px;font-weight:600;border:1px solid var(--line2);background:var(--raised);color:var(--text2)}
-.badge.good{color:var(--good);border-color:rgba(35,108,72,.35);background:var(--good-weak)}
+.badge.good,.badge.ok{color:var(--good);border-color:rgba(35,108,72,.35);background:var(--good-weak)}
 .badge.bad{color:var(--bad);border-color:rgba(178,55,42,.35);background:var(--bad-weak)}
 .badge.warn{color:var(--warn);border-color:rgba(150,96,16,.35);background:var(--warn-weak)}
 .badge.accent{color:var(--accent);border-color:rgba(34,71,122,.35);background:var(--accent-weak)}
+.badge.neu{color:var(--text2);border-color:var(--line2);background:var(--raised)}
+.kpi-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+@media (max-width:860px){.kpi-row{grid-template-columns:1fr}}
+.funnel-box{background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:12px}
+.funnel-steps{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px}
+.f-step{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:6px;background:var(--surface);border:1px solid var(--line);font-size:11px}
+.nm-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:8px}
+@media (max-width:860px){.nm-grid{grid-template-columns:1fr}}
+.nm-card{background:var(--raised);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px}
 
 /* Sliders & DCF Bars */
 .slider-row{margin-bottom:10px}
@@ -152,6 +161,7 @@ const state = {
   minGm: '',
   minRoe: '',
   maxPe: '',
+  exclConst: true,
   exclNonOp: true,
   exclCyc: false,
   newHighOnly: false,
@@ -166,7 +176,9 @@ const state = {
   dcfDeltaGm: 0,
   dcfDeltaOpex: 0,
   dcfWacc: 10,
-  dcfG2: 2,
+  dcfG2: 5,
+  dcfNetCash: 0,
+  dcfMatrixTrack: 'eps',
   // Tab 3: Debate & Ledger
   debateMode: 'single', // single | h2h | challenge
   debCodeA: '3324',
@@ -249,6 +261,84 @@ function impliedGrowth(price, eps, g2 = 0.02, r = 0.10, gt = 0.02) {
   return +((lo + hi) / 2 * 100).toFixed(1);
 }
 
+function defaultRoicForModel(bm) {
+  return ({
+    asset_light_design_retail: 28.0,
+    moat_heavy_capex: 22.0,
+    spec_upgrade_mfg: 20.0,
+    custom_equipment: 18.0,
+    general_operating: 15.0,
+    tech_distributor: 12.0,
+    commodity_cyclical: 12.0,
+    construction_project: 12.0,
+  })[bm || ''] || 15.0;
+}
+
+function dcfFcfCalibratedBreakdown(eps, g1, g2 = 0.02, r = 0.10, gt = 0.02, roicPct = null, netCashPerShare = 0, bmId = '') {
+  if (!eps || eps <= 0 || r <= gt) return null;
+  let effRoic, roicSource;
+  if (roicPct !== null && roicPct !== undefined && roicPct > 0) {
+    effRoic = Math.max(gt * 100 + 3.0, Math.min(65.0, +roicPct));
+    roicSource = `財報 ROIC 近似 ${Number(roicPct).toFixed(1)}%（夾限 ${effRoic.toFixed(1)}%）`;
+  } else {
+    effRoic = defaultRoicForModel(bmId);
+    roicSource = `無財報 ROIC，採商業模式基準常模 ${effRoic.toFixed(1)}%`;
+  }
+  const roicDec = effRoic / 100.0;
+  const reinv15 = g1 > 0 ? Math.max(0.0, Math.min(0.85, g1 / roicDec)) : 0.0;
+  const reinv610 = g2 > 0 ? Math.max(0.0, Math.min(0.80, g2 / roicDec)) : 0.0;
+  const reinvTv = gt > 0 ? Math.max(0.0, Math.min(0.75, gt / roicDec)) : 0.0;
+  let pv15 = 0, pv610 = 0, e = eps, eps5 = eps;
+  for (let t = 1; t <= 10; t++) {
+    if (t <= 5) {
+      e *= (1 + g1);
+      if (t === 5) eps5 = e;
+      pv15 += (e * (1 - reinv15)) / Math.pow(1 + r, t);
+    } else {
+      e *= (1 + g2);
+      pv610 += (e * (1 - reinv610)) / Math.pow(1 + r, t);
+    }
+  }
+  const pvTv = (e * (1 + gt) * (1 - reinvTv) / (r - gt)) / Math.pow(1 + r, 10);
+  const opTotal = pv15 + pv610 + pvTv;
+  const nc = Number(netCashPerShare) || 0;
+  const total = Math.max(0, opTotal + nc);
+  return {
+    total: +total.toFixed(2),
+    operatingPv: +opTotal.toFixed(2),
+    netCash: +nc.toFixed(2),
+    pv15: +pv15.toFixed(2),
+    pv610: +pv610.toFixed(2),
+    pvTv: +pvTv.toFixed(2),
+    tvShare: opTotal > 0 ? +(pvTv / opTotal * 100).toFixed(1) : 0,
+    roicUsed: +effRoic.toFixed(1),
+    roicSource,
+    reinv15Pct: +(reinv15 * 100).toFixed(1),
+    reinv610Pct: +(reinv610 * 100).toFixed(1),
+    reinvTvPct: +(reinvTv * 100).toFixed(1),
+    eps5: +eps5.toFixed(2),
+  };
+}
+
+function impliedGrowthFcfCalibrated(price, eps, g2 = 0.02, r = 0.10, gt = 0.02, roicPct = null, netCashPerShare = 0, bmId = '') {
+  if (!price || price <= 0 || !eps || eps <= 0 || r <= gt) return null;
+  const effRoic = (roicPct !== null && roicPct !== undefined && roicPct > 0)
+    ? Math.max(gt * 100 + 3.0, Math.min(65.0, +roicPct))
+    : defaultRoicForModel(bmId);
+  let lo = -0.50;
+  let hi = Math.min(1.50, Math.max(0.35, (effRoic / 100.0) * 0.95));
+  const vLo = dcfFcfCalibratedBreakdown(eps, lo, g2, r, gt, roicPct, netCashPerShare, bmId);
+  const vHi = dcfFcfCalibratedBreakdown(eps, hi, g2, r, gt, roicPct, netCashPerShare, bmId);
+  if (!vLo || !vHi || vLo.total > price || vHi.total < price) return null;
+  for (let i = 0; i < 65; i++) {
+    const mid = (lo + hi) / 2;
+    const vm = dcfFcfCalibratedBreakdown(eps, mid, g2, r, gt, roicPct, netCashPerShare, bmId);
+    if (!vm) return null;
+    if (vm.total < price) lo = mid; else hi = mid;
+  }
+  return +((lo + hi) / 2 * 100).toFixed(1);
+}
+
 function industryBaseRate(ind, targetG) {
   const arr = (D.ind_growth || {})[ind];
   if (!arr || arr.length < 5 || targetG === null || targetG === undefined) return null;
@@ -258,80 +348,172 @@ function industryBaseRate(ind, targetG) {
   return { n: arr.length, pct, med };
 }
 
-// ── 策略規則（前端毫秒篩選＋±20% 梯度） ──
+// ── 策略規則（前端毫秒篩選＋±20% 梯度＋漏斗帳本＋遺珠診斷；預設不設靜態 PE 硬上限） ──
 const STRATEGY_PRESETS = {
   three_margins_up: { label: '三率雙升排雷', sort: 'omy', rules: [
-    { k: 'gmy', op: '>=', t: 1.0 }, { k: 'omy', op: '>=', t: 1.0 },
-    { k: 'pur', op: '>=', t: 80.0 }, { k: 'cy', op: '>=', t: 10.0 }, { k: 'pe', op: '<=', t: 28.0, pos: true },
+    { k: 'gmy', lbl: '毛利率年增', op: '>=', t: 1.0, u: '點' },
+    { k: 'omy', lbl: '營益率年增', op: '>=', t: 1.0, u: '點' },
+    { k: 'pur', lbl: '本業獲利純度', op: '>=', t: 80.0, u: '%' },
+    { k: 'cy', lbl: '累計月營收年增', op: '>=', t: 10.0, u: '%' },
   ]},
   opex_flywheel: { label: '營業費用飛輪', sort: 'opx', rules: [
-    { k: 'rqy', op: '>=', t: 15.0 }, { k: 'opx', op: '>=', t: 1.0 },
-    { k: 'omy', op: '>=', t: 1.0 }, { k: 'pur', op: '>=', t: 80.0 },
+    { k: 'rqy', lbl: '單季營收年增', op: '>=', t: 15.0, u: '%' },
+    { k: 'opx', lbl: '費用率稀釋', op: '>=', t: 1.0, u: '點' },
+    { k: 'omy', lbl: '營益率年增', op: '>=', t: 1.0, u: '點' },
+    { k: 'pur', lbl: '本業獲利純度', op: '>=', t: 80.0, u: '%' },
   ]},
   roic_moat: { label: 'ROIC 護城河', sort: 'roic', rules: [
-    { k: 'roic', op: '>=', t: 12.0 }, { k: 'roe', op: '>=', t: 15.0 },
-    { k: 'gm', op: '>=', t: 25.0 }, { k: 'pur', op: '>=', t: 80.0 }, { k: 'pe', op: '<=', t: 25.0, pos: true },
+    { k: 'roic', lbl: 'ROIC近似', op: '>=', t: 12.0, u: '%' },
+    { k: 'roe', lbl: 'TTM ROE', op: '>=', t: 15.0, u: '%' },
+    { k: 'gm', lbl: '單季毛利率', op: '>=', t: 25.0, u: '%' },
+    { k: 'pur', lbl: '本業獲利純度', op: '>=', t: 80.0, u: '%' },
   ]},
   revenue_breakout: { label: '月營收爆發共振', sort: 'my', rules: [
-    { k: 'my', op: '>=', t: 25.0 }, { k: 'cy', op: '>=', t: 15.0 },
-    { k: 'acc', op: '>=', t: 5.0 }, { k: 'pe', op: '<=', t: 30.0, pos: true },
+    { k: 'my', lbl: '單月營收年增', op: '>=', t: 25.0, u: '%' },
+    { k: 'cy', lbl: '累計營收年增', op: '>=', t: 15.0, u: '%' },
+    { k: 'acc', lbl: '營收加速差', op: '>=', t: 5.0, u: '%' },
   ]},
   forensic_turnaround: { label: 'F-Score 體質防禦', sort: 'fs', rules: [
-    { k: 'fs', op: '>=', t: 5.0 }, { k: 'cr', op: '>=', t: 1.5 },
-    { k: 'dr', op: '<=', t: 55.0 }, { k: 'pb', op: '<=', t: 2.0, pos: true }, { k: 'cy', op: '>=', t: 0.0 },
+    { k: 'fs', lbl: 'F-Score', op: '>=', t: 5.0, u: '分' },
+    { k: 'cr', lbl: '流動比率', op: '>=', t: 1.5, u: '倍' },
+    { k: 'dr', lbl: '負債比率上限', op: '<=', t: 55.0, u: '%' },
+    { k: 'pb', lbl: '淨值比上限', op: '<=', t: 2.0, u: '倍', pos: true },
+    { k: 'cy', lbl: '累計營收抗衰退', op: '>=', t: 0.0, u: '%' },
   ]},
   all_market: { label: '全市場自由篩選', sort: 'cy', rules: [] },
 };
 
-function evalRule(s, rl, shift = 0) {
+function evalRuleGap(s, rl, shift = 0) {
   const v = s[rl.k];
-  if (v === null || v === undefined) return false;
-  if (rl.pos && v <= 0) return false;
+  if (v === null || v === undefined || Number.isNaN(v)) return { ok: false, gap: null };
+  if (rl.pos && v <= 0) return { ok: false, gap: null };
   const step = rl.t !== 0 ? Math.abs(rl.t) * 0.2 : 5.0;
   let thr = rl.t;
   if (shift !== 0) {
     if (rl.op === '>=') thr = rl.t + shift * step;
     if (rl.op === '<=') thr = rl.t - shift * step;
   }
-  return rl.op === '>=' ? v >= thr : v <= thr;
+  const gap = rl.op === '>=' ? +(v - thr).toFixed(2) : +(thr - v).toFixed(2);
+  return { ok: gap >= 0, gap, thr: +thr.toFixed(2) };
+}
+
+function evalRule(s, rl, shift = 0) {
+  return evalRuleGap(s, rl, shift).ok;
 }
 
 function getFilteredScreen() {
-  let pool = D.stocks || [];
+  const allStocks = D.stocks || [];
+  let pool = allStocks;
+  const trace = [{ stage: '全市場掃描母體', remaining: allStocks.length, dropped: 0 }];
+  let prevCnt = allStocks.length;
+  const recordStep = (stage) => {
+    const rem = pool.length;
+    trace.push({ stage, remaining: rem, dropped: Math.max(0, prevCnt - rem) });
+    prevCnt = rem;
+  };
+
   if (state.q.trim()) {
     const q = state.q.trim().toLowerCase();
     pool = pool.filter(s => s.c.includes(q) || s.n.toLowerCase().includes(q) || s.i.toLowerCase().includes(q));
+    recordStep(`關鍵字「${state.q.trim()}」`);
   }
   if (state.theme) {
     const ch = (D.chains || []).find(x => x.id === state.theme);
     if (ch) {
       const set = new Set(ch.members.map(m => m.code));
       pool = pool.filter(s => set.has(s.c));
+      recordStep(`供應鏈「${ch.name.split('（')[0]}」`);
     }
   }
-  if (state.industry) pool = pool.filter(s => s.i === state.industry);
-  if (state.exclNonOp) pool = pool.filter(s => !s.nop);
-  if (state.exclCyc) pool = pool.filter(s => !s.cyc);
-  if (state.newHighOnly) pool = pool.filter(s => s.nh === 1);
+  if (state.industry) {
+    pool = pool.filter(s => s.i === state.industry);
+    recordStep(`產業「${state.industry}」`);
+  }
+  const effExclConst = state.exclConst && !(state.industry && (state.industry.includes('營造') || state.industry.includes('營建')));
+  if (effExclConst) {
+    const beforeC = pool.length;
+    pool = pool.filter(s => !s.con && s.i !== '建材營造');
+    if (pool.length !== beforeC) recordStep('排除營建交屋脈衝股');
+  }
+  if (state.exclNonOp) {
+    pool = pool.filter(s => !s.nop);
+    recordStep('排除本業虧損／業外灌水');
+  }
+  if (state.exclCyc) {
+    const beforeCyc = pool.length;
+    pool = pool.filter(s => !s.cyc);
+    if (pool.length !== beforeCyc) recordStep('排除循環／通路低PE高峰');
+  }
+  if (state.newHighOnly) {
+    pool = pool.filter(s => s.nh === 1);
+    recordStep('月營收創庫內新高');
+  }
 
   const preset = STRATEGY_PRESETS[state.strategy] || STRATEGY_PRESETS.all_market;
-  const rules = [...preset.rules];
-  const pushRule = (k, op, raw, pos = false) => {
+  const rules = preset.rules.map(r => ({ ...r }));
+  const pushRule = (k, lbl, op, raw, u, pos = false) => {
     if (raw === '' || raw === null || raw === undefined) return;
     const t = Number(raw);
     if (Number.isNaN(t)) return;
     const idx = rules.findIndex(r => r.k === k);
-    const obj = { k, op, t, pos };
+    const obj = { k, lbl, op, t, u, pos };
     if (idx >= 0) rules[idx] = obj; else rules.push(obj);
   };
-  pushRule('cy', '>=', state.minCy);
-  pushRule('gm', '>=', state.minGm);
-  pushRule('roe', '>=', state.minRoe);
-  pushRule('pe', '<=', state.maxPe, true);
+  pushRule('cy', '累計月營收年增', '>=', state.minCy, '%');
+  pushRule('gm', '單季毛利率', '>=', state.minGm, '%');
+  pushRule('roe', 'TTM ROE', '>=', state.minRoe, '%');
+  pushRule('pe', '本益比上限', '<=', state.maxPe, '倍', true);
 
-  const std = rules.length ? pool.filter(s => rules.every(rl => evalRule(s, rl, 0))) : [...pool];
+  let curItems = [...pool];
+  for (const rl of rules) {
+    curItems = curItems.filter(s => evalRule(s, rl, 0));
+    const rem = curItems.length;
+    trace.push({ stage: `${rl.lbl} ${rl.op} ${rl.t}${rl.u}`, remaining: rem, dropped: Math.max(0, prevCnt - rem) });
+    prevCnt = rem;
+  }
+
+  const std = curItems;
   const tight = rules.length ? pool.filter(s => rules.every(rl => evalRule(s, rl, 1))).length : std.length;
   const relax = rules.length ? pool.filter(s => rules.every(rl => evalRule(s, rl, -1))).length : std.length;
+
+  // 差一項遺珠診斷（Near-Misses）
+  const nearMisses = [];
+  if (rules.length >= 2) {
+    for (const s of pool) {
+      const okNames = [];
+      const fails = [];
+      for (const rl of rules) {
+        const res = evalRuleGap(s, rl, 0);
+        if (res.ok) okNames.push(`${rl.lbl} ${s[rl.k]}${rl.u}`);
+        else fails.push({ rl, val: s[rl.k], gap: res.gap });
+      }
+      if (fails.length === 1 && fails[0].val !== null && fails[0].val !== undefined) {
+        const f0 = fails[0];
+        let ontoNote = '';
+        if (f0.rl.k === 'pe' && s.bm === 'spec_upgrade_mfg') ontoNote = '規格升級成長族群常出現估值中樞重估，可進雙軌 DCF 複核';
+        else if (f0.rl.k === 'pe' && s.bm === 'commodity_cyclical') ontoNote = '循環股谷底本益比偏高屬常態，改看 PB 與存銷比';
+        nearMisses.push({
+          s,
+          passedCount: okNames.length,
+          totalRules: rules.length,
+          passedSummary: okNames.join('、'),
+          failedRule: `${f0.rl.lbl}（實際 ${f0.val}${f0.rl.u}，門檻 ${f0.rl.op} ${f0.rl.t}${f0.rl.u}）`,
+          absRelGap: f0.gap !== null ? Math.abs(f0.gap) / Math.max(Math.abs(f0.rl.t), 1.0) : 999,
+          ontoNote,
+        });
+      }
+    }
+    nearMisses.sort((a, b) => (a.absRelGap - b.absRelGap) || (b.passedCount - a.passedCount));
+  }
+  const topNearMisses = nearMisses.slice(0, 8);
+
+  let funnelSummary = `全市場 ${allStocks.length.toLocaleString()} 檔`;
+  if (trace.length > 1) {
+    funnelSummary += ' → ' + trace.slice(1).map(st => `${st.stage} 剩 ${st.remaining.toLocaleString()} 檔（-${st.dropped.toLocaleString()}）`).join(' → ');
+  }
+  if (topNearMisses.length > 0) {
+    funnelSummary += `（另附差一項遺珠 ${topNearMisses.length} 檔）`;
+  }
 
   const sk = state.sortKey || preset.sort || 'cy';
   const dir = state.sortDir;
@@ -344,7 +526,7 @@ function getFilteredScreen() {
   const indCnt = {};
   for (const s of std) indCnt[s.i] = (indCnt[s.i] || 0) + 1;
   const sectors = Object.entries(indCnt).sort((a, b) => b[1] - a[1]).slice(0, 6);
-  return { rows: std, tight, relax, sectors };
+  return { rows: std, tight, relax, sectors, funnelTrace: trace, funnelSummary, nearMisses: topNearMisses, effExclConst };
 }
 
 // ── 前端思辨引擎（與 Python research_lab.py 同口徑，支援全市場 1,986 檔即時切換） ──
@@ -389,7 +571,7 @@ function buildDebateFor(code) {
 
 // ── Renderers ─────────────────────────────────────────────────────────────
 function renderScreenTab() {
-  const { rows, tight, relax, sectors } = getFilteredScreen();
+  const { rows, tight, relax, sectors, funnelTrace, funnelSummary, nearMisses } = getFilteredScreen();
   const industries = [...new Set((D.stocks || []).map(s => s.i))].sort();
   const presetBtns = Object.entries(STRATEGY_PRESETS).map(([k, v]) =>
     `<button class="chip ${state.strategy === k ? 'active' : ''}" data-act="strategy" data-arg="${esc(k)}">${esc(v.label)}</button>`
@@ -416,13 +598,38 @@ function renderScreenTab() {
       <td class="num ${s.nop ? 'bad' : ''}">${fmt(s.pur, '%')}${s.nop ? '▲' : ''}</td>
       <td class="num">${s.fs !== null ? `${s.fs}/${s.fsm}` : '—'}</td>
       <td class="num ${s.cyc ? 'warn' : ''}">${fmt(s.pe)}${s.cyc ? '▲循環' : ''}</td>
+      <td class="num">${fmt(s.ig, '%')}</td>
       <td class="num ${clsNum(s.f20)}">${s.f20 !== null ? Math.round(s.f20).toLocaleString() : '—'}</td>
       <td class="left">
         <button class="btn sm" data-act="jumpDcf" data-arg="${esc(s.c)}">估值</button>
         <button class="btn sm" data-act="jumpDebate" data-arg="${esc(s.c)}">思辨</button>
       </td>
     </tr>
-  `).join('') || '<tr><td colspan="12" class="left muted">目前門檻下 0 檔符合，請放寬上方篩選條件或切換其他策略。</td></tr>';
+  `).join('') || '<tr><td colspan="13" class="left muted">目前門檻下 0 檔符合，請放寬上方篩選條件或切換其他策略。</td></tr>';
+
+  const funnelStepsHtml = funnelTrace.map((st, idx) =>
+    `<span class="f-step">${idx === 0 ? '' : '→ '}<b>${esc(st.stage)}</b> <span class="num">${st.remaining.toLocaleString()}</span>${idx > 0 ? ` <span class="muted num">(-${st.dropped.toLocaleString()})</span>` : ''}</span>`
+  ).join('');
+
+  const nearMissHtml = nearMisses.length ? `
+    <div style="margin-top:12px">
+      <h3>差一項遺珠診斷（Near-Misses：僅差 1 項條件即可通過，最多顯示 8 檔）</h3>
+      <div class="nm-grid">
+        ${nearMisses.map(nm => `
+          <div class="nm-card">
+            <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+              <div><b>${esc(nm.s.c)} ${esc(nm.s.n)}</b> <span class="muted">${esc(nm.s.i)}</span> <span class="badge accent">${nm.passedCount}/${nm.totalRules}</span></div>
+              <div>
+                <button class="btn sm" data-act="jumpDcf" data-arg="${esc(nm.s.c)}">估值</button>
+                <button class="btn sm" data-act="jumpDebate" data-arg="${esc(nm.s.c)}">思辨</button>
+              </div>
+            </div>
+            <div style="margin-top:4px;color:var(--bad)">僅差：${esc(nm.failedRule)}</div>
+            ${nm.ontoNote ? `<div class="muted" style="margin-top:2px">本體論提醒：${esc(nm.ontoNote)}</div>` : ''}
+          </div>
+        `).join('')}
+      </div>
+    </div>` : '';
 
   return `
     <div class="panel">
@@ -451,7 +658,8 @@ function renderScreenTab() {
         <div class="field" style="width:92px"><label>ROE >= %</label>
           <input type="number" step="5" value="${esc(state.minRoe)}" placeholder="選填" onchange="setFilter('minRoe',this.value)"></div>
         <div class="field" style="width:88px"><label>PE <= 倍</label>
-          <input type="number" step="2" value="${esc(state.maxPe)}" placeholder="選填" onchange="setFilter('maxPe',this.value)"></div>
+          <input type="number" step="2" value="${esc(state.maxPe)}" placeholder="不限" onchange="setFilter('maxPe',this.value)"></div>
+        <label class="chk"><input type="checkbox" ${state.exclConst ? 'checked' : ''} onchange="setFilter('exclConst',this.checked)">排除營建交屋脈衝</label>
         <label class="chk"><input type="checkbox" ${state.exclNonOp ? 'checked' : ''} onchange="setFilter('exclNonOp',this.checked)">排除業外灌水</label>
         <label class="chk"><input type="checkbox" ${state.exclCyc ? 'checked' : ''} onchange="setFilter('exclCyc',this.checked)">排除循環低PE</label>
         <label class="chk"><input type="checkbox" ${state.newHighOnly ? 'checked' : ''} onchange="setFilter('newHighOnly',this.checked)">創近月新高</label>
@@ -462,15 +670,20 @@ function renderScreenTab() {
         <div class="kpi"><div class="k-l">±20% 門檻彈性梯度</div><div class="k-v">${tight} / ${rows.length} / ${relax}</div><div class="k-s">收緊 20% ｜ 標準 ｜ 放寬 20%</div></div>
         <div class="kpi" style="grid-column:span 2"><div class="k-l">過關族群共振分布</div><div style="margin-top:6px;display:flex;gap:5px;flex-wrap:wrap">${sectorHtml}</div></div>
       </div>
+      <div class="funnel-box">
+        <div><b>選股漏斗透明帳本（Funnel Transparency Trace）</b>：<span class="muted">${esc(funnelSummary)}</span></div>
+        <div class="funnel-steps">${funnelStepsHtml}</div>
+      </div>
       <div class="table-scroll">
         <table>
           <thead><tr>
-            ${th('c', '代號／名稱', true)}${th('p', '收盤')}${th('cy', '累計營收年增')}${th('gm', '毛利率(YoY)')}${th('om', '營益率(YoY)')}${th('opx', '費用稀釋')}${th('roic', 'ROE / ROIC')}${th('pur', '本業純度')}${th('fs', 'F-Score')}${th('pe', 'PE')}${th('f20', '外資20日')}<th class="left nosort">深度操作</th>
+            ${th('c', '代號／名稱', true)}${th('p', '收盤')}${th('cy', '累計營收年增')}${th('gm', '毛利率(YoY)')}${th('om', '營益率(YoY)')}${th('opx', '費用稀釋')}${th('roic', 'ROE / ROIC')}${th('pur', '本業純度')}${th('fs', 'F-Score')}${th('pe', 'PE')}${th('ig', '隱含5Y成長')}${th('f20', '外資20日')}<th class="left nosort">深度操作</th>
           </tr></thead>
           <tbody>${bodyHtml}</tbody>
         </table>
       </div>
       ${rows.length > state.showLimit ? `<div style="margin-top:10px;text-align:center"><button class="btn" onclick="showMore()">載入更多（目前顯示 ${state.showLimit} / ${rows.length} 檔）</button></div>` : ''}
+      ${nearMissHtml}
     </div>
   `;
 }
@@ -506,7 +719,9 @@ function renderPkDcfTab() {
   const commProf = pkChain ? pkChain.commodity_profile : null;
   const pkRowsHtml = pkStocks.map(s => {
     const mm = pkMemberMeta[s.c] || {};
-    const imp = (s.p && s.eps > 0) ? impliedGrowth(s.p, s.eps, 0.02, 0.10, 0.02) : null;
+    const imp = (s.ig !== null && s.ig !== undefined)
+      ? s.ig
+      : ((s.p && s.eps > 0) ? impliedGrowth(s.p, s.eps, ['moat_heavy_capex', 'spec_upgrade_mfg', 'custom_equipment', 'asset_light_design_retail'].includes(s.bm) ? 0.05 : 0.02, 0.10, 0.02) : null);
     let shTxt = '—';
     if (sumNow > 0 && qRevs[s.c] && qRevs[s.c][latestQ] && qRevs[s.c][yagoQ]) {
       const shN = qRevs[s.c][latestQ] / sumNow * 100;
@@ -562,18 +777,26 @@ function renderPkDcfTab() {
       }
       const g1 = state.dcfRevCagr / 100, g2 = state.dcfG2 / 100, r = state.dcfWacc / 100, gt = 0.02;
       const bd = dcfBreakdown(adjEps, g1, g2, r, gt);
+      const nc = Number(state.dcfNetCash) || 0;
+      const bdFcf = dcfFcfCalibratedBreakdown(adjEps, g1, g2, r, gt, ds.roic, nc, ds.bm);
       const impBase = ds.p ? impliedGrowth(ds.p, baseEps, g2, r, gt) : null;
       const impAdj = ds.p ? impliedGrowth(ds.p, adjEps, g2, r, gt) : null;
+      const impFcf = ds.p ? impliedGrowthFcfCalibrated(ds.p, adjEps, g2, r, gt, ds.roic, nc, ds.bm) : null;
       const vsP = (bd && ds.p) ? +((bd.total / ds.p - 1) * 100).toFixed(1) : null;
+      const vsPFcf = (bdFcf && ds.p) ? +((bdFcf.total / ds.p - 1) * 100).toFixed(1) : null;
+      const trackGap = (bd && bdFcf && bd.total > 0) ? +((bdFcf.total / bd.total - 1) * 100).toFixed(1) : null;
       const brImp = industryBaseRate(ds.i, impBase);
       const brSim = industryBaseRate(ds.i, state.dcfRevCagr);
 
       const gAxis = [state.dcfRevCagr - 10, state.dcfRevCagr - 5, state.dcfRevCagr, state.dcfRevCagr + 5, state.dcfRevCagr + 10];
       const wMin = gt * 100 + 1;
       const wAxis = [...new Set([Math.max(wMin, state.dcfWacc - 2), Math.max(wMin, state.dcfWacc - 1), state.dcfWacc, state.dcfWacc + 1, state.dcfWacc + 2])];
+      const useFcfMat = state.dcfMatrixTrack === 'fcf';
       const matRows = wAxis.map(w => {
         const tds = gAxis.map(g => {
-          const b = dcfBreakdown(adjEps, g / 100, g2, w / 100, gt);
+          const b = useFcfMat
+            ? dcfFcfCalibratedBreakdown(adjEps, g / 100, g2, w / 100, gt, ds.roic, nc, ds.bm)
+            : dcfBreakdown(adjEps, g / 100, g2, w / 100, gt);
           if (!b) return '<td class="num">—</td>';
           const df = ds.p ? +((b.total / ds.p - 1) * 100).toFixed(0) : null;
           const isCur = (w === state.dcfWacc && g === state.dcfRevCagr);
@@ -609,16 +832,30 @@ function renderPkDcfTab() {
                 <button class="chip ${state.dcfG2 === 5 ? 'active' : ''}" onclick="setSlider('dcfG2',5)">5% 護城河成長</button>
               </div>
             </div>
+            <div class="field" style="margin-top:8px"><label>每股淨現金調整（元，負數＝淨負債，套用軌道 B）</label>
+              <input type="number" step="1" style="width:160px" value="${esc(state.dcfNetCash)}" onchange="setSlider('dcfNetCash',+this.value||0)"></div>
           </div>
           <div>
             <div class="grid-2" style="margin-bottom:10px">
-              <div class="kpi"><div class="k-l">推演 DCF 估值中樞</div><div class="k-v ${clsNum(vsP)}">${bd ? bd.total : '—'} 元</div><div class="k-s">相對現價 ${fmt(vsP, '%', true)} ｜ 第 5 年 EPS ${bd ? bd.eps5 : '—'}</div></div>
-              <div class="kpi"><div class="k-l">現價反推 5 年隱含成長</div><div class="k-v">${fmt(impBase, '%')} → ${fmt(impAdj, '%')}</div><div class="k-s">${brImp ? `同業 ${brImp.n} 家中 ${brImp.pct}% 達標（中位 ${brImp.med}%）` : '無同業基準率'}</div></div>
+              <div class="kpi">
+                <div class="k-l">軌道 A（優分析教學版・100% EPS 折現）</div>
+                <div class="k-v ${clsNum(vsP)}">${bd ? bd.total : '—'} 元</div>
+                <div class="k-s">相對現價 ${fmt(vsP, '%', true)} ｜ 第 5 年 EPS ${bd ? bd.eps5 : '—'} ｜ 隱含成長 ${fmt(impBase, '%')} → ${fmt(impAdj, '%')}</div>
+              </div>
+              <div class="kpi">
+                <div class="k-l">軌道 B（機構版・ROIC 校準 FCF 折現 ＋ 淨現金）</div>
+                <div class="k-v ${clsNum(vsPFcf)}">${bdFcf ? bdFcf.total : '—'} 元 <span class="muted" style="font-size:12px">(${fmt(trackGap, '% vs A', true)})</span></div>
+                <div class="k-s">相對現價 ${fmt(vsPFcf, '%', true)} ｜ 再投資率 ${bdFcf ? bdFcf.reinv15Pct : '—'}%（${bdFcf ? esc(bdFcf.roicSource) : '—'}）｜ 隱含成長 ${fmt(impFcf, '%')}</div>
+              </div>
             </div>
             <div class="kpi" style="margin-bottom:10px">
-              <div class="k-l">現值結構拆解（前 5 年 ${p1Pct}% ＋ 6～10 年 ${p2Pct}% ＋ 終值 ${p3Pct}%）</div>
+              <div class="k-l">現值結構拆解・軌道 A（前 5 年 ${p1Pct}% ＋ 6～10 年 ${p2Pct}% ＋ 終值 ${p3Pct}%）｜ ${brImp ? `同業 ${brImp.n} 家中 ${brImp.pct}% 達隱含增速（中位 ${brImp.med}%）` : '無同業基準率'}</div>
               <div class="pv-bar"><div class="pv-seg-1" style="width:${p1Pct}%"></div><div class="pv-seg-2" style="width:${p2Pct}%"></div><div class="pv-seg-3" style="width:${p3Pct}%"></div></div>
               <div class="k-s">${p3Pct >= 65 ? '<span class="warn">長久期警示：終值佔比 >= 65%，對折現率變動高度敏感。</span>' : '前 10 年現金流佔比健康。'} ${brSim ? `推演增速 ${state.dcfRevCagr}% 在同業有 ${brSim.pct}% 公司達成。` : ''}</div>
+            </div>
+            <div class="chips" style="margin-bottom:6px">
+              <button class="chip ${!useFcfMat ? 'active' : ''}" onclick="setSlider('dcfMatrixTrack','eps')">5×5 敏感度：軌道 A (100% EPS)</button>
+              <button class="chip ${useFcfMat ? 'active' : ''}" onclick="setSlider('dcfMatrixTrack','fcf')">5×5 敏感度：軌道 B (ROIC 校準 FCF)</button>
             </div>
             <div class="table-scroll">
               <table>
@@ -1238,7 +1475,7 @@ function setFlStrat(s) { state.flStrat = s; render(); }
 function setStrategy(s) { state.strategy = s; state.sortKey = STRATEGY_PRESETS[s].sort; state.sortDir = -1; state.showLimit = 50; render(); }
 function setFilter(k, v) { state[k] = v; state.showLimit = 50; render(); }
 function resetFilters() {
-  Object.assign(state, { q: '', theme: '', industry: '', minCy: '', minGm: '', minRoe: '', maxPe: '', exclNonOp: true, exclCyc: false, newHighOnly: false, showLimit: 50 });
+  Object.assign(state, { q: '', theme: '', industry: '', minCy: '', minGm: '', minRoe: '', maxPe: '', exclConst: true, exclNonOp: true, exclCyc: false, newHighOnly: false, showLimit: 50 });
   render();
 }
 function toggleSort(k) {
@@ -1253,7 +1490,8 @@ function selectDcf(c) {
     state.dcfCode = c;
     const s = STOCK_MAP.get(c);
     state.dcfRevCagr = (s.cy !== null && s.cy !== undefined) ? Math.max(-10, Math.min(30, Math.round(s.cy))) : 10;
-    state.dcfDeltaGm = 0; state.dcfDeltaOpex = 0;
+    state.dcfDeltaGm = 0; state.dcfDeltaOpex = 0; state.dcfNetCash = 0;
+    state.dcfG2 = ['moat_heavy_capex', 'spec_upgrade_mfg', 'custom_equipment', 'asset_light_design_retail'].includes(s.bm) ? 5 : 2;
   }
   render();
 }

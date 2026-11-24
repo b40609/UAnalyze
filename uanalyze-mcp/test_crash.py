@@ -145,6 +145,7 @@ st.upsert("names", [
     {"code": "2003", "market": "sii", "name": "低價地雷丙"},
     {"code": "2004", "market": "sii", "name": "抗跌防禦丁"},
     {"code": "2005", "market": "otc", "name": "新掛牌戊"},
+    {"code": "2006", "market": "sii", "name": "現代科技己"},
 ])
 st.upsert("revenue", [
     {"code": "2001", "date": "2026-10", "revenue": 1000, "yoy": 35.0, "mom": 5.0, "cum_yoy": 42.0, "industry": "半導體業", "src": U},
@@ -152,6 +153,7 @@ st.upsert("revenue", [
     {"code": "2003", "date": "2026-10", "revenue": 100, "yoy": -40.0, "mom": -5.0, "cum_yoy": -35.0, "industry": "通信網路業", "src": U},
     {"code": "2004", "date": "2026-10", "revenue": 900, "yoy": 3.0, "mom": 0.0, "cum_yoy": 4.0, "industry": "金融保險業", "src": U},
     {"code": "2005", "date": "2026-10", "revenue": 500, "yoy": 50.0, "mom": 8.0, "cum_yoy": 60.0, "industry": "半導體業", "src": U},
+    {"code": "2006", "date": "2026-10", "revenue": 700, "yoy": 45.0, "mom": 6.0, "cum_yoy": 52.0, "industry": "半導體業", "src": U},
 ])
 st.upsert("per", [
     {"code": "2001", "date": taiex_seq[-1]["date"], "pe": 16.5, "pb": 2.8, "yield": 3.5, "src": U},
@@ -159,6 +161,7 @@ st.upsert("per", [
     {"code": "2003", "date": taiex_seq[-1]["date"], "pe": None, "pb": 0.6, "yield": 0.0, "src": U},
     {"code": "2004", "date": taiex_seq[-1]["date"], "pe": 12.0, "pb": 1.2, "yield": 5.0, "src": U},
     {"code": "2005", "date": taiex_seq[-1]["date"], "pe": 22.0, "pb": 3.0, "yield": 2.0, "src": U},
+    {"code": "2006", "date": taiex_seq[-1]["date"], "pe": 24.0, "pb": 4.0, "yield": 1.5, "src": U},
 ])
 
 px_rows = []
@@ -209,10 +212,22 @@ recent_map = {
     "2003": (20.0, 15.0, 12.0, 10.0, 8.0),        # 低價 8 元且近 1 年 -60%（真殺地雷）
     "2004": (30.0, 32.0, 31.5, 31.0, 30.5),       # 抗跌僅 -4.7%
     "2005": (80.0, 140.0, 130.0, 120.0, 95.0),    # 新股無 2008~2018 歷史
+    "2006": (90.0, 150.0, 135.0, 125.0, 100.0),   # 2012 後新掛牌（含 2020/2022 現代股災）
 }
 for code, (p_1y, p_pk, p_3m, p_1m, p_last) in recent_map.items():
     for d_iso, val in ((d1y_d, p_1y), (peak_d, p_pk), (d3m_d, p_3m), (d1m_d, p_1m), (last_d, p_last)):
         px_rows.append({"code": code, "date": d_iso, "close": val, "src": U})
+
+# 填入 2006 現代股災（2020/2022）歷史價格
+for ev in cr.ALL_EVENTS:
+    if ev["id"] in ("2020_covid", "2022_rates"):
+        px_rows += [
+            {"code": "2006", "date": ev["peak"], "close": 100.0, "src": U},
+            {"code": "2006", "date": ev["trough"], "close": 50.0, "src": U},
+            {"code": "2006", "date": ev["m3"], "close": 70.0, "src": U},
+            {"code": "2006", "date": ev["m6"], "close": 85.0, "src": U},
+            {"code": "2006", "date": ev["y1"], "close": 95.0, "src": U},
+        ]
 
 st.upsert("crash_prices", px_rows)
 st.upsert("crash_adj", adj_rows)
@@ -241,8 +256,21 @@ md = cr.format_markdown(rep_all)
 with tempfile.TemporaryDirectory() as tmp:
     hp = cr.build_crash_html(st, out_path=Path(tmp) / "crash.html")
     html_txt = hp.read_text(encoding="utf-8")
-    check("互動 HTML 產出：已內嵌 classic4/all6 完整資料包",
-          "/*__DATA__*/null" not in html_txt and '"classic4"' in html_txt and '"all6"' in html_txt and "上游龍頭甲" in html_txt)
+    check("互動 HTML 產出：已內嵌 classic4/all6 完整資料包與分齡雙軌 emerging_growth_rows",
+          "/*__DATA__*/null" not in html_txt and '"classic4"' in html_txt and '"all6"' in html_txt
+          and "上游龍頭甲" in html_txt and '"emerging_growth_rows"' in html_txt and "2006" in html_txt)
+
+    # 行動端 WebKit CSS 底線靜態檢查（crash / dashboard / regime）
+    for tpl_name in ("crash_dashboard.html", "dashboard.html", "regime_dashboard.html"):
+        tpl_s = (Path(__file__).resolve().parent / "holdings" / tpl_name).read_text(encoding="utf-8")
+        no_vh = ("100vh" not in tpl_s and "72vh" not in tpl_s)
+        no_bg_fix = ("background-attachment:fixed" not in tpl_s.replace(" ", ""))
+        has_dvh = ("100dvh" in tpl_s)
+        has_touch = ("overscroll-behavior:contain" in tpl_s.replace(" ", "") and "touch-action:pan-y" in tpl_s.replace(" ", ""))
+        has_16px = ("font-size:16px" in tpl_s.replace(" ", ""))
+        check(f"{tpl_name} 行動端 WebKit CSS 底線（禁 100vh/72vh/bg-fixed，含 100dvh/捲動屬性/16px）",
+              no_vh and no_bg_fix and has_dvh and has_touch and has_16px,
+              f"vh={no_vh}, dvh={has_dvh}, touch={has_touch}, 16px={has_16px}")
 
     # 合規與純文字紅線檢查（零買賣禁語、零 LaTeX）
     combined_txt = md + "\n" + json.dumps(single, ensure_ascii=False)

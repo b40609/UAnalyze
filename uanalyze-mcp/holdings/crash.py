@@ -1051,6 +1051,7 @@ def build_crash_html(store: Store | None = None, *, out_path: Path = OUT_HTML) -
             "events": rep["events"],
             "summary": rep["summary"],
             "rows": rep["rows"],
+            "emerging_growth_rows": rep.get("emerging_growth_rows") or [],
         }
 
     bundle = {

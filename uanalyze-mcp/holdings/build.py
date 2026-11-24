@@ -85,7 +85,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     for h in holdings:
         m: dict = {}
         if h.code:
-            px = store.series("prices", h.code, PRICE_DAYS)
+            px = store.adjusted_prices(h.code, PRICE_DAYS)
             m.update(price_metrics(px))
             ki = keyall["stocks"].get(h.code)
             if ki is not None:

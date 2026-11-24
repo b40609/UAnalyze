@@ -46,7 +46,9 @@ def _slim_stock_row(r: dict[str, Any]) -> dict[str, Any]:
         "p": r.get("price"),
         "r20": r.get("ret_20d"),
         "pe": r.get("pe"),
+        "ig": r.get("implied_g_pct"),
         "pb": r.get("pb"),
+        "con": 1 if r.get("is_construction") else 0,
         "y": r.get("yield"),
         "cy": r.get("cum_yoy"),
         "my": r.get("yoy"),
@@ -189,6 +191,7 @@ def build_research_payload(
             picked = (non_const + [r for r in rows_sc if r not in non_const])[:3]
             highlights[st_key] = {
                 "total_matched": sc.get("passed_count", 0),
+                "funnel_summary": sc.get("funnel_summary"),
                 "top": [
                     {
                         "code": r["code"],

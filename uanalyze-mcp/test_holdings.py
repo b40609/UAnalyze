@@ -769,6 +769,97 @@ except ValueError:
     ban_blocked = True
 check("P2-11 回歸：debate.assert_clean_debate 執行期確實阻擋合規禁語與討好語", ban_blocked)
 
+# 11. 除權息還原回歸：build.build 與 branch_update.analyze（不觸發假大跌/假破年線，且真實市值用未還原收盤）
+from holdings import branch_update as bu_mod, card as card_mod
+
+with tempfile.TemporaryDirectory() as tmp_ex:
+    tmp_ex_p = Path(tmp_ex)
+    (tmp_ex_p / "holdings-2026-11-24.csv").write_text(
+        "帳戶,名稱,類別,市價,均價,股數,損益,報酬率%\nA,還原測試,現股,100,90,1000,10000,11.1\n", encoding="utf-8")
+    (tmp_ex_p / "ua").mkdir()
+    st_ex = Store(":memory:")
+    st_ex.upsert("names", [{"code": "2330", "market": "sii", "name": "還原測試"}])
+    # 建 260 個交易日：前 259 天收 110，最後一天除息 10 元平盤收 100（factor = 110/100 = 1.1）
+    td_ex = []
+    d_cur = dt.date(2025, 11, 1)
+    while len(td_ex) < 260:
+        if d_cur.weekday() < 5:
+            td_ex.append(d_cur.isoformat())
+        d_cur += dt.timedelta(days=1)
+    px_ex = []
+    for i, d_iso in enumerate(td_ex):
+        c_val = 110.0 if i < 259 else 100.0
+        px_ex.append({"code": "2330", "date": d_iso, "open": c_val, "high": c_val, "low": c_val, "close": c_val, "volume": 1000, "src": U})
+    st_ex.upsert("prices", px_ex)
+    st_ex.upsert("crash_adj", [{"code": "2330", "date": td_ex[-1], "kind": "ex", "pre_close": 110.0, "ref_price": 100.0, "factor": 1.1, "src": U}])
+    d_ex = B.build(store=st_ex, today=dt.date(2026, 11, 24), out=tmp_ex_p / "out", ua_dir=tmp_ex_p / "ua",
+                   holdings_csv=tmp_ex_p / "holdings-2026-11-24.csv")
+    row_ex = d_ex["rows"][0]
+    rules_ex = {a["rule"] for a in row_ex["alerts"]}
+    check("除權息還原（build.build）：除息平盤日 chg1d=0%、無假大跌/假破年線，且真實市值維持未還原 100 元×1000 股",
+          row_ex["m"]["chg1d"]["v"] == 0.0 and row_ex["m"]["vs_ma240"]["v"] == 0.0
+          and "big_drop" not in rules_ex and "ma240_break" not in rules_ex
+          and row_ex["mv"] == 100000 and row_ex["m"]["close"]["v"] == 100.0,
+          f"chg1d={row_ex['m']['chg1d']['v']}, mv={row_ex['mv']}, rules={rules_ex}")
+
+    # 分點擇時除權息還原回歸（除息日設在 td_ex[245]，買進日 td_ex[235]，20 日後 td_ex[255] 平盤除息應為 timing_pct=0；尾盤填息至 115 使 score > 0 留榜）
+    st_br = Store(":memory:")
+    px_br = []
+    for i, d_iso in enumerate(td_ex):
+        if i < 245:
+            c_val = 110.0
+        elif i <= 255:
+            c_val = 100.0
+        else:
+            c_val = 115.0
+        px_br.append({"code": "2330", "date": d_iso, "open": c_val, "high": c_val, "low": c_val, "close": c_val, "volume": 1000, "src": U})
+    st_br.upsert("prices", px_br)
+    st_br.upsert("crash_adj", [{"code": "2330", "date": td_ex[245], "kind": "ex", "pre_close": 110.0, "ref_price": 100.0, "factor": 1.1, "src": U}])
+    st_br.upsert("br_top", [{"code": "2330", "date": td_ex[-1], "period": "240d", "side": "buy", "rank": 1,
+                             "branch_id": "1470", "name": "摩根測試", "buy": 200, "sell": 0, "net": 200, "pct": 10.0, "src": U}])
+    st_br.upsert("br_daily", [{"code": "2330", "branch_id": "1470", "date": td_ex[235], "buy": 200, "sell": 0, "src": U}])
+    br_res = bu_mod.analyze(st_br, "2330", td_ex[-1])
+    check("除權息還原（branch_update.analyze）：跨除息平盤 20 日分點擇時 timing_pct=0.0%",
+          len(br_res["branches"]) == 1 and abs(br_res["branches"][0]["timing_pct"]) < 0.05,
+          str(br_res["branches"]))
+
+# 12. 河流圖月底抽樣回歸：48 個月月底抽樣 + 近期 20 天日資料（< 120 筆）仍可算出近 5 年 PE/PB 河流圖與足球場
+st_per = Store(":memory:")
+st_per.upsert("names", [{"code": "3017", "market": "sii", "name": "奇鋐"}, {"code": "9911", "market": "sii", "name": "不足樣本"}])
+st_per.upsert("revenue", [
+    {"code": "3017", "date": "2026-10", "revenue": 10000, "yoy": 40.0, "mom": 5.0, "cum_yoy": 35.0, "industry": "電腦及週邊設備業", "src": U},
+    {"code": "9911", "date": "2026-10", "revenue": 500, "yoy": 10.0, "mom": 1.0, "cum_yoy": 8.0, "industry": "其他", "src": U},
+])
+per_m_rows = []
+# 建 48 個月月底抽樣點（2022-11 ~ 2026-10，PE 由 15 遞增至 30）
+y0, m0 = 2022, 11
+for k in range(48):
+    ym_d = dt.date(y0 + (m0 + k - 1) // 12, (m0 + k - 1) % 12 + 1, 25).isoformat()
+    pe_v = 15.0 + (k / 47.0) * 15.0
+    pb_v = 3.0 + (k / 47.0) * 3.0
+    per_m_rows.append({"code": "3017", "date": ym_d, "pe": round(pe_v, 2), "pb": round(pb_v, 2), "yield": 1.5, "src": U})
+# 再補近期 2026-11 共 20 天高 PE（40 倍），總筆數 68 < 120 且不應讓最近 20 天稀釋 4 年中位數
+for dd in range(1, 21):
+    per_m_rows.append({"code": "3017", "date": f"2026-11-{dd:02d}", "pe": 40.0, "pb": 8.0, "yield": 1.2, "src": U})
+for dd in range(1, 26):
+    per_m_rows.append({"code": "9911", "date": f"2026-11-{dd:02d}", "pe": 12.0 + dd * 0.1, "pb": 1.5, "yield": 3.0, "src": U})
+st_per.upsert("per", per_m_rows)
+st_per.upsert("market_quotes", [{"code": "3017", "date": "2026-11-20", "market": "sii", "close": 680.0, "volume": 5000, "src": U}])
+
+pe_3017 = card_mod.pe_position(st_per, "3017")
+pb_3017 = card_mod.pb_position(st_per, "3017")
+card_3017 = card_mod.build_card("3017", st_per, ua=None, m=card_mod.market_metrics(st_per, "3017"))
+fb_ids_3017 = {b["id"] for b in (card_3017.get("football") or {}).get("bars", [])}
+pe_9911 = card_mod.pe_position(st_per, "9911")
+pb_9911 = card_mod.pb_position(st_per, "9911")
+check("河流圖月底抽樣回歸（card.py）：3017 48個月+20天日資料(<120)依月抽樣正常計算 PE/PB 河流圖且不被近月稀釋，足球場含 pe5y/pb5y",
+      pe_3017 is not None and pe_3017.get("sampling") == "monthly" and pe_3017.get("days") == 49
+      and pe_3017["median"] < 25.0 and pb_3017 is not None and pb_3017.get("sampling") == "monthly"
+      and {"pe5y", "pb5y"} <= fb_ids_3017,
+      f"pe_3017={pe_3017}, fb={fb_ids_3017}")
+check("河流圖樣本不足門檻維持：僅 25 筆日資料（< 120 且跨度 < 36 個月）不誤算河流圖",
+      pe_9911 is not None and "note" in pe_9911 and pb_9911 is None)
+
 
 def test_holdings_all_checks():
     failed = [name for name, cond in results if not cond]

@@ -2,11 +2,12 @@
 <html lang="zh-Hant-TW">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="icon" href="data:,">
 <title>持股總表</title>
 <style>
 :root{
+  --safe-top: env(safe-area-inset-top, 0px);
   --bg:#f6f6f4;--surface:#ffffff;--raised:#fbfbfa;--line:rgba(28,30,33,.09);--line2:rgba(28,30,33,.16);
   --text:#1c1e21;--text2:#55595f;--muted:#8a8e94;--accent:#22477a;--accent-weak:rgba(34,71,122,.08);
   --up:#b8382a;--down:#2c7650;--warn:#9a6412;--warn-weak:rgba(154,100,18,.10);
@@ -22,10 +23,15 @@
   --bg:#141517;--surface:#1b1c1f;--raised:#212226;--line:rgba(230,232,235,.08);--line2:rgba(230,232,235,.15);
   --text:#e7e8ea;--text2:#a9adb3;--muted:#767a80;--accent:#8fb0dc;--accent-weak:rgba(143,176,220,.10);
   --up:#e06a5a;--down:#5fb487;--warn:#d6a24a;--warn-weak:rgba(214,162,74,.12);}
+@supports (-webkit-touch-callout: none){
+  @media (display-mode: standalone){
+    body{padding-top:var(--safe-top);background:var(--bg)}
+  }
+}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-body{margin:0;padding:0;display:block;text-align:left;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans)}
-.wrap{width:100%;max-width:1600px;margin:0 auto;padding:24px 32px 48px}
+html,body{margin:0;padding:0;min-height:100dvh;display:block;text-align:left;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans);overflow-x:hidden;overscroll-behavior:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch}
+.wrap{width:100%;max-width:1600px;min-width:0;margin:0 auto;padding:24px 32px 48px}
 header{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:24px}
 h1{font-size:20px;font-weight:500;margin:0}
 .meta{color:var(--muted);font:12px/1.5 var(--mono)}
@@ -66,7 +72,7 @@ input[type=search]:focus,button:focus-visible,tr:focus-visible{outline:2px solid
 .seg button{height:30px;border:0;background:var(--surface);color:var(--text2);padding:0 12px;font:inherit;font-size:13px;cursor:pointer;transition:background-color .15s var(--ease),color .15s var(--ease)}
 .seg button+button{border-left:1px solid var(--line2)}
 .seg button[aria-pressed=true]{background:var(--accent-weak);color:var(--accent)}
-.tablebox{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:auto}
+.tablebox{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:auto;max-width:100%;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain}
 table{border-collapse:collapse;width:100%;min-width:1280px}
 th,td{padding:0 10px;height:36px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:right}
 th:first-child,td:first-child,th.left,td.left{text-align:left}
@@ -303,6 +309,14 @@ details.pl-fold[open] summary::after{content:'收合 ▾'}
 .pl-gh.high{color:var(--up)}.pl-gh.mid{color:var(--warn)}.pl-gh.good{color:var(--down)}.pl-gh.moon{color:var(--accent)}
 .pl-gap-box{padding:10px 12px;border-radius:9px;background:var(--warn-weak);border:1px solid rgba(154,100,18,.28);font-size:13px;line-height:1.55;color:var(--text)}
 @media (max-width:900px){.wrap{padding:14px}.stats{grid-template-columns:1fr 1fr}.grid2,.rv-buckets,.rv-grid2,.stress-grid,.net-grid,.ic-grid,.ic-sides{grid-template-columns:1fr}.rv-vitals,.xray-kpis,.sb-kpis{grid-template-columns:1fr 1fr}.rv-p6{grid-template-columns:1fr 1fr}.kv{grid-template-columns:1fr}.vmwrap{margin-left:0}.pl-lamps,.pl-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}.pl-moods{grid-template-columns:1fr}}
+@media (max-width:767px){
+  .card,.rv-card,.rv-hero,.rv-b,.kpi-mini,.pl-sec,.pl-hero{min-width:0;max-width:100%}
+  input,select,textarea{font-size:16px!important;min-height:44px}
+  input[type=search]{width:100%;max-width:100%}
+  input[type=checkbox]{min-height:20px;width:20px;height:20px}
+  .seg{flex-wrap:wrap;max-width:100%}
+  .seg button{min-height:38px}
+}
 @media (max-width:360px){.pl-lamps,.pl-kpis{grid-template-columns:1fr}}
 </style>
 </head>
