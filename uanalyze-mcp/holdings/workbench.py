@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .factor_lab import run_factor_lab
 from .fundamentals import STRATEGIES, compute_market_fundamentals
 from .peers import COMMODITY_SENSITIVITY_PROFILES, load_supply_chains
 from .portfolio import PRIVATE, has_holdings_csv
@@ -54,6 +55,7 @@ def _slim_stock_row(r: dict[str, Any]) -> dict[str, Any]:
         "gm": r.get("gross_margin_q"),
         "gmy": r.get("gm_yoy_pp"),
         "om": r.get("op_margin_q"),
+        "omt": r.get("op_margin_ttm"),
         "omy": r.get("om_yoy_pp"),
         "nm": r.get("net_margin_q"),
         "opx": r.get("opex_dilution_pp"),
@@ -108,6 +110,7 @@ def build_research_payload(
     today: dt.date | None = None,
     private_dir: Path = PRIVATE,
     ledger_path: Path = THESIS_LEDGER_PATH,
+    factor_lab_min_coverage: int = 1400,
 ) -> dict[str, Any]:
     """組裝全市場研究與思辨主工作檯所需之完整本機 JSON 載荷（零外網、免持股檔）。"""
     store = store or Store()
@@ -149,6 +152,11 @@ def build_research_payload(
     }
 
     ledger_audit = audit_thesis_ledger(store, path=ledger_path)
+    factor_lab = None
+    try:
+        factor_lab = run_factor_lab(store, min_market_coverage=factor_lab_min_coverage)
+    except Exception as e:
+        factor_lab = {"ready": False, "error": f"因子勝率實驗室計算異常：{e}"}
     chains = load_supply_chains()
     # 整理給前端使用的精簡供應鏈結構
     chains_slim = [
@@ -180,6 +188,7 @@ def build_research_payload(
         "q_revs": _collect_share_map(store),
         "ind_growth": ind_growth,
         "ledger": ledger_audit,
+        "factor_lab": factor_lab,
         "stocks": slim_stocks,
         "disclaimer": DISCLAIMER,
     }
@@ -192,9 +201,16 @@ def build_research_workbench(
     today: dt.date | None = None,
     private_dir: Path = PRIVATE,
     ledger_path: Path = THESIS_LEDGER_PATH,
+    factor_lab_min_coverage: int = 1400,
 ) -> Path:
     """產出免持股單頁離線互動工作檯 private/dashboard/research.html。"""
-    payload = build_research_payload(store, today=today, private_dir=private_dir, ledger_path=ledger_path)
+    payload = build_research_payload(
+        store,
+        today=today,
+        private_dir=private_dir,
+        ledger_path=ledger_path,
+        factor_lab_min_coverage=factor_lab_min_coverage,
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     tpl_path = HERE / "research_workbench.html"
     tpl = tpl_path.read_text(encoding="utf-8")

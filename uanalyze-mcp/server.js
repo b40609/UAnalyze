@@ -573,6 +573,19 @@ const TOOLS = [
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
     }
+  },
+  {
+    name: "uanalyze_factor_lab",
+    description: "（5.0 Stage 4 實證實驗室）嚴格 Point-in-Time（無前視偏差）全市場基本面因子與策略歷史勝率實驗室：對齊台股法定財報公告日後首交易日，以官方除權息／減資還原報酬實證對比全市場基準、未排雷高 ROE、排雷 ROIC 護城河、三率雙升、營業費用飛輪、F-Score 防禦與業外／循環高峰警戒池於 1Q／2Q／4Q 持有期之真實勝率、中位數報酬、超額 Alpha 與踩雷率",
+    inputSchema: {
+      type: "object",
+      properties: {
+        horizon: { type: "string", enum: ["all", "1Q", "2Q", "4Q"], description: "選填：檢視持有期（all 全部 / 1Q 一季 / 2Q 兩季 / 4Q 一年），預設 all" },
+        update: { type: "boolean", description: "選填：是否先從官方公開來源斷點續抓補齊多季財報與公告日歷史收盤（永久快取），預設 false" },
+        quarters: { type: "number", description: "選填：update=true 時目標補齊之財報季數（6～20），預設 16" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
   }
 ];
 
@@ -585,8 +598,10 @@ function runPythonTool(toolName, argsObj) {
     });
     let out = '';
     let err = '';
-    py.stdout.on('data', d => out += d.toString('utf8'));
-    py.stderr.on('data', d => err += d.toString('utf8'));
+    py.stdout.setEncoding('utf8');
+    py.stderr.setEncoding('utf8');
+    py.stdout.on('data', d => out += d);
+    py.stderr.on('data', d => err += d);
     py.on('close', code => {
       if (code !== 0 && !out) {
         resolve({ error: err || `Process exited with code ${code}` });

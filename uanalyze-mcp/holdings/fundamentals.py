@@ -398,10 +398,31 @@ def _avg_pos(a: float | None, b: float | None) -> float | None:
     return (sum(vals) / len(vals)) if vals else None
 
 
-def _sum4(rows: list[dict[str, Any]], key: str) -> float | None:
-    if len(rows) < 4:
+def _shift_quarter_label(label: str, delta: int) -> str | None:
+    parsed = parse_quarter_label(label)
+    if not parsed:
         return None
-    vals = [r.get(key) for r in rows[-4:]]
+    idx = parsed[0] * 4 + (parsed[1] - 1) + delta
+    return quarter_label(idx // 4, (idx % 4) + 1)
+
+
+def _consecutive_4_rows(by_q: dict[str, dict[str, Any]], end_label: str, offset: int = 0) -> list[dict[str, Any]]:
+    """依季別標籤嚴格取出連續 4 季資料（舊→新）；缺任一季即回空清單，防止跨期拼湊假 TTM。"""
+    labels = [_shift_quarter_label(end_label, offset - k) for k in (3, 2, 1, 0)]
+    if any(lb is None or lb not in by_q for lb in labels):
+        return []
+    return [by_q[lb] for lb in labels]  # type: ignore[index]
+
+
+def _sum4(rows: list[dict[str, Any]], key: str) -> float | None:
+    if len(rows) != 4:
+        return None
+    # 雙重保險：確認 4 列之季別標籤嚴格連續相鄰
+    for i in range(3):
+        nxt = _shift_quarter_label(rows[i].get("date") or "", 1)
+        if nxt != rows[i + 1].get("date"):
+            return None
+    vals = [r.get(key) for r in rows]
     if any(v is None for v in vals):
         return None
     return round(sum(vals), 2)
@@ -476,11 +497,12 @@ def _compute_single_fin_metrics(
     out: dict[str, Any] = {}
     if fm_rows:
         last = fm_rows[-1]
-        prev = fm_rows[-2] if len(fm_rows) >= 2 else None
-        # 找去年同季（exact year-1, same season）
+        # 嚴格依季別標籤查找前一季與去年同季，避免缺季時用位置索引錯配 QoQ 或 TTM
         by_q = {r["date"]: r for r in fm_rows}
-        parsed_last = parse_quarter_label(last["date"])
-        yago = by_q.get(quarter_label(parsed_last[0] - 1, parsed_last[1])) if parsed_last else None
+        prev_lbl = _shift_quarter_label(last["date"], -1)
+        yago_lbl = _shift_quarter_label(last["date"], -4)
+        prev = by_q.get(prev_lbl) if prev_lbl else None
+        yago = by_q.get(yago_lbl) if yago_lbl else None
 
         sector_type = last.get("sector_type") or "general"
         out["fin_quarter"] = last["date"]
@@ -527,8 +549,8 @@ def _compute_single_fin_metrics(
             else None
         )
 
-        # 近四季滾動（TTM）——要求最新 4 季連續且皆有真實單季值
-        last4 = fm_rows[-4:] if len(fm_rows) >= 4 else []
+        # 近四季滾動（TTM）——嚴格依季別標籤驗證最新 4 季連續且皆有真實單季值
+        last4 = _consecutive_4_rows(by_q, last["date"], offset=0)
         ttm_rev = _sum4(last4, "revenue_q")
         ttm_gross = _sum4(last4, "gross_q")
         ttm_opex = _sum4(last4, "opex_q")
@@ -537,6 +559,7 @@ def _compute_single_fin_metrics(
         ttm_pretax = _sum4(last4, "pretax_q")
         ttm_net_parent = _sum4(last4, "net_parent_q")
         ttm_eps = _sum4(last4, "eps_q")
+        op_margin_ttm = _safe_pct(ttm_op_inc, ttm_rev) if (ttm_rev and ttm_rev > 0) else None
 
         # 資產負債表與杜邦三因子
         ta_now, ta_yago = last.get("total_assets"), (yago.get("total_assets") if yago else None)
@@ -592,9 +615,9 @@ def _compute_single_fin_metrics(
         f_items: dict[str, bool | None] = {}
         # 1. ROA > 0
         f_items["roa_pos"] = (roa_ttm > 0) if roa_ttm is not None else None
-        # 2. ΔROA > 0（8 季以上比 TTM ROA；5～7 季比單季年化 ROA）
-        if len(fm_rows) >= 8:
-            prev4 = fm_rows[-8:-4]
+        # 2. ΔROA > 0（去年同期 4 季嚴格連續存在則比 TTM ROA；否則比單季 ROA）
+        prev4 = _consecutive_4_rows(by_q, last["date"], offset=-4)
+        if prev4:
             prev_ni4 = _sum4(prev4, "net_parent_q")
             prev_roa = _safe_pct(prev_ni4, ta_yago) if (prev_ni4 is not None and ta_yago and ta_yago > 0) else None
             f_items["roa_up"] = (roa_ttm > prev_roa) if (roa_ttm is not None and prev_roa is not None) else None
@@ -623,8 +646,8 @@ def _compute_single_fin_metrics(
         # 6. 毛利率 YoY 改善
         f_items["gm_up"] = (gm_yoy_pp > 0) if gm_yoy_pp is not None else None
         # 7. 總資產週轉率改善
-        if len(fm_rows) >= 8:
-            prev_rev4 = _sum4(fm_rows[-8:-4], "revenue_q")
+        if prev4:
+            prev_rev4 = _sum4(prev4, "revenue_q")
             prev_at = _safe_ratio(prev_rev4, ta_yago, 4) if (prev_rev4 is not None and ta_yago) else None
             cur_at = _safe_ratio(ttm_rev, ta_now, 4) if (ttm_rev is not None and ta_now) else None
             f_items["turnover_up"] = (cur_at > prev_at) if (cur_at is not None and prev_at is not None) else None
@@ -678,6 +701,7 @@ def _compute_single_fin_metrics(
             "ttm_pretax": ttm_pretax,
             "ttm_net_parent": ttm_net_parent,
             "ttm_eps": ttm_eps,
+            "op_margin_ttm": op_margin_ttm,
             "net_margin_ttm": net_margin_ttm,
             "roe_ttm_pct": roe_ttm,
             "roa_ttm_pct": roa_ttm,

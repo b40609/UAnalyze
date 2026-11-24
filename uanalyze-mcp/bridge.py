@@ -2,6 +2,34 @@ import sys
 import json
 import traceback
 
+def _parse_bool(val, default: bool = False) -> bool:
+    """安全解析布林參數，避免字串 'false' 被 Python bool('false') 誤判為 True。"""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes", "y", "on"):
+        return True
+    if s in ("false", "0", "no", "n", "off", ""):
+        return False
+    return default
+
+
+def _parse_int(val, default: int, lo: int | None = None, hi: int | None = None) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        n = default
+    if lo is not None:
+        n = max(lo, n)
+    if hi is not None:
+        n = min(hi, n)
+    return n
+
+
 def handle_request():
     try:
         raw_input = sys.stdin.read().strip()
@@ -449,6 +477,23 @@ def handle_request():
                 print(json.dumps(rep, ensure_ascii=False))
             else:
                 print(format_backtest_markdown(rep))
+
+        elif tool_name == "uanalyze_factor_lab":
+            from holdings.factor_lab import format_factor_lab_markdown, run_factor_lab, sync_factor_lab_data
+            from holdings.store import Store
+            store = Store()
+            if _parse_bool(args.get("update"), False):
+                q_n = _parse_int(args.get("quarters"), 16, 6, 20)
+                sync_factor_lab_data(store, quarters=q_n, log=lambda *_: None)
+            horizon = str(args.get("horizon") or "all").strip()
+            if horizon.upper() not in ("ALL", "1Q", "2Q", "4Q"):
+                horizon = "all"
+            rep = run_factor_lab(store)
+            fmt = str(args.get("format") or "markdown").strip()
+            if fmt == "json":
+                print(json.dumps(rep, ensure_ascii=False))
+            else:
+                print(format_factor_lab_markdown(rep, horizon=horizon if horizon == "all" else horizon.upper()))
 
         elif tool_name == "uanalyze_peer_matrix":
             from uanalyze_peer_analyzer import UAnalyzePeerAnalyzer

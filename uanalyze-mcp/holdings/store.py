@@ -35,6 +35,8 @@ SCHEMA = {
     "crash_prices": "code TEXT, date TEXT, close REAL, src TEXT",
     "crash_adj": "code TEXT, date TEXT, kind TEXT, pre_close REAL, ref_price REAL, factor REAL, src TEXT",
     "taiex": "date TEXT, open REAL, high REAL, low REAL, close REAL, src TEXT",
+    # 5.0 Stage 4：Point-in-Time 因子實驗室專用表（法定財報公告日後首個交易日之全市場歷史收盤價）
+    "factor_prices": "code TEXT, date TEXT, close REAL, src TEXT",
     # 4.0 全景體制與全市場寬度底座表（全市場每日收盤、櫃買指數、大盤信用與衍生品／利率／匯率／VIX、國發會景氣燈號）
     "market_quotes": "code TEXT, date TEXT, market TEXT, close REAL, volume REAL, src TEXT",
     "tpex_index": "date TEXT, open REAL, high REAL, low REAL, close REAL, src TEXT",

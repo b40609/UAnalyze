@@ -448,9 +448,12 @@ def _compute_share_shifts(store: Store, codes: list[str]) -> dict[str, dict[str,
 
     if not by_q:
         return {}
-    # 找覆蓋最多成員的最新季度
-    min_need = max(2, len(codes) // 2)
-    valid_qs = sorted(q for q, mp in by_q.items() if len(mp) >= min_need)
+    # 找覆蓋多數成員（優先 >= 2/3，無則退 >= 1/2）之最新季度
+    min_need_strict = max(2, (len(codes) * 2 + 2) // 3)
+    valid_qs = sorted(q for q, mp in by_q.items() if len(mp) >= min_need_strict)
+    if not valid_qs:
+        min_need = max(2, len(codes) // 2)
+        valid_qs = sorted(q for q, mp in by_q.items() if len(mp) >= min_need)
     if not valid_qs:
         return {}
     latest_q = valid_qs[-1]
@@ -459,17 +462,27 @@ def _compute_share_shifts(store: Store, codes: list[str]) -> dict[str, dict[str,
 
     cur_map = by_q[latest_q]
     yago_map = by_q.get(yago_q, {})
-    # 只用兩期都在場的公司當共同分母，確保市占增減不會被新上市或單期缺值扭曲
+    # 嚴格統一分母口徑：若有去年同季則僅以兩期皆在場之共同成員當 100% 分母；非共同成員不混算份額
     common_codes = sorted(set(cur_map) & set(yago_map)) if yago_map else sorted(cur_map)
-    cur_total = sum(cur_map[c] for c in common_codes) if common_codes else sum(cur_map.values())
+    cur_total = sum(cur_map[c] for c in common_codes) if common_codes else 0.0
     yago_total = sum(yago_map[c] for c in common_codes) if (yago_map and common_codes) else 0.0
+    cov_str = f"{len(common_codes)}/{len(codes)}"
 
     out: dict[str, dict[str, Any]] = {}
     for c in codes:
-        if c not in cur_map or cur_total <= 0:
+        if c not in common_codes or cur_total <= 0:
+            out[c] = {
+                "latest_quarter": latest_q,
+                "yago_quarter": yago_q if yago_total > 0 else None,
+                "share_now_pct": None,
+                "share_yago_pct": None,
+                "share_delta_pp": None,
+                "common_pool_size": len(common_codes),
+                "share_coverage": cov_str,
+            }
             continue
-        sh_now = round(cur_map[c] / cur_total * 100.0, 2) if c in common_codes else round(cur_map[c] / sum(cur_map.values()) * 100.0, 2)
-        sh_yago = round(yago_map[c] / yago_total * 100.0, 2) if (c in common_codes and yago_total > 0) else None
+        sh_now = round(cur_map[c] / cur_total * 100.0, 2)
+        sh_yago = round(yago_map[c] / yago_total * 100.0, 2) if yago_total > 0 else None
         delta = round(sh_now - sh_yago, 2) if sh_yago is not None else None
         out[c] = {
             "latest_quarter": latest_q,
@@ -478,6 +491,7 @@ def _compute_share_shifts(store: Store, codes: list[str]) -> dict[str, dict[str,
             "share_yago_pct": sh_yago,
             "share_delta_pp": delta,
             "common_pool_size": len(common_codes),
+            "share_coverage": cov_str,
         }
     return out
 

@@ -134,11 +134,15 @@ def what_if_dcf(
     if wacc_pct <= gt_pct:
         return {"ok": False, "code": code, "error": f"折現率 WACC（{wacc_pct}%）必須大於永續成長率（{gt_pct}%）。"}
 
-    # 3. 業務驅動因子調整：毛利率變動（delta_gm_pp）與營業費用率變動（delta_opex_pp）對基期 EPS 之乘數轉換
+    # 3. 業務驅動因子調整：優先採用近四季 TTM 營益率（避免單季季節性扭曲）對本業 EPS 貢獻做槓桿縮放
     # 淨營益率變化 = delta_gm_pp - delta_opex_pp（費用率下降為負值 → 營益率上升）
-    op_margin_base = fm.get("op_margin_q")
+    op_margin_base = fm.get("op_margin_ttm")
+    op_margin_basis = "TTM 近四季營益率"
     if op_margin_base is None and fm.get("ttm_rev") and fm.get("ttm_op_inc") and fm["ttm_rev"] > 0:
         op_margin_base = round(fm["ttm_op_inc"] / fm["ttm_rev"] * 100.0, 2)
+    if op_margin_base is None:
+        op_margin_base = fm.get("op_margin_q")
+        op_margin_basis = "最新單季營益率（缺完整 TTM 退路）"
 
     margin_shift_pp = round(delta_gm_pp - delta_opex_pp, 2)
     adjusted_eps = base_eps
@@ -147,11 +151,22 @@ def what_if_dcf(
         if op_margin_base is not None and op_margin_base > 0:
             new_om = max(0.5, op_margin_base + margin_shift_pp)
             ratio = new_om / op_margin_base
-            adjusted_eps = round(base_eps * ratio, 2)
-            margin_note = (
-                f"營益率由 {op_margin_base:.1f}% 推演至 {new_om:.1f}%（毛利 {delta_gm_pp:+.1f} 點、費用率 {delta_opex_pp:+.1f} 點），"
-                f"基期每股獲利能力由 {base_eps:.2f} → {adjusted_eps:.2f} 元（×{ratio:.2f}）"
-            )
+            purity_pct = fm.get("core_purity_pct")
+            # 業外佔比偏高時，僅針對本業佔比部分套用營益率縮放，業外不跟毛利倍增
+            if purity_pct is not None and (purity_pct < 80.0 or fm.get("non_op_trap")):
+                core_share = max(0.0, min(1.0, purity_pct / 100.0))
+                eff_mult = core_share * ratio + (1.0 - core_share)
+                adjusted_eps = round(base_eps * eff_mult, 2)
+                margin_note = (
+                    f"以{op_margin_basis}由 {op_margin_base:.1f}% 推演至 {new_om:.1f}%（毛利 {delta_gm_pp:+.1f} 點、費用率 {delta_opex_pp:+.1f} 點）；"
+                    f"因本業純度僅 {purity_pct:.1f}%，僅對本業部分套用槓桿（隔離業外），基期 EPS 由 {base_eps:.2f} → {adjusted_eps:.2f} 元（×{eff_mult:.2f}）"
+                )
+            else:
+                adjusted_eps = round(base_eps * ratio, 2)
+                margin_note = (
+                    f"以{op_margin_basis}由 {op_margin_base:.1f}% 推演至 {new_om:.1f}%（毛利 {delta_gm_pp:+.1f} 點、費用率 {delta_opex_pp:+.1f} 點），"
+                    f"基期每股獲利能力由 {base_eps:.2f} → {adjusted_eps:.2f} 元（×{ratio:.2f}）"
+                )
         else:
             # 若為金融業或無營益率資料，保守註記無法換算毛利槓桿
             margin_note = "缺少一般業營益率基準，毛利率／費用率微調未套用至基期 EPS"
@@ -267,10 +282,12 @@ def two_segment_valuation(
 
     - 成熟既有業務：採保守本益比（legacy_pe）估值。
     - 新成長／規格升級業務：若給 new_biz_pe 用倍數法，否則用兩階段 DCF 折現估值。
-    - 飽和度檢驗：比對目前滲透率／市占 vs 天花板，判斷是否逼近成長撞牆區（>= 70% 飽和）。
+    - 飽和度檢驗：比對目前滲透率／市占 vs 天花板，判斷是否逼近成長撞牆區（>= 75% 高度飽和）。
     """
     if legacy_eps < 0 or new_biz_eps < 0:
         return {"ok": False, "error": "成熟業務與新業務每股盈餘不可為負數。"}
+    if legacy_pe < 0 or (new_biz_pe is not None and new_biz_pe < 0):
+        return {"ok": False, "error": "本益比倍數不可為負數。"}
     if wacc_pct <= gt_pct:
         return {"ok": False, "error": "WACC 必須大於永續成長率 gt。"}
 
@@ -298,15 +315,16 @@ def two_segment_valuation(
     if current_market_share_pct is not None and tam_ceiling_share_pct is not None and tam_ceiling_share_pct > 0:
         sat_ratio = round(current_market_share_pct / tam_ceiling_share_pct * 100.0, 1)
         headroom_x = round(tam_ceiling_share_pct / current_market_share_pct, 2) if current_market_share_pct > 0 else None
+        hr_txt = f"{headroom_x}x" if headroom_x is not None else "從零起跳"
         if sat_ratio >= 75.0:
             stage = "高度飽和警訊（逼近天花板）"
-            note = f"目前已佔天花板 {sat_ratio}%（剩餘擴張倍數僅 {headroom_x}x），高成長倍數易面臨降速重評風險。"
+            note = f"目前已佔天花板 {sat_ratio}%（剩餘擴張倍數僅 {hr_txt}），高成長倍數易面臨降速重評風險。"
         elif sat_ratio >= 45.0:
             stage = "中段擴張期（留意邊際增速）"
-            note = f"目前已佔天花板 {sat_ratio}%（尚有 {headroom_x}x 空間），須緊盯競爭對手切入與毛利變化。"
+            note = f"目前已佔天花板 {sat_ratio}%（尚有 {hr_txt} 空間），須緊盯競爭對手切入與毛利變化。"
         else:
             stage = "早期滲透期（長坡厚雪）"
-            note = f"僅佔天花板 {sat_ratio}%（潛在空間達 {headroom_x}x），新規格／展店曲線具長期複利條件。"
+            note = f"僅佔天花板 {sat_ratio}%（潛在空間達 {hr_txt}），新規格／展店曲線具長期複利條件。"
         tam_check = {
             "available": True,
             "current_share_pct": current_market_share_pct,

@@ -42,7 +42,7 @@ description: UAnalyze 5.0 免持股全市場基本面選股 × 供應鏈同業 P
 - 個股估值與深度體檢：呼叫 **`uanalyze_causal_dcf(stock_code)`** 或 **`uanalyze_stock_card(stock_code, mode="pro")`**（白話讀者改用 `mode="plain"`）。
   - 務必呈現並解釋：**參數定錨理由**（基期 EPS、動態 WACC、g2 2% vs 5%）、**終值佔總價值比重**（>= 65% 提示長久期利率敏感度）、**單一參數邊際彈性（ΔWACC ±1%、Δg1 ±5%、Δg2 切換）**、**同業 Base-Rate 現實檢驗** 與 **Critic 反詰警訊**。
 - 策略選股與條件調整：不只貼通過名單！務必一併解讀工具回傳的**全池分位數分布、±20% 門檻梯度與「差一項遺珠（Near-Misses）」**，避免機械式刷掉因單季大量出機認列而合約負債暫減的好公司。
-- 需要歷史實證佐證參數取捨時：呼叫 **`uanalyze_regime_backtest()`**，用台股 2008～2022 嚴格 Walk-Forward 數據（勝率、中位數報酬、擊敗大盤率、踩雷率）說明為何設這組門檻。
+- 需要歷史實證佐證參數取捨與排雷效果時：呼叫 **`uanalyze_factor_lab()`**（嚴格 Point-in-Time 無前視偏差全市場基本面策略 1Q／2Q／4Q 勝率與排雷消融實驗室）與 **`uanalyze_regime_backtest()`**（台股 2008～2022 崩盤 Walk-Forward 驗證），用真實歷史勝率、超額 Alpha 與踩雷率說明為何設這組門檻。
 - 深入規則請展開讀取：[03-dcf-and-parameter-elasticity.md](references/03-dcf-and-parameter-elasticity.md) 與 [04-uanalyze-40-methods-index.md](references/04-uanalyze-40-methods-index.md)。
 
 ### Step 4｜Blind Spot Audit & Portfolio Cross-Check（盲點巡查與組合共振）
@@ -60,6 +60,6 @@ description: UAnalyze 5.0 免持股全市場基本面選股 × 供應鏈同業 P
 |---|---|---|
 | 判斷當下行情形勢、該用哪套選股模組、幾月該看什麼 | [01-regime-and-calendar-playbooks.md](references/01-regime-and-calendar-playbooks.md) | `uanalyze_market_regime`, `uanalyze_strategy_router`, `uanalyze_crash_screen` |
 | 辨識產業商業模式、避開存貨天數／低 PE／合約負債誤用陷阱 | [02-industry-metric-validity.md](references/02-industry-metric-validity.md) | `uanalyze_stock_card`, `uanalyze_peer_matrix`, `uanalyze_calculate_margin_sensitivity` |
-| 拆解 DCF 參數為何如此定錨、調動 WACC/g 後果與六大方法矛盾 | [03-dcf-and-parameter-elasticity.md](references/03-dcf-and-parameter-elasticity.md) | `uanalyze_causal_dcf`, `uanalyze_regime_backtest` |
+| 拆解 DCF 參數為何如此定錨、調動 WACC/g 後果與六大方法矛盾 | [03-dcf-and-parameter-elasticity.md](references/03-dcf-and-parameter-elasticity.md) | `uanalyze_causal_dcf`, `uanalyze_regime_backtest`, `uanalyze_factor_lab` |
 | 速查優分析 40 套方法觸發條件、交叉驗證與反例 | [04-uanalyze-40-methods-index.md](references/04-uanalyze-40-methods-index.md) | `uanalyze_market_screen`, `uanalyze_fundamental_profile`, `uanalyze_peer_pk`, `uanalyze_valuation_sandbox`, `uanalyze_segment_valuation` |
 | 反討好紅藍軍思辨、雙股二選一 PK 與免持股論點追蹤 | 本檔〈核心紅線與反討好思辨三鐵律〉 | `uanalyze_stock_debate`, `uanalyze_head_to_head`, `uanalyze_devils_advocate`, `uanalyze_thesis_ledger` |
