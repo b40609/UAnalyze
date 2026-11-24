@@ -63,13 +63,13 @@ python -X utf8 -m holdings.factor_lab --sync --quarters 16 --run
 python -X utf8 -m holdings.workbench
 # 完成後直接打開 private\dashboard\research.html（支援桌面與 iOS WebKit 手機瀏覽）
 
-# 4. 產出台積電（2330）或萬潤（6187）的白話／標準／專業三版本體檢卡（首次會初始化上市櫃代號表，約 1～2 分鐘）
+# 5. 產出台積電（2330）或萬潤（6187）的白話／標準／專業三版本體檢卡（首次會初始化上市櫃代號表，約 1～2 分鐘）
 python -X utf8 -m holdings.card 2330 --fetch --mode all
 
-# 4. 執行「作弊工具」選股掃描（支援 --pool all 全市場兩段式或 --pool focus / 自訂代號）
+# 6. 執行「作弊工具」選股掃描（支援 --pool all 全市場兩段式或 --pool focus / 自訂代號）
 python -X utf8 uanalyze_screener.py --strategy cheat_tool --pool all
 
-# 5. 執行「崩盤選股」全市場排序並產出互動網頁（首次同步 2008～2026 官方歷史行情與除權息約 2～3 分鐘，之後永久快取毫秒級查詢）
+# 7. 執行「崩盤選股」全市場排序並產出互動網頁（首次同步 2008～2026 官方歷史行情與除權息約 2～3 分鐘，之後永久快取毫秒級查詢）
 python -X utf8 -m holdings.crash --update --strict --html
 # 完成後直接用瀏覽器打開 private\dashboard\crash.html，可自由切換經典 4 次／完整 6 次並篩選排序
 # 查詢指定個股歷次崩盤還原表現：
@@ -157,7 +157,9 @@ python -X utf8 -m holdings.build
 
 | 用途 | 指令 |
 |---|---|
-| 盤後更新公開資料＋優分析共識＋分點並重建總表 | `python -X utf8 -m holdings.build --update` |
+| 盤後增量更新（全市場公開底座＋5.0 季報／多月營收／五維體制／新公告日因子＋重建 `index.html`、`regime.html`、`research.html`） | `python -X utf8 -m holdings.build --update` |
+| 匯出乾淨單檔 HTML 與 AES-256-GCM 加密靜態頁（加 `--with-research` 一併加密發佈 5.0 研究工作檯） | `python -X utf8 -m holdings.share --export --with-research` |
+| 盤後例外推播預覽（整合持股變動＋5.0 論點證偽觸發＋五維體制切換＋新財報／月營收就緒） | `python -X utf8 -m holdings.notify --dry-run` |
 | 不連網直接重組本機儀表板 | `python -X utf8 -m holdings.build` |
 | 查詢任意個股三版本體檢卡（自動補公開資料） | `python -X utf8 -m holdings.card 2330 --fetch --mode all` |
 | 作弊工具／訂單能見度／ROIC／崩盤策略選股 | `python -X utf8 uanalyze_screener.py --strategy cheat_tool --pool focus` |
@@ -175,7 +177,6 @@ python -X utf8 -m holdings.build
 | 查詢指定個股歷次崩盤還原明細（免重抓） | `python -X utf8 -m holdings.crash --code 2330,6187 --events all6` |
 | 檢視自己持股的歷史崩盤反彈彈性對照 | `python -X utf8 -m holdings.crash --holdings` |
 | 重抓一年逐日分點並重算量化關鍵分點（約 1 小時） | `python -X utf8 -m holdings.branch_update --rescan` |
-| 匯出乾淨單檔 HTML 與 AES-256-GCM 加密靜態頁 | `python -X utf8 -m holdings.share --export` |
 | 執行全套離線單元測試（零外網請求） | `python -X utf8 -m pytest` |
 
 ---

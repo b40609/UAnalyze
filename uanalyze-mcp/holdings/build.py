@@ -199,10 +199,11 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--update", action="store_true", help="先跑每日更新再組表")
+    ap.add_argument("--skip-research", action="store_true", help="搭配 --update 時略過 4.0/5.0 全市場季報、多月營收與五維體制增量同步")
     a = ap.parse_args(argv)
     if a.update:
         from .update import run
-        run()
+        run(include_research=not a.skip_research)
         if has_holdings_csv():
             try:
                 from .ua_sync import sync as ua_sync  # 用專用瀏覽器設定檔、使用者手動登入，循序讀持股的法人共識
@@ -228,6 +229,14 @@ def main(argv=None):
         for name, hs in others:
             o = build(out=OUT / name, holdings=hs, title=f"{name} 持股健檢", nav=[])
             print(f"{name}：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
+    try:
+        from .regime import build_regime_html
+        st_reg = Store()
+        if st_reg.db.execute("SELECT COUNT(*) FROM taiex").fetchone()[0] > 0:
+            out_reg = build_regime_html(st_reg)
+            print(f"已同步更新 4.0 五維全景體制頁：{out_reg}")
+    except Exception as e:
+        print(f"4.0 五維全景體制頁更新略過：{e}")
     try:
         from .workbench import build_research_workbench
         out_r = build_research_workbench()

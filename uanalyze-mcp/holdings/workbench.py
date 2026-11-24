@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .factor_lab import run_factor_lab
-from .fundamentals import STRATEGIES, compute_market_fundamentals
+from .fundamentals import STRATEGIES, compute_market_fundamentals, screen_market_fundamentals
 from .peers import COMMODITY_SENSITIVITY_PROFILES, load_supply_chains
 from .portfolio import PRIVATE, has_holdings_csv
 from .regime import compute_regime_snapshot
@@ -157,6 +157,36 @@ def build_research_payload(
         factor_lab = run_factor_lab(store, min_market_coverage=factor_lab_min_coverage)
     except Exception as e:
         factor_lab = {"ready": False, "error": f"因子勝率實驗室計算異常：{e}"}
+
+    # 產出精簡全市場焦點統計摘要（供 research_data.json 與 5.0 盤後推播使用，不重掃 SQLite）
+    # 代表例優先排除單季交屋認列波動劇烈的「建材營造」與循環低 PE 警訊股，total_matched 仍保留完整命中數
+    highlights: dict[str, Any] = {}
+    for st_key in ("three_margins_up", "revenue_breakout"):
+        try:
+            sc = screen_market_fundamentals(
+                store, strategy=st_key, exclude_non_op_trap=True, exclude_cyclical_peak=True, limit=25
+            )
+            rows_sc = sc.get("rows") or []
+            non_const = [r for r in rows_sc if "營造" not in (r.get("industry") or "") and "營建" not in (r.get("industry") or "")]
+            picked = (non_const + [r for r in rows_sc if r not in non_const])[:3]
+            highlights[st_key] = {
+                "total_matched": sc.get("passed_count", 0),
+                "top": [
+                    {
+                        "code": r["code"],
+                        "name": r["name"],
+                        "industry": r.get("industry") or "",
+                        "gm_yoy_pp": r.get("gm_yoy_pp"),
+                        "om_yoy_pp": r.get("om_yoy_pp"),
+                        "cum_yoy": r.get("cum_yoy"),
+                        "yoy": r.get("yoy"),
+                    }
+                    for r in picked
+                ],
+            }
+        except Exception:
+            highlights[st_key] = {"total_matched": 0, "top": []}
+
     chains = load_supply_chains()
     # 整理給前端使用的精簡供應鏈結構
     chains_slim = [
@@ -184,6 +214,7 @@ def build_research_payload(
                       for k, v in PLAYBOOKS.items()},
         "strategies": {k: {"name": v["name"], "desc": v["desc"], "default_sort": v["default_sort"]}
                        for k, v in STRATEGIES.items()},
+        "highlights": highlights,
         "chains": chains_slim,
         "q_revs": _collect_share_map(store),
         "ind_growth": ind_growth,

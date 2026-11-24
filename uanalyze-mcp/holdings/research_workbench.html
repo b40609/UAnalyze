@@ -840,6 +840,7 @@ function renderDebateTab() {
         <h2>免綁持股｜研究論點時光機（Thesis Ledger）</h2>
         <button class="btn sm" onclick="copyLedgerMarkdown()">複製 Markdown 分享給同事</button>
       </div>
+      ${D.shared ? `<div class="muted" style="margin-bottom:10px">目前為公開研究分享版：你在此新增的論點卡將私密保存在你自己的瀏覽器（localStorage），不會回傳給分享者。</div>` : ''}
       <div class="filters" style="margin-bottom:12px">
         <div class="field" style="width:100px"><label>代號</label><input type="text" id="ledCode" value="${esc(state.debCodeA)}"></div>
         <div class="field" style="flex:1;min-width:200px"><label>核心投資假設（不需持有也能追蹤驗證）</label><input type="text" id="ledThesis" placeholder="寫下看好或警戒的核心邏輯..."></div>
@@ -1053,7 +1054,7 @@ function render() {
   document.getElementById('root').innerHTML = `
     <header class="topbar">
       <div class="brand">
-        <h1>UAnalyze 5.0 全市場基本面選股與深度思辨工作檯</h1>
+        <h1>UAnalyze 5.0 全市場基本面選股與深度思辨工作檯${D.shared ? ' <span class="badge ok" style="vertical-align:middle">公開研究分享版</span>' : ''}</h1>
         <div class="sub">免持股零設定開箱即用 ｜ 季報 ${esc(D.meta.fin_market_latest || '—')} (${D.meta.fin_market_codes} 檔) ｜ 營收 ${esc(D.meta.rev_latest || '—')} ｜ 產出 ${esc(D.generated_at)}</div>
       </div>
       <div class="top-actions">

@@ -39,4 +39,5 @@ python -X utf8 uanalyze-mcp/test_fundamentals_stage1.py
 python -X utf8 uanalyze-mcp/test_stage2_peers_valuation.py
 python -X utf8 uanalyze-mcp/test_stage3_research_workbench.py
 python -X utf8 uanalyze-mcp/test_stage4_factor_lab.py
+python -X utf8 uanalyze-mcp/test_ops_5_0.py
 ```

@@ -35,6 +35,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from .build import HERE, UA_DIR, build
 from .portfolio import PRIVATE, other_portfolios
 from .store import Store
+from .workbench import build_research_payload
 
 SHARE_DIR = PRIVATE / "share"
 SITE_DIR = SHARE_DIR / "site"
@@ -111,6 +112,39 @@ def render_html(data: dict) -> str:
     return tpl.replace("/*__DATA__*/null", payload)
 
 
+def sanitize_research_for_share(payload: dict, *, include_ledger: bool = False) -> dict:
+    """清理 5.0 全市場研究工作檯外部分享載荷：移除本機連結與分享者私有筆記，保留 100% 公開研究功能。"""
+    d = copy.deepcopy(payload)
+    d["shared"] = True
+    d["public_only"] = True
+    d["optional_links"] = {
+        "has_holdings": False,
+        "holdings_href": None,
+        "has_regime": False,
+        "regime_href": None,
+        "has_crash": False,
+        "crash_href": None,
+    }
+    if not include_ledger:
+        d["ledger"] = {
+            "ok": True,
+            "audited_at": d.get("generated_at"),
+            "total": 0,
+            "falsified_count": 0,
+            "strengthened_count": 0,
+            "entries": [],
+            "disclaimer": d.get("disclaimer", ""),
+        }
+    return d
+
+
+def render_research_html(payload: dict) -> str:
+    """將清理後之 5.0 研究工作檯載荷塞入 research_workbench.html 模板，回傳完整單檔 HTML。"""
+    tpl = (HERE / "research_workbench.html").read_text(encoding="utf-8")
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    return tpl.replace("/*__WORKBENCH_DATA__*/null", blob)
+
+
 def encrypt_payload(plaintext: bytes, password: str, *, iterations: int = PBKDF2_ITERATIONS) -> dict:
     """以 PBKDF2-HMAC-SHA256 + AES-256-GCM 加密位元組，回傳可給 Web Crypto 解密的字典。"""
     salt = os.urandom(16)
@@ -176,7 +210,7 @@ _LINK_UNLOCK_TEMPLATE = """<!doctype html>
 <style>
 :root{--bg:#f6f6f4;--text:#686d75;--sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif}
 @media (prefers-color-scheme:dark){:root{--bg:#141517;--text:#8e949d}}
-body.unlock-shell{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);text-align:center}
+body.unlock-shell{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);text-align:center;overscroll-behavior:contain}
 </style>
 </head>
 <body class="unlock-shell">
@@ -246,17 +280,17 @@ _UNLOCK_TEMPLATE = """<!doctype html>
 :root{--bg:#f6f6f4;--surface:#ffffff;--line:rgba(28,30,33,.14);--text:#1c1e21;--muted:#686d75;--accent:#22477a;--err:#b8382a;--sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif}
 @media (prefers-color-scheme:dark){:root{--bg:#141517;--surface:#1b1c1f;--line:rgba(230,232,235,.15);--text:#e7e8ea;--muted:#8e949d;--accent:#8fb0dc;--err:#e06a5a}}
 *{box-sizing:border-box}
-body.unlock-shell{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--text);font:15px/1.5 var(--sans)}
+body.unlock-shell{margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--text);font:15px/1.5 var(--sans);overscroll-behavior:contain}
 .box{width:min(380px,100%);background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:28px 24px;box-shadow:0 4px 20px rgba(0,0,0,.04)}
 h1{font-size:18px;font-weight:600;margin:0 0 6px}
 p.sub{margin:0 0 18px;font-size:13px;color:var(--muted)}
 label{display:block;font-size:13px;margin-bottom:6px;color:var(--muted)}
-input[type=password],input[type=text]{width:100%;height:42px;border:1px solid var(--line);border-radius:9px;padding:0 12px;background:var(--bg);color:var(--text);font:15px var(--sans)}
+input[type=password],input[type=text]{width:100%;height:44px;border:1px solid var(--line);border-radius:9px;padding:0 12px;background:var(--bg);color:var(--text);font:16px var(--sans)}
 input:focus{outline:2px solid var(--accent);outline-offset:1px}
 .row{display:flex;align-items:center;justify-content:space-between;margin:12px 0 16px;font-size:13px;color:var(--muted)}
-.row label{display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--muted)}
-.toggle{background:none;border:0;color:var(--accent);font:13px var(--sans);cursor:pointer;padding:0}
-button.primary{width:100%;height:42px;border:0;border-radius:9px;background:var(--accent);color:#fff;font:500 15px var(--sans);cursor:pointer}
+.row label{display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--muted);min-height:44px}
+.toggle{background:none;border:0;color:var(--accent);font:14px var(--sans);cursor:pointer;padding:0 8px;min-height:44px}
+button.primary{width:100%;height:44px;border:0;border-radius:9px;background:var(--accent);color:#fff;font:500 16px var(--sans);cursor:pointer}
 button.primary:disabled{opacity:.6;cursor:wait}
 .msg{margin:12px 0 0;font-size:13px;min-height:20px;color:var(--muted)}
 .msg.err{color:var(--err)}
@@ -379,7 +413,7 @@ _ROOT_INDEX_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow, noarchive">
 <title>Private</title>
-<style>body{margin:0;min-height:100vh;display:grid;place-items:center;font:14px system-ui,sans-serif;color:#777;background:#f6f6f4}</style>
+<style>body{margin:0;min-height:100dvh;display:grid;place-items:center;font:14px system-ui,sans-serif;color:#777;background:#f6f6f4}</style>
 </head>
 <body><p>請透過專屬連結開啟。</p></body>
 </html>
@@ -388,8 +422,8 @@ _ROOT_INDEX_HTML = """<!doctype html>
 
 def load_or_init_config(config_path: Path = CONFIG_PATH, portfolio_names: list[str] | None = None,
                         *, repo: str | None = None, enable_auto: bool = False,
-                        auth: str | None = None) -> dict:
-    """讀取或初始化本機 private/share_config.json（自動為新清單補隨機 slug 與金鑰）。"""
+                        auth: str | None = None, with_research: bool = False) -> dict:
+    """讀取或初始化本機 private/share_config.json（自動為新清單與研究工作檯補隨機 slug 與金鑰）。"""
     if config_path.exists():
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
     else:
@@ -435,6 +469,46 @@ def load_or_init_config(config_path: Path = CONFIG_PATH, portfolio_names: list[s
             if not p.get("link_key"):
                 p["link_key"] = generate_link_key()
                 changed = True
+
+    # 5.0 免持股全市場研究工作檯（research.html）加密分享區段
+    if with_research or isinstance(cfg.get("research"), dict):
+        r = cfg.get("research")
+        if not isinstance(r, dict):
+            cfg["research"] = {
+                "slug": generate_slug(),
+                "auth": auth or "link",
+                "link_key": generate_link_key(),
+                "password": generate_password(),
+                "include_ledger": False,
+                "enabled": True,
+            }
+            changed = True
+        else:
+            if not r.get("slug"):
+                r["slug"] = generate_slug()
+                changed = True
+            if with_research and auth and r.get("auth") != auth:
+                r["auth"] = auth
+                changed = True
+            if not r.get("auth"):
+                r["auth"] = "link"
+                changed = True
+            if not r.get("link_key"):
+                r["link_key"] = generate_link_key()
+                changed = True
+            if not r.get("password"):
+                r["password"] = generate_password()
+                changed = True
+            if "include_ledger" not in r:
+                r["include_ledger"] = False
+                changed = True
+            if with_research and not r.get("enabled", True):
+                r["enabled"] = True
+                changed = True
+            elif "enabled" not in r:
+                r["enabled"] = True
+                changed = True
+
     if changed:
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -455,11 +529,14 @@ def build_share_data(name: str, holdings, store: Store, *, ua_dir: Path = UA_DIR
 
 def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
                force_public_only: bool = False, site_dir: Path = SITE_DIR,
-               files_dir: Path = FILES_DIR) -> list[dict]:
-    """匯出加密靜態站（site_dir）與乾淨單檔（files_dir）。絕不印出密碼。"""
+               files_dir: Path = FILES_DIR, store: Store | None = None,
+               with_research: bool = False, research_only: bool = False) -> list[dict]:
+    """匯出加密靜態站（site_dir）與乾淨單檔（files_dir），支援朋友持股頁與 5.0 研究工作檯。絕不印出密碼。"""
     others = dict(other_portfolios())
-    cfg = load_or_init_config(config_path, list(others.keys()))
-    store = Store()
+    cfg = load_or_init_config(
+        config_path, list(others.keys()), with_research=(with_research or research_only)
+    )
+    store = store or Store()
     today_str = dt.date.today().isoformat()
 
     site_dir.mkdir(parents=True, exist_ok=True)
@@ -468,53 +545,101 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
     (site_dir / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
     (site_dir / ".nojekyll").write_text("", encoding="utf-8")
 
-    # 清除已停用或不在清單中的舊 slug 目錄
+    # 清除已停用或不在清單中的舊 slug 目錄（保留啟用中的朋友組合與 5.0 研究工作檯 slug）
     active_slugs = {
         info["slug"] for name, info in cfg.get("portfolios", {}).items()
         if info.get("enabled", True) and name in others
     }
+    r_info = cfg.get("research")
+    research_enabled = isinstance(r_info, dict) and r_info.get("enabled", True) and bool(r_info.get("slug"))
+    if research_enabled:
+        active_slugs.add(r_info["slug"])
+
     for child in site_dir.iterdir():
         if child.is_dir() and child.name not in active_slugs:
             shutil.rmtree(child)
 
     results = []
     base_url = (cfg.get("base_url") or "").rstrip("/")
-    for name, info in cfg.get("portfolios", {}).items():
-        if only and name != only:
-            continue
-        if not info.get("enabled", True) or name not in others:
-            continue
-        pub_only = bool(force_public_only or info.get("public_only"))
-        data = build_share_data(name, others[name], store, public_only=pub_only)
-        plain_html = render_html(data)
+    if not research_only:
+        for name, info in cfg.get("portfolios", {}).items():
+            if only and name != only:
+                continue
+            if not info.get("enabled", True) or name not in others:
+                continue
+            pub_only = bool(force_public_only or info.get("public_only"))
+            data = build_share_data(name, others[name], store, public_only=pub_only)
+            plain_html = render_html(data)
 
-        # 乾淨單檔（供偶爾私下直接傳檔）
-        plain_path = files_dir / f"{name}-{today_str}.html"
-        plain_path.write_text(plain_html, encoding="utf-8")
+            # 乾淨單檔（供偶爾私下直接傳檔）
+            plain_path = files_dir / f"{name}-{today_str}.html"
+            plain_path.write_text(plain_html, encoding="utf-8")
 
-        # 加密網頁（依 auth 模式：link=免密碼 # 專屬連結秒開；password=密碼輸入頁）
-        auth_mode = info.get("auth") or "password"
-        if auth_mode == "link":
-            enc_html = encrypt_link_html(plain_html, info["link_key"])
-        else:
-            enc_html = encrypt_html(plain_html, info["password"])
-        slug_dir = site_dir / info["slug"]
-        slug_dir.mkdir(parents=True, exist_ok=True)
-        enc_path = slug_dir / "index.html"
-        enc_path.write_text(enc_html, encoding="utf-8")
+            # 加密網頁（依 auth 模式：link=免密碼 # 專屬連結秒開；password=密碼輸入頁）
+            auth_mode = info.get("auth") or "password"
+            if auth_mode == "link":
+                enc_html = encrypt_link_html(plain_html, info["link_key"])
+            else:
+                enc_html = encrypt_html(plain_html, info["password"])
+            slug_dir = site_dir / info["slug"]
+            slug_dir.mkdir(parents=True, exist_ok=True)
+            enc_path = slug_dir / "index.html"
+            enc_path.write_text(enc_html, encoding="utf-8")
 
-        base_link = f"{base_url}/{info['slug']}/" if base_url else f"/{info['slug']}/"
-        url = f"{base_link}#{info['link_key']}" if auth_mode == "link" else base_link
-        results.append({
-            "name": name,
-            "slug": info["slug"],
-            "auth": auth_mode,
-            "url": url,
-            "public_only": pub_only,
-            "plain_file": str(plain_path),
-            "encrypted_file": str(enc_path),
-            "encrypted_kb": round(enc_path.stat().st_size / 1024, 1),
-        })
+            base_link = f"{base_url}/{info['slug']}/" if base_url else f"/{info['slug']}/"
+            url = f"{base_link}#{info['link_key']}" if auth_mode == "link" else base_link
+            results.append({
+                "name": name,
+                "kind": "portfolio",
+                "slug": info["slug"],
+                "auth": auth_mode,
+                "url": url,
+                "public_only": pub_only,
+                "plain_file": str(plain_path),
+                "encrypted_file": str(enc_path),
+                "encrypted_kb": round(enc_path.stat().st_size / 1024, 1),
+            })
+
+    # 匯出 5.0 免持股全市場研究工作檯（research.html）；多頁匯出時研究區段異常不阻斷朋友持股頁發佈
+    want_research = research_only or (not only) or (only == "research" and "research" not in others)
+    if research_enabled and want_research:
+        try:
+            raw_res = build_research_payload(store)
+            clean_res = sanitize_research_for_share(
+                raw_res, include_ledger=bool(r_info.get("include_ledger", False))
+            )
+            r_plain_html = render_research_html(clean_res)
+            r_plain_path = files_dir / f"research-{today_str}.html"
+            r_plain_path.write_text(r_plain_html, encoding="utf-8")
+
+            r_auth = r_info.get("auth") or "link"
+            if r_auth == "link":
+                r_enc_html = encrypt_link_html(r_plain_html, r_info["link_key"])
+            else:
+                r_enc_html = encrypt_html(r_plain_html, r_info["password"], page_title="UAnalyze 5.0 研究工作檯驗證")
+            r_slug_dir = site_dir / r_info["slug"]
+            r_slug_dir.mkdir(parents=True, exist_ok=True)
+            r_enc_path = r_slug_dir / "index.html"
+            r_enc_path.write_text(r_enc_html, encoding="utf-8")
+
+            r_base = f"{base_url}/{r_info['slug']}/" if base_url else f"/{r_info['slug']}/"
+            r_url = f"{r_base}#{r_info['link_key']}" if r_auth == "link" else r_base
+            results.append({
+                "name": "research",
+                "kind": "research",
+                "slug": r_info["slug"],
+                "auth": r_auth,
+                "url": r_url,
+                "public_only": True,
+                "plain_file": str(r_plain_path),
+                "encrypted_file": str(r_enc_path),
+                "encrypted_kb": round(r_enc_path.stat().st_size / 1024, 1),
+            })
+        except Exception as e:
+            if research_only or only == "research":
+                raise
+            print(f"[share] 5.0 研究工作檯匯出略過（不影響朋友持股頁發佈）：{e}", file=sys.stderr)
+
     return results
 
 
@@ -522,15 +647,16 @@ def _run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess
     return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8")
 
 
-def publish_site(config_path: Path = CONFIG_PATH, *, force_public_only: bool = False) -> list[dict]:
+def publish_site(config_path: Path = CONFIG_PATH, *, force_public_only: bool = False,
+                 with_research: bool = False) -> list[dict]:
     """匯出並推送加密靜態站到設定的 GitHub Pages repo（只推密文，不用 force push）。"""
-    cfg = load_or_init_config(config_path)
+    cfg = load_or_init_config(config_path, with_research=with_research)
     repo = (cfg.get("repo") or "").strip()
     if not repo:
         raise RuntimeError(f"尚未在 {config_path} 設定 repo（例如 b40609/ua-reports）")
     branch = cfg.get("branch") or "main"
 
-    results = export_all(config_path, force_public_only=force_public_only)
+    results = export_all(config_path, force_public_only=force_public_only, with_research=with_research)
 
     if not (REPO_CACHE_DIR / ".git").exists():
         REPO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -585,7 +711,9 @@ def main(argv=None):
     ap.add_argument("--publish", action="store_true", help="匯出並推送到 GitHub Pages repo")
     ap.add_argument("--publish-if-auto", action="store_true", help="僅在 share_config.json auto_publish=true 時推送")
     ap.add_argument("--public-only", action="store_true", help="只用 100%% 公開資料（剔除優分析共識）")
-    ap.add_argument("--only", help="只匯出指定清單名稱")
+    ap.add_argument("--with-research", action="store_true", help="一併啟用並發佈 5.0 免持股全市場研究工作檯（research.html）")
+    ap.add_argument("--research-only", action="store_true", help="僅匯出 5.0 研究工作檯（避免與同名朋友清單撞名）")
+    ap.add_argument("--only", help="只匯出指定清單名稱（僅匯出研究工作檯請優先用 --research-only）")
     a = ap.parse_args(argv)
 
     if a.publish_if_auto:
@@ -594,30 +722,44 @@ def main(argv=None):
         cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         if not cfg.get("auto_publish"):
             return 0
-        res = publish_site(CONFIG_PATH, force_public_only=a.public_only)
+        res = publish_site(CONFIG_PATH, force_public_only=a.public_only, with_research=a.with_research)
         for r in res:
             print(f"[auto-publish] {r['name']} ({r['auth']}) -> slug={r['slug']} ({r['encrypted_kb']} KB)")
         return 0
 
-    if a.init or a.repo or a.enable_auto or a.auth:
-        cfg = load_or_init_config(CONFIG_PATH, repo=a.repo, enable_auto=a.enable_auto, auth=a.auth)
+    if a.init or a.repo or a.enable_auto or a.auth or ((a.with_research or a.research_only) and not (a.export or a.publish)):
+        cfg = load_or_init_config(
+            CONFIG_PATH, repo=a.repo, enable_auto=a.enable_auto, auth=a.auth,
+            with_research=(a.with_research or a.research_only),
+        )
         print(f"設定檔已就緒：{CONFIG_PATH}")
+        base = (cfg.get("base_url") or "").rstrip("/")
         for n, info in cfg.get("portfolios", {}).items():
-            base = (cfg.get("base_url") or "").rstrip("/")
             am = info.get("auth") or "password"
             link = f"{base}/{info['slug']}/#{info['link_key']}" if am == "link" else f"{base}/{info['slug']}/"
             print(f"  - {n} ({am}): {link} (public_only={info.get('public_only', False)})")
+        if isinstance(cfg.get("research"), dict):
+            ri = cfg["research"]
+            ram = ri.get("auth") or "link"
+            rlink = f"{base}/{ri['slug']}/#{ri['link_key']}" if ram == "link" else f"{base}/{ri['slug']}/"
+            print(f"  - research [5.0 全市場研究工作檯] ({ram}): {rlink} (enabled={ri.get('enabled', True)})")
         if not (a.export or a.publish):
             return 0
 
     if a.publish:
-        res = publish_site(CONFIG_PATH, force_public_only=a.public_only)
+        res = publish_site(CONFIG_PATH, force_public_only=a.public_only, with_research=(a.with_research or a.research_only))
     else:
-        res = export_all(CONFIG_PATH, only=a.only, force_public_only=a.public_only)
+        res = export_all(
+            CONFIG_PATH, only=a.only, force_public_only=a.public_only,
+            with_research=a.with_research, research_only=a.research_only,
+        )
 
     has_pw = any(r["auth"] == "password" for r in res)
     for r in res:
-        mode_s = "純公開" if r["public_only"] else "完整研究（已加密）"
+        if r.get("kind") == "research":
+            mode_s = "5.0 全市場公開研究（已加密）"
+        else:
+            mode_s = "純公開" if r["public_only"] else "完整研究（已加密）"
         print(f"{r['name']} [{mode_s}｜{r['auth']}] -> {r['url']}（加密頁 {r['encrypted_kb']} KB）｜單檔：{r['plain_file']}")
     if has_pw:
         print(f"密碼請至本機設定檔查看或修改：{CONFIG_PATH}")

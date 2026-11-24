@@ -1,38 +1,209 @@
-"""盤後例外推播（Telegram）：只通知「今天有變化的持股」與同步異常，平時無變化不洗版。
+"""盤後例外推播（Telegram）：整合持股變動、5.0 論點證偽觸發、五維體制切換與新財報/月營收期別就緒提醒，平時無變化不洗版。
 
 設計原則：
 - Token 與 Chat ID 只從環境變數讀取（TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID），不寫死、不印出。
 - 未設定環境變數時直接靜默跳過（exit 0），不影響每日排程。
+- 免持股也可獨立運作：沒有個人 data.json 時，仍可依 research_data.json 偵測 5.0 證偽與體制切換。
 - 只傳送客觀事實提醒（不含個人資產總額／損益，不含任何買賣推介字眼）。
 
 用法（在 uanalyze-mcp 目錄）：
-  python -X utf8 -m holdings.notify --dry-run    # 離線預覽訊息文字（不送出）
-  python -X utf8 -m holdings.notify              # 若環境變數齊全且有變化，送出 Telegram 通知
+  python -X utf8 -m holdings.notify --dry-run    # 離線預覽訊息文字（不送出、不寫狀態檔）
+  python -X utf8 -m holdings.notify              # 若環境變數齊全且有變化，送出 Telegram 通知並更新狀態
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import ssl
 import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from .build import OUT
+from .portfolio import PRIVATE
 
 MAX_ITEMS = 12
+RESEARCH_PATH = OUT / "research_data.json"
+STATE_PATH = OUT / "notify_state.json"
+RESEARCH_SYNC_STATE = PRIVATE / "data" / "research_sync_state.json"
+
+_Q_RE = re.compile(r"^(\d{4})Q([1-4])$")
+_YM_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 
 
-def format_message(data: dict) -> str | None:
-    """從 dashboard data.json 組裝例外通知文字；沒有任何變化與異常時回傳 None。"""
+def _parse_quarter(s: Any) -> tuple[int, int] | None:
+    if not isinstance(s, str):
+        return None
+    m = _Q_RE.match(s.strip())
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _parse_ym(s: Any) -> tuple[int, int] | None:
+    if not isinstance(s, str):
+        return None
+    m = _YM_RE.match(s.strip())
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _falsified_key(entry: dict[str, Any]) -> str:
+    """為單筆論點卡產生穩定的證偽觸發指紋，避免同一條件每日重複推播或空鍵撞號。"""
+    eid = str(
+        entry.get("id")
+        or entry.get("code")
+        or entry.get("name")
+        or entry.get("created_at")
+        or "unknown"
+    )
+    code_s = str(entry.get("code") or "")
+    hit_metrics = sorted(
+        f"{ck.get('metric', '')}:{ck.get('threshold', '')}"
+        for ck in (entry.get("ks_checks") or [])
+        if ck.get("triggered")
+    )
+    return f"{eid}:{code_s}|{'+'.join(hit_metrics)}"
+
+
+def build_notify_state(
+    research: dict[str, Any] | None,
+    sync_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """從 research_data.json（與研究同步錯誤檔）萃取最新基準狀態。"""
+    if not isinstance(research, dict) and not isinstance(sync_state, dict):
+        return {}
+    research = research if isinstance(research, dict) else {}
+    meta = research.get("meta") or {}
+    syn = (research.get("regime") or {}).get("synthesis") or {}
+    rt = research.get("routing") or {}
+    entries = (research.get("ledger") or {}).get("entries") or []
+    falsified_keys = sorted(
+        _falsified_key(e)
+        for e in entries
+        if e.get("verdict_code") == "falsified" or (e.get("triggered_count") or 0) > 0
+    )
+    sync_errs = list((sync_state or {}).get("errors") or []) if isinstance(sync_state, dict) else []
+    sync_sig = f"{sync_state.get('date', '')}|{'|'.join(sync_errs)}" if sync_errs and isinstance(sync_state, dict) else ""
+    return {
+        "regime_code": syn.get("regime_code"),
+        "regime_label": syn.get("regime_label"),
+        "primary_id": rt.get("primary_id"),
+        "fin_market_latest": meta.get("fin_market_latest"),
+        "rev_latest": meta.get("rev_latest"),
+        "falsified_keys": falsified_keys,
+        "research_sync_err_sig": sync_sig,
+    }
+
+
+def extract_research_signals(
+    research: dict[str, Any] | None,
+    prev_state: dict[str, Any] | None = None,
+    *,
+    sync_state: dict[str, Any] | None = None,
+) -> tuple[list[str], dict[str, Any]]:
+    """偵測 5.0 例外事件（論點證偽觸發、五維體制切換、新季報/月營收期別就緒、同步錯誤），回傳（提醒段落行列表, 最新狀態）。"""
+    cur_state = build_notify_state(research, sync_state)
+    if not isinstance(research, dict) and not isinstance(sync_state, dict):
+        return [], cur_state
+    prev = prev_state or {}
+    lines: list[str] = []
+
+    # 0. 研究底座增量同步錯誤提醒（有新錯誤才提示，避免重複洗版）
+    sync_errs = list((sync_state or {}).get("errors") or []) if isinstance(sync_state, dict) else []
+    cur_sig = cur_state.get("research_sync_err_sig") or ""
+    if sync_errs and cur_sig != (prev.get("research_sync_err_sig") or ""):
+        lines.append(f"⚠️ 5.0 研究底座增量同步異常（共 {len(sync_errs)} 項）：{'；'.join(sync_errs[:3])}")
+
+    if not isinstance(research, dict):
+        return lines, cur_state
+
+    # 1. 研究論點時光機（Thesis Ledger）證偽線新觸發
+    # 註：證偽破線屬於當前違規告警（state alarm），即便首次建立基準仍會提醒一次，之後由指紋去重
+    prev_fkeys = set(prev.get("falsified_keys") or [])
+    entries = (research.get("ledger") or {}).get("entries") or []
+    new_falsified: list[str] = []
+    for e in entries:
+        is_hit = e.get("verdict_code") == "falsified" or (e.get("triggered_count") or 0) > 0
+        if not is_hit:
+            continue
+        fk = _falsified_key(e)
+        if fk in prev_fkeys:
+            continue
+        hit_labels = [
+            f"{ck.get('label') or ck.get('metric')}（現值 {ck.get('current')} / 門檻 {ck.get('threshold')}）"
+            for ck in (e.get("ks_checks") or [])
+            if ck.get("triggered")
+        ]
+        detail = "；".join(hit_labels[:2]) if hit_labels else "已達證偽門檻"
+        cnt = e.get("triggered_count") or len(hit_labels)
+        tot = len(e.get("ks_checks") or []) or cnt
+        new_falsified.append(f"• {e.get('name', '')} {e.get('code', '')}：觸發 {cnt}/{tot} 條證偽線（{detail}）")
+    if new_falsified:
+        lines.append("\n🚨 論點時光機證偽觸發：")
+        lines.extend(new_falsified[:MAX_ITEMS])
+
+    # 2. 五維全景體制切換（需有前次基準才判定切換，避免首次誤報）
+    syn = (research.get("regime") or {}).get("synthesis") or {}
+    rt = research.get("routing") or {}
+    prev_rc = prev.get("regime_code")
+    cur_rc = syn.get("regime_code")
+    if prev_rc and cur_rc and cur_rc != prev_rc:
+        prev_lbl = prev.get("regime_label") or prev_rc
+        cur_lbl = syn.get("regime_label") or cur_rc
+        stress = syn.get("stress_score")
+        pid = rt.get("primary_id") or "—"
+        pname = rt.get("primary_name") or ""
+        stress_s = f"壓力 {stress}/100，" if stress is not None else ""
+        lines.append(f"\n🧭 五維體制切換：{prev_lbl} → {cur_lbl}（{stress_s}路由劇本 {pid} {pname}）".strip())
+
+    # 3. 全市場基本面新期別就緒（嚴格解析 YYYYQ[1-4] 與 YYYY-MM 後以數值 tuple 比較，防格式異常誤報）
+    meta = research.get("meta") or {}
+    hl = research.get("highlights") or {}
+    prev_fin_p = _parse_quarter(prev.get("fin_market_latest"))
+    cur_fin_p = _parse_quarter(meta.get("fin_market_latest"))
+    if prev_fin_p and cur_fin_p and cur_fin_p > prev_fin_p:
+        cur_fin = meta.get("fin_market_latest")
+        tm = hl.get("three_margins_up") or {}
+        top_s = "、".join(f"{x['name']}({x['code']})" for x in (tm.get("top") or [])[:3])
+        extra = f"；三率雙升排雷共 {tm.get('total_matched', 0)} 檔（例：{top_s}）" if top_s else ""
+        lines.append(f"\n📑 新季報彙總就緒：{cur_fin}（覆蓋 {meta.get('fin_market_codes', 0)} 檔{extra}）")
+
+    prev_rev_p = _parse_ym(prev.get("rev_latest"))
+    cur_rev_p = _parse_ym(meta.get("rev_latest"))
+    if prev_rev_p and cur_rev_p and cur_rev_p > prev_rev_p:
+        cur_rev = meta.get("rev_latest")
+        rb = hl.get("revenue_breakout") or hl.get("rev_breakout") or {}
+        top_s = "、".join(f"{x['name']}({x['code']})" for x in (rb.get("top") or [])[:3])
+        extra = f"；月營收爆發排雷共 {rb.get('total_matched', 0)} 檔（例：{top_s}）" if top_s else ""
+        lines.append(f"\n📆 新月營收彙總就緒：{cur_rev}{extra}")
+
+    return lines, cur_state
+
+
+def format_message(
+    data: dict[str, Any] | None = None,
+    *,
+    research: dict[str, Any] | None = None,
+    prev_state: dict[str, Any] | None = None,
+    sync_state: dict[str, Any] | None = None,
+) -> str | None:
+    """從持股 data.json 與／或 5.0 research_data.json 組裝例外通知文字；沒有任何變化與異常時回傳 None。"""
+    data = data or {}
     changes = data.get("changes") or []
     notice = data.get("ua_notice")
-    if not changes and not notice:
+    research_lines, _ = extract_research_signals(research, prev_state, sync_state=sync_state)
+
+    if not changes and not notice and not research_lines:
         return None
 
-    day = data.get("last_trading_day") or ""
+    day = (
+        data.get("last_trading_day")
+        or ((research or {}).get("regime") or {}).get("asof_date")
+        or str((research or {}).get("generated_at") or "")[:10]
+        or str((sync_state or {}).get("date") or "")
+    )
     lines = [f"【UAnalyze 盤後異常追蹤】{day}"]
     if notice:
         lines.append(f"⚠️ 同步提示：{notice}")
@@ -58,7 +229,10 @@ def format_message(data: dict) -> str | None:
     if xray.get("enb_weighted"):
         lines.append(f"🔗 有效獨立押注：{xray['enb_weighted']} 檔（平均相關 {xray.get('avg_corr', '—')}）")
 
-    lines.append("\n※ 純屬公開數據客觀提醒，非買賣建議。")
+    if research_lines:
+        lines.extend(research_lines)
+
+    lines.append("\n※ 純屬公開數據客觀提醒，非投資推介。")
     return "\n".join(lines)
 
 
@@ -72,20 +246,42 @@ def send_telegram(text: str, token: str, chat_id: str, opener=None) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _read_json_optional(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="盤後異常變化 Telegram 推播")
-    ap.add_argument("--data", default=str(OUT / "data.json"), help="儀表板 data.json 路徑")
-    ap.add_argument("--dry-run", action="store_true", help="只印出推播內容，不對外發送")
+    ap = argparse.ArgumentParser(description="盤後異常變化 Telegram 推播（整合持股變化與 5.0 研究訊號）")
+    ap.add_argument("--data", default=str(OUT / "data.json"), help="持股儀表板 data.json 路徑（選用）")
+    ap.add_argument("--research", default=str(RESEARCH_PATH), help="5.0 研究工作檯 research_data.json 路徑（選用）")
+    ap.add_argument("--sync-state", default=str(RESEARCH_SYNC_STATE), help="5.0 增量同步狀態檔路徑（選用）")
+    ap.add_argument("--state", default=str(STATE_PATH), help="上次推播基準狀態檔路徑")
+    ap.add_argument("--dry-run", action="store_true", help="只印出推播內容，不對外發送且不修改狀態檔")
     a = ap.parse_args(argv)
 
-    fp = Path(a.data)
-    if not fp.exists():
-        print(f"找不到 {fp}，略過推播")
+    data = _read_json_optional(Path(a.data))
+    research = _read_json_optional(Path(a.research))
+    sync_state = _read_json_optional(Path(a.sync_state))
+    if data is None and research is None and sync_state is None:
+        print(f"找不到 {a.data} 與 {a.research}，略過推播")
         return 0
-    data = json.loads(fp.read_text(encoding="utf-8"))
-    msg = format_message(data)
+
+    state_p = Path(a.state)
+    prev_state = _read_json_optional(state_p)
+    _, cur_state = extract_research_signals(research, prev_state, sync_state=sync_state)
+    msg = format_message(data, research=research, prev_state=prev_state, sync_state=sync_state)
     if not msg:
-        print("今天沒有異常變化或系統提醒，無需推播")
+        # 無訊息且非 dry-run 時同步更新 cur_state，確保已解除之證偽指紋被清除、後續再觸發不漏報
+        if not a.dry_run and cur_state and prev_state != cur_state:
+            state_p.parent.mkdir(parents=True, exist_ok=True)
+            state_p.write_text(json.dumps(cur_state, ensure_ascii=False, indent=2), encoding="utf-8")
+        print("今天沒有異常變化或 5.0 例外訊號，無需推播")
         return 0
     if a.dry_run:
         print(msg)
@@ -97,8 +293,12 @@ def main(argv=None) -> int:
         print("未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，靜默略過推播")
         return 0
     res = send_telegram(msg, token, chat_id)
-    print(f"Telegram 推播完成：ok={res.get('ok')}")
-    return 0 if res.get("ok") else 1
+    ok = bool(res.get("ok"))
+    print(f"Telegram 推播完成：ok={ok}")
+    if ok and cur_state:
+        state_p.parent.mkdir(parents=True, exist_ok=True)
+        state_p.write_text(json.dumps(cur_state, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

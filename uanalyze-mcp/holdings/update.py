@@ -11,11 +11,13 @@ import argparse
 import datetime as dt
 import sys
 
-from .portfolio import load_optional, resolve_codes, universe
+import json
+from .portfolio import PRIVATE, load_optional, resolve_codes, universe
 from .sources import MarketSource, PublicDataError
 from .store import Store
 
 CHIP_KINDS = ("insti", "margin", "sbl", "per")
+RESEARCH_SYNC_STATE = PRIVATE / "data" / "research_sync_state.json"
 
 
 def month_starts(today: dt.date, n: int) -> list[dt.date]:
@@ -92,9 +94,130 @@ def _recent_trading_days(store: Store, src: MarketSource, today: dt.date, last: 
     return [last.isoformat()]
 
 
+def _has_pending_factor_deadline(store: Store, today: dt.date) -> list[str]:
+    """檢查已過法定公告截止日之 fin_market 季度，是否有對應公告首交易日尚未補齊 factor_prices（>=1400 檔）。
+
+    防平日重複重抓規則：
+    - 對應交易日兩市皆已 mark('factor_q', mkt, td) 且非當日，即使歷史檔數 < 1400 亦不再視為 pending。
+    - 若尚無 taiex 對應首交易日（td is None），僅對截止日在 12 天內之最新季度觸發補抓，避免舊季重複重試。
+    """
+    from .factor_lab import quarter_statutory_deadline, resolve_post_deadline_trading_day
+
+    # 若本機尚未初始化過任何 factor_prices，避免於平日盤後排程觸發首次多季大量補抓
+    existing_any = store.db.execute("SELECT COUNT(*) FROM factor_prices").fetchone()[0]
+    if existing_any == 0:
+        return []
+
+    all_q = [r[0] for r in store.db.execute("SELECT DISTINCT date FROM fin_market ORDER BY date")]
+    trading_days = [r[0] for r in store.db.execute("SELECT date FROM taiex ORDER BY date")]
+    today_iso = today.isoformat()
+    pending: list[str] = []
+    for ql in all_q:
+        dl = quarter_statutory_deadline(ql)
+        if not dl or dl >= today:
+            continue
+        td = resolve_post_deadline_trading_day(dl, trading_days)
+        if not td:
+            if (today - dl).days <= 12:
+                pending.append(ql)
+            continue
+        cnt = store.db.execute("SELECT COUNT(*) FROM factor_prices WHERE date=?", (td,)).fetchone()[0]
+        if cnt >= 1400:
+            continue
+        if td != today_iso and store.fetched("factor_q", "sii", td) and store.fetched("factor_q", "otc", td):
+            continue
+        pending.append(ql)
+    return pending
+
+
+def sync_research_base(
+    store: Store | None = None,
+    today: dt.date | None = None,
+    *,
+    src: MarketSource | None = None,
+    pd=None,
+    log=print,
+    fin_quarters: int = 6,
+    rev_months: int = 13,
+    sync_factor_prices: bool = True,
+    state_path=RESEARCH_SYNC_STATE,
+) -> dict:
+    """每日盤後增量同步 UAnalyze 4.0/5.0 全市場研究底座（已結束期別永久快取、平日零重抓、單源異常容錯）。"""
+    store = store or Store()
+    today = today or dt.date.today()
+    src = src or MarketSource(today=today)
+    summary: dict = {"financials": None, "revenue_history": None, "regime": None, "factor_lab": None, "errors": []}
+
+    # 1. 全市場季報彙總表增量（新季度出爐自動抓取並重算單季差分；已同步季別 0 請求）
+    try:
+        from .fundamentals import sync_market_financials
+        summary["financials"] = sync_market_financials(
+            store, quarters=fin_quarters, today=today, pd=pd, log=log
+        )
+    except Exception as e:
+        summary["errors"].append(f"fin_market: {e}")
+        log(f"[5.0 增量] 全市場季報同步略過：{e}")
+
+    # 2. 全市場多月月營收歷史增量（保留既有 OpenAPI 產業別；已同步月份 0 請求）
+    try:
+        from .fundamentals import sync_market_revenue_history
+        summary["revenue_history"] = sync_market_revenue_history(
+            store, months=rev_months, today=today, pd=pd, log=log
+        )
+    except Exception as e:
+        summary["errors"].append(f"rev_hist: {e}")
+        log(f"[5.0 增量] 多月營收歷史同步略過：{e}")
+
+    # 3. 4.0 五維全景體制公開源增量（國發會／期交所／美債／CBOE VIX／大盤指數與寬度）
+    try:
+        from .regime import sync_regime_data
+        summary["regime"] = sync_regime_data(store, src, today=today, log=log)
+    except Exception as e:
+        summary["errors"].append(f"regime: {e}")
+        log(f"[5.0 增量] 五維體制資料同步略過：{e}")
+
+    # 4. 因子實驗室公告日增量：僅在已有因子底座且偵測到新公告日缺口時補抓，平日 0 請求
+    if sync_factor_prices:
+        try:
+            pending_q = _has_pending_factor_deadline(store, today)
+            if pending_q:
+                from .factor_lab import sync_factor_lab_data
+                log(f"[5.0 增量] 偵測到新財報公告日因子缺口 {pending_q}，自動補齊公告日收盤與當年還原表...")
+                summary["factor_lab"] = sync_factor_lab_data(
+                    store, quarters=fin_quarters, today=today, src=src, log=log
+                )
+            else:
+                summary["factor_lab"] = {"skipped": True, "reason": "無新公告日缺口或尚未啟用因子底座"}
+        except Exception as e:
+            summary["errors"].append(f"factor_lab: {e}")
+            log(f"[5.0 增量] 因子實驗室公告日同步略過：{e}")
+
+    # 寫入最近一次研究底座同步狀態（供盤後例外推播揭露同步異常；無錯誤時自動清空）
+    if state_path is not None:
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "at": dt.datetime.now().isoformat(timespec="seconds"),
+                        "date": today.isoformat(),
+                        "errors": summary["errors"],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    return summary
+
+
 def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: Store | None = None,
-        src: MarketSource | None = None, log=print, market_only: bool = False) -> dict:
-    """更新全市場公開底座（代號、收盤寬度、籌碼、月營收、集保）；若本機有持股清單則同步更新個股日 K、5 年 PE 與季報。"""
+        src: MarketSource | None = None, log=print, market_only: bool = False,
+        include_research: bool = False) -> dict:
+    """更新全市場公開底座（代號、收盤寬度、籌碼、月營收、集保、5.0 增量研究底座）；若本機有持股清單則同步更新個股日 K、5 年 PE 與季報。"""
     today = today or dt.date.today()
     store = store or Store()
     src = src or MarketSource(today=today)
@@ -165,8 +288,13 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
         from . import fin_update
         fin_update.run(store, holdings, log=log)
 
+    # 6. UAnalyze 4.0/5.0 全市場研究底座增量（季報彙總、多月營收、五維體制、新公告日因子）
+    research_sync = None
+    if include_research:
+        research_sync = sync_research_base(store, today, src=src, log=log)
+
     return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes),
-            "missing": missing, "market_only": not bool(codes)}
+            "missing": missing, "market_only": not bool(codes), "research_sync": research_sync}
 
 
 def main(argv=None):
@@ -174,8 +302,9 @@ def main(argv=None):
     ap.add_argument("--days", type=int, default=20)
     ap.add_argument("--months", type=int, default=13)
     ap.add_argument("--market-only", action="store_true", help="僅更新全市場公開底座，不讀取個人持股檔")
+    ap.add_argument("--skip-research", action="store_true", help="略過 4.0/5.0 全市場季報、多月營收與五維體制增量同步")
     a = ap.parse_args(argv)
-    print(run(a.days, a.months, market_only=a.market_only))
+    print(run(a.days, a.months, market_only=a.market_only, include_research=not a.skip_research))
 
 
 if __name__ == "__main__":
