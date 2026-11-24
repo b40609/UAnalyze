@@ -352,10 +352,10 @@ class UAnalyzePeerAnalyzer:
         md.append("| :--- | :--- | :--- | :--- |")
         
         summary = q_matrix.get("summary", {})
-        md.append(f"| **第一象限 (右上)<br/>產業霸主 / 定價者** | {', '.join(summary.get('Q1_Dominant_Leaders') or ['無'])} | 高毛利且高週轉。具備極強技術護城河與定價權，長鞭效應最上游最大受益者。 | **強力買進 (Strong Buy)**<br/>長線核心持有標的 |")
-        md.append(f"| **第二象限 (左上)<br/>利基資本財 / 設備廠** | {', '.join(summary.get('Q2_Niche_Specialists') or ['無'])} | 高毛利但低週轉。客製化高階設備、製程機台或治具廠，驗收交期長，需合約負債保護。 | **拉回布局 (Buy on Dips)**<br/>緊盯在手訂單與預收款 |")
-        md.append(f"| **第三象限 (右下)<br/>薄利多銷 / 效率通路** | {', '.join(summary.get('Q3_Volume_Runners') or ['無'])} | 低毛利但高週轉。產品附加價值低，高度依賴產能規模經濟與營運週轉。 | **區間操作 (Trading Range)**<br/>賺取景氣回補波段 |")
-        md.append(f"| **第四象限 (左下)<br/>淘汰邊緣 / 存貨滯銷** | {', '.join(summary.get('Q4_Marginal_Distress') or ['無'])} | 低毛利且低週轉雙殺。競爭力喪失且貨物滯銷，承受跌價損失與現金流壓力。 | **避開 / 逢高減碼 (Avoid/Sell)**<br/>防範流動性與虧損風險 |")
+        md.append(f"| **第一象限 (右上)<br/>產業霸主 / 定價者** | {', '.join(summary.get('Q1_Dominant_Leaders') or ['無'])} | 高毛利且高週轉。具備極強技術護城河與定價權，長鞭效應最上游最大受益者。 | **抗震定價權龍頭**<br/>追蹤高毛利維持度與市占 |")
+        md.append(f"| **第二象限 (左上)<br/>利基資本財 / 設備廠** | {', '.join(summary.get('Q2_Niche_Specialists') or ['無'])} | 高毛利但低週轉。客製化高階設備、製程機台或治具廠，驗收交期長，需合約負債保護。 | **專案驗收型標的**<br/>緊盯在手訂單與預收款 |")
+        md.append(f"| **第三象限 (右下)<br/>薄利多銷 / 效率通路** | {', '.join(summary.get('Q3_Volume_Runners') or ['無'])} | 低毛利但高週轉。產品附加價值低，高度依賴產能規模經濟與營運週轉。 | **規模週轉型標的**<br/>觀察稼動率與營運現金流 |")
+        md.append(f"| **第四象限 (左下)<br/>淘汰邊緣 / 存貨滯銷** | {', '.join(summary.get('Q4_Marginal_Distress') or ['無'])} | 低毛利且低週轉雙殺。競爭力喪失且貨物滯銷，承受跌價損失與現金流壓力。 | **結構弱勢警戒區**<br/>防範跌價損失與現金流壓力 |")
         md.append("\n")
 
         # 3. 杜邦三因子拆解分析

@@ -102,22 +102,45 @@ def run_crash_parameter_backtest(
             ind_map[r["code"]] = r["industry"] or ""
 
     # 預先計算每檔股票在每次事件之波段跌幅、3M/6M/1Y 還原報酬與谷底價
-    # ev_records[ev_idx][code] = {dd, r3m, r6m, r1y, trough_price, is_tech, taiex_dd, taiex_1y}
+    # 同時記錄「谷底當日有交易但 1 年後失聯／下市無報價」之樣本（以 -100% 歸零下界納入保守稽核，透明揭露存活者偏差邊界）
     ev_records: list[dict[str, dict[str, Any]]] = []
+    survivorship_per_event: list[dict[str, Any]] = []
     for ev in evs:
         rec: dict[str, dict[str, Any]] = {}
+        missing_1y_cnt = 0
+        trough_listed_cnt = 0
         for code, pmap in px_by_code.items():
             p_pk = pmap.get(ev["peak"])
             p_tr = pmap.get(ev["trough"])
             p_1y = pmap.get(ev["y1"])
-            if p_pk is None or p_tr is None or p_1y is None:
+            if p_pk is None or p_tr is None:
                 continue
+            trough_listed_cnt += 1
             adjs = adj_by_code.get(code) or []
             dd, _ = adjusted_return(p_pk, p_tr, adjs, ev["peak"], ev["trough"])
+            if dd is None:
+                continue
+            if p_1y is None:
+                missing_1y_cnt += 1
+                rec[code] = {
+                    "code": code,
+                    "event_id": ev["id"],
+                    "event_short": ev["short"],
+                    "trough_price": p_tr,
+                    "dd": dd,
+                    "r3m": None,
+                    "r6m": None,
+                    "r1y": -100.0,
+                    "missing_1y_imputed": True,
+                    "taiex_dd": ev["taiex_dd"],
+                    "taiex_1y": ev["taiex_1y"],
+                    "is_tech": ind_map.get(code, "") in TECH_UPSTREAM_INDUSTRIES,
+                }
+                continue
             r3m, _ = adjusted_return(p_tr, pmap.get(ev["m3"]), adjs, ev["trough"], ev["m3"])
             r6m, _ = adjusted_return(p_tr, pmap.get(ev["m6"]), adjs, ev["trough"], ev["m6"])
             r1y, _ = adjusted_return(p_tr, p_1y, adjs, ev["trough"], ev["y1"])
-            if dd is None or r1y is None:
+            if r1y is None:
                 continue
             rec[code] = {
                 "code": code,
@@ -128,11 +151,17 @@ def run_crash_parameter_backtest(
                 "r3m": r3m,
                 "r6m": r6m,
                 "r1y": r1y,
+                "missing_1y_imputed": False,
                 "taiex_dd": ev["taiex_dd"],
                 "taiex_1y": ev["taiex_1y"],
                 "is_tech": ind_map.get(code, "") in TECH_UPSTREAM_INDUSTRIES,
             }
         ev_records.append(rec)
+        survivorship_per_event.append({
+            "event": ev["name"],
+            "trough_listed_count": trough_listed_cnt,
+            "missing_1y_imputed_minus100_count": missing_1y_cnt,
+        })
 
     # Walk-Forward 測試視窗：從第 3 次事件開始（例如 2015/2018/2020/2022），確保每次都有 >= 2 次「過去已發生」的崩盤樣本！
     wf_start_idx = min(2, max(0, len(evs) - 1))
@@ -258,10 +287,20 @@ def run_crash_parameter_backtest(
         "但因目前資料庫以現行掛牌普通股為主，早期事件仍具一定存活者偏差，實務上務必搭配最新累計營收與本業獲利純度交叉驗證。"
     )
 
+    total_imputed = sum(x["missing_1y_imputed_minus100_count"] for x in survivorship_per_event)
+    survivorship_audit = {
+        "includes_historical_trough_listings": True,
+        "missing_1y_policy": "當次崩盤谷底有官方收盤但 1 年後失聯／下市無報價者，一律按 -100.0% 歸零下界計入報酬與踩雷率",
+        "total_imputed_delisted_samples": total_imputed,
+        "industry_label_boundary": "產業別取自本機 revenue 表（公開歷史日行情不含當期歷史產業重分類紀錄，惟零引用 2026 人工個股覆寫表）",
+        "by_event": survivorship_per_event,
+    }
+
     return {
         "ready": True,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "walk_forward_events": [e["name"] for e in evs[wf_start_idx:]],
+        "survivorship_audit": survivorship_audit,
         "strategies": strategies,
         "parameter_sensitivity": sensitivity_grid,
         "insights": insights,
@@ -273,10 +312,12 @@ def format_backtest_markdown(rep: dict[str, Any]) -> str:
     if not rep.get("ready"):
         return f"# 本機歷史回測尚未就緒\n\n{rep.get('error', '缺少資料')}"
     na = lambda x, suf="": "—" if x is None else f"{x}{suf}"
+    sa = rep.get("survivorship_audit") or {}
     L = [
         "# UAnalyze 4.0 台股崩盤選股 Walk-Forward 參數消融回測報告",
         "",
         f"- **測試事件視窗（嚴格無前視偏差）**：{'、'.join(rep['walk_forward_events'])}",
+        f"- **存活者與偏誤防呆稽核**：谷底有掛牌而 1 年後失聯／下市樣本共 `{sa.get('total_imputed_delisted_samples', 0)}` 筆（{sa.get('missing_1y_policy', '')}；零引用 2026 人工覆寫名單）。",
         "",
         "## 一、四組核心條件消融對比（低點進場持有 1 年官方除權息還原報酬）",
         "",

@@ -25,11 +25,16 @@
 - 指標定義見 `public_client.py` 開頭（存銷比、存貨週轉天數、近四季 ROE），跟優分析的定義可能不同，等 Ryan 手動核對後再調整。
 - `mops_audit_service.py` 已於 2026-11-24（5.5 路線 C）重構為直接從本機真實 MOPS 公開財報庫動態查詢（徹底移除手填寫死 `OFFICIAL_MOPS_MASTER_RECORDS`），並同步清除 `uanalyze_client.py` 遠端路徑之舊 `D2024Q3` 假值備援。
 - `public_data.py` 公開白名單於 2026-11-24（5.5 B1/B2）合法納入美國官方 `data.sec.gov`（SEC EDGAR 免費 XBRL API，0.25s 節流）與 MOPS 法說行事曆 `ajax_t100sb02_1`、TWSE/TPEx 董監質押與內部人轉讓 OpenAPI。
-- 2026-11-24 依 Ryan 決議移除 `holdings/fundamentals.py`、`holdings/router.py`、`holdings/crash.py` 預設選股中之「靜態 PE 硬上限」與「外資 20 日絕對張數硬門檻」，改於全市場寬表內建並陳「反推 DCF 隱含 5 年成長率（`implied_g_pct`）」；其餘全系統 14 項隱藏漏洞與四層防呆架構待拍板項目見 `docs/系統邏輯全面稽核與透明化架構報告-2026-11-24.md`。
+- 2026-11-24 依 Ryan 決議全數落實 `docs/系統邏輯全面稽核與透明化架構報告-2026-11-24.md` 全套結構修補與透明化防呆：
+  1. 移除預設選股中之「靜態 PE 硬上限」與「外資 20 日絕對張數硬門檻」，並陳「反推 DCF 隱含 5 年成長率（`implied_g_pct`）」與「雙軌 DCF（優分析教學版 100% EPS 折現 vs ROIC 再投資率 `1 - g÷ROIC` 校準 FCF 折現＋淨現金調整）」。
+  2. 全市場選股與路由器預設隔離「營建一次性交屋脈衝暴衝」；將 `電子通路業` 獨立為 `tech_distributor`、串聯 `peers.py` 16 條供應鏈圖譜與 `ontology.py`（單一真相源 `CYCLICAL_CODES_MAP`）、對齊 `us_supply_chain.py` 美股 SEC 錨點鍵名；修補 `non_op_trap` 負數邊界與滿手現金生息好公司區辨；低 `fin` 覆蓋率時強制區隔 Stage A 待補抓與 Stage B 已驗證名單。
+  3. 建立 `Store.unified_prices`／`adjusted_prices` 消滅非持股價格孤島並導入官方除權息減資還原均線與分點擇時；補齊純公開版 `card.py` 林區分類、估值足球場與 5×5 敏感度矩陣；`crash.py` 導入 2012 年後新掛牌分齡雙軌制（`emerging_growth_rows`）；`factor_lab.py` 強制 `point_in_time=True` 零前視偏差、`backtest.py` 納入谷底有報價而 1 年後失聯樣本 `-100%` 歸零下界稽核。
+  4. 根目錄建立 `AGENTS.md`、`CLAUDE.md`、`.mcp.json` 強制揭露「選股漏斗透明帳本（`funnel_summary`）」並收斂舊入口至 5.0 引擎；新增四層自動化不變量稽核閘門 `uanalyze-mcp/test_system_invariants.py`（掛入 `run_daily.ps1`）。
 
 ## 離線測試
 
 ```
+python -X utf8 uanalyze-mcp/test_system_invariants.py
 python -X utf8 uanalyze-mcp/test_remote_guard.py
 python -X utf8 uanalyze-mcp/test_request_throttle.py
 python -X utf8 uanalyze-mcp/test_public_data.py

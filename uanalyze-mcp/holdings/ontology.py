@@ -175,6 +175,56 @@ BUSINESS_MODELS: dict[str, dict[str, Any]] = {
             "自由現金流轉化率與股利再投資效率（ROIC）",
         ],
     },
+    "construction_project": {
+        "id": "construction_project",
+        "label": "營建完工交屋／專案入帳型",
+        "summary": "建案開發週期長達 3～5 年，於取得使照集中交屋過戶時一次性認列大額營收，單月與單季營收呈高度脈衝式跳動。",
+        "core_metrics": [
+            "合約負債（預售屋已收工程款）與財報附註「尚未認列之合約總金額」",
+            "未來 2～3 年預計完工交屋建案排程、總銷金額與已售率",
+            "每股淨值（NAV）、土建融負債結構與現金股利配發穩定度",
+        ],
+        "invalid_or_inverse_metrics": [
+            {
+                "metric": "單月或累計營收年增率（YoY 暴衝數百%～數萬%）",
+                "why": "去年同期無大案交屋、今年集中交屋即會產生 +1,000% 以上年增，屬一次性存量實現而非經常性成長，全市場成長選股預設隔離。",
+            },
+            {
+                "metric": "交屋大年之極低當期本益比（PE 3～6 倍）",
+                "why": "大案入帳年 EPS 暴衝壓低表面 PE，隔年若無新案銜接獲利即斷崖回落，不可套用永續成長 DCF。",
+            },
+        ],
+        "dcf_norm": "不適用一般永續成長兩段 DCF；應以在手完銷建案未認列獲利折現加計淨值（RNAV）評估。",
+        "value_drivers": [
+            "在手土地庫存成本與建案完銷率（銷量與毛利鎖定）",
+            "取得使用執照與交屋過戶入帳時點（認列節奏）",
+            "營造發包成本控管與央行土建融信用管制（利潤與槓桿）",
+            "完工現金回收後之購地再投資或配息率（資本配置）",
+        ],
+    },
+    "tech_distributor": {
+        "id": "tech_distributor",
+        "label": "電子通路／標準品代理經銷型",
+        "summary": "代理經銷半導體與電子零組件，賺取薄利價差與供應鏈帳期管理，毛利率普遍低於 10%～15%，獲利高度受庫存跌價與報價週期牽動。",
+        "core_metrics": [
+            "存貨週轉天數與應收帳款週轉天數（現金轉換週期 CCC）",
+            "營業利益率對利息費用之覆蓋倍數（高營運資金負債對利率敏感）",
+            "股價淨值比（PB）與現金殖利率穩定度",
+        ],
+        "invalid_or_inverse_metrics": [
+            {
+                "metric": "將記憶體／零組件漲價期之極低 PE 當作 AI 製造規格升級重估",
+                "why": "通路商在原廠漲價期享有低價庫存暴利（PE 常壓至 3～8 倍、ROE 飆高），一旦報價持平獲利即回歸常態薄利。",
+            },
+        ],
+        "dcf_norm": "不宜以庫存漲價暴利年 EPS 外推高成長 DCF；須扣除短期庫存價差利益並檢驗營運現金流。",
+        "value_drivers": [
+            "代理產品線市占規模與原廠佣金條款（銷量）",
+            "上下游帳期管理與營運資金週轉效率（資產週轉率）",
+            "庫存水位控管與跌價損失迴轉／提列（毛利波動）",
+            "併購整合與倉儲數位化費用稀釋（營業槓桿）",
+        ],
+    },
 }
 
 # 代表性個股商業模式映射（補足官方粗略產業分類，例如「其他電子業」裡同時有設備與系統組裝）
@@ -185,27 +235,34 @@ CODE_MODEL_OVERRIDES: dict[str, str] = {
     "3413": "custom_equipment", "6196": "custom_equipment", "2404": "custom_equipment",
     "6139": "custom_equipment", "5536": "custom_equipment", "6691": "custom_equipment",
     "1519": "custom_equipment", "1503": "custom_equipment", "1513": "custom_equipment",
-    "1514": "custom_equipment",
-    # 標準品大宗景氣循環（電子內建循環股：DRAM/NAND 記憶體與模組、面板、被動元件、航運）
+    "1514": "custom_equipment", "7769": "custom_equipment", "2360": "custom_equipment",
+    # 標準品大宗景氣循環（電子內建循環股：DRAM/NAND 記憶體與模組、板卡、面板、被動元件、航運）
     "2344": "commodity_cyclical", "2408": "commodity_cyclical", "2337": "commodity_cyclical",
     "3006": "commodity_cyclical", "5351": "commodity_cyclical", "8088": "commodity_cyclical", "8299": "commodity_cyclical",
     "3260": "commodity_cyclical", "8271": "commodity_cyclical", "5289": "commodity_cyclical",
-    "2451": "commodity_cyclical", "4967": "commodity_cyclical",
+    "2451": "commodity_cyclical", "4967": "commodity_cyclical", "4973": "commodity_cyclical",
+    "3135": "commodity_cyclical", "3054": "commodity_cyclical", "5386": "commodity_cyclical", "6150": "commodity_cyclical",
+    "2399": "commodity_cyclical", "2465": "commodity_cyclical",
     "2409": "commodity_cyclical", "3481": "commodity_cyclical", "6116": "commodity_cyclical",
     "2327": "commodity_cyclical", "2492": "commodity_cyclical", "2456": "commodity_cyclical",
     "3026": "commodity_cyclical", "2428": "commodity_cyclical", "2472": "commodity_cyclical",
     "2603": "commodity_cyclical", "2609": "commodity_cyclical", "2615": "commodity_cyclical",
     "2637": "commodity_cyclical", "2606": "commodity_cyclical",
+    # 電子通路代理
+    "3702": "tech_distributor", "3036": "tech_distributor", "8112": "tech_distributor",
+    "6265": "tech_distributor", "8096": "tech_distributor", "3209": "tech_distributor",
     # 高護城河重資本擴張龍頭
     "2330": "moat_heavy_capex", "2449": "moat_heavy_capex", "3711": "moat_heavy_capex",
     "2308": "moat_heavy_capex", "6239": "moat_heavy_capex", "2303": "moat_heavy_capex",
-    # 規格升級製造／AI 硬體零組件
+    # 規格升級製造／AI 硬體零組件／半導體特化材料
     "3017": "spec_upgrade_mfg", "3324": "spec_upgrade_mfg", "3653": "spec_upgrade_mfg",
     "2368": "spec_upgrade_mfg", "6274": "spec_upgrade_mfg", "2383": "spec_upgrade_mfg",
     "3037": "spec_upgrade_mfg", "8046": "spec_upgrade_mfg", "3189": "spec_upgrade_mfg",
     "2059": "spec_upgrade_mfg", "6805": "spec_upgrade_mfg", "3533": "spec_upgrade_mfg",
     "6669": "spec_upgrade_mfg", "2382": "spec_upgrade_mfg", "2345": "spec_upgrade_mfg",
     "3044": "spec_upgrade_mfg", "2313": "spec_upgrade_mfg",
+    "4772": "spec_upgrade_mfg", "4770": "spec_upgrade_mfg", "4755": "spec_upgrade_mfg",
+    "4768": "spec_upgrade_mfg", "1717": "spec_upgrade_mfg", "6788": "spec_upgrade_mfg",
     # 輕資產 IC 設計／IP／內需連鎖
     "2454": "asset_light_design_retail", "3661": "asset_light_design_retail",
     "3443": "asset_light_design_retail", "3529": "asset_light_design_retail",
@@ -214,12 +271,63 @@ CODE_MODEL_OVERRIDES: dict[str, str] = {
     "2912": "asset_light_design_retail",
 }
 
+# 單一真相源：供 card.py 等模組直接引用電子／航運內建景氣循環代號，徹底消滅雙份名單分裂
+CYCLICAL_CODES_MAP: dict[str, str] = {
+    code: "景氣循環電子／航運標的"
+    for code, mid in CODE_MODEL_OVERRIDES.items()
+    if mid == "commodity_cyclical"
+}
+
 CYCLICAL_IND_SET = {
     "鋼鐵工業", "塑膠工業", "航運業", "水泥工業", "造紙工業", "化學工業",
     "橡膠工業", "玻璃陶瓷", "油電燃氣業", "紡織纖維",
 }
-SPEC_UPGRADE_IND_SET = {"電子零組件業", "電腦及週邊設備業", "通信網路業", "電子通路業"}
+CONSTRUCTION_IND_SET = {"建材營造"}
+TECH_DIST_IND_SET = {"電子通路業"}
+SPEC_UPGRADE_IND_SET = {"電子零組件業", "電腦及週邊設備業", "通信網路業"}
 ASSET_LIGHT_IND_SET = {"資訊服務業", "數位雲端", "貿易百貨", "文化創意業", "觀光餐旅"}
+
+_CHAIN_MODEL_DEFAULT: dict[str, str] = {
+    "cowos_equip": "custom_equipment",
+    "heavy_power": "custom_equipment",
+    "robot_automation": "custom_equipment",
+    "memory_cycle": "commodity_cyclical",
+    "passive_components": "commodity_cyclical",
+    "shipping_cycle": "commodity_cyclical",
+    "liquid_cooling": "spec_upgrade_mfg",
+    "ccl_pcb": "spec_upgrade_mfg",
+    "abf_substrate": "spec_upgrade_mfg",
+    "cpo_optical": "spec_upgrade_mfg",
+    "ai_server_mech": "spec_upgrade_mfg",
+    "connector_cable": "spec_upgrade_mfg",
+    "spec_chem_semi": "spec_upgrade_mfg",
+    "foundry_osat": "spec_upgrade_mfg",
+    "ic_design_ip": "asset_light_design_retail",
+    "retail_brand": "asset_light_design_retail",
+}
+_SUPPLY_CHAIN_CODE_CACHE: dict[str, tuple[str, str]] | None = None
+
+
+def _get_supply_chain_code_map() -> dict[str, tuple[str, str]]:
+    """從 peers.SUPPLY_CHAINS 動態載入 (商業模式 id, 供應鏈名稱)，確保 16 條細分鏈與本體論零斷裂。"""
+    global _SUPPLY_CHAIN_CODE_CACHE
+    if _SUPPLY_CHAIN_CODE_CACHE is not None:
+        return _SUPPLY_CHAIN_CODE_CACHE
+    mp: dict[str, tuple[str, str]] = {}
+    try:
+        from .peers import SUPPLY_CHAINS
+        for cid, ch in SUPPLY_CHAINS.items():
+            mid = _CHAIN_MODEL_DEFAULT.get(cid)
+            if not mid:
+                continue
+            for m in ch.get("members", []):
+                mc = str(m.get("code") or "").strip()
+                if mc and mc not in mp:
+                    mp[mc] = (mid, ch.get("name") or cid)
+    except Exception:
+        pass
+    _SUPPLY_CHAIN_CODE_CACHE = mp
+    return mp
 
 
 def classify_business_model(
@@ -227,8 +335,14 @@ def classify_business_model(
     industry: str | None,
     lynch_class: str | None = None,
     fin_section: dict[str, Any] | None = None,
+    *,
+    point_in_time: bool = False,
 ) -> dict[str, Any]:
-    """判定台股個股所屬商業模式原型，回傳指標有效性矩陣與會計判讀規範。"""
+    """判定台股個股所屬商業模式原型，回傳指標有效性矩陣與會計判讀規範。
+
+    當 point_in_time=True（歷史回測防前視模式）時，禁用 2026 年人工編寫之代號覆寫表與供應鏈圖譜，
+    僅依當期產業分類與當期財務結構判定。
+    """
     c = (code or "").strip()
     ind = (industry or "").strip()
     why = ""
@@ -240,13 +354,24 @@ def classify_business_model(
         if vals:
             cl_pct_latest = vals[-1]
 
-    if c in CODE_MODEL_OVERRIDES:
+    chain_map = {} if point_in_time else _get_supply_chain_code_map()
+
+    if ind in CONSTRUCTION_IND_SET and (point_in_time or c not in CODE_MODEL_OVERRIDES):
+        mid = "construction_project"
+        why = f"官方產業「{ind}」屬建案完工交屋集中入帳模式，單月／單季營收具脈衝特性"
+    elif (not point_in_time) and c in CODE_MODEL_OVERRIDES:
         mid = CODE_MODEL_OVERRIDES[c]
         why = f"依台股細產業知識庫直接歸類（代號 {c}／官方產業：{ind or '未分類'}）"
+    elif (not point_in_time) and c in chain_map:
+        mid, ch_name = chain_map[c]
+        why = f"依台股 16 條細分供應鏈圖譜「{ch_name}」歸類（官方產業：{ind or '未分類'}）"
+    elif ind in TECH_DIST_IND_SET:
+        mid = "tech_distributor"
+        why = f"官方產業「{ind}」屬電子零組件代理通路模式（薄利週轉且受報價庫存週期影響）"
     elif ind in CYCLICAL_IND_SET or lynch_class == "景氣循環":
         mid = "commodity_cyclical"
         why = f"官方產業「{ind or '循環類'}」或獲利週期波動特徵符合大宗標準品景氣循環"
-    elif cl_pct_latest is not None and cl_pct_latest >= 25.0 and ind in {"電機機械", "其他電子業", "半導體業", "建材營造"}:
+    elif cl_pct_latest is not None and cl_pct_latest >= 25.0 and ind in {"電機機械", "其他電子業", "半導體業"}:
         mid = "custom_equipment"
         why = f"合約負債佔單季營收達 {cl_pct_latest:.1f}%（>= 25%），符合長交期客製設備／專案接單收訂特徵"
     elif ind == "電機機械":
@@ -331,6 +456,129 @@ def _implied_growth_for_r(price: float, eps: float, g2: float, r: float, gt: flo
     return round((lo + hi) / 2.0 * 100.0, 1)
 
 
+def _default_roic_for_model(model_id: str | None) -> float:
+    return {
+        "asset_light_design_retail": 28.0,
+        "moat_heavy_capex": 22.0,
+        "spec_upgrade_mfg": 20.0,
+        "custom_equipment": 18.0,
+        "general_operating": 15.0,
+        "tech_distributor": 12.0,
+        "commodity_cyclical": 12.0,
+        "construction_project": 12.0,
+    }.get(model_id or "", 15.0)
+
+
+def dcf_fcf_calibrated_breakdown(
+    eps: float,
+    g1: float,
+    g2: float = 0.02,
+    r: float = 0.10,
+    gt: float = 0.02,
+    *,
+    roic_pct: float | None = None,
+    net_cash_per_share: float | None = None,
+    business_model_id: str | None = None,
+) -> dict[str, Any]:
+    """機構級再投資率校準版 FCF 折現模型（對照傳統 100% 會計 EPS 折現口徑）。
+
+    依企業評價關係式：自由現金流轉化率 = 1 - (成長率 ÷ 邊際 ROIC)
+    - 高成長但低 ROIC 之重資本公司需將大量盈餘再投資於廠房與營運資金，可分配 FCF 顯著低於帳面 EPS；
+    - 輕資產高 ROIC 公司僅需極少再投資即可支撐成長，FCF 折現接近帳面 EPS 折現；
+    - 最後加計每股淨現金（若為淨負債則為負值扣除）。
+    """
+    if eps <= 0 or r <= gt:
+        return {
+            "total": None, "operating_pv": None, "net_cash_per_share": net_cash_per_share,
+            "pv_1_5": None, "pv_6_10": None, "pv_tv": None, "tv_share_pct": None,
+            "roic_used_pct": None, "roic_source": None,
+            "reinv_rate_1_5_pct": None, "reinv_rate_6_10_pct": None, "reinv_rate_tv_pct": None,
+        }
+    if roic_pct is not None and roic_pct > 0:
+        eff_roic_pct = max(gt * 100.0 + 3.0, min(65.0, float(roic_pct)))
+        roic_src = f"財報投入資本近似 ROIC {roic_pct:.1f}%（計算夾限 {eff_roic_pct:.1f}%）"
+    else:
+        eff_roic_pct = _default_roic_for_model(business_model_id)
+        roic_src = f"無財報 ROIC，採商業模式基準常模 {eff_roic_pct:.1f}%"
+    roic_dec = eff_roic_pct / 100.0
+
+    reinv_1_5 = max(0.0, min(0.85, g1 / roic_dec)) if g1 > 0 else 0.0
+    reinv_6_10 = max(0.0, min(0.80, g2 / roic_dec)) if g2 > 0 else 0.0
+    reinv_tv = max(0.0, min(0.75, gt / roic_dec)) if gt > 0 else 0.0
+
+    pv_1_5 = 0.0
+    pv_6_10 = 0.0
+    e = float(eps)
+    for t in range(1, 11):
+        if t <= 5:
+            e *= (1.0 + g1)
+            fcf_t = e * (1.0 - reinv_1_5)
+            pv_1_5 += fcf_t / ((1.0 + r) ** t)
+        else:
+            e *= (1.0 + g2)
+            fcf_t = e * (1.0 - reinv_6_10)
+            pv_6_10 += fcf_t / ((1.0 + r) ** t)
+    tv_fcf = e * (1.0 + gt) * (1.0 - reinv_tv) / (r - gt)
+    pv_tv = tv_fcf / ((1.0 + r) ** 10)
+    op_total = pv_1_5 + pv_6_10 + pv_tv
+    nc = float(net_cash_per_share) if net_cash_per_share is not None else 0.0
+    equity_total = max(0.0, op_total + nc)
+    return {
+        "total": round(equity_total, 2),
+        "operating_pv": round(op_total, 2),
+        "net_cash_per_share": round(nc, 2) if net_cash_per_share is not None else None,
+        "pv_1_5": round(pv_1_5, 2),
+        "pv_6_10": round(pv_6_10, 2),
+        "pv_tv": round(pv_tv, 2),
+        "tv_share_pct": round(pv_tv / op_total * 100.0, 1) if op_total > 0 else None,
+        "roic_used_pct": round(eff_roic_pct, 1),
+        "roic_source": roic_src,
+        "reinv_rate_1_5_pct": round(reinv_1_5 * 100.0, 1),
+        "reinv_rate_6_10_pct": round(reinv_6_10 * 100.0, 1),
+        "reinv_rate_tv_pct": round(reinv_tv * 100.0, 1),
+    }
+
+
+def _implied_growth_fcf_calibrated(
+    price: float,
+    eps: float,
+    g2: float,
+    r: float,
+    gt: float,
+    *,
+    roic_pct: float | None = None,
+    net_cash_per_share: float | None = None,
+    business_model_id: str | None = None,
+) -> float | None:
+    """反推在 ROIC 再投資率校準 FCF 口徑下，現價隱含的前 5 年成長率（%）。"""
+    if not price or price <= 0 or not eps or eps <= 0 or r <= gt:
+        return None
+    # 因高成長時再投資率同步上升，價值函數在 g1 < roic 區間單調遞增，上限夾在合理搜尋上界
+    eff_roic = max(gt * 100.0 + 3.0, min(65.0, float(roic_pct))) if (roic_pct and roic_pct > 0) else _default_roic_for_model(business_model_id)
+    lo = -0.50
+    hi = min(1.50, max(0.35, (eff_roic / 100.0) * 0.95))
+    v_lo = dcf_fcf_calibrated_breakdown(
+        eps, lo, g2, r, gt, roic_pct=roic_pct, net_cash_per_share=net_cash_per_share, business_model_id=business_model_id
+    )["total"]
+    v_hi = dcf_fcf_calibrated_breakdown(
+        eps, hi, g2, r, gt, roic_pct=roic_pct, net_cash_per_share=net_cash_per_share, business_model_id=business_model_id
+    )["total"]
+    if v_lo is None or v_hi is None or v_lo > price or v_hi < price:
+        return None
+    for _ in range(70):
+        mid = (lo + hi) / 2.0
+        vm = dcf_fcf_calibrated_breakdown(
+            eps, mid, g2, r, gt, roic_pct=roic_pct, net_cash_per_share=net_cash_per_share, business_model_id=business_model_id
+        )["total"]
+        if vm is None:
+            return None
+        if vm < price:
+            lo = mid
+        else:
+            hi = mid
+    return round((lo + hi) / 2.0 * 100.0, 1)
+
+
 def dcf_causal_probe(
     *,
     code: str,
@@ -348,6 +596,8 @@ def dcf_causal_probe(
     business_model: dict[str, Any] | None = None,
     peer_growth_samples: list[float] | None = None,
     regime_context: dict[str, Any] | None = None,
+    roic_pct: float | None = None,
+    net_cash_per_share: float | None = None,
 ) -> dict[str, Any]:
     """產出 DCF 參數因果定錨、終值比重、單一參數邊際彈性（ΔWACC / Δg1 / Δg2）、
     同產業 Base-Rate 現實檢驗與 Critic 反詰警訊。
@@ -507,6 +757,51 @@ def dcf_causal_probe(
             f"體制溢酬反詰：若依當下市場體制將 WACC 調升至 {regime_r_pct:.1f}%，基準試算價由 {base_val} 元下移至 {regime_val} 元（低於現價 {close} 元）。"
         )
 
+    # 7. 雙軌 DCF 對照（優分析教學版 EPS 折現 vs ROIC 再投資率校準 FCF 折現＋淨現金調整）
+    fcf_bd = dcf_fcf_calibrated_breakdown(
+        base_eps, g1, g2, r, gt,
+        roic_pct=roic_pct, net_cash_per_share=net_cash_per_share, business_model_id=bm["id"],
+    )
+    fcf_val = fcf_bd["total"]
+    fcf_implied = (
+        _implied_growth_fcf_calibrated(
+            close, base_eps, g2, r, gt,
+            roic_pct=roic_pct, net_cash_per_share=net_cash_per_share, business_model_id=bm["id"],
+        )
+        if close else None
+    )
+    track_gap_pct = (
+        round((fcf_val / base_val - 1.0) * 100.0, 1)
+        if (fcf_val is not None and base_val and base_val > 0)
+        else None
+    )
+    if track_gap_pct is not None and track_gap_pct <= -25.0:
+        critic_flags.append(
+            f"資本再投資現金流落差反詰：扣除維持成長所需再投資後，ROIC 校準 FCF 估值為 {fcf_val} 元，"
+            f"較單純 100% EPS 折現（{base_val} 元）低 {abs(track_gap_pct):.1f}%（前 5 年再投資率約 {fcf_bd['reinv_rate_1_5_pct']}%）。"
+        )
+
+    dual_track = {
+        "eps_track": {
+            "label": "優分析教學版（100% 會計 EPS 折現口徑）",
+            "value": base_val,
+            "implied_g1_pct": implied_now,
+        },
+        "fcf_roic_track": {
+            "label": "機構校準版（ROIC 再投資率扣減 FCF 折現＋淨現金調整）",
+            "value": fcf_val,
+            "operating_pv": fcf_bd["operating_pv"],
+            "net_cash_per_share": fcf_bd["net_cash_per_share"],
+            "implied_g1_pct": fcf_implied,
+            "roic_used_pct": fcf_bd["roic_used_pct"],
+            "roic_source": fcf_bd["roic_source"],
+            "reinv_rate_1_5_pct": fcf_bd["reinv_rate_1_5_pct"],
+            "reinv_rate_6_10_pct": fcf_bd["reinv_rate_6_10_pct"],
+            "reinv_rate_tv_pct": fcf_bd["reinv_rate_tv_pct"],
+        },
+        "value_gap_pct": track_gap_pct,
+    }
+
     return {
         "applicable": True,
         "business_model_id": bm["id"],
@@ -518,6 +813,7 @@ def dcf_causal_probe(
         "regime_adjusted_value": regime_val,
         "regime_implied_growth_pct": regime_implied,
         "tv_breakdown": base_bd,
+        "dual_track_dcf": dual_track,
         "parameter_rationale": rationale,
         "elasticity": elasticity,
         "base_rate": base_rate,
@@ -701,11 +997,56 @@ def screen_with_perturbation(
     }
 
 
+def build_funnel_trace(
+    initial_count: int,
+    pre_steps: list[tuple[str, int]],
+    items_after_pre: list[dict[str, Any]],
+    rules: list[dict[str, Any]],
+    *,
+    near_miss_count: int = 0,
+) -> tuple[list[dict[str, Any]], str]:
+    """建構選股漏斗透明帳本（Funnel Transparency Trace），逐層記錄剩餘家數與濾除家數。"""
+    trace: list[dict[str, Any]] = [{"stage": "全市場掃描母體", "remaining": initial_count, "dropped": 0}]
+    prev_cnt = initial_count
+    for label, rem in pre_steps:
+        trace.append({"stage": label, "remaining": rem, "dropped": max(0, prev_cnt - rem)})
+        prev_cnt = rem
+
+    cur_items = list(items_after_pre)
+    for rl in rules:
+        next_items = []
+        for it in cur_items:
+            val = it.get(rl["key"])
+            if rl.get("positive_only") and (val is None or val <= 0):
+                ok = False
+            else:
+                ok, _ = _eval_rule(val, rl["op"], rl["threshold"])
+            if ok:
+                next_items.append(it)
+        rem = len(next_items)
+        rule_lbl = f"{rl['label']} {rl['op']} {rl['threshold']}{rl.get('unit', '')}"
+        trace.append({"stage": rule_lbl, "remaining": rem, "dropped": max(0, prev_cnt - rem)})
+        prev_cnt = rem
+        cur_items = next_items
+
+    parts = [f"全市場 {initial_count:,} 檔"]
+    for step in trace[1:]:
+        parts.append(f"{step['stage']} 剩 {step['remaining']:,} 檔（-{step['dropped']:,}）")
+    summary = " → ".join(parts)
+    if near_miss_count > 0:
+        summary += f"（另附差一項遺珠 {near_miss_count} 檔）"
+    return trace, summary
+
+
 __all__ = [
     "BUSINESS_MODELS",
     "CODE_MODEL_OVERRIDES",
+    "CYCLICAL_CODES_MAP",
+    "build_funnel_trace",
     "classify_business_model",
     "dcf_breakdown",
+    "dcf_fcf_calibrated_breakdown",
+    "_implied_growth_fcf_calibrated",
     "dcf_causal_probe",
     "screen_with_perturbation",
 ]

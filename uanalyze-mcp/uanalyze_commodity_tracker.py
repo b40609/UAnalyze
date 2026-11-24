@@ -104,11 +104,11 @@ COMMODITY_CONFIG = {
         "default_stocks": ["1519", "1503"]
     },
     "TIN_INDEX": {
-        "name": "錫金屬產業指數 (Tin Industry)",
-        "symbol": "000960.SZ",
-        "unit": "RMB/share (指標龍頭)",
-        "category": "基本金屬",
-        "description": "電子無鉛焊錫 (Solder ball/paste)、半導體先進封裝錫球、散熱器焊接",
+        "name": "基本金屬代理籃子（非國際 LME 錫現貨報價，僅供方向參考）",
+        "symbol": "DBB",
+        "unit": "USD/share (Invesco 基本金屬 ETF 代理)",
+        "category": "基本金屬代理",
+        "description": "電子無鉛焊錫、半導體封裝錫球相關工業金屬籃子代理（註：免費公開端點無即時 LME 錫現貨，絕不以單一中國個股冒充國際金屬現貨）",
         "related_industries": ["錫膏焊料", "半導體封裝材料"],
         "default_stocks": ["2467", "6187", "2449"]
     }

@@ -31,17 +31,18 @@ description: UAnalyze 5.0 免持股全市場基本面選股 × 供應鏈同業 P
 ### Step 1｜Regime-to-Playbook Routing（情境路由與陷阱封鎖）
 - 呼叫 **`uanalyze_strategy_router()`**（或帶 `override_playbook: "P1".."P6"` 對照不同劇本）。
 - 先向使用者說明：**當下處於哪一套劇本（P1～P6 / P0）？為何自動啟用這組優分析模組？哪些模組此刻必須封鎖以免踩雷？**
+- **強制揭露選股漏斗透明帳本（Funnel Transparency Trace）**：任何全市場選股或路由回覆，必須引用工具回傳之 `funnel_summary`，寫明全市場母體家數、各前置排雷層（營建交屋脈衝、本業虧損／業外灌水、循環／通路低 PE 高峰）各濾掉幾檔、量化門檻剩幾檔，嚴禁黑盒跳接結論。
 - 深入規則請展開讀取：[01-regime-and-calendar-playbooks.md](references/01-regime-and-calendar-playbooks.md)。
 
 ### Step 2｜Business Model Ontology（先選對尺，再量公司）
-- 檢視個股或解讀選股名單前，先確認其商業模式原型（長交期客製設備／標準品大宗景氣循環／高護城河重資本龍頭／規格升級 AI 零組件／輕資產 IC 設計與內需連鎖）。
-- 明確點出「這檔公司該重看哪 3 個先行指標」與「哪個財務指標在這行會嚴重誤判」（例如設備股存貨週轉天數高往往是未驗收訂單滿載；循環股當期低 PE 往往是景氣頂峰）。
+- 檢視個股或解讀選股名單前，先確認其商業模式原型（長交期客製設備／標準品大宗景氣循環／高護城河重資本龍頭／規格升級 AI 零組件／輕資產 IC 設計與內需連鎖／營建完工交屋／電子通路代理）。
+- 明確點出「這檔公司該重看哪 3 個先行指標」與「哪個財務指標在這行會嚴重誤判」（例如設備股存貨週轉天數高往往是未驗收訂單滿載；循環股與電子通路商當期低 PE 往往是報價頂峰；營建股單月營收暴衝數千 % 為集中交屋入帳而非經常性成長）。
 - 深入規則請展開讀取：[02-industry-metric-validity.md](references/02-industry-metric-validity.md)。
 
 ### Step 3｜Causal Parameter Elasticity & Near-Misses（懂為何用這參數、懂調了會怎樣）
 - 個股估值與深度體檢：呼叫 **`uanalyze_causal_dcf(stock_code)`** 或 **`uanalyze_stock_card(stock_code, mode="pro")`**（白話讀者改用 `mode="plain"`）。
-  - 務必呈現並解釋：**參數定錨理由**（基期 EPS、動態 WACC、g2 2% vs 5%）、**終值佔總價值比重**（>= 65% 提示長久期利率敏感度）、**單一參數邊際彈性（ΔWACC ±1%、Δg1 ±5%、Δg2 切換）**、**同業 Base-Rate 現實檢驗** 與 **Critic 反詰警訊**。
-- 策略選股與條件調整：不只貼通過名單！務必一併解讀工具回傳的**全池分位數分布、±20% 門檻梯度與「差一項遺珠（Near-Misses）」**，避免機械式刷掉因單季大量出機認列而合約負債暫減的好公司。
+  - 務必呈現並解釋：**參數定錨理由**（基期 EPS、動態 WACC、g2 2% vs 5%）、**雙軌 DCF 對照**（傳統 100% 會計 EPS 折現口徑 vs 扣除 `1 - g÷ROIC` 再投資率並加計淨現金之機構級 FCF 折現口徑）、**終值佔總價值比重**（>= 65% 提示長久期利率敏感度）、**單一參數邊際彈性（ΔWACC ±1%、Δg1 ±5%、Δg2 切換）**、**同業 Base-Rate 現實檢驗** 與 **Critic 反詰警訊**。
+- 策略選股與條件調整：不只貼通過名單！務必一併解讀工具回傳的**選股漏斗透明帳本（`funnel_summary`）、全池分位數分布、±20% 門檻梯度與「差一項遺珠（Near-Misses）」**；當 `cheat_tool` 或 `order_visibility` 回傳 `stage_a_pending_enrichment: true` 時，必須明確區隔「已驗證 Stage B 命中清單」與「Stage A 待補抓候選池」，避免將尚未補抓存貨／合約負債的候選誤稱已驗證反轉。
 - 需要歷史實證佐證參數取捨與排雷效果時：呼叫 **`uanalyze_factor_lab()`**（嚴格 Point-in-Time 無前視偏差全市場基本面策略 1Q／2Q／4Q 勝率與排雷消融實驗室）與 **`uanalyze_regime_backtest()`**（台股 2008～2022 崩盤 Walk-Forward 驗證），用真實歷史勝率、超額 Alpha 與踩雷率說明為何設這組門檻。
 - 深入規則請展開讀取：[03-dcf-and-parameter-elasticity.md](references/03-dcf-and-parameter-elasticity.md) 與 [04-uanalyze-40-methods-index.md](references/04-uanalyze-40-methods-index.md)。
 

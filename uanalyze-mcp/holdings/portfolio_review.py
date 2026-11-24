@@ -65,10 +65,10 @@ def _price_risk_stats(m: dict | None) -> tuple[float | None, float | None]:
 
 
 def _avg_turnover_million(store: Store | None, code: str | None) -> float | None:
-    """近 20 日日均成交金額（百萬元），供流動性與壓力測試判讀。"""
+    """近 20 日日均成交金額（百萬元），優先讀統一價格底座供非持股標竿亦能評估流動性。"""
     if not store or not code:
         return None
-    px = store.series("prices", code, 20)
+    px = store.unified_prices(code, 20)
     vals = [r["close"] * r["volume"] / 1e3 for r in px if r.get("close") and r.get("volume")]
     # volume 單位為張（1000 股），close * volume * 1000 / 1e6 = close * volume / 1e3 百萬元
     return round(sum(vals) / len(vals), 1) if len(vals) >= 5 else None
@@ -652,8 +652,8 @@ def compute_correlation_xray(rows: list[dict], store: Store | None, max_days: in
         code = r.get("code")
         if not code or r.get("market") == "esb":
             continue
-        series = store.series("prices", code, max_days)
-        dmap = {p["date"]: p["close"] for p in series if p.get("close") and p["close"] > 0}
+        series = store.adjusted_prices(code, max_days)
+        dmap = {p["date"]: (p["adj_close"] if p.get("adj_close") is not None else p["close"]) for p in series if p.get("close") and p["close"] > 0}
         if len(dmap) >= 45:
             px_map[code] = dmap
             meta.append({"code": code, "name": r["name"], "weight": float(r.get("weight") or 0.0)})
@@ -783,8 +783,8 @@ def build_sandbox_payload(rows: list[dict], store: Store | None, items: list[dic
         code = r.get("code")
         if not code or r.get("market") == "esb":
             continue
-        series = store.series("prices", code, max_days)
-        dmap = {p["date"]: round(p["close"], 2) for p in series if p.get("close") and p["close"] > 0}
+        series = store.adjusted_prices(code, max_days)
+        dmap = {p["date"]: round(p["adj_close"] if p.get("adj_close") is not None else p["close"], 2) for p in series if p.get("close") and p["close"] > 0}
         if len(dmap) >= 40:
             px_map[code] = dmap
             it = item_by_code.get(code, {})

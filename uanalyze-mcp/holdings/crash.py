@@ -494,7 +494,8 @@ def compute_crash_ranking(
     mkt = compute_market_status(taiex_rows)
 
     needed_dates: set[str] = set()
-    for ev in events:
+    modern_ref_events = [ev for ev in ALL_EVENTS if ev["short"] in ("2015", "2018", "2020", "2022")]
+    for ev in list(events) + modern_ref_events:
         for k in ("peak", "trough", "m3", "m6", "y1"):
             needed_dates.add(ev[k])
     for k in ("d1y_date", "peak_date", "d3m_date", "d1m_date", "last_date"):
@@ -707,6 +708,32 @@ def compute_crash_ranking(
         else:
             status = "一般樣本"
 
+        # 分齡雙軌制（解決 2012 年後掛牌之台灣 AI 核心龍頭因無 2008/2011 紀錄被機械式歸入樣本不足排擠）
+        mod_r1ys: list[float] = []
+        mod_hits = 0
+        for mev in modern_ref_events:
+            mr1, _ = adjusted_return(pmap.get(mev["trough"]), pmap.get(mev["y1"]), adjs, mev["trough"], mev["y1"])
+            if mr1 is not None:
+                mod_r1ys.append(mr1)
+                if mr1 >= rebound_threshold:
+                    mod_hits += 1
+        mod_valid = len(mod_r1ys)
+        mod_avg = round(sum(mod_r1ys) / mod_valid, 1) if mod_valid else None
+        mod_hit_rate = round(mod_hits / mod_valid * 100.0, 1) if mod_valid else None
+        mod_skew = detect_single_spike_skew(mod_r1ys)
+
+        emerging_track = None
+        if valid_events < min_valid and cond1_tech and cond2_deep and pe_positive and (cum_yoy is not None and cum_yoy >= 15.0):
+            if mod_valid >= 2 and mod_hit_rate is not None and mod_hit_rate >= 75.0 and not mod_skew:
+                emerging_track = "中生代崩盤實證（現代股災達標）"
+            elif mod_valid < 2 and cum_yoy >= 25.0:
+                emerging_track = "新掛牌高成長錯殺觀察"
+
+        if mod_valid > 0:
+            modern_crash_summary = f"{mod_hits}/{mod_valid} 次大漲（均 {mod_avg:+.1f}%）"
+        else:
+            modern_crash_summary = "2022 後新掛牌（無舊股災樣本）"
+
         item = {
             "code": code,
             "name": name,
@@ -730,6 +757,11 @@ def compute_crash_ranking(
             "hit_rate": hit_rate,
             "beat_mkt_hits": beat_mkt_hits,
             "single_spike_skew": spike_skew,
+            "modern_valid_events": mod_valid,
+            "modern_avg_1y": mod_avg,
+            "modern_hit_rate": mod_hit_rate,
+            "modern_crash_summary": modern_crash_summary,
+            "emerging_track": emerging_track,
             "cum_yoy": round(cum_yoy, 1) if cum_yoy is not None else None,
             "yoy": round(yoy, 1) if yoy is not None else None,
             "pe": round(pe, 1) if pe is not None else None,
@@ -785,10 +817,28 @@ def compute_crash_ranking(
     if limit is not None and limit > 0:
         filtered = filtered[:limit]
 
+    # 組裝分齡雙軌之「新世代高彈性科技成長池」
+    emerging_pool = [
+        x for x in rows_out
+        if x.get("emerging_track") is not None
+        and (not holdings_only or x["is_holding"])
+        and (min_price is None or (x["price"] is not None and x["price"] >= min_price))
+    ]
+    emerging_pool.sort(
+        key=lambda x: (
+            1 if x["emerging_track"].startswith("中生代") else 0,
+            x["modern_avg_1y"] if x.get("modern_avg_1y") is not None else -9999.0,
+            x["cum_yoy"] if x.get("cum_yoy") is not None else -9999.0,
+        ),
+        reverse=True,
+    )
+    emerging_out = emerging_pool[:limit] if (limit is not None and limit > 0) else emerging_pool
+
     # 統計摘要（方便 CLI 與互動頁顯示）
     summary = {
         "total_universe": total_universe,
         "core_matched": sum(1 for x in rows_out if x["status"] == "符合三條件（核心觀察）"),
+        "emerging_growth_count": len(emerging_pool),
         "hist_consistent": sum(1 for x in rows_out if x["checks"]["cond2_hist"]),
         "deeper_count": sum(1 for x in rows_out if x["deeper_than_market"]),
         "skew_excluded": sum(1 for x in rows_out if x["single_spike_skew"]),
@@ -808,6 +858,7 @@ def compute_crash_ranking(
         "summary": summary,
         "matched_count": matched_count,
         "rows": filtered,
+        "emerging_growth_rows": emerging_out,
         "disclaimer": DISCLAIMER,
     }
 
@@ -941,6 +992,24 @@ def format_markdown(report: dict[str, Any], *, show_details: int = 5) -> str:
             f"{_fmt_pct(r['ret_1m'])} | **{_fmt_pct(r['avg_1y'])}** | {_fmt_pct(r['median_1y'])} | "
             f"{_fmt_pct(r['trimmed_avg_1y'])} | {hit_s} | {_fmt_pct(r['cum_yoy'])} | {pe_s} | `{c_str}` | {r['status']} |"
         )
+
+    em_rows = report.get("emerging_growth_rows") or []
+    if em_rows:
+        L += [
+            "",
+            f"## 二之二、分齡雙軌：2012 後新掛牌高彈性科技成長池（共 {sm.get('emerging_growth_count', len(em_rows))} 檔，顯示前 {min(15, len(em_rows))} 檔）",
+            "> 說明：老牌股（2011 前掛牌）要求經歷經典股災 >= 3 次；針對 2012 年後掛牌之台灣 AI／半導體新銳龍頭，改以現代股災（2015/2018/2020/2022）實績與高營收成長雙軌並列。",
+            "",
+            "| 代號與名稱 | 產業 | 現價 | 波段跌幅 | 現代股災實證(2015-2022) | 累計營收年增 | PE | 分齡雙軌定位 |",
+            "| :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- |",
+        ]
+        for er in em_rows[:15]:
+            pe_s = f"{er['pe']}" if er["pe"] is not None else "—"
+            px_s = f"{er['price']}" if er["price"] is not None else "—"
+            L.append(
+                f"| **{er['code']} {er['name']}** | {er['industry']} | {px_s} | {_fmt_pct(er['ret_from_peak'])} | "
+                f"{er.get('modern_crash_summary', '—')} | {_fmt_pct(er['cum_yoy'])} | {pe_s} | {er.get('emerging_track', '')} |"
+            )
 
     if show_details > 0:
         L += ["", "## 三、前段標的歷次崩盤還原明細（對照同期大盤）", ""]

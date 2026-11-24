@@ -403,7 +403,8 @@ def build_pit_snapshot(
 
         fm = _compute_single_fin_metrics(hist_rows, [])
         ind = ind_by_code.get(code) or "未分類"
-        bm = classify_business_model(code, ind)
+        # Point-in-Time 硬性隔離：傳入 point_in_time=True，禁止使用 2026 年後見之明人工覆寫名單與供應鏈圖譜
+        bm = classify_business_model(code, ind, point_in_time=True)
 
         ttm_eps = fm.get("ttm_eps")
         nav = fm.get("nav_per_share")
@@ -411,8 +412,15 @@ def build_pit_snapshot(
         pb_pit = round(px / nav, 2) if (nav is not None and nav > 0) else None
 
         roe_v = fm.get("roe_ttm_pct")
+        dr_v = fm.get("debt_ratio_pct")
+        cr_v = fm.get("current_ratio")
+        # 純當期產業或財務結構判定景氣循環低 PE 高峰（含重資本高負債低流動比且極低 PE 高 ROE 特徵，零前視偏差）
+        is_pit_cyclical_profile = (
+            bm["id"] in ("commodity_cyclical", "tech_distributor")
+            or (dr_v is not None and dr_v >= 55.0 and cr_v is not None and cr_v <= 1.2)
+        )
         cyclical_peak_warning = bool(
-            bm["id"] == "commodity_cyclical"
+            is_pit_cyclical_profile
             and pe_pit is not None and 0 < pe_pit <= 10.0
             and roe_v is not None and roe_v >= 20.0
         )

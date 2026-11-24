@@ -20,7 +20,7 @@ import sys
 from typing import Any
 
 from .crash import TECH_UPSTREAM_INDUSTRIES, compute_crash_ranking
-from .ontology import classify_business_model, screen_with_perturbation
+from .ontology import build_funnel_trace, classify_business_model, screen_with_perturbation
 from .regime import compute_regime_snapshot
 from .store import Store
 
@@ -412,22 +412,50 @@ def run_router(
     override_playbook: str | None = None,
     limit: int = 15,
     today: dt.date | None = None,
+    exclude_construction: bool = True,
+    exclude_cyclical_peak: bool = True,
+    exclude_non_op_trap: bool = True,
 ) -> dict[str, Any]:
-    """一鍵執行：五維體制感知 → 動態劇本路由 → 全市場模組交集＋遺珠探針 → 盲點巡查。"""
+    """一鍵執行：五維體制感知 → 動態劇本路由 → 全市場模組交集＋結構排雷＋遺珠探針 → 盲點巡查。"""
     store = store or Store()
     snap = compute_regime_snapshot(store, today=today, save=False)
     routing = route_playbooks(snap, override_playbook=override_playbook)
     universe, meta = _load_full_market_universe(store)
 
+    # 0. 全市場結構排雷前置漏斗（預設隔離營建交屋脈衝暴衝、本業虧損／業外灌水與循環／通路低 PE 高峰霸榜）
+    clean_pool = list(universe)
+    pre_steps: list[tuple[str, int]] = []
+    if exclude_construction:
+        before_n = len(clean_pool)
+        clean_pool = [x for x in clean_pool if not x.get("is_construction")]
+        if len(clean_pool) != before_n:
+            pre_steps.append(("排除營建交屋脈衝股", len(clean_pool)))
+    if exclude_non_op_trap and meta.get("fin_market_codes", 0) > 0:
+        before_n = len(clean_pool)
+        clean_pool = [x for x in clean_pool if not x.get("non_op_trap")]
+        if len(clean_pool) != before_n:
+            pre_steps.append(("排除本業虧損／業外灌水", len(clean_pool)))
+    if exclude_cyclical_peak and routing["primary_id"] != "P2":
+        before_n = len(clean_pool)
+        clean_pool = [x for x in clean_pool if not x.get("cyclical_peak_warning")]
+        if len(clean_pool) != before_n:
+            pre_steps.append(("排除循環／通路低PE高峰", len(clean_pool)))
+
     # 1. 執行主劇本對應之全市場彈性篩選
     has_fm = (meta.get("fin_market_codes", 0) > 0)
     screen_title, rules, sort_key = _playbook_rules(routing["primary_id"], has_fin_market=has_fm)
-    # 針對 P1，篩掉完全缺價格或低於防呆線但保留完整分布
-    pert = screen_with_perturbation(universe, rules, tighten_pct=0.20, relax_pct=0.20, max_near_misses=8)
+    pert = screen_with_perturbation(clean_pool, rules, tighten_pct=0.20, relax_pct=0.20, max_near_misses=8)
+    funnel_trace, funnel_summary = build_funnel_trace(
+        len(universe),
+        pre_steps,
+        clean_pool,
+        rules,
+        near_miss_count=len(pert["near_misses"]),
+    )
     passed = list(pert["passed"])
     passed.sort(key=lambda x: (x.get(sort_key) if x.get(sort_key) is not None else -999999, x.get("foreign_20d") or 0), reverse=True)
 
-    # 2. 若主劇本是 P1（急殺去槓桿），同步執行 M3 崩盤漲跌統計全市場交集！
+    # 2. 若主劇本是 P1（急殺去槓桿），同步執行 M3 崩盤漲跌統計全市場交集（含老牌與新世代分齡雙軌）！
     crash_module = None
     if routing["primary_id"] == "P1":
         cr_strict = compute_crash_ranking(store, event_set="classic4", strict=True, min_price=20.0, limit=limit)
@@ -438,16 +466,17 @@ def run_router(
                 "market_status": cr_strict.get("market_status"),
                 "summary": cr_strict.get("summary"),
                 "strict_matches": cr_strict.get("rows", [])[:limit],
+                "emerging_growth_matches": cr_strict.get("emerging_growth_rows", [])[:limit],
                 "broad_tech_deep_matches": cr_broad.get("rows", [])[:limit],
             }
         else:
             crash_module = {"ready": False, "note": cr_strict.get("error")}
 
-    # 3. 若有日曆疊加劇本（如 P3 月營收窗或 P4 季報窗），補充族群集體加速亮點
+    # 3. 若有日曆疊加劇本（如 P3 月營收窗或 P4 季報窗），同樣套用結構排雷池執行
     overlay_highlights: list[dict[str, Any]] = []
     for ov_id in routing["overlay_ids"]:
         ov_title, ov_rules, ov_sort = _playbook_rules(ov_id, has_fin_market=has_fm)
-        ov_pert = screen_with_perturbation(universe, ov_rules, tighten_pct=0.20, relax_pct=0.20, max_near_misses=5)
+        ov_pert = screen_with_perturbation(clean_pool, ov_rules, tighten_pct=0.20, relax_pct=0.20, max_near_misses=5)
         ov_passed = sorted(
             ov_pert["passed"],
             key=lambda x: (x.get(ov_sort) if x.get(ov_sort) is not None else -999999),
@@ -476,9 +505,13 @@ def run_router(
         "calendar": snap["dimensions"]["4_calendar"],
         "routing": routing,
         "universe_meta": meta,
+        "funnel_trace": funnel_trace,
+        "funnel_summary": funnel_summary,
         "primary_screen": {
             "title": screen_title,
             "passed_count": pert["passed_count"],
+            "funnel_trace": funnel_trace,
+            "funnel_summary": funnel_summary,
             "top_matches": passed[:limit],
             "top_sectors": [{"industry": k, "count": v} for k, v in top_sectors_in_passed],
             "ladder": pert["ladder"],
@@ -505,6 +538,7 @@ def format_router_markdown(res: dict[str, Any]) -> str:
         "",
         f"> **當前主體制**：{res['regime_summary']['headline']}",
         f"> **路由決策**：{rt['rationale']}",
+        f"> **選股漏斗透明帳本**：{res.get('funnel_summary') or ps.get('funnel_summary', '—')}",
         f"> **動態折現率參考**：`WACC = {rt['dynamic_wacc_pct']}%`（覆寫方式：傳入 `override_playbook='P1'..'P6'` 可切換對照）",
         "",
         f"## 一、啟用主力劇本：{pri['id']}｜{pri['name']}",
@@ -545,6 +579,20 @@ def format_router_markdown(res: dict[str, Any]) -> str:
                     f"| {x['code']} | {x['name']} | {x['industry']} | {na(x['price'])} | "
                     f"{na(x['ret_from_peak'], '%')} | {na(x['avg_1y'], '%')} | {na(x['hit_rate'], '%')} | "
                     f"{na(x['cum_yoy'], '%')} | {na(x['pe'])} | {x['status']} |"
+                )
+        em_rows = cm.get("emerging_growth_matches") or []
+        if em_rows:
+            L += [
+                "",
+                f"- **分齡雙軌｜2012 後新掛牌高彈性科技成長池**（免受 2008/2011 舊股災樣本門檻排擠，前 {min(8, len(em_rows))} 檔）：",
+                "| 代號 | 名稱 | 產業 | 現價 | 自高點回檔 | 現代股災實證 | 累計營收年增 | PE | 分齡標籤 |",
+                "| :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- |",
+            ]
+            for x in em_rows[:8]:
+                L.append(
+                    f"| {x['code']} | {x['name']} | {x['industry']} | {na(x['price'])} | "
+                    f"{na(x['ret_from_peak'], '%')} | {x.get('modern_crash_summary', '—')} | "
+                    f"{na(x['cum_yoy'], '%')} | {na(x['pe'])} | {x.get('emerging_track', '新銳成長')} |"
                 )
 
     # 主劇本全市場彈性篩選

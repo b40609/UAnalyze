@@ -43,7 +43,9 @@ def price_metrics(prices: list[dict]) -> dict:
     if not px:
         return {"close": _v(None, note="沒有行情")}
     last = px[-1]
-    closes = [p["close"] for p in px]
+    # 若傳入序列已由 Store.adjusted_prices 附上向前對齊最新市價之除權息／減資還原欄位，優先用於報酬、均線與回撤計算
+    closes = [p["adj_close"] if p.get("adj_close") is not None else p["close"] for p in px]
+    cur_c = closes[-1]
     d, src = last["date"], last["src"]
     out = {"close": _v(last["close"], d, src)}
     out["chg1d"] = _v(pct(closes[-1], closes[-2]) if len(closes) >= 2 else None, d, src)
@@ -57,21 +59,24 @@ def price_metrics(prices: list[dict]) -> dict:
         out["ma20_break"] = closes[-1] < ma20 and closes[-2] >= prev_ma20
     out["ma60"] = _v(round(ma60, 2) if ma60 else None, d, src, None if ma60 else f"日 K 只有 {len(closes)} 天")
     out["ma240"] = _v(round(ma240, 2) if ma240 else None, d, src, note)
-    out["vs_ma60"] = _v(pct(last["close"], ma60), d, src)
-    out["vs_ma240"] = _v(pct(last["close"], ma240), d, src, note)
+    out["vs_ma60"] = _v(pct(cur_c, ma60), d, src)
+    out["vs_ma240"] = _v(pct(cur_c, ma240), d, src, note)
     # 前一日相對年線（判斷「今天跌破」）
     if len(closes) >= 241:
         prev_ma240 = sum(closes[-241:-1]) / 240
         out["prev_above_ma240"] = closes[-2] >= prev_ma240
     win = px[-250:]
-    highs = [p["high"] if p.get("high") is not None else p["close"] for p in win]
-    hi = max(highs)
-    hi_date = win[highs.index(hi)]["date"]
+    highs = [
+        p["adj_high"] if p.get("adj_high") is not None else (p["high"] if p.get("high") is not None else p["close"])
+        for p in win
+    ]
+    hi = round(max(highs), 2)
+    hi_date = win[highs.index(max(highs))]["date"]
     out["high52"] = _v(hi, hi_date, src, None if len(px) >= 240 else f"只有 {len(px)} 天資料")
-    out["from_high52"] = _v(pct(last["close"], hi), d, src)
+    out["from_high52"] = _v(pct(cur_c, hi), d, src)
     out["rsi14"] = _v(rsi(closes[-120:]), d, src)
     out["days"] = len(px)
-    # 預先計算近 CHART_DAYS 每日的 60 日與 240 日均線，減少傳給前端的冗餘日 K 體積
+    # 預先計算近 CHART_DAYS 每日的 60 日與 240 日還原均線，減少傳給前端的冗餘日 K 體積
     start = max(0, len(px) - CHART_DAYS)
     ohlc = []
     for i in range(start, len(px)):

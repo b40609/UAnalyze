@@ -38,42 +38,77 @@ DISCLAIMER = (
 SEC_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 
 # 7 家台股 AI／半導體／伺服器供應鏈最關鍵美股客戶（CIK 皆經 2026-11-24 一手實測驗證）
+# 注意：tw_chains 嚴格對齊 peers.SUPPLY_CHAINS 的真實供應鏈 ID，並由單元測試契約強制守門
 US_CUSTOMERS: dict[str, dict[str, Any]] = {
     "MSFT": {
         "ticker": "MSFT", "cik": "0000789019", "name": "Microsoft（微軟）", "group": "csp",
         "fy_end_month": 6, "fiscal_note": "會計年度 7/1～6/30",
-        "tw_chains": ["ai_server_odm", "liquid_cooling", "ccl_pcb", "cpo_optical", "ai_power_rack", "cowos_equip"],
+        "tw_chains": [
+            "ai_server_mech", "liquid_cooling", "ccl_pcb", "cpo_optical",
+            "cowos_equip", "foundry_osat", "ic_design_ip", "connector_cable", "heavy_power",
+        ],
     },
     "GOOGL": {
         "ticker": "GOOGL", "cik": "0001652044", "name": "Alphabet（Google）", "group": "csp",
         "fy_end_month": 12, "fiscal_note": "曆年制 1/1～12/31",
-        "tw_chains": ["ai_server_odm", "ccl_pcb", "cpo_optical", "asic_ip", "liquid_cooling", "cowos_equip"],
+        "tw_chains": [
+            "ai_server_mech", "ic_design_ip", "ccl_pcb", "cpo_optical",
+            "liquid_cooling", "cowos_equip", "foundry_osat", "connector_cable", "heavy_power",
+        ],
     },
     "AMZN": {
         "ticker": "AMZN", "cik": "0001018724", "name": "Amazon（AWS）", "group": "csp",
         "fy_end_month": 12, "fiscal_note": "曆年制 1/1～12/31",
-        "tw_chains": ["ai_server_odm", "ccl_pcb", "asic_ip", "cpo_optical", "ai_power_rack"],
+        "tw_chains": [
+            "ai_server_mech", "ic_design_ip", "ccl_pcb", "cpo_optical",
+            "liquid_cooling", "foundry_osat", "connector_cable", "heavy_power",
+        ],
     },
     "META": {
         "ticker": "META", "cik": "0001326801", "name": "Meta Platforms", "group": "csp",
         "fy_end_month": 12, "fiscal_note": "曆年制 1/1～12/31",
-        "tw_chains": ["ai_server_odm", "liquid_cooling", "cpo_optical", "ccl_pcb", "ai_power_rack"],
+        "tw_chains": [
+            "ai_server_mech", "liquid_cooling", "cpo_optical", "ccl_pcb",
+            "ic_design_ip", "foundry_osat", "connector_cable", "heavy_power",
+        ],
     },
     "NVDA": {
         "ticker": "NVDA", "cik": "0001045810", "name": "NVIDIA（輝達）", "group": "chip",
         "fy_end_month": 1, "fiscal_note": "會計年度約 1 月底結算",
-        "tw_chains": ["cowos_equip", "liquid_cooling", "ccl_pcb", "abf_substrate", "ai_server_odm", "cpo_optical", "ai_power_rack", "semicap_test"],
+        "tw_chains": [
+            "foundry_osat", "cowos_equip", "liquid_cooling", "ccl_pcb", "abf_substrate",
+            "ai_server_mech", "cpo_optical", "connector_cable", "memory_cycle", "spec_chem_semi",
+        ],
     },
     "AMD": {
         "ticker": "AMD", "cik": "0000002488", "name": "AMD（超微）", "group": "chip",
         "fy_end_month": 12, "fiscal_note": "52/53 週曆年制",
-        "tw_chains": ["cowos_equip", "abf_substrate", "ai_server_odm", "semicap_test", "ccl_pcb"],
+        "tw_chains": [
+            "foundry_osat", "cowos_equip", "abf_substrate", "ai_server_mech",
+            "ccl_pcb", "liquid_cooling", "connector_cable", "memory_cycle", "spec_chem_semi",
+        ],
     },
     "AVGO": {
         "ticker": "AVGO", "cik": "0001730168", "name": "Broadcom（博通）", "group": "chip",
         "fy_end_month": 10, "fiscal_note": "會計年度約 10 月底／11 月初結算",
-        "tw_chains": ["asic_ip", "cpo_optical", "abf_substrate", "cowos_equip", "ccl_pcb"],
+        "tw_chains": [
+            "ic_design_ip", "foundry_osat", "cpo_optical", "abf_substrate",
+            "cowos_equip", "ccl_pcb", "connector_cable",
+        ],
     },
+}
+
+# 反向索引：台股細分供應鏈 ID -> 對應美股領先客戶代號清單（供跨模組枚舉一致性契約直接驗證）
+CHAIN_TO_US_ANCHORS: dict[str, list[str]] = {}
+for _tk, _info in US_CUSTOMERS.items():
+    for _cid in _info["tw_chains"]:
+        CHAIN_TO_US_ANCHORS.setdefault(_cid, []).append(_tk)
+
+LEGACY_CHAIN_ALIASES: dict[str, str] = {
+    "ai_server_odm": "ai_server_mech",
+    "ai_power_rack": "ai_server_mech",
+    "asic_ip": "ic_design_ip",
+    "semicap_test": "foundry_osat",
 }
 
 # 依 2026-11-24 SEC EDGAR 一手實測彙整之 US-GAAP XBRL 科目候選群組
@@ -528,10 +563,11 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
 
 def get_us_anchor_for_chain(store: Store, chain_id: str) -> dict[str, Any] | None:
     """依台股細分供應鏈 id 回傳對應之美股領先客戶摘要（供 peers.py 同業 PK 直接掛載）。"""
+    canonical_id = LEGACY_CHAIN_ALIASES.get(chain_id, chain_id)
     snap = compute_us_customer_snapshot(store)
     if not snap.get("ready"):
         return None
-    linked = [c for c in snap["companies"].values() if chain_id in (c.get("tw_chains") or [])]
+    linked = [c for c in snap["companies"].values() if canonical_id in (c.get("tw_chains") or [])]
     if not linked:
         return None
     return {

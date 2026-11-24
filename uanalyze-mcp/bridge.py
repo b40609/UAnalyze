@@ -115,14 +115,15 @@ def handle_request():
         elif tool_name == "uanalyze_screener":
             from uanalyze_screener import UAnalyzeScreener
             s = UAnalyzeScreener()
-            pool_arg = args.get("stock_pool") or args.get("stock_pool_type") or "focus"
+            # 收斂舊版 25 檔寫死池：未指定 stock_pool 時預設自動轉接全市場 'all'（走 5.0 本機 fin_market 毫秒引擎）
+            pool_arg = args.get("stock_pool") or args.get("stock_pool_type") or "all"
             res = s.screen_stocks(
-                strategy=args.get("strategy", "cheat_tool"),
+                strategy=args.get("strategy", "auto_regime"),
                 min_contract_liabilities_growth_qoq=args.get("min_contract_liabilities_growth_qoq"),
                 min_revision_slope=args.get("min_revision_slope"),
                 min_roe=args.get("min_roe"),
                 min_roic=args.get("min_roic"),
-                require_inventory_reversal=bool(args.get("require_inventory_reversal", False)),
+                require_inventory_reversal=_parse_bool(args.get("require_inventory_reversal"), False),
                 stock_pool_type=pool_arg
             )
             print(s.generate_markdown_report(res))
@@ -190,7 +191,7 @@ def handle_request():
             code = str(args.get("stock_code", "")).strip()
             fmt = str(args.get("format", "markdown")).strip()
             store = Store()
-            px = store.series("prices", code, PRICE_DAYS)
+            px = store.adjusted_prices(code, PRICE_DAYS)
             key_f = PRIVATE / "data" / "key_branches.json"
             keyall = json.loads(key_f.read_text(encoding="utf-8")) if key_f.exists() else {"stocks": {}}
             ki = keyall.get("stocks", {}).get(code)
@@ -240,9 +241,10 @@ def handle_request():
                 max_pb=float(args["max_pb"]) if args.get("max_pb") is not None else None,
                 min_yield=float(args["min_yield"]) if args.get("min_yield") is not None else None,
                 min_foreign_20d=float(args["min_foreign_20d"]) if args.get("min_foreign_20d") is not None else None,
-                exclude_non_op_trap=bool(args.get("exclude_non_op_trap", False)),
-                exclude_cyclical_peak=bool(args.get("exclude_cyclical_peak", False)),
-                revenue_new_high=bool(args.get("revenue_new_high", False)),
+                exclude_non_op_trap=_parse_bool(args.get("exclude_non_op_trap"), False),
+                exclude_cyclical_peak=_parse_bool(args.get("exclude_cyclical_peak"), False),
+                exclude_construction=_parse_bool(args.get("exclude_construction"), True),
+                revenue_new_high=_parse_bool(args.get("revenue_new_high"), False),
                 limit=limit,
             )
             if fmt == "json":
@@ -643,16 +645,31 @@ def handle_request():
                 print(format_governance_markdown(res))
 
         elif tool_name == "uanalyze_peer_matrix":
-            from uanalyze_peer_analyzer import UAnalyzePeerAnalyzer
-            analyzer = UAnalyzePeerAnalyzer()
+            # 舊版相容轉接：優先走 5.0 全市場 16 條細分供應鏈與同業 PK 擂台引擎（holdings.peers）
+            from holdings.peers import compare_peers, format_peer_pk_markdown
+            from holdings.store import Store
             stock_code = str(args.get("stock_code", "")).strip()
-            max_peers = int(args.get("max_peers", 5))
-            fmt = args.get("format", "markdown")
-            res = analyzer.generate_peer_matrix(stock_code, max_peers=max_peers)
-            if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+            max_peers = _parse_int(args.get("max_peers"), 6, 2, 12)
+            fmt = str(args.get("format") or "markdown").strip()
+            st_p = Store()
+            try:
+                v5_res = compare_peers(st_p, query=stock_code, max_peers=max_peers)
+            finally:
+                st_p.db.close()
+            if v5_res.get("ok"):
+                v5_res["engine"] = "5.0_supply_chain_peers"
+                if fmt == "json":
+                    print(json.dumps(v5_res, ensure_ascii=False))
+                else:
+                    print(format_peer_pk_markdown(v5_res))
             else:
-                print(analyzer.format_markdown_report(res))
+                from uanalyze_peer_analyzer import UAnalyzePeerAnalyzer
+                analyzer = UAnalyzePeerAnalyzer()
+                res = analyzer.generate_peer_matrix(stock_code, max_peers=max_peers)
+                if fmt == "json":
+                    print(json.dumps(res, ensure_ascii=False))
+                else:
+                    print(analyzer.format_markdown_report(res))
 
         elif tool_name == "uanalyze_analyze_transcript":
             from uanalyze_transcript_analyzer import UAnalyzeTranscriptAnalyzer

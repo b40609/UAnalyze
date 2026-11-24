@@ -36,7 +36,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from public_data import PublicData, PublicDataError  # noqa: E402
 
-from .ontology import classify_business_model, screen_with_perturbation  # noqa: E402
+from .ontology import build_funnel_trace, classify_business_model, screen_with_perturbation  # noqa: E402
 from .store import Store  # noqa: E402
 
 DISCLAIMER = (
@@ -590,16 +590,6 @@ def _compute_single_fin_metrics(
             else None
         )
 
-        # 本業獲利純度與業外灌水排雷
-        core_purity = None
-        non_op_share = None
-        non_op_trap = False
-        if sector_type == "general" and ttm_pretax is not None and ttm_pretax > 0 and ttm_op_inc is not None:
-            core_purity = round(ttm_op_inc / ttm_pretax * 100.0, 1)
-            if ttm_non_op is not None:
-                non_op_share = round(ttm_non_op / ttm_pretax * 100.0, 1)
-            non_op_trap = bool(ttm_op_inc <= 0 or (non_op_share is not None and non_op_share > 20.0))
-
         # 償債與流動性
         current_ratio = _safe_ratio(last.get("current_assets"), last.get("current_liab"), 2)
         current_ratio_yago = _safe_ratio(yago.get("current_assets"), yago.get("current_liab"), 2) if yago else None
@@ -610,6 +600,41 @@ def _compute_single_fin_metrics(
             if (yago and ta_yago and ta_yago > 0 and ncl_yago is not None)
             else None
         )
+
+        # 本業獲利純度與業外灌水排雷（嚴格覆蓋負稅前、本業虧損與高現金生息好公司區辨）
+        core_purity = None
+        non_op_share = None
+        non_op_trap = False
+        non_op_benign_note = None
+        if sector_type == "general":
+            if ttm_op_inc is not None and ttm_op_inc <= 0:
+                core_purity = round(ttm_op_inc / abs(ttm_pretax) * 100.0, 1) if (ttm_pretax and ttm_pretax != 0) else 0.0
+                if ttm_non_op is not None and ttm_pretax and ttm_pretax > 0:
+                    non_op_share = round(ttm_non_op / ttm_pretax * 100.0, 1)
+                non_op_trap = True
+            elif ttm_pretax is not None and ttm_pretax <= 0:
+                core_purity = 0.0
+                if ttm_non_op is not None and ttm_pretax != 0:
+                    non_op_share = round(ttm_non_op / abs(ttm_pretax) * 100.0, 1)
+                non_op_trap = True
+            elif ttm_pretax is not None and ttm_pretax > 0 and ttm_op_inc is not None:
+                core_purity = round(ttm_op_inc / ttm_pretax * 100.0, 1)
+                if ttm_non_op is not None:
+                    non_op_share = round(ttm_non_op / ttm_pretax * 100.0, 1)
+                q_nop_ok = True
+                if last.get("non_op_q") is not None and last.get("op_inc_q") is not None and last["op_inc_q"] > 0:
+                    q_nop_ok = (last["non_op_q"] <= last["op_inc_q"] * 0.60)
+                is_cash_rich_interest = bool(
+                    non_op_share is not None and 20.0 < non_op_share <= 35.0
+                    and op_margin_ttm is not None and op_margin_ttm >= 15.0
+                    and debt_ratio is not None and debt_ratio <= 40.0
+                    and q_nop_ok
+                )
+                if is_cash_rich_interest:
+                    non_op_trap = False
+                    non_op_benign_note = "高營益低負債常態利息／匯兌收益"
+                else:
+                    non_op_trap = bool(non_op_share is not None and non_op_share > 20.0)
 
         # Piotroski F-Score（公開彙總 7 項核心 ＋ 若 fin 表有 OCF 則升級 9 項）
         f_items: dict[str, bool | None] = {}
@@ -711,6 +736,7 @@ def _compute_single_fin_metrics(
             "core_purity_pct": core_purity,
             "non_op_share_pct": non_op_share,
             "non_op_trap": non_op_trap,
+            "non_op_benign_note": non_op_benign_note,
             "current_ratio": current_ratio,
             "debt_ratio_pct": debt_ratio,
             "nav_per_share": last.get("nav_per_share"),
@@ -861,10 +887,11 @@ def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[s
             g2_def = 0.05 if bm["id"] in ("moat_heavy_capex", "spec_upgrade_mfg", "custom_equipment", "asset_light_design_retail") else 0.02
             implied_g_val = _implied_growth_for_r(px_now[c], eps_for_dcf, g2_def, 0.10, 0.02)
 
-        # 景氣循環高峰低 PE 高 ROE 警訊（方法庫第 17 節：循環股獲利高點時 PE 最低、ROE 最高）
+        # 景氣循環／電子通路高峰低 PE 高 ROE 警訊（方法庫第 17 節：循環股獲利高點時 PE 最低、ROE 最高）
         roe_v = fn_m.get("roe_ttm_pct")
+        is_construction = bool(ind == "建材營造" or bm["id"] == "construction_project")
         cyclical_peak_warning = bool(
-            bm["id"] == "commodity_cyclical"
+            bm["id"] in ("commodity_cyclical", "tech_distributor")
             and pe_val is not None and 0 < pe_val <= 10.0
             and roe_v is not None and roe_v >= 20.0
         )
@@ -876,6 +903,7 @@ def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[s
             "industry": ind,
             "business_model": bm["label"],
             "business_model_id": bm["id"],
+            "is_construction": is_construction,
             "cyclical_peak_warning": cyclical_peak_warning,
             "price": px_now.get(c),
             "ret_20d": ret20_map.get(c),
@@ -1051,17 +1079,19 @@ def screen_market_fundamentals(
     min_foreign_20d: float | None = None,
     exclude_non_op_trap: bool = False,
     exclude_cyclical_peak: bool = False,
+    exclude_construction: bool = True,
     revenue_new_high: bool = False,
     only_detailed_fin: bool = False,
     min_cl_qoq: float | None = None,
     require_inv_reversal: bool = False,
     limit: int = 20,
 ) -> dict[str, Any]:
-    """零外網、毫秒級全市場基本面多策略選股器（自動附 ±20% 梯度＋差一項遺珠 Near-Misses＋族群共振）。"""
+    """零外網、毫秒級全市場基本面多策略選股器（自動附 ±20% 梯度＋差一項遺珠 Near-Misses＋族群共振＋選股漏斗透明帳本）。"""
     store = store or Store()
     universe, meta = compute_market_fundamentals(store)
 
     pool = universe
+    pre_steps: list[tuple[str, int]] = []
     matched_theme = None
     if theme:
         from .peers import resolve_supply_chain
@@ -1073,19 +1103,38 @@ def screen_market_fundamentals(
         else:
             kw_t = theme.strip()
             pool = [x for x in pool if kw_t in (x.get("industry") or "") or kw_t in (x.get("name") or "")]
+        pre_steps.append((f"主題「{matched_theme or theme}」", len(pool)))
     if industry:
         kw = industry.strip()
         pool = [x for x in pool if kw in (x.get("industry") or "")]
+        pre_steps.append((f"產業「{kw}」", len(pool)))
+    # 預設隔離營建一次性交屋暴衝（除非使用者明確指定查詢建材營造產業或關閉 exclude_construction）
+    eff_exc_const = bool(
+        exclude_construction
+        and not (industry and ("營造" in industry or "營建" in industry))
+    )
+    if eff_exc_const:
+        before_c = len(pool)
+        pool = [x for x in pool if not x.get("is_construction")]
+        if len(pool) != before_c:
+            pre_steps.append(("排除營建交屋脈衝股", len(pool)))
     if exclude_non_op_trap:
         pool = [x for x in pool if not x.get("non_op_trap")]
+        pre_steps.append(("排除本業虧損／業外灌水", len(pool)))
     if exclude_cyclical_peak:
+        before_cyc = len(pool)
         pool = [x for x in pool if not x.get("cyclical_peak_warning")]
+        if len(pool) != before_cyc:
+            pre_steps.append(("排除循環／通路低PE高峰", len(pool)))
     if revenue_new_high:
         pool = [x for x in pool if x.get("rev_is_new_high")]
+        pre_steps.append(("月營收創庫內新高", len(pool)))
     if only_detailed_fin:
         pool = [x for x in pool if x.get("has_detailed_fin")]
+        pre_steps.append(("限已有 Stage B 精細財報", len(pool)))
     if require_inv_reversal:
         pool = [x for x in pool if x.get("inv_peaked_reversing")]
+        pre_steps.append(("存銷比見頂反轉確立", len(pool)))
 
     st_key = (strategy or "custom").strip().lower()
     st_def = STRATEGIES.get(st_key)
@@ -1148,8 +1197,10 @@ def screen_market_fundamentals(
         key=lambda x: -x["count"],
     )[:8]
 
-    # 針對 cheat_tool / order_visibility，另外附本機已有 Stage B 精細科目之命中清單
+    # 針對 cheat_tool / order_visibility，另外附本機已有 Stage B 精細科目之命中清單，並在低覆蓋率時強制標示「Stage A 待補抓」
     detailed_hits = []
+    stage_a_pending = False
+    coverage_warning = None
     if st_key in ("cheat_tool", "order_visibility"):
         for x in universe:
             if not x.get("has_detailed_fin"):
@@ -1159,6 +1210,21 @@ def screen_market_fundamentals(
             elif st_key == "order_visibility" and (x.get("cl_qoq") or -999) >= (min_cl_qoq if min_cl_qoq is not None else 15.0):
                 detailed_hits.append(x)
         detailed_hits.sort(key=lambda x: (x.get("cl_qoq") or -999, x.get("cum_yoy") or -999), reverse=True)
+        cov_ratio = meta["fin_detailed_codes"] / max(1, meta["universe_size"])
+        if (not only_detailed_fin) and (not require_inv_reversal) and cov_ratio < 0.20:
+            stage_a_pending = True
+            coverage_warning = (
+                f"注意：本機精細財報（fin 表存貨與合約負債）目前僅涵蓋 {meta['fin_detailed_codes']}/{meta['universe_size']} 檔（{cov_ratio * 100:.1f}%）。"
+                "下方全市場名單屬於「Stage A 待補抓候選池」（尚未檢驗存銷比反轉與合約負債），請優先參考「已驗證 Stage B 命中清單」或對前段候選執行 --enrich 補抓。"
+            )
+
+    funnel_trace, funnel_summary = build_funnel_trace(
+        len(universe),
+        pre_steps,
+        pool,
+        rules,
+        near_miss_count=len(pert["near_misses"]),
+    )
 
     return {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -1168,6 +1234,7 @@ def screen_market_fundamentals(
         "filters_applied": {
             "industry": industry,
             "theme": matched_theme or theme,
+            "exclude_construction": eff_exc_const,
             "exclude_non_op_trap": exclude_non_op_trap,
             "exclude_cyclical_peak": exclude_cyclical_peak,
             "revenue_new_high": revenue_new_high,
@@ -1177,6 +1244,10 @@ def screen_market_fundamentals(
         "universe_meta": meta,
         "pool_size_after_pre_filters": len(pool),
         "passed_count": pert["passed_count"],
+        "funnel_trace": funnel_trace,
+        "funnel_summary": funnel_summary,
+        "stage_a_pending_enrichment": stage_a_pending,
+        "coverage_warning": coverage_warning,
         "rows": passed[:limit],
         "top_sectors": top_sectors,
         "ladder": pert["ladder"],
@@ -1198,11 +1269,15 @@ def format_fundamental_screen_markdown(res: dict[str, Any]) -> str:
         f"# UAnalyze 5.0 全市場基本面選股報告｜{res['title']}",
         "",
         f"> **策略說明**：{res['description']}",
+        f"> **選股漏斗透明帳本**：{res.get('funnel_summary', '—')}",
         f"> **全市場資料底座**：共 {meta['universe_size']} 檔上市櫃 ｜ 全市場季報彙總（`fin_market`）**{meta['fin_market_codes']} 檔**（最新 {meta['fin_market_latest'] or '尚未同步'}） ｜ "
         f"月營收 **{meta['rev_codes']} 檔 × {meta['rev_months_count']} 個月**（最新 {meta['rev_latest'] or '—'}） ｜ 評價日 {meta['per_date'] or '—'} ｜ 精細存貨／合約負債（`fin`）{meta['fin_detailed_codes']} 檔",
         f"> **門檻鬆緊彈性梯度**：{lad['tight']['label']} **{lad['tight']['count']} 檔** ｜ 標準門檻 **{lad['standard']['count']} 檔** ｜ {lad['relax']['label']} **{lad['relax']['count']} 檔**",
         "",
     ]
+
+    if res.get("coverage_warning"):
+        L += [f"> **[資料覆蓋率防呆提醒]** {res['coverage_warning']}", ""]
 
     if meta["fin_market_codes"] == 0 and res["strategy"] in ("three_margins_up", "opex_flywheel", "roic_moat", "forensic_turnaround"):
         L += [
@@ -1230,7 +1305,29 @@ def format_fundamental_screen_markdown(res: dict[str, Any]) -> str:
             L.append(f"| {d['label']} | {d['count']} | {d['p25']}{u} | {d['p50']}{u} | {d['p75']}{u} | {d['p90']}{u} | **{d['threshold']}{u}** |")
 
     rows = res.get("rows") or []
-    L += ["", f"## 二、通過標準門檻之全市場名單（顯示前 {len(rows)} 檔／共 {res['passed_count']} 檔）"]
+    if res.get("stage_a_pending_enrichment"):
+        if res.get("detailed_stage_b_hits"):
+            L += [
+                "",
+                f"## 二、已驗證 Stage B 精細季報命中清單（本機已快取存貨／合約負債，共 {meta['fin_detailed_codes']} 檔中命中 {len(res['detailed_stage_b_hits'])} 檔）",
+                "| 代號 | 名稱 | 產業 | 存銷比(季變動) | 合約負債季增 | 合約負債佔營收 | 累計營收年增 | PE |",
+                "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+            for x in res["detailed_stage_b_hits"][:15]:
+                inv_s = f"{na(x.get('inv_sales'))}({x['inv_sales_qoq']:+.2f})" if x.get("inv_sales_qoq") is not None else na(x.get("inv_sales"))
+                L.append(
+                    f"| {x['code']} | {x['name']} | {x['industry']} | {inv_s} | {na(x.get('cl_qoq'), '%')} | "
+                    f"{na(x.get('cl_pct'), '%')} | {na(x.get('cum_yoy'), '%')} | {na(x.get('pe'))} |"
+                )
+        else:
+            L += [
+                "",
+                f"## 二、已驗證 Stage B 精細季報命中清單（本機已快取 {meta['fin_detailed_codes']} 檔中目前 0 檔命中）",
+                "- 請對下方 Stage A 待補抓候選池前段標的執行 `python -X utf8 -m holdings.fundamentals --enrich <代號1,代號2>` 補抓 MOPS 資產負債表細項。",
+            ]
+        L += ["", f"## 二之二、Stage A 待補抓候選池（僅通過營收與營益初篩、尚未驗證存銷比／合約負債，顯示前 {len(rows)} 檔／共 {res['passed_count']} 檔）"]
+    else:
+        L += ["", f"## 二、通過標準門檻之全市場名單（顯示前 {len(rows)} 檔／共 {res['passed_count']} 檔）"]
     if rows:
         L += [
             "| 代號 | 名稱 | 產業 | 累計營收年增 | 毛利率(YoY) | 營益率(YoY) | 費用稀釋 | ROE / ROIC近似 | 本業純度 | F-Score | PE(隱含5Y成長) | 外資20日(張) |",
@@ -1255,7 +1352,7 @@ def format_fundamental_screen_markdown(res: dict[str, Any]) -> str:
     else:
         L.append("- 標準門檻下目前 0 檔全數通過，請參考下方放寬梯度與「差一項遺珠（Near-Misses）」進行產業研究。")
 
-    if res.get("detailed_stage_b_hits"):
+    if res.get("detailed_stage_b_hits") and not res.get("stage_a_pending_enrichment"):
         L += [
             "",
             f"## 附錄：本機已有 Stage B 精細季報（存貨／合約負債，共 {meta['fin_detailed_codes']} 檔）直接命中清單",

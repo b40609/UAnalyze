@@ -16,6 +16,10 @@ Set-Location (Join-Path $repo 'uanalyze-mcp')
 python -X utf8 -m holdings.build --update 2>&1 | Out-File -Append -Encoding utf8 $log
 $buildCode = $LASTEXITCODE
 "build exit $buildCode" | Out-File -Append -Encoding utf8 $log
+# 1.5 四層自動化邏輯與不變量稽核守門（跨模組契約、會計/估值數學恆等式、防前視偏差與 20 題黃金測試集）
+python -X utf8 test_system_invariants.py 2>&1 | Out-File -Append -Encoding utf8 $log
+$invCode = $LASTEXITCODE
+"invariants exit $invCode" | Out-File -Append -Encoding utf8 $log
 # 2. 若已啟用 auto_publish，自動加密發佈朋友持股頁與（已啟用之）5.0 研究工作檯 research.html
 if ($buildCode -eq 0 -and (Test-Path (Join-Path $repo 'private\share_config.json'))) {
   try {

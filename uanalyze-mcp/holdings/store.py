@@ -112,6 +112,91 @@ class Store:
         rows = self.db.execute(f"SELECT * FROM {table} WHERE code=? ORDER BY date DESC LIMIT ?", (code, limit))
         return [dict(r) for r in rows][::-1]
 
+    def unified_prices(self, code: str, limit: int = 500) -> list[dict]:
+        """統一價格查詢底座：優先讀取個人持股詳細日 K（prices），不足時自動合併全市場日收盤（market_quotes / crash_prices）。
+        解決非持股 1,960+ 檔股票在體檢卡、流動性與組合沙盒查詢時價格孤島斷裂問題。
+        """
+        code = str(code).strip()
+        px = self.series("prices", code, limit)
+        if len(px) >= min(limit, 240):
+            return px
+        by_date: dict[str, dict] = {}
+        for r in self.db.execute(
+            "SELECT date, close, src FROM crash_prices WHERE code=? AND close>0 ORDER BY date DESC LIMIT ?",
+            (code, limit),
+        ):
+            c = float(r["close"])
+            by_date[r["date"]] = {
+                "code": code, "date": r["date"],
+                "open": c, "high": c, "low": c, "close": c, "volume": None,
+                "src": r["src"] or "crash_prices",
+            }
+        for r in self.db.execute(
+            "SELECT date, close, volume, src FROM market_quotes WHERE code=? AND close>0 ORDER BY date DESC LIMIT ?",
+            (code, limit),
+        ):
+            c = float(r["close"])
+            by_date[r["date"]] = {
+                "code": code, "date": r["date"],
+                "open": c, "high": c, "low": c, "close": c, "volume": r["volume"],
+                "src": r["src"] or "market_quotes",
+            }
+        for p in px:
+            if p.get("close") is not None:
+                by_date[p["date"]] = dict(p)
+        merged = [by_date[d] for d in sorted(by_date.keys())]
+        return merged[-limit:] if limit > 0 else merged
+
+    def adjusted_prices(self, code: str, limit: int = 500) -> list[dict]:
+        """回傳附帶官方除權息與減資向前還原價（adj_close / adj_high / adj_low / adj_open）之統一價格序列。
+
+        對齊最新一天真實市價（最新日還原係數 = 1.0），歷史除權息日之前價格除以連乘 factor（pre_close / ref_price），
+        消除除權息或減資當日之假破均線、假回撤與分點擇時假暴賠。
+        """
+        raw = self.unified_prices(code, limit)
+        if not raw:
+            return []
+        d_first, d_last = raw[0]["date"], raw[-1]["date"]
+        adjs = [
+            dict(r) for r in self.db.execute(
+                "SELECT date, factor FROM crash_adj WHERE code=? AND date>? AND date<=? ORDER BY date",
+                (str(code).strip(), d_first, d_last),
+            )
+            if r["factor"] is not None and 0.05 <= float(r["factor"]) <= 20.0
+        ]
+        if not adjs:
+            out = []
+            for p in raw:
+                cp = dict(p)
+                c = cp.get("close")
+                cp["adj_close"] = c
+                cp["adj_high"] = cp.get("high") if cp.get("high") is not None else c
+                cp["adj_low"] = cp.get("low") if cp.get("low") is not None else c
+                cp["adj_open"] = cp.get("open") if cp.get("open") is not None else c
+                out.append(cp)
+            return out
+
+        # 對每一日 d，計算 (d, d_last] 期間內發生之連乘還原係數 mult_after
+        # 因 p_last = p_d_adj * (報酬)，故向前對齊最新價之歷史還原價 p_d_adj = p_d / mult_after
+        out = []
+        for p in raw:
+            d = p["date"]
+            mult_after = 1.0
+            for ev in adjs:
+                if ev["date"] > d:
+                    mult_after *= float(ev["factor"])
+            cp = dict(p)
+            c = cp.get("close")
+            cp["adj_close"] = round(c / mult_after, 4) if (c is not None and mult_after > 0) else c
+            h = cp.get("high") if cp.get("high") is not None else c
+            l = cp.get("low") if cp.get("low") is not None else c
+            o = cp.get("open") if cp.get("open") is not None else c
+            cp["adj_high"] = round(h / mult_after, 4) if (h is not None and mult_after > 0) else h
+            cp["adj_low"] = round(l / mult_after, 4) if (l is not None and mult_after > 0) else l
+            cp["adj_open"] = round(o / mult_after, 4) if (o is not None and mult_after > 0) else o
+            out.append(cp)
+        return out
+
     def names(self) -> dict[str, dict]:
         return {r["code"]: dict(r) for r in self.db.execute("SELECT * FROM names")}
 

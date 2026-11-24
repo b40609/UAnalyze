@@ -132,13 +132,16 @@ def analyze_branch(daily: list[dict], prices: list[dict], horizon: int = 20) -> 
     gross = (buy_amt + sell_amt) / 2 * 1000
     first_i = idx[rows[0]["date"]]
     vol = sum(p.get("volume") or 0 for p in prices[first_i:])
-    # 擇時：淨買超後 horizon 日報酬，以淨買超張數加權
+    # 擇時：淨買超後 horizon 日報酬，以淨買超張數加權（優先採用除權息減資還原價 adj_close，避免除息日假暴賠）
     num_, den = 0.0, 0.0
     for r in rows:
         i = idx[r["date"]]
         if i + horizon < len(dates):
             net = r["buy"] - r["sell"]
-            fwd = px[dates[i + horizon]]["close"] / px[dates[i]]["close"] - 1
+            p0_obj, p1_obj = px[dates[i]], px[dates[i + horizon]]
+            c0 = p0_obj["adj_close"] if p0_obj.get("adj_close") is not None else p0_obj["close"]
+            c1 = p1_obj["adj_close"] if p1_obj.get("adj_close") is not None else p1_obj["close"]
+            fwd = (c1 / c0 - 1) if c0 > 0 else 0.0
             num_ += net * fwd
             den += abs(net)
     timing = num_ / den * 100 if den else None

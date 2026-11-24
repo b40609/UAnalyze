@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "uanalyze": {
+      "command": "node",
+      "args": ["uanalyze-mcp/server.js"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

@@ -21,7 +21,13 @@ import statistics
 import sys
 from pathlib import Path
 
-from .ontology import classify_business_model, dcf_causal_probe
+from .ontology import (
+    CYCLICAL_CODES_MAP as CYCLICAL_CODES,
+    _implied_growth_fcf_calibrated,
+    classify_business_model,
+    dcf_causal_probe,
+    dcf_fcf_calibrated_breakdown,
+)
 from .portfolio import PRIVATE
 from .store import Store
 
@@ -29,10 +35,6 @@ R, GT = 0.10, 0.02            # 折現率、永續成長率（方法庫第 19 �
 G2_HIGH, G2_LOW = 0.05, 0.02  # 第 6～10 年成長率
 CYCLICAL_INDUSTRIES = {"鋼鐵工業", "塑膠工業", "航運業", "水泥工業", "造紙工業", "化學工業", "橡膠工業",
                        "玻璃陶瓷", "油電燃氣業"}
-# 方法庫第 17 節列的景氣循環例子裡，產業別分不出來的（都歸在半導體業、光電業、電子零組件業）：DRAM、面板、被動元件
-CYCLICAL_CODES = {"2344": "DRAM", "2408": "DRAM", "2337": "記憶體", "3260": "記憶體模組", "8271": "記憶體模組",
-                  "2409": "面板", "3481": "面板", "6116": "面板", "2327": "被動元件", "2492": "被動元件",
-                  "2456": "被動元件", "3026": "被動元件"}
 # 人工指定分類（Ryan 或導航員分類讀到的），格式 {"代號": {"class": "轉機", "why": "..."}}，只在本機
 OVERRIDE_F = PRIVATE / "data" / "lynch_override.json"
 CARD_DIR = PRIVATE / "cards"
@@ -95,11 +97,15 @@ def classify(eps: dict, industry: str | None, pb: float | None, code: str | None
     loss_recent = any(v <= 0 for v in vals[-2:])
     growth = fwd if fwd is not None else past
 
+    # 先檢查細分供應鏈與商業模式覆寫（避免如 4772 台特化雖掛化學工業實為高毛利半導體特化材料被誤打成大宗循環股）
+    bm_pre = classify_business_model(code, industry) if code else None
+    is_non_cyc_override = bool(bm_pre and bm_pre["id"] not in ("commodity_cyclical", "general_operating"))
+
     if loss_recent and (fc and fc[0][1] > 0 or (vals and vals[-1] > 0)):
         cls = "轉機"
         why.append(f"近兩年有虧損（{', '.join(f'{y}：{v}' for y, v in act[-2:])}），" +
                    (f"法人預估 {fc[0][0]} 年 EPS {fc[0][1]}" if fc else "最近一年已轉正"))
-    elif industry in CYCLICAL_INDUSTRIES or code in CYCLICAL_CODES:
+    elif (code in CYCLICAL_CODES) or (industry in CYCLICAL_INDUSTRIES and not is_non_cyc_override):
         cls = "景氣循環"
         why.append(f"產業是{industry if industry in CYCLICAL_INDUSTRIES else CYCLICAL_CODES[code]}"
                    "（方法庫第 17 節的景氣循環例子；法人預估在循環上行期常偏樂觀）")
@@ -306,9 +312,9 @@ def _mv(m: dict | None, k: str):
 
 
 def market_metrics(store: Store, code: str) -> dict:
-    """單獨跑體檢卡時補行情與籌碼指標（總表會直接傳進來）。"""
+    """單獨跑體檢卡時補行情與籌碼指標（優先用官方除權息還原＋全市場統一價格底座，解決非持股無價格與除息假破線）。"""
     from .metrics import PRICE_DAYS, price_metrics, chip_metrics, branch_metrics
-    px = store.series("prices", code, PRICE_DAYS)
+    px = store.adjusted_prices(code, PRICE_DAYS)
     m = dict(price_metrics(px))
     try:
         m.update(branch_metrics(code, store, None, px))
@@ -514,8 +520,8 @@ def valuation_football_field(c: dict, store: Store, m: dict | None = None) -> di
         mid_v = round(mid, 1) if (mid is not None and lo_v <= mid <= hi_v) else round((lo_v + hi_v) / 2, 1)
         bars.append({"id": bid, "label": label, "low": lo_v, "mid": mid_v, "high": hi_v, "note": note, "kind": kind})
 
-    # 1. 近 52 週實際股價區間
-    px = store.series("prices", c["code"], 250)
+    # 1. 近 52 週實際股價區間（使用統一價格查詢底座，非持股亦可從 market_quotes / crash_prices 取得）
+    px = store.unified_prices(c["code"], 250)
     if len(px) >= 20:
         lows = [r["low"] if r.get("low") else r["close"] for r in px if r.get("close")]
         highs = [r["high"] if r.get("high") else r["close"] for r in px if r.get("close")]
@@ -566,14 +572,22 @@ def valuation_football_field(c: dict, store: Store, m: dict | None = None) -> di
             kind = "dcf_cons"
         else:
             cands = [x for x in (d.get("past_cagr"), (c.get("revenue") or {}).get("cum_yoy"), ind.get("cum_yoy_median")) if x is not None]
-            gm = max(-5.0, min(18.0, statistics.median(cands))) if cands else 5.0
-            glo, ghi = max(-10.0, gm - 6.0), min(25.0, gm + 6.0)
-            note = f"無法人預估：以歷史／同業基準線中位 {gm:.1f}% 試算（保守 WACC 11% ～ 樂觀 9%，僅供客觀試算參考）"
+            gm = max(-10.0, min(35.0, statistics.median(cands))) if cands else 8.0
+            glo, ghi = max(-15.0, gm - 7.0), min(40.0, gm + 7.0)
+            note = f"無法人預估：以公開實績／營收與同業基準中位 {gm:.1f}% 試算（保守 WACC 11% ～ 樂觀 9%，100% EPS 折現口徑）"
             kind = "dcf_base"
-        add_bar("dcf", "情境 DCF 區間",
+        add_bar("dcf", "情境 DCF 區間（EPS 口徑）",
                 dcf_value(base, glo / 100.0, g2, 0.11, GT),
                 dcf_value(base, gm / 100.0, g2, 0.10, GT),
                 dcf_value(base, ghi / 100.0, g2, 0.09, GT), note, kind)
+        # 雙軌並陳：ROIC 再投資率校準版 FCF 折現區間
+        roic_v = (c.get("fin_market") or {}).get("roic_approx_pct")
+        bm_id = (c.get("business_model") or {}).get("id") or classify_business_model(c.get("code"), c.get("industry"), cls)["id"]
+        fcf_lo = dcf_fcf_calibrated_breakdown(base, glo / 100.0, g2, 0.11, GT, roic_pct=roic_v, business_model_id=bm_id)["total"]
+        fcf_mid = dcf_fcf_calibrated_breakdown(base, gm / 100.0, g2, 0.10, GT, roic_pct=roic_v, business_model_id=bm_id)["total"]
+        fcf_hi = dcf_fcf_calibrated_breakdown(base, ghi / 100.0, g2, 0.09, GT, roic_pct=roic_v, business_model_id=bm_id)["total"]
+        add_bar("dcf_fcf", "情境 DCF 區間（ROIC 校準 FCF 口徑）", fcf_lo, fcf_mid, fcf_hi,
+                f"扣除維持成長所需再投資（1 - g÷ROIC）之自由現金流折現（ROIC 基準 {roic_v if roic_v else '常模'}%）", "dcf_fcf")
 
     if not bars:
         return None
@@ -952,19 +966,107 @@ def build_card(code: str, store: Store | None = None, ua: dict | None = None, m:
         business_model=bm,
         peer_growth_samples=_peer_growth_samples(store, ind),
         regime_context=_load_regime_context(),
+        roic_pct=(c.get("fin_market") or {}).get("roic_approx_pct"),
     )
     return c
+
+
+def _derive_public_eps_and_lynch(
+    code: str,
+    store: Store,
+    close: float | None,
+    pe_now: float | None,
+    pb: float | None,
+    industry: str | None,
+    cum_yoy: float | None,
+) -> tuple[dict, float | None, str, float | None]:
+    """無優分析私人快取（ua=None）時，由本機公開 MOPS 財報（fin_market）與月營收推導林區分類與公開實績基期 EPS。"""
+    from .fundamentals import _compute_single_fin_metrics, _consecutive_4_rows
+
+    fm_rows = store.series("fin_market", code, 16)
+    fm = _compute_single_fin_metrics(fm_rows, store.series("fin", code, 8)) if fm_rows else {}
+    ttm_eps = fm.get("ttm_eps")
+    base_how = f"公開財報近四季 TTM EPS（{fm.get('fin_quarter')}，MOPS 全市場彙總）" if ttm_eps is not None else ""
+
+    # 嘗試組裝年度／跨年滾動實際 EPS 供林區分類與循環股多期平均使用
+    synth_eps: dict[str, float] = {}
+    if fm_rows:
+        by_q = {r["date"]: r for r in fm_rows}
+        last_q = fm_rows[-1]["date"]
+        # 往回取最多 4 組連續四季（T, T-4, T-8, T-12）近似近 4 年滾動實績
+        yr_num = int(last_q[:4])
+        for k_idx, off in enumerate((-12, -8, -4, 0)):
+            r4 = _consecutive_4_rows(by_q, last_q, offset=off)
+            if len(r4) == 4 and all(x.get("eps_q") is not None for x in r4):
+                synth_eps[str(yr_num - 3 + k_idx)] = round(sum(x["eps_q"] for x in r4), 2)
+        if not synth_eps:
+            # 退而取已有 Q4 全年累計 eps_ytd
+            for r in fm_rows:
+                if r["date"].endswith("Q4") and r.get("eps_ytd") is not None:
+                    synth_eps[r["date"][:4]] = round(float(r["eps_ytd"]), 2)
+
+    if ttm_eps is None and close and pe_now and pe_now > 0:
+        ttm_eps = round(close / pe_now, 2)
+        base_how = f"最新收盤÷交易所本益比（{pe_now} 倍）推算近四季 EPS"
+
+    bm = classify_business_model(code, industry)
+    # 若有足夠多年實績，直接走標準 classify
+    if len(synth_eps) >= 2:
+        lyn = classify(synth_eps, industry, pb, code)
+        if lyn["class"] == "無法判斷" and ttm_eps is not None and ttm_eps > 0 and cum_yoy is not None:
+            cls_fb = "快速成長" if cum_yoy >= 20 else ("穩健成長" if cum_yoy >= 10 else "緩慢成長")
+            lyn = {
+                "class": cls_fb,
+                "why": [f"公開實績近四季 EPS {ttm_eps} 元為正，無法人預估，依累計營收年增 {cum_yoy:+.1f}% 歸入公開版{cls_fb}"],
+                "tags": ["公開資料模式：無優分析法人預估快取，估值區間以公開實績與反推 DCF 呈現"],
+                "past_cagr": lyn.get("past_cagr"),
+                "fwd_cagr": None,
+            }
+        else:
+            lyn["tags"].append("公開資料模式：依 MOPS 公開歷史財報推導（無法人共識快取）")
+    else:
+        # 季數不足 8 季時，依商業模式、正負獲利與累計營收客觀歸類
+        why, tags = [], ["公開資料模式：無優分析法人預估快取，採 MOPS 公開實績與月營收歸類"]
+        if bm["id"] == "commodity_cyclical":
+            cls_fb = "景氣循環"
+            why.append(f"商業模式屬標準品景氣循環（{bm['match_reason']}）")
+        elif ttm_eps is not None and ttm_eps <= 0:
+            cls_fb = "轉機" if (cum_yoy is not None and cum_yoy > 0) else "無法判斷"
+            why.append(f"近四季 TTM EPS {ttm_eps} 元為負" + (f"，惟累計營收年增 {cum_yoy:+.1f}% 列轉機觀察" if cls_fb == "轉機" else ""))
+        elif ttm_eps is not None and ttm_eps > 0 and cum_yoy is not None:
+            cls_fb = "快速成長" if cum_yoy >= 20 else ("穩健成長" if cum_yoy >= 10 else "緩慢成長")
+            why.append(f"公開實績近四季 EPS {ttm_eps} 元，累計營收年增 {cum_yoy:+.1f}%（無法人預估，依公開實績歸類）")
+        else:
+            cls_fb = "無法判斷"
+            why.append("公開財報與本益比資料不足，尚無法判定林區分類")
+        if pb is not None and 0 < pb < 1:
+            tags.append(f"股價淨值比 {pb} 低於 1：可能是資產股，要人工看有沒有隱藏資產與催化劑")
+        ov = (json.loads(OVERRIDE_F.read_text(encoding="utf-8")) if OVERRIDE_F.exists() else {}).get(code or "")
+        if ov:
+            tags.insert(0, f"自動判斷是{cls_fb}，人工指定改為{ov['class']}")
+            cls_fb, why = ov["class"], [ov.get("why", "人工指定")]
+        lyn = {"class": cls_fb, "why": why, "tags": tags, "past_cagr": None, "fwd_cagr": None}
+
+    # 景氣循環股若有 >=3 期實績則取平均基期，否則用 ttm_eps 並附循環提醒
+    act_vals = [v for _, v in sorted((int(k), v) for k, v in synth_eps.items() if k.isdigit())]
+    if lyn["class"] == "景氣循環" and len(act_vals) >= 3:
+        pos_avg = round(sum(act_vals[-5:]) / len(act_vals[-5:]), 2)
+        base_eps = pos_avg if pos_avg > 0 else ttm_eps
+        base_how = f"公開財報近 {len(act_vals[-5:])} 期平均 EPS（循環股平滑基期）"
+    else:
+        base_eps = ttm_eps
+
+    return lyn, base_eps, base_how, ttm_eps
 
 
 def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict:
     store = store or Store()
     nm = store.names().get(code, {})
-    px = store.series("prices", code, 1)
-    if not px:
-        px = store.series("market_quotes", code, 1) or store.series("crash_prices", code, 1)
+    px = store.unified_prices(code, 1)
     close = px[-1]["close"] if px else None
     per = store.series("per", code, 1)
     pb = per[-1]["pb"] if per else None
+    pe_latest = per[-1]["pe"] if per else None
     rv = store.series("revenue", code, 1)
     rev = rv[-1] if rv else None
     ua = ua if ua is not None else latest_ua(code)
@@ -977,10 +1079,40 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict
                            "src": rev["src"]}
     if not ua:
         card["ua"] = None
-        card["lynch"] = {"class": "無法判斷", "why": ["還沒有優分析資料（下次每日同步會補，或手動跑 ua_sync --sync 代號）"],
-                         "tags": []}
         card["pe_pos"] = pe_position(store, code)
-        card["verdict"] = judge("無法判斷", None, None, None, None, False, card["pe_pos"], None)
+        pe_ref = (card["pe_pos"] or {}).get("pe") or pe_latest
+        cum_yoy_v = (card.get("revenue") or {}).get("cum_yoy")
+        lyn, base, base_how, ttm_pub = _derive_public_eps_and_lynch(
+            code, store, close, pe_ref, pb, card["industry"], cum_yoy_v
+        )
+        card["lynch"] = lyn
+        card["ttm_eps"] = ttm_pub
+        cls = lyn["class"]
+        if cls == "轉機":
+            card["dcf"] = {"note": "轉機股基期虧損，反推 DCF 不適用"}
+            implied = None
+        elif base and base > 0:
+            g2 = G2_HIGH if cls == "快速成長" else G2_LOW
+            implied = implied_growth(close, base, g2) if close else None
+            stress = implied_growth(close, base, G2_LOW) if (close and g2 != G2_LOW) else None
+            bm_tmp = classify_business_model(code, card["industry"], cls)
+            fcf_imp = _implied_growth_fcf_calibrated(close, base, g2, R, GT, business_model_id=bm_tmp["id"]) if close else None
+            card["dcf"] = {
+                "base_eps": base,
+                "base_how": base_how or "公開實績基期",
+                "g6_10": g2 * 100,
+                "implied": implied,
+                "implied_if_g6_10_2pct": stress,
+                "implied_fcf_calibrated": fcf_imp,
+                "consensus_cagr": None,
+                "past_cagr": lyn.get("past_cagr"),
+                "note": "公開實績基期（無優分析法人預估）：快速成長 g2=5%，其他 2%",
+            }
+        else:
+            card["dcf"] = None
+            implied = None
+        card["forward"] = {"eps": None, "how": "", "fpe": None, "peg": None}
+        card["verdict"] = judge(cls, implied, None, lyn.get("past_cagr"), cum_yoy_v, False, card["pe_pos"], None)
         return card
     eps = ua.get("eps") or {}
     has_cons = bool(ua.get("est_date")) and any(k.endswith("f") for k in eps)
@@ -1164,10 +1296,15 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
         if dc and dc.get("applicable"):
             bd = dc.get("tv_breakdown") or {}
             pr = dc.get("parameter_rationale") or {}
+            dt_dcf = dc.get("dual_track_dcf") or {}
+            fcf_tr = dt_dcf.get("fcf_roic_track") or {}
             L += [
                 "",
-                "**DCF 參數因果定錨與邊際彈性探針（為何用此參數 × 調整後果）**",
-                f"- 基準試算拆解：總值 {na(bd.get('total'))} 元 ＝ 前 5 年現值 {na(bd.get('pv_1_5'))} ＋ 第 6～10 年 {na(bd.get('pv_6_10'))} ＋ 終值現值 {na(bd.get('pv_tv'))}（**終值佔比 {na(bd.get('tv_share_pct'))}%**）",
+                "**DCF 參數因果定錨與邊際彈性探針（雙軌評價對照：EPS 口徑 vs ROIC 再投資校準 FCF 口徑）**",
+                f"- 軌道 A（優分析教學版 100% EPS 折現）：總值 **{na(bd.get('total'))} 元** ＝ 前 5 年現值 {na(bd.get('pv_1_5'))} ＋ 第 6～10 年 {na(bd.get('pv_6_10'))} ＋ 終值現值 {na(bd.get('pv_tv'))}（**終值佔比 {na(bd.get('tv_share_pct'))}%**）｜隱含 5Y 成長 {na(dc.get('implied_growth_pct'))}%",
+                f"- 軌道 B（機構版 ROIC 再投資扣減 FCF 折現）：總值 **{na(fcf_tr.get('value'))} 元**"
+                + (f"（較 EPS 口徑 {dt_dcf['value_gap_pct']:+.1f}%）" if dt_dcf.get("value_gap_pct") is not None else "")
+                + f"｜前 5 年再投資率 {na(fcf_tr.get('reinv_rate_1_5_pct'))}%（{fcf_tr.get('roic_source', '')}）｜隱含 5Y 成長 {na(fcf_tr.get('implied_g1_pct'))}%",
                 f"- 基期 EPS 定錨：{pr.get('base_eps', '')}",
                 f"- 前 5 年成長基準：{pr.get('g1_anchor', '')}",
                 f"- 第 6～10 年設定：{pr.get('g2_transition', '')}",

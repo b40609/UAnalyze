@@ -25,7 +25,12 @@ from typing import Any
 
 from .card import G2_LOW, GT, R, dcf_value, implied_growth
 from .fundamentals import compute_stock_fundamental_profile
-from .ontology import classify_business_model, dcf_breakdown
+from .ontology import (
+    _implied_growth_fcf_calibrated,
+    classify_business_model,
+    dcf_breakdown,
+    dcf_fcf_calibrated_breakdown,
+)
 from .store import Store
 
 DISCLAIMER = (
@@ -187,11 +192,29 @@ def what_if_dcf(
         g1_pct = 10.0
         g1_src = "無月營收基準，預設 10% 示範"
 
-    # 5. 基準 vs 沙盒試算拆解
+    # 5. 基準 vs 沙盒試算拆解 ＋ 雙軌評價對照（100% EPS 折現 vs ROIC 再投資校準 FCF 折現）
     bd_base = dcf_breakdown(base_eps, g1_pct / 100.0, g2, r, gt)
     bd_sim = dcf_breakdown(adjusted_eps, g1_pct / 100.0, g2, r, gt)
     sim_val = bd_sim["total"]
     vs_price_pct = round((sim_val / price - 1.0) * 100.0, 1) if (sim_val and price) else None
+
+    roic_v = fm.get("roic_approx_pct")
+    fcf_bd = dcf_fcf_calibrated_breakdown(
+        adjusted_eps, g1_pct / 100.0, g2, r, gt, roic_pct=roic_v, business_model_id=bm["id"]
+    )
+    fcf_implied = (
+        _implied_growth_fcf_calibrated(price, adjusted_eps, g2, r, gt, roic_pct=roic_v, business_model_id=bm["id"])
+        if price else None
+    )
+    dual_track = {
+        "eps_track_value": sim_val,
+        "fcf_calibrated_value": fcf_bd["total"],
+        "value_gap_pct": round((fcf_bd["total"] / sim_val - 1.0) * 100.0, 1) if (fcf_bd["total"] is not None and sim_val) else None,
+        "fcf_implied_g1_pct": fcf_implied,
+        "roic_used_pct": fcf_bd["roic_used_pct"],
+        "roic_source": fcf_bd["roic_source"],
+        "reinv_rate_1_5_pct": fcf_bd["reinv_rate_1_5_pct"],
+    }
 
     # 6. 5×5 敏感度矩陣（WACC × 前 5 年成長率）
     center_g = int(round(max(-5.0, min(35.0, g1_pct)) / 5.0) * 5)
@@ -251,6 +274,7 @@ def what_if_dcf(
             "simulated_value": sim_val,
             "vs_price_pct": vs_price_pct,
             "breakdown": bd_sim,
+            "dual_track_dcf": dual_track,
             "sim_growth_base_rate": br_sim,
         },
         "sensitivity_matrix": {
@@ -395,8 +419,15 @@ def format_sandbox_markdown(res: dict[str, Any]) -> str:
         f"- **試算區間中樞**：**{na(sim['simulated_value'], ' 元')}**"
         + (f"（相對參考現價 {sim['vs_price_pct']:+}%）" if sim.get("vs_price_pct") is not None else "")
         + (f"；未調毛利前原值 {sim['base_margin_value']} 元" if inp["adjusted_eps"] != inp["base_eps"] else ""),
-        f"- **現值拆解**：前 5 年 `{bd['pv_1_5']}` 元 ＋ 第 6～10 年 `{bd['pv_6_10']}` 元 ＋ 終值現值 `{bd['pv_tv']}` 元（**終值佔比 {bd['tv_share_pct']}%**；第 5 年預估 EPS `{bd['eps_y5']}` 元）",
+        f"- **現值拆解（軌道 A・100% EPS 折現口徑）**：前 5 年 `{bd['pv_1_5']}` 元 ＋ 第 6～10 年 `{bd['pv_6_10']}` 元 ＋ 終值現值 `{bd['pv_tv']}` 元（**終值佔比 {bd['tv_share_pct']}%**；第 5 年預估 EPS `{bd['eps_y5']}` 元）",
     ]
+    dt_tr = sim.get("dual_track_dcf") or {}
+    if dt_tr.get("fcf_calibrated_value") is not None:
+        gap_s = f"（較 EPS 口徑 {dt_tr['value_gap_pct']:+.1f}%）" if dt_tr.get("value_gap_pct") is not None else ""
+        L.append(
+            f"- **雙軌對照（軌道 B・ROIC 再投資率校準 FCF 折現口徑）**：**{dt_tr['fcf_calibrated_value']} 元**{gap_s} ｜ "
+            f"前 5 年再投資率 `{dt_tr['reinv_rate_1_5_pct']}%`（{dt_tr['roic_source']}）｜ 現價隱含 5Y 成長 `{na(dt_tr.get('fcf_implied_g1_pct'), '%')}`"
+        )
     br_s = sim.get("sim_growth_base_rate") or {}
     if br_s.get("available"):
         L.append(f"- **推演增速同業對照**：{br_s['assessment']}")

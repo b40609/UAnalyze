@@ -149,18 +149,19 @@ const TOOLS = [
   },
   {
     name: "uanalyze_screener",
-    description: "優分析全市場策略選股掃描器（作弊工具 ALT+3、訂單能見度 ALT+4、ROIC選股 ALT+5、營收快報 ALT+1、快速選股表與多因子自訂篩選）",
+    description: "［舊版相容轉接 → 預設已收斂至 5.0 全市場引擎；新對話請優先用 uanalyze_strategy_router 或 uanalyze_market_screen］全市場策略選股掃描器",
     inputSchema: {
       type: "object",
       properties: {
         strategy: {
           type: "string",
           enum: ["auto_regime", "three_margins_up", "opex_flywheel", "roic_moat", "revenue_breakout", "forensic_turnaround", "cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
-          description: "選股策略模式：auto_regime (體制自動路由), three_margins_up (5.0 全市場三率雙升＋本業純度排雷), opex_flywheel (5.0 全市場營業費用飛輪), roic_moat (5.0 全市場高ROIC/ROE護城河), revenue_breakout (5.0 全市場月營收爆發共振), forensic_turnaround (5.0 全市場F-Score體質排雷), cheat_tool (作弊工具), order_visibility (訂單能見度), roic_growth, revenue_flash, quick_screener, crash_rebound (崩盤選股), custom (自訂多因子)"
+          description: "選股策略模式（預設 auto_regime 自動路由全市場）"
         },
         stock_pool: {
           type: "string",
-          description: "選填：股票池類型，預設 'focus' (核心25檔龍頭池)，亦可填 'all' (全市場上市櫃) 或自訂代號如 '2467,6187,6274'"
+          default: "all",
+          description: "選填：股票池類型，預設 'all' (全市場上市櫃 1,988 檔)，亦可填 'focus' 或自訂代號如 '2467,6187,6274'"
         },
         min_contract_liabilities_growth_qoq: {
           type: "number",
@@ -376,8 +377,9 @@ const TOOLS = [
         max_pb: { type: "number", description: "選填：股價淨值比上限" },
         min_yield: { type: "number", description: "選填：殖利率下限 (%)" },
         min_foreign_20d: { type: "number", description: "選填：外資近 20 日累計買超張數下限" },
-        exclude_non_op_trap: { type: "boolean", description: "選填：是否強制排除業外灌水（業外佔稅前 > 20% 或本業虧損），預設 false" },
-        exclude_cyclical_peak: { type: "boolean", description: "選填：是否排除景氣循環低 PE 高 ROE 高峰警戒股（如記憶體循環頂部），預設 false" },
+        exclude_non_op_trap: { type: "boolean", description: "選填：是否強制排除業外灌水（業外佔稅前 > 20% 或本業／稅前虧損），預設 false" },
+        exclude_cyclical_peak: { type: "boolean", description: "選填：是否排除景氣循環／通路低 PE 高 ROE 高峰警戒股（如記憶體循環頂部），預設 false" },
+        exclude_construction: { type: "boolean", description: "選填：是否排除營建一次性交屋脈衝暴衝股，預設 true" },
         revenue_new_high: { type: "boolean", description: "選填：是否只保留最新月營收創庫內近 N 月新高標的，預設 false" },
         limit: { type: "number", description: "最多回傳筆數（1～50），預設 20" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
