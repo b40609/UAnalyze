@@ -195,7 +195,7 @@ def main(argv=None):
         from .update import run
         run()
         try:
-            from .ua_sync import sync as ua_sync  # 用專用瀏覽器設定檔、Ryan 自己的登入，循序讀持股的法人共識
+            from .ua_sync import sync as ua_sync  # 用專用瀏覽器設定檔、使用者手動登入，循序讀持股的法人共識
             ua_sync()
         except Exception as e:  # 優分析失敗不擋總表
             print(f"優分析同步失敗：{e}")
@@ -205,8 +205,8 @@ def main(argv=None):
         except Exception as e:  # 分點來源失敗不擋總表
             print(f"分點更新失敗：{e}")
     others = other_portfolios()
-    nav = [{"name": "Ryan", "href": "../index.html"}] + [{"name": n, "href": f"../{n}/index.html"} for n, _ in others]
-    d = build(nav=[{"name": "Ryan", "href": "index.html"}] + [{"name": n, "href": f"{n}/index.html"} for n, _ in others])
+    nav = [{"name": "主組合", "href": "../index.html"}] + [{"name": n, "href": f"../{n}/index.html"} for n, _ in others]
+    d = build(nav=[{"name": "主組合", "href": "index.html"}] + [{"name": n, "href": f"{n}/index.html"} for n, _ in others])
     print(f"持股 {len(d['rows'])} 檔，今天有變化 {len(d['changes'])} 則，持續狀態 {len(d['watch'])} 則；"
           f"輸出 {OUT / 'index.html'}")
     for name, hs in others:

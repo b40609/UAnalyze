@@ -119,9 +119,9 @@ def handle_request():
         elif tool_name == "uanalyze_portfolio_review":
             from pathlib import Path
             from holdings.build import OUT
-            portfolio_name = str(args.get("portfolio", "Ryan")).strip() or "Ryan"
+            portfolio_name = str(args.get("portfolio", "default")).strip() or "default"
             fmt = str(args.get("format", "markdown")).strip()
-            fp = (OUT / "data.json") if portfolio_name.lower() == "ryan" else (OUT / portfolio_name / "data.json")
+            fp = (OUT / "data.json") if portfolio_name.lower() in ("default", "main", "主組合", "ryan") else (OUT / portfolio_name / "data.json")
             if not fp.exists():
                 print(json.dumps({"error": f"找不到組合資料 {fp}，請先執行 python -X utf8 -m holdings.build"}, ensure_ascii=False))
                 return

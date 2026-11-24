@@ -1,7 +1,7 @@
 """匯出給朋友的互動報告（乾淨單檔＋前端 AES-256-GCM 密碼保護靜態站）。
 
 設計重點：
-1. 清理本機與他人資訊：移除頂部 Ryan/其他人的 nav 連結、優分析本機登入提醒與內部備註。
+1. 清理本機與他人資訊：移除頂部多組合切換的 nav 連結、優分析本機登入提醒與內部備註。
 2. 支援 --public-only：可選擇完全剔除優分析付費共識，只留 100% 公開資料。
 3. 前端 AES-256-GCM 加密（PBKDF2-HMAC-SHA256 600,000 次迭代）：
    - 密碼與對應 slug 只存本機 private/share_config.json（gitignore，不進 git、不印在螢幕）。
@@ -585,7 +585,7 @@ def main(argv=None):
     ap.add_argument("--publish", action="store_true", help="匯出並推送到 GitHub Pages repo")
     ap.add_argument("--publish-if-auto", action="store_true", help="僅在 share_config.json auto_publish=true 時推送")
     ap.add_argument("--public-only", action="store_true", help="只用 100%% 公開資料（剔除優分析共識）")
-    ap.add_argument("--only", help="只匯出指定清單名稱（如 VIP）")
+    ap.add_argument("--only", help="只匯出指定清單名稱")
     a = ap.parse_args(argv)
 
     if a.publish_if_auto:

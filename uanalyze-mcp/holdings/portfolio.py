@@ -8,13 +8,29 @@ CSV 欄位：帳戶,名稱,類別,市價,均價,股數,損益,報酬率%
 from __future__ import annotations
 
 import csv
+import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 PRIVATE = Path(__file__).resolve().parents[2] / "private"
+CB_MAP_FILE = PRIVATE / "cb_map.json"
+_CB_SUFFIX_RE = re.compile(r"[一二三四五六七八九十]+$")
 
-# 可轉債名稱 → 標的股名稱（Ryan 2026-11-21：擎亞二看 8096 擎亞）
-CB_UNDERLYING = {"擎亞二": "擎亞"}
+
+def _cb_underlying(name: str, kind: str) -> str | None:
+    """可轉債名稱 → 標的股名稱（先查本機 private/cb_map.json，未設定時依台股可轉債尾碼中文期次推導）。"""
+    if kind != "可轉債":
+        return None
+    if CB_MAP_FILE.exists():
+        try:
+            mp = json.loads(CB_MAP_FILE.read_text(encoding="utf-8"))
+            if isinstance(mp, dict) and name in mp:
+                return str(mp[name])
+        except Exception:
+            pass
+    stripped = _CB_SUFFIX_RE.sub("", name).strip()
+    return stripped if stripped and stripped != name else None
 
 
 @dataclass
@@ -34,7 +50,7 @@ class Holding:
     market: str | None = None      # sii 上市、otc 上櫃
     underlying_of: str | None = None  # 若是可轉債，原本的名稱
     lots: list[Lot] = field(default_factory=list)
-    weight: float | None = None    # 只有比重的持股清單（VIP、王董）：比重 %，沒有股數與成本
+    weight: float | None = None    # 只有比重的觀察組合清單：比重 %，沒有股數與成本
 
     @property
     def shares(self) -> float:
@@ -94,10 +110,11 @@ def load(path: Path | None = None) -> tuple[list[Holding], str]:
         for r in csv.DictReader(f):
             raw = r["名稱"].strip()
             name = raw.rstrip("*")
-            under = CB_UNDERLYING.get(name)
+            kind = r["類別"].strip()
+            under = _cb_underlying(name, kind)
             key = under or name
             h = by_name.setdefault(key, Holding(name=key, underlying_of=name if under else None))
-            h.lots.append(Lot(account=r["帳戶"].strip(), kind=r["類別"].strip(), price=_f(r["市價"]) or 0,
+            h.lots.append(Lot(account=r["帳戶"].strip(), kind=kind, price=_f(r["市價"]) or 0,
                               avg=_f(r["均價"]), shares=_f(r["股數"]) or 0, pnl=_f(r["損益"]) or 0))
     return list(by_name.values()), path.stem.replace("holdings-", "")
 
@@ -154,7 +171,7 @@ def watchlist(path: Path = WATCHLIST) -> list[Holding]:
 
 
 def universe(names: dict[str, dict], holdings_csv: Path | None = None) -> list[Holding]:
-    """每日要抓資料的全部股票：Ryan 的持股＋其他人的持股＋觀察清單（依代號去重）。"""
+    """每日要抓資料的全部股票：主持股清單＋其他比重組合＋觀察清單（依代號去重）。"""
     groups = [load(holdings_csv)[0]] + [hs for _, hs in other_portfolios()] + [watchlist()]
     out: dict[str, Holding] = {}
     for hs in groups:

@@ -84,7 +84,7 @@ def run(force_rescan: bool = False, store: Store | None = None, src: br.BranchSo
     stale = old is None or (dt.date.fromisoformat(date) - dt.date.fromisoformat(old["asof"])).days >= RESCAN_DAYS
     if force_rescan or stale:
         rescan(store, src, codes, date, log)
-    else:  # 新加入的股票（例如新的 VIP 持股）不用等到每週重算
+    else:  # 新加入的股票不用等到每週重算
         new = [c for c in codes if c not in old["stocks"]]
         if new:
             rescan(store, src, new, date, log, base=old)

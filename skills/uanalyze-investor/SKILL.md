@@ -27,7 +27,7 @@ description: 使用 UAnalyze 本機資料湖（TWSE/TPEx/MOPS/集保/量化分�
 - **注意**：無近期法人預估（超過 183 天或無預估）時不做高低估評級，改以反推 DCF 對照其餘三條客觀基準線並標示高不確定性。
 
 ### 2. 持股組合健檢與調倉評估
-- 呼叫 `uanalyze_portfolio_review(portfolio="Ryan")`（或 `"VIP"`、`"王董"`）。
+- 呼叫 `uanalyze_portfolio_review(portfolio="default")`（或指定 `private/portfolios/` 內的其他組合名稱）。
 - 涵蓋：組合一句總評、6 構面健康度、四桶分流（含 `watch` 桶急迫度子分級）、**跨持股共振 X 光（有效獨立押注數 ENB 與下跌日同跌率）**、同業公開標竿對照與 30 天 If-Then 追蹤線。
 
 ### 3. 主力分點與籌碼結構

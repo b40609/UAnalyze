@@ -333,7 +333,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        portfolio: { type: "string", description: "組合名稱，例如 'Ryan'、'VIP'、'王董'，預設 'Ryan'" },
+        portfolio: { type: "string", description: "組合名稱（預設 'default' 讀取主持股組合，亦可填 private/portfolios/<名稱>.csv 的組合名稱）" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
     }

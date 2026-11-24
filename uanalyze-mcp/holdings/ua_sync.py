@@ -1,17 +1,16 @@
-"""優分析每日同步：用 Ryan 自己登入的專用瀏覽器設定檔，收頁面本身載入的資料（不讀畫面、不另外打 API）。
+"""優分析每日同步：用使用者自行登入的專用瀏覽器設定檔，收頁面本身載入的資料（不讀畫面、不另外打 API）。
 
 為什麼不用並發（asyncio.Semaphore）
-- 持股只有 28 檔，瓶頸不是速度，而是「Ryan 每天要登入、agent 每天要逐頁讀、圖表數字要滑鼠一點一點移」
-  以及「請求越多、越密集，越容易觸發風控」（2026-11-20 曾被封 IP）。
+- 持股規模不大，瓶頸不是速度，而是人工介入成本以及「請求越多、越密集，越容易觸發風控」。
 - 所以反過來做：
-  1. 少抓：先看當日法人預估上下修清單，只重讀有變化的持股；其他的輪流每週複查一次。
-  2. 像人：真的瀏覽器（Edge）、Ryan 自己的登入、只開頁面，資料取自頁面自己發出的請求的回應，
-     跟 Ryan 親手點開送出的請求完全一樣；不改 User-Agent、不隱藏自動化標記，被擋就停，不繞過。
+  1. 少抓：只針對需要追蹤的清單依序讀取。
+  2. 像人：真的瀏覽器（Edge）、使用者自行登入、只開頁面，資料取自頁面自己發出的請求回應，
+     與手動操作一致；不改 User-Agent、不隱藏自動化標記，被擋就停，不繞過。
   3. 無人值守：盤後排程跑，沒人在等，所以慢慢來（頁面之間隨機等 15～45 秒）。
 - agent 不碰帳密與 token：登入狀態只存在專用設定檔 private/ua_browser/（gitignore），程式不讀出 cookie。
 
 用法（在 uanalyze-mcp 資料夾）
-  python -X utf8 -m holdings.ua_sync --login          跳出 Edge 視窗，Ryan 自己登入一次
+  python -X utf8 -m holdings.ua_sync --login          跳出 Edge 視窗，手動登入一次
   python -X utf8 -m holdings.ua_sync --check          無頭確認登入還有效
   python -X utf8 -m holdings.ua_sync --explore URL    開一頁，記下頁面載入的 JSON（找資料來源用）
   python -X utf8 -m holdings.ua_sync --sync [代號…]    每日同步法人共識（不給代號＝全部持股）
@@ -176,7 +175,7 @@ class UABrowser:
             raise Blocked(f"出現驗證碼，暫停 {BLOCK_HOURS} 小時（不繞過）")
         if is_login_url(self.page.url):
             self.st["login_ok"] = False
-            raise Blocked("登入已過期，請 Ryan 執行 --login 重新登入")
+            raise Blocked("登入已過期，請執行 --login 重新登入")
         self.st["login_ok"] = True
         self.st["last_ok"] = dt.datetime.now().isoformat(timespec="seconds")
 
@@ -346,7 +345,7 @@ def merge_snapshot(path: Path, asof: str, stocks: dict[str, dict]) -> dict:
 
 
 def holding_codes() -> list[str]:
-    """Ryan 的持股＋其他人的持股（VIP、王董）＋觀察清單。"""
+    """主持股清單＋其他比重組合＋觀察清單。"""
     from .portfolio import universe
     from .store import Store
     return sorted(h.code for h in universe(Store().names()) if h.market in ("sii", "otc"))
@@ -388,7 +387,7 @@ def sync(codes: list[str] | None = None, log=print) -> dict:
 # ── 指令 ───────────────────────────────────────────────────────────────
 
 def login(timeout_min: int = 30) -> bool:
-    """跳出 Edge 視窗讓 Ryan 自己登入；偵測到回到會員頁就關閉。"""
+    """跳出 Edge 視窗讓使用者手動登入；偵測到回到會員頁就關閉。"""
     from playwright.sync_api import sync_playwright
     PROFILE.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
@@ -396,7 +395,7 @@ def login(timeout_min: int = 30) -> bool:
                                                     no_viewport=True)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(HOME, wait_until="domcontentloaded")
-        log_access(HOME, "登入（Ryan 自己輸入帳密）")
+        log_access(HOME, "登入（使用者手動輸入帳密）")
         print("已開啟 Edge 視窗，請在視窗裡登入優分析；登入完成會自動關閉。")
         end = time.time() + timeout_min * 60
         ok = False

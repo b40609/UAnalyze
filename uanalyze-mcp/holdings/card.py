@@ -297,7 +297,7 @@ def judge(cls: str, implied: float | None, cons: float | None, past: float | Non
     return out
 
 
-# ── 10 項檢查與正反論點（2026-11-21 Ryan 選：方法檢驗＋一句判讀＋打勾；VIP、王董加正反論點；不做總分）──
+# ── 10 項檢查與正反論點（方法檢驗＋一句判讀＋打勾＋正反論點；不做總分）──
 
 def _mv(m: dict | None, k: str):
     x = (m or {}).get(k)

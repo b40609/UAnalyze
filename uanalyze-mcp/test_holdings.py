@@ -56,10 +56,10 @@ csv_raw = ("﻿資料日期,證券代號,持股分級,人數,股數,占集保庫
 r = sources.parse_tdcc(csv_raw, {"2330"}, U)
 check("集保：400 張以上＝分級 12～15、只留持股", len(r) == 1 and r[0]["big400_pct"] == 73.5 and r[0]["big1000_pct"] == 70.5 and r[0]["holders"] == 999)
 
-raw = j([{"Date": "1151120", "SecuritiesCompanyCode": "4573", "CompanyName": "高明鐵", "Highest": "339", "Lowest": "258.5",
+raw = j([{"Date": "1151120", "SecuritiesCompanyCode": "9901", "CompanyName": "測試興櫃", "Highest": "339", "Lowest": "258.5",
           "LatestPrice": "288", "TransactionVolume": "2909501"}])
 r = sources.parse_esb(raw, U)[0]
-check("興櫃當日行情", r["date"] == "2026-11-20" and r["close"] == 288 and r["code"] == "4573")
+check("興櫃當日行情", r["date"] == "2026-11-20" and r["close"] == 288 and r["code"] == "9901")
 
 # ── 指標 ──
 check("RSI 單邊上漲 = 100", metrics.rsi(list(range(1, 30))) == 100.0)
@@ -113,17 +113,17 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     (tmp / "holdings-2026-11-21.csv").write_text(
         "帳戶,名稱,類別,市價,均價,股數,損益,報酬率%\nA,台積電,現股,2000,500,1000,1500000,300\nB,台積電,融資,2000,1000,1000,1000000,100\n"
-        "B,擎亞二,可轉債,90,100,15000,-150000,-10\n", encoding="utf-8")
+        "B,測股二,可轉債,90,100,15000,-150000,-10\n", encoding="utf-8")
     (tmp / "ua").mkdir()
     (tmp / "ua" / "2026-11-21.json").write_text(json.dumps({"asof": "2026-11-21", "stocks": {"2330": dict(ua_now, code="2330")}}), encoding="utf-8")
     st = Store(":memory:")
-    st.upsert("names", [{"code": "2330", "market": "sii", "name": "台積電"}, {"code": "8096", "market": "otc", "name": "擎亞"}])
+    st.upsert("names", [{"code": "2330", "market": "sii", "name": "台積電"}, {"code": "9902", "market": "otc", "name": "測股"}])
     st.upsert("prices", [dict(p, code="2330") for p in prices])
     st.upsert("revenue", [{"code": "2330", "date": "2026-10", "revenue": 1, "yoy": 10, "mom": 1, "cum_yoy": 5, "industry": "半導體業", "src": U}])
     d = B.build(store=st, today=dt.date(2026, 11, 21), out=tmp / "out", ua_dir=tmp / "ua", holdings_csv=tmp / "holdings-2026-11-21.csv")
     tsmc = next(r for r in d["rows"] if r["code"] == "2330")
     check("組表：同名多帳戶合併、可轉債對到標的股", len(d["rows"]) == 2 and tsmc["shares"] == 2000
-          and any(r["underlying_of"] == "擎亞二" and r["code"] == "8096" for r in d["rows"]))
+          and any(r["underlying_of"] == "測股二" and r["code"] == "9902" for r in d["rows"]))
     check("組表：市值用最新收盤（90 元 × 2000 股 + 可轉債清單市值）", d["portfolio"]["total_mv"] == 90 * 2000 + 90 * 15000)
     check("組表：融資部位比重", tsmc["margin_mv"] == 90000)
     html = (tmp / "out" / "index.html").read_text(encoding="utf-8")
@@ -136,15 +136,15 @@ with tempfile.TemporaryDirectory() as tmp:
 from holdings import branches as br  # noqa: E402
 
 top_html = ("<table><TR>"
-            '<TD class="t4t1" nowrap><a href="/z/zc/zco/zco0/zco0.djhtm?a=1569&b=1470&BHID=1470">台灣摩根士丹利</a></TD>'
+            '<TD class="t4t1" nowrap><a href="/z/zc/zco/zco0/zco0.djhtm?a=9903&b=1470&BHID=1470">台灣摩根士丹利</a></TD>'
             '<TD class="t3n1">149</TD><TD class="t3n1">11</TD><TD class="t3n1">138</TD><TD class="t3n1">9.16%</TD>'
-            '<TD class="t4t1" nowrap><a href="/z/zc/zco/zco0/zco0.djhtm?a=1569&b=9300&BHID=9300">華南永昌</a></TD>'
+            '<TD class="t4t1" nowrap><a href="/z/zc/zco/zco0/zco0.djhtm?a=9903&b=9300&BHID=9300">華南永昌</a></TD>'
             '<TD class="t3n1">0</TD><TD class="t3n1">1,203</TD><TD class="t3n1">1,203</TD><TD class="t3n1">13.47%</TD></TR>'
             '<TR id="oScrollFoot"><TD class="t4t1" nowrap>合計買超張數</td><td class="t3n1" colspan=4>502</td>'
             '<TD class="t4t1" nowrap>合計賣超張數</td><td class="t3n1" colspan=4>655</td></TR>'
             '<TR id="oScrollFoot"><TD class="t4t1" nowrap>平均買超成本</td><td class="t3n1" colspan=4>66.76</td>'
             '<TD class="t4t1" nowrap>平均賣超成本</td><td class="t3n1" colspan=4>66.66</td></TR></table>').encode("cp950")
-rows, summ = br.parse_top(top_html, "1569", "2026-11-20", "1d", U)
+rows, summ = br.parse_top(top_html, "9903", "2026-11-20", "1d", U)
 check("分點前 15 大：買超、賣超兩邊各一列，分點代號與千分位",
       len(rows) == 2 and rows[0]["side"] == "buy" and rows[0]["branch_id"] == "1470" and rows[0]["name"] == "台灣摩根士丹利"
       and rows[1]["side"] == "sell" and rows[1]["net"] == 1203 and rows[1]["pct"] == 13.47)
@@ -174,7 +174,7 @@ check("分點分類：大買隔天賣掉 → 隔日沖型", br.classify(b) == "�
 keys = br.find_key_branches({"A": A, "B": B_}, {"A": "甲", "B": "乙"}, bp)
 check("關鍵分點：隔日沖型不算關鍵、另外列", [(k["name"], k["role"]) for k in keys] == [("甲", "關鍵"), ("乙", "隔日沖")])
 
-hb = {"code": "1569", "name": "測試", "m": {
+hb = {"code": "9903", "name": "測試", "m": {
     "conc_1d": {"v": 25.0, "date": "2026-11-20", "src": U, "basis": ""},
     "branch_today": [{"name": "乙", "role": "隔日沖", "type": "隔日沖型", "net": 300, "pct": 10, "x": 4.0, "date": "2026-11-20", "src": U},
                      {"name": "甲", "role": "關鍵", "type": "低買高賣", "net": -200, "pct": 8, "x": 3.0, "date": "2026-11-20", "src": U},
@@ -292,11 +292,11 @@ raw = json.dumps({"stat": "OK", "fields": ["日期", "殖利率(%)", "股利年�
 check("個股本益比月表解析（證交所格式）", parse_stock_per_month(raw, "2330", U) == [
     {"code": "2330", "date": "2021-11-01", "pe": 27.61, "pb": 7.68, "yield": 1.69, "src": U}])
 with tempfile.TemporaryDirectory() as tmp:
-    f = Path(tmp) / "VIP.csv"
-    f.write_text("名稱,比重\n台達電,40\n濱川,\n上品,\n台達電,\n", encoding="utf-8")
+    f = Path(tmp) / "sample.csv"
+    f.write_text("名稱,比重\n甲股,40\n乙股,\n丙股,\n甲股,\n", encoding="utf-8")
     hs, _ = load_weights(f)
-    check("其他人持股只有比重：空白平均分配剩下的、重複名稱只算一次",
-          [(h.name, h.weight) for h in hs] == [("台達電", 40.0), ("濱川", 30.0), ("上品", 30.0)])
+    check("比重清單：空白平均分配剩下的、重複名稱只算一次",
+          [(h.name, h.weight) for h in hs] == [("甲股", 40.0), ("乙股", 30.0), ("丙股", 30.0)])
 fake = {"lynch": {"class": "快速成長"}, "ttm_eps": 10.0, "core_check": {"year": 2025, "non_op_pct": 5.0, "flag": False},
         "dcf": {"implied": 8.0, "consensus_cagr": 30.0}, "pe_pos": {"pct": 85, "zone": "歷史上緣"},
         "revenue": {"month": "2026-10", "cum_yoy": -2.0}, "verdict": ["PEG 0.5（<= 0.8 低估、約 1 合理、> 1.2 高估）→ 低估"]}
@@ -337,7 +337,7 @@ class FakePD:
 fst = Store(":memory:")
 fpd = FakePD()
 H = types.SimpleNamespace
-fin_update.run(fst, [H(code="6187", market="otc"), H(code="7873", market="esb")], log=lambda *_: None, pd=fpd)
+fin_update.run(fst, [H(code="6187", market="otc"), H(code="9901", market="esb")], log=lambda *_: None, pd=fpd)
 fin_update.run(fst, [H(code="6187", market="otc")], log=lambda *_: None, pd=fpd)
 check("季財報：同一季第二次不再抓、興櫃略過", fpd.calls == 1 and len(fst.series("fin", "6187")) == 5)
 fs = cd.fin_section(fst, "6187")
@@ -426,8 +426,8 @@ check("專業版 Markdown 含敏感度矩陣與證偽條件，白話版不含 WA
 # --- 外部分享與前端加密（holdings/share.py） ---
 from holdings import share as sh
 raw_share = {
-    "title": "VIP 持股健檢", "mode": "weights",
-    "nav": [{"name": "Ryan", "href": "../index.html"}, {"name": "VIP", "href": "../VIP/index.html"}],
+    "title": "觀察組合 持股健檢", "mode": "weights",
+    "nav": [{"name": "主組合", "href": "../index.html"}, {"name": "觀察組合", "href": "../sample/index.html"}],
     "ua_notice": "優分析登入已過期：執行 ua_sync --login",
     "ua_asof": "2026-11-21", "last_trading_day": "2026-11-20", "holdings_asof": "2026-11-23",
     "generated_at": "2026-11-23T14:00:00", "missing_codes": [], "portfolio": {"industries": [], "top": []},
@@ -436,14 +436,14 @@ raw_share = {
               "alerts": [{"rule": "ua_stale", "level": "watch"}, {"rule": "big_drop", "level": "change"}]}],
     "changes": [{"rule": "big_drop", "level": "change"}],
     "watch": [{"rule": "ua_stale", "level": "watch"}],
-    "pending": ["內部備註：高明鐵、元澄半導體、瑞峰"],
+    "pending": ["內部備註：興櫃甲、興櫃乙"],
     "review": {"buckets": [{"key": "review", "items": [{"code": "2308", "thesis": {"thesis": "個人私下備忘"}}]}],
                "matrix": [{"code": "2308", "thesis": {"thesis": "個人私下備忘"}}]},
 }
 clean_full = sh.sanitize_for_share(raw_share, public_only=False)
 check("分享清理（完整版）：移除 nav、ua_notice、他人清單內部備註與個人 thesis 筆記",
       clean_full["nav"] == [] and clean_full["ua_notice"] is None and clean_full["shared"] is True
-      and not any("高明鐵" in p for p in clean_full["pending"])
+      and not any("興櫃甲" in p for p in clean_full["pending"])
       and "thesis" not in clean_full["review"]["buckets"][0]["items"][0]
       and "thesis" not in clean_full["review"]["matrix"][0])
 clean_pub = sh.sanitize_for_share(raw_share, public_only=True)
@@ -538,14 +538,14 @@ sample_rows = [
               "dcf": {"implied": 12.0, "consensus_cagr": 35.0}, "forward": {"peg": 0.4},
               "fin": {"cl_qoq": 20.0, "fcf": {"fcf": 1000000, "conversion": 80.0}},
               "kill_switches": [{"name": "長線趨勢與外資同步轉弱", "hit": True}]}},
-    {"code": "7792", "name": "穩健核心股", "market": "otc", "weight": 25.0,
+    {"code": "9006", "name": "穩健核心股", "market": "otc", "weight": 25.0,
      "m": {"vs_ma240": {"v": 15.0}, "ma240": {"v": 200.0}, "foreign_20d": {"v": 800}, "conc_20d": {"v": 5.0},
            "yield": {"v": 4.5}, "revenue": {"cum_yoy": 28.0, "industry": "電機機械"}},
      "card": {"ttm_eps": 12.0, "lynch": {"class": "快速成長"}, "uncertainty": {"level": "中"},
               "dcf": {"implied": 10.0, "consensus_cagr": 25.0}, "forward": {"peg": 0.6},
               "fin": {"cl_qoq": 15.0, "fcf": {"fcf": 300000, "conversion": 70.0}},
               "kill_switches": []}},
-    {"code": "7415", "name": "興櫃黑箱股", "market": "esb", "weight": 25.0,
+    {"code": "9007", "name": "興櫃黑箱股", "market": "esb", "weight": 25.0,
      "m": {}, "card": {"lynch": {"class": "轉機"}, "uncertainty": {"level": "極高"}, "kill_switches": []}},
 ]
 rv = pr.build_portfolio_review(sample_rows, pr_st, mode="weights")
@@ -566,7 +566,7 @@ check("30 天 If-Then 追蹤卡與壓力脆弱點完整且不含買賣推介禁�
       and any(x["name"] == "穩健核心股" for x in rv["stress"]["cushion"])
       and not any(w in json.dumps(rv, ensure_ascii=False) for w in banned_words))
 # 出貨認列防誤殺：合約負債季減但營收高成長（出貨認列）不誤殺進 review
-ship_row = {"code": "5288", "name": "出貨認列股", "market": "sii", "weight": 100.0,
+ship_row = {"code": "9008", "name": "出貨認列股", "market": "sii", "weight": 100.0,
             "m": {"vs_ma240": {"v": -5.0}, "revenue": {"cum_yoy": 38.0, "industry": "電機機械"}},
             "card": {"ttm_eps": 20.0, "lynch": {"class": "快速成長"}, "uncertainty": {"level": "中"},
                      "fin": {"cl_qoq": -19.0, "fcf": {"fcf": 500000, "conversion": 75.0}},
@@ -577,7 +577,7 @@ check("出貨認列防誤殺：合約負債季減但累計營收 +38% 歸入 wat
 
 # ── P0/P1/P2 迴歸與新功能測試（2026-11-23） ──
 # 1. B1：業外佔比 > 20% (core_check.flag=True) 必須在獲利品質扣分並附註，不可反手加分
-nonop_row = {"code": "8096", "name": "業外偏高股", "market": "sii", "weight": 20.0,
+nonop_row = {"code": "9009", "name": "業外偏高股", "market": "sii", "weight": 20.0,
              "m": {"revenue": {"cum_yoy": 5.0}},
              "card": {"ttm_eps": 1.0, "core_check": {"year": 2025, "eps": 2.0, "core": 0.5, "non_op_pct": 75.0, "flag": True},
                       "fin": {"fcf": {"fcf": -100000}}, "lynch": {"class": "穩健成長"}, "uncertainty": {"level": "高"}}}
@@ -717,10 +717,11 @@ if real_debates:
 check("2026 模組 C：投委會辯論、組合診斷與本機 ic_debates.json 嚴格不含合規禁語及同義詞",
       not any(w in all_db_txt for w in db_mod.BANNED_PHRASES))
 if real_debates:
-    plain_jargon = ("ENB", "相關係數", "MDD", "Sharpe", "DCF", "FCF", "存銷比", "合約負債", "Crux", "Key Debate", "投委會", "風控長", "VIP", "王董", "Ryan", "MRM", "PIC", "CPO", "HVDC", "PLTC", "NTC", "QFN", "WLP", "RDL", "CDU", "BIS", "MLCC")
+    plain_jargon = ("ENB", "相關係數", "MDD", "Sharpe", "DCF", "FCF", "存銷比", "合約負債", "Crux", "Key Debate", "投委會", "風控長", "MRM", "PIC", "CPO", "HVDC", "PLTC", "NTC", "QFN", "WLP", "RDL", "CDU", "BIS", "MLCC")
     plain_all_txt = json.dumps({k: v.get("plain") for k, v in real_debates.items()}, ensure_ascii=False)
     full_deb_txt = json.dumps(real_debates, ensure_ascii=False)
-    all_cross_leak = any(w in full_deb_txt for w in ("VIP", "王董", "Ryan", "高明鐵"))
+    other_names = [n for n, _ in pf_mod.other_portfolios()]
+    all_cross_leak = any(w in full_deb_txt for w in other_names)
     check("2026 模組 C：本機 ic_debates.json 全部個股含純白話 plain 區塊且零黑話零跨人串台",
           all(bool(v.get("plain") and v["plain"].get("why_watch") and v["plain"].get("watch_next")) for v in real_debates.values())
           and not any(j in plain_all_txt for j in plain_jargon)
