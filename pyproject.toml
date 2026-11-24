@@ -5,6 +5,7 @@ description = "台股本機買方級研究與持股決策工作檯（TWSE/TPEx/M
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=42.0.0",
+    "numpy>=1.26.0",
     "playwright>=1.45.0",
 ]
 

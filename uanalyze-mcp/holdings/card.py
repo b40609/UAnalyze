@@ -1057,22 +1057,35 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
 
 
 def fetch_for(codes: list[str], store: Store, log=print, ua: bool = True):
-    """不在每日清單裡的股票：補 13 個月日 K、5 年本益比、優分析共識（循序、受每日上限保護）。"""
+    """不在每日清單裡的股票：補 24 個月日 K、5 年本益比、季財報與優分析共識（循序、受每日上限保護）。"""
     from types import SimpleNamespace
     from .sources import MarketSource
-    from .update import month_starts, per_history
-    src = MarketSource()
+    from .update import month_starts, per_history, refresh_names
+    today_d = dt.date.today()
+    src = MarketSource(today=today_d)
     names = store.names()
+    if not names:
+        log("首次執行：正在初始化上市櫃代號表、最新月營收與全市場集保…")
+        refresh_names(src, store, today_d, log)
+        store.upsert("names", [{"code": r["code"], "market": "esb", "name": r["name"]} for r in src.esb()])
+        store.upsert("revenue", src.revenue())
+        store.upsert("tdcc", src.tdcc(None))
+        names = store.names()
     hs = [SimpleNamespace(code=c, market=names.get(c, {}).get("market")) for c in codes]
     for h in hs:
         if h.market in ("sii", "otc"):
-            for m0 in month_starts(dt.date.today(), 25):  # 24 個月：圖上每天都有年線
+            for m0 in month_starts(today_d, 25):  # 24 個月：圖上每天都有年線
                 store.upsert("prices", src.stock_month(h.code, h.market, m0))
-    per_history(store, src, hs, dt.date.today(), log=log)
+    per_history(store, src, hs, today_d, log=log)
     from . import fin_update
     fin_update.run(store, hs, log=log)
     if ua:
-        today = UA_DIR / f"{dt.date.today().isoformat()}.json"
+        from .ua_sync import PROFILE, load_state
+        st = load_state()
+        if not PROFILE.exists() and not st.get("login_ok"):
+            log("提示：尚未執行 python -X utf8 -m holdings.ua_sync --login，略過優分析共識同步（僅使用公開資料）。")
+            return
+        today = UA_DIR / f"{today_d.isoformat()}.json"
         have = json.loads(today.read_text(encoding="utf-8"))["stocks"] if today.exists() else {}
         need = [h.code for h in hs if h.code not in have and h.market in ("sii", "otc")]
         if need:
@@ -1083,13 +1096,14 @@ def fetch_for(codes: list[str], store: Store, log=print, ua: bool = True):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("codes", nargs="+")
-    ap.add_argument("--fetch", action="store_true", help="先補這幾檔的日 K、本益比歷史與優分析共識")
+    ap.add_argument("--fetch", action="store_true", help="先補這幾檔的日 K、本益比歷史、季財報與優分析共識")
+    ap.add_argument("--no-ua", action="store_true", help="搭配 --fetch 時略過優分析瀏覽器同步，只抓公開資料")
     ap.add_argument("--mode", choices=["plain", "standard", "pro", "all"], default="standard",
                     help="輸出版本：plain（白話重點）、standard（標準散戶）、pro（專業操盤）、all（三版都存檔）")
     a = ap.parse_args(argv)
     store = Store()
     if a.fetch:
-        fetch_for(a.codes, store)
+        fetch_for(a.codes, store, ua=not a.no_ua)
     CARD_DIR.mkdir(parents=True, exist_ok=True)
     ind_cache: dict = {}
     for code in a.codes:
