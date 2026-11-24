@@ -21,7 +21,8 @@
 | **崩盤漲跌統計全市場排序（M3）** | **立即可用** | 以 TWSE／TPEx 官方歷史收盤＋官方除權息／減資表精算 4 次（2008／2011／2015／2018）或 6 次（加 2020／2022）崩盤後 1 年還原反彈，提供**全市場 1,900+ 檔降冪排序**、大盤三分回檔進度（-9%／-18%／-27%）、歷史 4 中 3 勝率＋單次扭曲排除與獨立互動網頁（補齊優分析只能單檔看的缺口）。 |
 | **4.0 五維全景體制與動態策略路由** | **立即可用** | 100% 免費官方公開源（國發會 6099／TWSE／TPEx／期交所／美財政部／CBOE VIX）合成五維全景雷達（含 Jump Model 防假切換體制、除權息還原市場寬度分與 30+ 產業 RRG 輪動），自動路由 P1～P6 優分析劇本、標紅封鎖陷阱模組，並輸出 ±20% 門檻梯度、差一項遺珠（Near-Misses）與 Walk-Forward 歷史參數回測實證。 |
 | **4.0 商業模式本體論與白盒因果 DCF** | **立即可用** | 內建五大台股商業模式指標有效性字典（辨識設備股存貨天數／循環股低 PE 誤判陷阱），並為 DCF 加上參數定錨理由、終值比重、ΔWACC／Δg1／Δg2 邊際彈性模擬、同業 Base-Rate 現實檢驗與 Critic 反詰關卡。 |
-| **5.0 免持股全市場基本面選股與排雷** | **立即可用（Stage 1）** | 零持股 CSV 依賴：透過 MOPS 全市場單季彙總表（`t163sb04`／`t163sb05`）自動同年度單季差分還原＋多月營收歷史（`t21sc03`），毫秒級跑全市場 1,940+ 檔「三率雙升、營業費用飛輪（DOL）、ROIC 護城河、月營收爆發共振、Piotroski F-Score 體質排雷與業外灌水隔離」，並對候選股提供 Stage B 存貨／合約負債／FCF 按需精煉。 |
+| **5.0 免持股全市場基本面選股與排雷** | **立即可用（Stage 1）** | 零持股 CSV 依賴：透過 MOPS 全市場單季彙總表（`t163sb04`／`t163sb05`）自動同年度單季差分還原＋多月營收歷史（`t21sc03`），毫秒級跑全市場 1,940+ 檔「三率雙升、營業費用飛輪（DOL）、ROIC 護城河、月營收爆發共振、Piotroski F-Score 體質排雷與業外／景氣循環低 PE 隔離」，並對候選股提供 Stage B 存貨／合約負債／FCF 按需精煉。 |
+| **5.0 細分供應鏈同業 PK × 互動估值沙盒** | **立即可用（Stage 2）** | 內建 16 條台股實戰細分產業鏈（CoWoS 設備、水冷散熱、高階 CCL/PCB、ABF、CPO、AI 伺服器、重電、記憶體循環等），支援題材詞／單股自動配對／自訂 2～8 檔並排 PK（池內營收市占消長、毛利×週轉四象限、杜邦拆解、龍頭 vs 二線定位、銅銀油 +20% 壓測），搭配互動式反推 DCF 驅動因子沙盒與兩業務分段（SOTP）TAM 飽和度檢驗。 |
 
 ---
 
@@ -126,7 +127,10 @@ python -X utf8 -m holdings.build
 ```
 
 接上後可直接對 AI 提問：
-- 「用 `uanalyze_market_screen` 跑全市場 `three_margins_up`（三率雙升＋本業純度排雷）或 `opex_flywheel`（營業費用飛輪），排除業外灌水標的並列出差一項遺珠」
+- 「用 `uanalyze_peer_pk` 幫我把『水冷』或『CoWoS』供應鏈同業並排 PK，看誰在搶市占、誰毛利高、銅價漲 20% 誰抗震」
+- 「用 `uanalyze_valuation_sandbox` 幫我推演 `3324` 雙鴻：若毛利率回升 +2.5 點、未來 5 年成長 20%、WACC 10% 的估值與同業基準率」
+- 「用 `uanalyze_segment_valuation` 幫我把既有成熟業務與新規格業務拆開算 SOTP 重估幅度與 TAM 飽和度」
+- 「用 `uanalyze_market_screen` 跑全市場 `three_margins_up`（三率雙升＋本業純度排雷）或 `roic_moat`（搭配 `exclude_cyclical_peak=true` 隔離循環高點低 PE 陷阱）」
 - 「用 `uanalyze_fundamental_profile` 查 `3324` 雙鴻近 8 季單季三率、營業費用率稀釋、杜邦三因子、本業純度與 Piotroski F-Score」
 - 「用 `uanalyze_stock_card` 幫我抓公開資料體檢 `6187` 萬潤，給我白話版跟專業版對照」
 - 「用 `uanalyze_screener` 跑 `cheat_tool` 作弊工具策略，掃描核心池有哪些存銷比反轉標的」
@@ -146,6 +150,8 @@ python -X utf8 -m holdings.build
 | 作弊工具／訂單能見度／ROIC／崩盤策略選股 | `python -X utf8 uanalyze_screener.py --strategy cheat_tool --pool focus` |
 | 崩盤漲跌統計全市場更新、三條件排序與互動網頁 | `python -X utf8 -m holdings.crash --update --strict --html` |
 | 5.0 零持股同步全市場公開行情籌碼與 6～12 季財報＋多月營收 | `python -X utf8 -m holdings.update --market-only` ＋ `python -X utf8 -m holdings.fundamentals --sync --quarters 6 --months 13` |
+| 5.0 細分供應鏈同業 PK 擂台（16 條產業鏈／任意 2～8 檔） | `python -X utf8 -m holdings.peers --query 水冷` / `--codes 3017,3324,3653` / `--list-chains` |
+| 5.0 互動式反推 DCF 驅動因子沙盒與兩業務分段（SOTP）估值 | `python -X utf8 -m holdings.valuation --code 3324 --rev-cagr 20 --delta-gm 2.5` |
 | 5.0 全市場基本面多策略選股／單股體質檔／Stage B 補抓存貨合約負債 | `python -X utf8 -m holdings.fundamentals --screen three_margins_up` / `--stock 2330` / `--enrich 3324,6187` |
 | 4.0 五維全景體制同步與互動工作台（`regime.html`） | `python -X utf8 -m holdings.regime --update --html` |
 | 4.0 動態情境策略路由與全市場遺珠診斷（可覆寫 P1～P6） | `python -X utf8 -m holdings.router [--override P1]` |

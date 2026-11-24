@@ -361,7 +361,8 @@ const TOOLS = [
           enum: ["custom", "three_margins_up", "opex_flywheel", "roic_moat", "revenue_breakout", "forensic_turnaround", "cheat_tool", "order_visibility"],
           description: "選填：預設策略（custom / three_margins_up / opex_flywheel / roic_moat / revenue_breakout / forensic_turnaround / cheat_tool / order_visibility），預設 custom"
         },
-        industry: { type: "string", description: "選填：產業別關鍵字，例如 '半導體'、'電子零組件'、'電機機械'" },
+        industry: { type: "string", description: "選填：官方產業別關鍵字，例如 '半導體'、'電子零組件'、'電機機械'" },
+        theme: { type: "string", description: "選填：細分供應鏈題材詞，例如 '水冷'、'CoWoS'、'CPO'、'重電'、'CCL'、'AI伺服器'、'記憶體'" },
         min_cum_yoy: { type: "number", description: "選填：累計月營收年增率下限 (%)" },
         min_yoy: { type: "number", description: "選填：單月月營收年增率下限 (%)" },
         min_gross_margin: { type: "number", description: "選填：最新單季毛利率下限 (%)" },
@@ -376,6 +377,7 @@ const TOOLS = [
         min_yield: { type: "number", description: "選填：殖利率下限 (%)" },
         min_foreign_20d: { type: "number", description: "選填：外資近 20 日累計買超張數下限" },
         exclude_non_op_trap: { type: "boolean", description: "選填：是否強制排除業外灌水（業外佔稅前 > 20% 或本業虧損），預設 false" },
+        exclude_cyclical_peak: { type: "boolean", description: "選填：是否排除景氣循環低 PE 高 ROE 高峰警戒股（如記憶體循環頂部），預設 false" },
         revenue_new_high: { type: "boolean", description: "選填：是否只保留最新月營收創庫內近 N 月新高標的，預設 false" },
         limit: { type: "number", description: "最多回傳筆數（1～50），預設 20" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
@@ -392,6 +394,63 @@ const TOOLS = [
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       },
       required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_peer_pk",
+    description: "（5.0 Stage 2 主力免持股）零外網、毫秒級台股細分供應鏈與同業並排 PK 擂台：輸入題材詞（如 '水冷'、'CoWoS'、'重電'、'CPO'）、單一代號（自動配對供應鏈或同產業相近規模同業）或 2～8 檔代號清單，輸出相對營收市占消長、毛利×週轉四象限、杜邦三因子、反推隱含成長、龍頭 vs 二線定位與原物料 +20% 壓力測試",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "選填：細分題材關鍵字（如 '水冷'、'CoWoS'、'CCL'、'CPO'、'重電'、'記憶體'）或單一股票代號（如 '3324'）" },
+        stock_codes: { type: "string", description: "選填：自訂 2～8 檔並排 PK 代號，逗號分隔（如 '3017,3324,3653,8996'）" },
+        max_peers: { type: "number", description: "選填：最多並排檔數（2～12），預設 8" },
+        list_chains: { type: "boolean", description: "選填：設為 true 列出內建 16 條細分產業鏈圖譜" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
+  },
+  {
+    name: "uanalyze_valuation_sandbox",
+    description: "（5.0 Stage 2 主力免持股）互動式反推 DCF 驅動因子沙盒（What-If）：輸入個股代號與自訂假設（前 5 年增速、毛利率變動點數、營業費用率變動點數、WACC、g2），即時試算新基準 EPS、DCF 估值、終值比重、現價隱含成長、同產業歷史基準率（Base-Rate）與 5×5 敏感度矩陣",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股股票代號，例如 '3324'、'2330'、'2383'" },
+        rev_cagr_pct: { type: "number", description: "選填：推演前 5 年年複合成長率 (%)，留空則帶入最新累計營收年增（夾在 -10%～30%）" },
+        delta_gm_pp: { type: "number", description: "選填：推演目標毛利率變動（百分點，例如 +2.5 代表毛利率升 2.5 點），預設 0" },
+        delta_opex_pp: { type: "number", description: "選填：推演目標營業費用率變動（百分點，例如 -1.0 代表費用率稀釋 1 點），預設 0" },
+        wacc_pct: { type: "number", description: "選填：折現率 WACC (%)，預設 10" },
+        g2_pct: { type: "number", description: "選填：第 6～10 年成長率 (%)，預設 2（高護城河成長賽道可填 5）" },
+        gt_pct: { type: "number", description: "選填：第 10 年後永續成長率 (%)，預設 2" },
+        custom_price: { type: "number", description: "選填：自訂對照股價" },
+        custom_base_eps: { type: "number", description: "選填：自訂基期 EPS（例如景氣循環股手動代入近 5 年平均 EPS）" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_segment_valuation",
+    description: "（5.0 Stage 2）兩業務分段估值（SOTP）與 TAM 飽和度檢驗（方法庫第 39、40 節）：拆分「成熟既有業務（保守倍數）」與「新成長／規格升級業務（兩段 DCF 或成長倍數）」，對比單一歷史本益比之結構重估幅度與展店／市占天花板飽和警訊",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "標的名或研究情境名稱" },
+        current_price: { type: "number", description: "選填：參考現價" },
+        legacy_eps: { type: "number", description: "成熟既有業務每股盈餘貢獻（元）" },
+        legacy_pe: { type: "number", description: "成熟業務保守本益比倍數，預設 12" },
+        new_biz_eps: { type: "number", description: "新成長／規格升級業務每股盈餘貢獻（元）" },
+        new_biz_growth_5y_pct: { type: "number", description: "新業務前 5 年預期複合成長率 (%)，預設 25" },
+        new_biz_pe: { type: "number", description: "選填：若欲直接對新業務採本益比倍數法而非兩段 DCF，填入倍數" },
+        wacc_pct: { type: "number", description: "選填：新業務 DCF 折現率 WACC (%)，預設 10" },
+        g2_pct: { type: "number", description: "選填：新業務第 6～10 年成長率 (%)，預設 5" },
+        current_market_share_pct: { type: "number", description: "選填：新業務目前市占率或滲透率 (%)" },
+        tam_ceiling_share_pct: { type: "number", description: "選填：該賽道合理市占／滲透率天花板 (%)" },
+        historical_blended_pe: { type: "number", description: "選填：過去單一歷史平均本益比，供對照結構重估幅度" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["legacy_eps", "new_biz_eps"]
     }
   },
   {
@@ -506,7 +565,7 @@ rl.on('line', async (line) => {
           protocolVersion: "2024-11-05",
           serverInfo: {
             name: "uanalyze-mcp",
-            version: "4.0.0"
+            version: "5.0.0"
           },
           capabilities: {
             tools: {}

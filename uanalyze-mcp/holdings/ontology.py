@@ -186,11 +186,16 @@ CODE_MODEL_OVERRIDES: dict[str, str] = {
     "6139": "custom_equipment", "5536": "custom_equipment", "6691": "custom_equipment",
     "1519": "custom_equipment", "1503": "custom_equipment", "1513": "custom_equipment",
     "1514": "custom_equipment",
-    # 標準品大宗景氣循環（電子內建循環股）
+    # 標準品大宗景氣循環（電子內建循環股：DRAM/NAND 記憶體與模組、面板、被動元件、航運）
     "2344": "commodity_cyclical", "2408": "commodity_cyclical", "2337": "commodity_cyclical",
-    "3260": "commodity_cyclical", "8271": "commodity_cyclical", "2409": "commodity_cyclical",
-    "3481": "commodity_cyclical", "6116": "commodity_cyclical", "2327": "commodity_cyclical",
-    "2492": "commodity_cyclical", "2456": "commodity_cyclical", "3026": "commodity_cyclical",
+    "3006": "commodity_cyclical", "5351": "commodity_cyclical", "8088": "commodity_cyclical", "8299": "commodity_cyclical",
+    "3260": "commodity_cyclical", "8271": "commodity_cyclical", "5289": "commodity_cyclical",
+    "2451": "commodity_cyclical", "4967": "commodity_cyclical",
+    "2409": "commodity_cyclical", "3481": "commodity_cyclical", "6116": "commodity_cyclical",
+    "2327": "commodity_cyclical", "2492": "commodity_cyclical", "2456": "commodity_cyclical",
+    "3026": "commodity_cyclical", "2428": "commodity_cyclical", "2472": "commodity_cyclical",
+    "2603": "commodity_cyclical", "2609": "commodity_cyclical", "2615": "commodity_cyclical",
+    "2637": "commodity_cyclical", "2606": "commodity_cyclical",
     # 高護城河重資本擴張龍頭
     "2330": "moat_heavy_capex", "2449": "moat_heavy_capex", "3711": "moat_heavy_capex",
     "2308": "moat_heavy_capex", "6239": "moat_heavy_capex", "2303": "moat_heavy_capex",

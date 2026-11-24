@@ -827,6 +827,14 @@ def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[s
         if pe_val is None and px_now.get(c) and (fn_m.get("ttm_eps") or 0) > 0:
             pe_val = round(px_now[c] / fn_m["ttm_eps"], 1)
 
+        # 景氣循環高峰低 PE 高 ROE 警訊（方法庫第 17 節：循環股獲利高點時 PE 最低、ROE 最高）
+        roe_v = fn_m.get("roe_ttm_pct")
+        cyclical_peak_warning = bool(
+            bm["id"] == "commodity_cyclical"
+            and pe_val is not None and 0 < pe_val <= 10.0
+            and roe_v is not None and roe_v >= 20.0
+        )
+
         rec: dict[str, Any] = {
             "code": c,
             "name": (nm.get("name") or c).rstrip("*"),
@@ -834,6 +842,7 @@ def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[s
             "industry": ind,
             "business_model": bm["label"],
             "business_model_id": bm["id"],
+            "cyclical_peak_warning": cyclical_peak_warning,
             "price": px_now.get(c),
             "ret_20d": ret20_map.get(c),
             "pe": pe_val,
@@ -995,6 +1004,7 @@ def screen_market_fundamentals(
     *,
     strategy: str = "custom",
     industry: str | None = None,
+    theme: str | None = None,
     min_cum_yoy: float | None = None,
     min_yoy: float | None = None,
     min_gross_margin: float | None = None,
@@ -1009,6 +1019,7 @@ def screen_market_fundamentals(
     min_yield: float | None = None,
     min_foreign_20d: float | None = None,
     exclude_non_op_trap: bool = False,
+    exclude_cyclical_peak: bool = False,
     revenue_new_high: bool = False,
     only_detailed_fin: bool = False,
     min_cl_qoq: float | None = None,
@@ -1020,11 +1031,24 @@ def screen_market_fundamentals(
     universe, meta = compute_market_fundamentals(store)
 
     pool = universe
+    matched_theme = None
+    if theme:
+        from .peers import resolve_supply_chain
+        ch = resolve_supply_chain(theme)
+        if ch:
+            matched_theme = ch["name"]
+            theme_codes = {m["code"] for m in ch["members"]}
+            pool = [x for x in pool if x["code"] in theme_codes]
+        else:
+            kw_t = theme.strip()
+            pool = [x for x in pool if kw_t in (x.get("industry") or "") or kw_t in (x.get("name") or "")]
     if industry:
         kw = industry.strip()
         pool = [x for x in pool if kw in (x.get("industry") or "")]
     if exclude_non_op_trap:
         pool = [x for x in pool if not x.get("non_op_trap")]
+    if exclude_cyclical_peak:
+        pool = [x for x in pool if not x.get("cyclical_peak_warning")]
     if revenue_new_high:
         pool = [x for x in pool if x.get("rev_is_new_high")]
     if only_detailed_fin:
@@ -1112,7 +1136,9 @@ def screen_market_fundamentals(
         "description": desc,
         "filters_applied": {
             "industry": industry,
+            "theme": matched_theme or theme,
             "exclude_non_op_trap": exclude_non_op_trap,
+            "exclude_cyclical_peak": exclude_cyclical_peak,
             "revenue_new_high": revenue_new_high,
             "only_detailed_fin": only_detailed_fin,
             "require_inv_reversal": require_inv_reversal,
@@ -1186,10 +1212,14 @@ def format_fundamental_screen_markdown(res: dict[str, Any]) -> str:
             rr_s = f"{na(x.get('roe_ttm_pct'), '%')} / {na(x.get('roic_approx_pct'), '%')}"
             pur_s = f"{x['core_purity_pct']}%{'▲業外' if x.get('non_op_trap') else ''}" if x.get("core_purity_pct") is not None else "—"
             fs_s = f"{x['f_score']}/{x['f_score_max']}" if x.get("f_score") is not None else "—"
+            pe_s = f"{na(x.get('pe'))}{'▲循環低PE' if x.get('cyclical_peak_warning') else ''}"
             L.append(
                 f"| {x['code']} | {x['name']} | {x['industry']} | {na(x.get('cum_yoy'), '%')} | "
-                f"{gm_s} | {om_s} | {opx_s} | {rr_s} | {pur_s} | {fs_s} | {na(x.get('pe'))} | {na(x.get('foreign_20d'))} |"
+                f"{gm_s} | {om_s} | {opx_s} | {rr_s} | {pur_s} | {fs_s} | {pe_s} | {na(x.get('foreign_20d'))} |"
             )
+        if any(x.get("cyclical_peak_warning") for x in rows):
+            L.append("")
+            L.append("> **商業模式警訊（▲循環低PE）**：標註標的屬標準品景氣循環族群且目前呈現「低 PE（<= 10 倍）× 高 ROE（>= 20%）」，依方法庫第 17 節常對應景氣高峰而非長線低估；可加開 `exclude_cyclical_peak=True` 過濾或改看 PB 歷史分位與報價週期。")
     else:
         L.append("- 標準門檻下目前 0 檔全數通過，請參考下方放寬梯度與「差一項遺珠（Near-Misses）」進行產業研究。")
 

@@ -198,6 +198,7 @@ def handle_request():
                 store,
                 strategy=str(args.get("strategy") or "custom").strip(),
                 industry=(args.get("industry") or "").strip() or None,
+                theme=(args.get("theme") or "").strip() or None,
                 min_cum_yoy=float(args["min_cum_yoy"]) if args.get("min_cum_yoy") is not None else None,
                 min_yoy=float(args["min_yoy"]) if args.get("min_yoy") is not None else None,
                 min_gross_margin=float(args["min_gross_margin"]) if args.get("min_gross_margin") is not None else None,
@@ -212,6 +213,7 @@ def handle_request():
                 min_yield=float(args["min_yield"]) if args.get("min_yield") is not None else None,
                 min_foreign_20d=float(args["min_foreign_20d"]) if args.get("min_foreign_20d") is not None else None,
                 exclude_non_op_trap=bool(args.get("exclude_non_op_trap", False)),
+                exclude_cyclical_peak=bool(args.get("exclude_cyclical_peak", False)),
                 revenue_new_high=bool(args.get("revenue_new_high", False)),
                 limit=limit,
             )
@@ -230,6 +232,77 @@ def handle_request():
                 print(json.dumps(prof, ensure_ascii=False))
             else:
                 print(format_stock_profile_markdown(prof))
+
+        elif tool_name == "uanalyze_peer_pk":
+            from holdings.peers import compare_peers, format_peer_pk_markdown, list_supply_chains
+            from holdings.store import Store
+            fmt = str(args.get("format", "markdown")).strip()
+            if bool(args.get("list_chains", False)):
+                chains = list_supply_chains()
+                if fmt == "json":
+                    print(json.dumps(chains, ensure_ascii=False))
+                else:
+                    lines = ["# UAnalyze 5.0 內建台股 16 條細分產業鏈圖譜", ""]
+                    for ch in chains:
+                        lines.append(f"- **{ch['name']}** (`{ch['id']}`，{ch['member_count']} 檔)：{', '.join(ch['codes'])} ｜ 週期風險：{ch['cyclical_risk']}")
+                    print("\n".join(lines))
+                return
+            raw_codes = (args.get("stock_codes") or "").strip()
+            codes_list = [c.strip() for c in raw_codes.replace("，", ",").split(",") if c.strip()] if raw_codes else None
+            res = compare_peers(
+                Store(),
+                query=(args.get("query") or "").strip() or None,
+                codes=codes_list,
+                max_peers=max(2, min(12, int(args.get("max_peers", 8)))),
+            )
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_peer_pk_markdown(res))
+
+        elif tool_name == "uanalyze_valuation_sandbox":
+            from holdings.valuation import format_sandbox_markdown, what_if_dcf
+            from holdings.store import Store
+            fmt = str(args.get("format", "markdown")).strip()
+            res = what_if_dcf(
+                Store(),
+                code=str(args.get("stock_code", "")).strip(),
+                rev_cagr_pct=float(args["rev_cagr_pct"]) if args.get("rev_cagr_pct") is not None else None,
+                delta_gm_pp=float(args.get("delta_gm_pp", 0.0)),
+                delta_opex_pp=float(args.get("delta_opex_pp", 0.0)),
+                wacc_pct=float(args.get("wacc_pct", 10.0)),
+                g2_pct=float(args.get("g2_pct", 2.0)),
+                gt_pct=float(args.get("gt_pct", 2.0)),
+                custom_price=float(args["custom_price"]) if args.get("custom_price") is not None else None,
+                custom_base_eps=float(args["custom_base_eps"]) if args.get("custom_base_eps") is not None else None,
+            )
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_sandbox_markdown(res))
+
+        elif tool_name == "uanalyze_segment_valuation":
+            from holdings.valuation import format_segment_markdown, two_segment_valuation
+            fmt = str(args.get("format", "markdown")).strip()
+            res = two_segment_valuation(
+                name=str(args.get("name", "雙業務分段標的")),
+                current_price=float(args["current_price"]) if args.get("current_price") is not None else None,
+                legacy_eps=float(args.get("legacy_eps", 0.0)),
+                legacy_pe=float(args.get("legacy_pe", 12.0)),
+                new_biz_eps=float(args.get("new_biz_eps", 0.0)),
+                new_biz_growth_5y_pct=float(args.get("new_biz_growth_5y_pct", 25.0)),
+                new_biz_pe=float(args["new_biz_pe"]) if args.get("new_biz_pe") is not None else None,
+                wacc_pct=float(args.get("wacc_pct", 10.0)),
+                g2_pct=float(args.get("g2_pct", 5.0)),
+                gt_pct=float(args.get("gt_pct", 2.0)),
+                current_market_share_pct=float(args["current_market_share_pct"]) if args.get("current_market_share_pct") is not None else None,
+                tam_ceiling_share_pct=float(args["tam_ceiling_share_pct"]) if args.get("tam_ceiling_share_pct") is not None else None,
+                historical_blended_pe=float(args["historical_blended_pe"]) if args.get("historical_blended_pe") is not None else None,
+            )
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_segment_markdown(res))
 
         elif tool_name == "uanalyze_crash_screen":
             from holdings.crash import compute_crash_ranking, format_markdown, sync_crash_data
