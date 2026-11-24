@@ -23,6 +23,7 @@
 | **4.0 商業模式本體論與白盒因果 DCF** | **立即可用** | 內建五大台股商業模式指標有效性字典（辨識設備股存貨天數／循環股低 PE 誤判陷阱），並為 DCF 加上參數定錨理由、終值比重、ΔWACC／Δg1／Δg2 邊際彈性模擬、同業 Base-Rate 現實檢驗與 Critic 反詰關卡。 |
 | **5.0 免持股全市場基本面選股與排雷** | **立即可用（Stage 1）** | 零持股 CSV 依賴：透過 MOPS 全市場單季彙總表（`t163sb04`／`t163sb05`）自動同年度單季差分還原＋多月營收歷史（`t21sc03`），毫秒級跑全市場 1,940+ 檔「三率雙升、營業費用飛輪（DOL）、ROIC 護城河、月營收爆發共振、Piotroski F-Score 體質排雷與業外／景氣循環低 PE 隔離」，並對候選股提供 Stage B 存貨／合約負債／FCF 按需精煉。 |
 | **5.0 細分供應鏈同業 PK × 互動估值沙盒** | **立即可用（Stage 2）** | 內建 16 條台股實戰細分產業鏈（CoWoS 設備、水冷散熱、高階 CCL/PCB、ABF、CPO、AI 伺服器、重電、記憶體循環等），支援題材詞／單股自動配對／自訂 2～8 檔並排 PK（池內營收市占消長、毛利×週轉四象限、杜邦拆解、龍頭 vs 二線定位、銅銀油 +20% 壓測），搭配互動式反推 DCF 驅動因子沙盒與兩業務分段（SOTP）TAM 飽和度檢驗。 |
+| **5.0 反討好紅藍軍思辨 × 論點時光機 × `research.html`** | **立即可用（Stage 3）** | 零持股開箱即用之單頁離線主工作檯 `private/dashboard/research.html`（四分頁打通選股／供應鏈 PK × DCF 滑桿／反討好紅藍軍思辨室／全景體制；有本機持股檔才自動顯示持股外掛），內建單股多空交鋒、雙股二選一 PK、蘇格拉底反詰（先站對立面挑刺）與免綁持股研究論點時光機（自動以最新財報驗收證偽線）。 |
 
 ---
 
@@ -54,7 +55,11 @@ python -X utf8 -m holdings.fundamentals --screen three_margins_up --limit 20
 python -X utf8 -m holdings.fundamentals --screen opex_flywheel --limit 20
 python -X utf8 -m holdings.fundamentals --stock 2330
 
-# 3. 產出台積電（2330）或萬潤（6187）的白話／標準／專業三版本體檢卡（首次會初始化上市櫃代號表，約 1～2 分鐘）
+# 3. 建置並直接用瀏覽器開啟「零持股全市場選股與深度思辨主工作檯」（research.html）
+python -X utf8 -m holdings.workbench
+# 完成後直接打開 private\dashboard\research.html（支援桌面與 iOS WebKit 手機瀏覽）
+
+# 4. 產出台積電（2330）或萬潤（6187）的白話／標準／專業三版本體檢卡（首次會初始化上市櫃代號表，約 1～2 分鐘）
 python -X utf8 -m holdings.card 2330 --fetch --mode all
 
 # 4. 執行「作弊工具」選股掃描（支援 --pool all 全市場兩段式或 --pool focus / 自訂代號）
@@ -127,6 +132,9 @@ python -X utf8 -m holdings.build
 ```
 
 接上後可直接對 AI 提問：
+- 「用 `uanalyze_devils_advocate` 針對 `3324` 雙鴻挑我的刺：我偏多，覺得水冷滲透率翻倍且 PE 17 倍很便宜，請先用硬數據反駁我」
+- 「用 `uanalyze_head_to_head` 把 `3017` 奇鋐跟 `3324` 雙鴻做 8 維二選一 PK 辯論」
+- 「用 `uanalyze_thesis_ledger` 幫我記錄 `2467` 志聖的研究論點與 3 條證偽線，之後隨時自動對答案」
 - 「用 `uanalyze_peer_pk` 幫我把『水冷』或『CoWoS』供應鏈同業並排 PK，看誰在搶市占、誰毛利高、銅價漲 20% 誰抗震」
 - 「用 `uanalyze_valuation_sandbox` 幫我推演 `3324` 雙鴻：若毛利率回升 +2.5 點、未來 5 年成長 20%、WACC 10% 的估值與同業基準率」
 - 「用 `uanalyze_segment_valuation` 幫我把既有成熟業務與新規格業務拆開算 SOTP 重估幅度與 TAM 飽和度」
@@ -150,6 +158,8 @@ python -X utf8 -m holdings.build
 | 作弊工具／訂單能見度／ROIC／崩盤策略選股 | `python -X utf8 uanalyze_screener.py --strategy cheat_tool --pool focus` |
 | 崩盤漲跌統計全市場更新、三條件排序與互動網頁 | `python -X utf8 -m holdings.crash --update --strict --html` |
 | 5.0 零持股同步全市場公開行情籌碼與 6～12 季財報＋多月營收 | `python -X utf8 -m holdings.update --market-only` ＋ `python -X utf8 -m holdings.fundamentals --sync --quarters 6 --months 13` |
+| 5.0 建置免持股統一研究工作檯（`private/dashboard/research.html`） | `python -X utf8 -m holdings.workbench` |
+| 5.0 反討好思辨（單股／雙股 PK／蘇格拉底反詰／論點時光機） | `python -X utf8 -m holdings.research_lab debate 3324` / `h2h 3017 3324` / `challenge 3324 --thesis "..."` / `ledger audit` |
 | 5.0 細分供應鏈同業 PK 擂台（16 條產業鏈／任意 2～8 檔） | `python -X utf8 -m holdings.peers --query 水冷` / `--codes 3017,3324,3653` / `--list-chains` |
 | 5.0 互動式反推 DCF 驅動因子沙盒與兩業務分段（SOTP）估值 | `python -X utf8 -m holdings.valuation --code 3324 --rev-cagr 20 --delta-gm 2.5` |
 | 5.0 全市場基本面多策略選股／單股體質檔／Stage B 補抓存貨合約負債 | `python -X utf8 -m holdings.fundamentals --screen three_margins_up` / `--stock 2330` / `--enrich 3324,6187` |

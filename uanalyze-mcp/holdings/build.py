@@ -228,6 +228,12 @@ def main(argv=None):
         for name, hs in others:
             o = build(out=OUT / name, holdings=hs, title=f"{name} 持股健檢", nav=[])
             print(f"{name}：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
+    try:
+        from .workbench import build_research_workbench
+        out_r = build_research_workbench()
+        print(f"已同步更新 5.0 免持股全市場研究工作檯：{out_r}")
+    except Exception as e:
+        print(f"5.0 研究工作檯更新略過：{e}")
 
 
 if __name__ == "__main__":

@@ -304,6 +304,66 @@ def handle_request():
             else:
                 print(format_segment_markdown(res))
 
+        elif tool_name == "uanalyze_stock_debate":
+            from holdings.research_lab import format_debate_markdown, stock_debate
+            from holdings.store import Store
+            fmt = str(args.get("format", "markdown")).strip()
+            res = stock_debate(Store(), str(args.get("stock_code", "")).strip())
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_debate_markdown(res))
+
+        elif tool_name == "uanalyze_head_to_head":
+            from holdings.research_lab import format_h2h_markdown, head_to_head_debate
+            from holdings.store import Store
+            fmt = str(args.get("format", "markdown")).strip()
+            res = head_to_head_debate(Store(), str(args.get("stock_a", "")).strip(), str(args.get("stock_b", "")).strip())
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_h2h_markdown(res))
+
+        elif tool_name == "uanalyze_devils_advocate":
+            from holdings.research_lab import devils_advocate, format_devils_advocate_markdown
+            from holdings.store import Store
+            fmt = str(args.get("format", "markdown")).strip()
+            res = devils_advocate(
+                Store(),
+                str(args.get("stock_code", "")).strip(),
+                str(args.get("user_thesis", "")),
+                stance=str(args.get("stance", "bull")),
+            )
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_devils_advocate_markdown(res))
+
+        elif tool_name == "uanalyze_thesis_ledger":
+            from holdings.research_lab import add_thesis_entry, audit_thesis_ledger, delete_thesis_entry, format_ledger_markdown
+            from holdings.store import Store
+            action = str(args.get("action", "audit")).strip().lower()
+            fmt = str(args.get("format", "markdown")).strip()
+            store = Store()
+            if action == "add":
+                res = add_thesis_entry(
+                    store,
+                    code=str(args.get("stock_code", "")).strip(),
+                    thesis=str(args.get("thesis", "")),
+                    stance=str(args.get("stance", "bull")),
+                    notes=str(args.get("notes", "")),
+                )
+                print(json.dumps(res, ensure_ascii=False))
+            elif action == "delete":
+                res = delete_thesis_entry(str(args.get("entry_id", "")).strip())
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                res = audit_thesis_ledger(store)
+                if fmt == "json":
+                    print(json.dumps(res, ensure_ascii=False))
+                else:
+                    print(format_ledger_markdown(res))
+
         elif tool_name == "uanalyze_crash_screen":
             from holdings.crash import compute_crash_ranking, format_markdown, sync_crash_data
             from holdings.store import Store

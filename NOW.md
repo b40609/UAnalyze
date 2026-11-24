@@ -37,4 +37,5 @@ python -X utf8 uanalyze-mcp/test_holdings.py
 python -X utf8 uanalyze-mcp/test_regime_4_0.py
 python -X utf8 uanalyze-mcp/test_fundamentals_stage1.py
 python -X utf8 uanalyze-mcp/test_stage2_peers_valuation.py
+python -X utf8 uanalyze-mcp/test_stage3_research_workbench.py
 ```

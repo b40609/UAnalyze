@@ -454,6 +454,61 @@ const TOOLS = [
     }
   },
   {
+    name: "uanalyze_stock_debate",
+    description: "（5.0 Stage 3 主力免持股）單股買方圓桌紅藍軍思辨：強制正反對決＋三級證據標註（硬數據 Fact / 推論 Inference / 假設 Assumption）＋唯一關鍵勝負手（The Crux）＋事前驗屍（Pre-Mortem）＋3 條建議證偽線",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股股票代號，例如 '3324'、'3017'、'2467'" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_head_to_head",
+    description: "（5.0 Stage 3 主力免持股）雙股二選一 PK 辯論（如 3017 奇鋐 vs 3324 雙鴻）：8 維硬數據正面計分板（營收成長、毛利、營益、ROIC、本業純度、F-Score、反推隱含成長、外資籌碼）與雙方 The Crux 勝負手對照",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_a: { type: "string", description: "第一檔台股代號，例如 '3017'" },
+        stock_b: { type: "string", description: "第二檔台股代號，例如 '3324'" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["stock_a", "stock_b"]
+    }
+  },
+  {
+    name: "uanalyze_devils_advocate",
+    description: "（5.0 Stage 3 反討好協議）蘇格拉底反詰引擎：輸入你對某檔股票的看多或看空假設，系統嚴禁順風附和，強制優先調出對立面硬數據反證與 3 條直擊盲點之反問句",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股股票代號" },
+        user_thesis: { type: "string", description: "使用者的投資假設或理由，例如 '我覺得本益比17倍很便宜且水冷滲透率翻倍'" },
+        stance: { type: "string", enum: ["bull", "bear"], description: "使用者立場：bull（偏多，系統改站空方反詰）或 bear（偏空，系統改站多方反詰），預設 bull" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["stock_code", "user_thesis"]
+    }
+  },
+  {
+    name: "uanalyze_thesis_ledger",
+    description: "（5.0 Stage 3 免綁持股）研究論點時光機（Thesis Ledger）：儲存討論結論與 3 條量化證偽線（不需持有），並可隨時以最新 market.db 財報與月營收自動亮燈驗收「假設強化 / 持平觀察 / 已觸發證偽」",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["audit", "list", "add", "delete"], description: "動作：audit（對全部論點自動對帳，預設）、list、add（新增論點卡）、delete（刪除單筆）" },
+        stock_code: { type: "string", description: "add 時必填：台股代號" },
+        thesis: { type: "string", description: "add 時必填：核心研究假設摘要" },
+        stance: { type: "string", enum: ["bull", "bear"], description: "add 時選填：bull 或 bear，預設 bull" },
+        notes: { type: "string", description: "add 時選填：補充備註" },
+        entry_id: { type: "string", description: "delete 時必填：論點卡片 id" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
+  },
+  {
     name: "uanalyze_crash_screen",
     description: "（新版主力 M3）台股崩盤漲跌統計全市場排序與單股查詢：以 TWSE/TPEx 官方歷史日收盤＋官方除權息/減資還原計算 4 次（2008/11/15/18）或 6 次（加 2020/22）大崩盤後 1 年反彈幅度、歷史勝率（排除單次極端扭曲）、大盤三分回檔進度（-9%/-18%/-27%）與林區三條件檢驗",
     inputSchema: {
