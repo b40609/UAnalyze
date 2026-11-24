@@ -32,12 +32,14 @@ from holdings import (  # noqa: E402
     branches,
     card,
     crash,
+    data_integrity,
     debate,
     factor_lab,
     fundamentals,
     metrics,
     ontology,
     peers,
+    regime,
     router,
     us_supply_chain,
     valuation,
@@ -628,6 +630,75 @@ class TestLayer3AntiLookaheadAndSurvivorship(unittest.TestCase):
             ontology.CODE_MODEL_OVERRIDES.pop("9988", None)
         self.assertEqual(snap_before[0]["business_model_id"], snap_after[0]["business_model_id"])
         self.assertEqual(snap_after[0]["business_model_id"], "spec_upgrade_mfg")
+
+    # ── 2026-11-24 紅隊稽核防呆不變量（RED_TEAM_AUDIT.md V1／V2／V3／V8／V9／V10、T1b 體制） ──
+
+    def test_redteam_no_zero_survivorship_claim_and_close_only_fills(self) -> None:
+        """V2／V3：產品程式不得宣稱「零倖存者偏差」；回測引擎不得讀取開盤價做成交（收盤訊號只能收盤成交）。"""
+        claim_re = re.compile(r"(?<!宣稱)(零|無|100% 零)(倖存|存活)者偏差")
+        for py in sorted((MCP_DIR / "holdings").glob("*.py")):
+            txt = py.read_text(encoding="utf-8")
+            m = claim_re.search(txt)
+            self.assertIsNone(m, f"{py.name} 出現未經證實的倖存者偏差宣稱：{m.group(0) if m else ''}")
+        open_sql = re.compile(r"SELECT[^\"']*\bopen\b", re.IGNORECASE)
+        for name in ("factor_lab.py", "backtest.py"):
+            txt = (MCP_DIR / "holdings" / name).read_text(encoding="utf-8")
+            self.assertIsNone(open_sql.search(txt), f"{name} 讀取開盤價，可能形成「收盤訊號、同日開盤成交」前視")
+        fl_src = (MCP_DIR / "holdings" / "factor_lab.py").read_text(encoding="utf-8")
+        self.assertIn('"execution_assumption"', fl_src, "factor_lab 未在 methodology 揭露成交假設")
+        self.assertIn("防前視硬斷言", fl_src, "factor_lab 缺少訊號價與成交價一致之執行期斷言")
+
+    def test_redteam_survivorship_detector_and_turnover_invariants(self) -> None:
+        """V2／V9：倖存者母體必判定並帶警語；換手雙邊恆等於 2 × 單邊、單邊落在 0～100%。"""
+        qs = [f"{y}Q{s}" for y in range(2020, 2023) for s in range(1, 5)]
+        surv = factor_lab.detect_survivorship_universe({c: [{"date": q} for q in qs] for c in ("1101", "2330")})
+        self.assertTrue(surv["survivor_only"])
+        self.assertIn("不得宣稱零倖存者偏差", surv["warning"])
+        _assert_compliance_and_no_latex(self, surv["warning"], "survivorship_warning")
+        rng = random.Random(20261124)
+        pool = [f"{i:04d}" for i in range(60)]
+        for _ in range(300):
+            a, b = rng.sample(pool, rng.randint(1, 30)), rng.sample(pool, rng.randint(1, 30))
+            t = factor_lab.equal_weight_turnover(a, b)
+            self.assertAlmostEqual(t["two_way_pct"], 2.0 * t["one_way_pct"], delta=0.02)
+            self.assertTrue(0.0 <= t["one_way_pct"] <= 100.0)
+
+    def test_redteam_leveraged_pair_and_bad_series_block(self) -> None:
+        """V1／V8：槓桿 ETF 錯接反向序列、未還原分割必須 block，不得靜默採用。"""
+        rng = random.Random(7)
+        days = [(dt.date(2020, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(80)]
+        base, lev, inv = [100.0], [20.0], [20.0]
+        for _ in range(79):
+            r = rng.gauss(0.0005, 0.01)
+            base.append(base[-1] * (1 + r))
+            lev.append(lev[-1] * (1 + 2 * r))
+            inv.append(inv[-1] * (1 - 2 * r))
+        b_rows = [{"date": d, "close": c} for d, c in zip(days, base)]
+        ok = data_integrity.leveraged_pair_check(b_rows, [{"date": d, "close": c} for d, c in zip(days, lev)])
+        bad = data_integrity.leveraged_pair_check(b_rows, [{"date": d, "close": c} for d, c in zip(days, inv)])
+        self.assertEqual(ok["status"], "pass")
+        self.assertEqual(bad["status"], "block")
+        split = [{"date": d, "close": c / (4.0 if i >= 40 else 1.0)} for i, (d, c) in enumerate(zip(days, base))]
+        self.assertEqual(data_integrity.scan_price_series(split)["status"], "block")
+        self.assertEqual(data_integrity.scan_price_series(split, ev_factor={days[40]: 4.0})["status"], "pass")
+
+    def test_redteam_trend_hysteresis_causal_and_compliant(self) -> None:
+        """T1b 體制燈號：結果只依賴當日以前收盤（前綴一致）、遲滯帶內維持狀態，文字零禁語零 LaTeX。"""
+        rng = random.Random(11)
+        rows, px = [], 100.0
+        for i in range(400):
+            px *= 1 + rng.gauss(0.0, 0.015)
+            rows.append({"date": (dt.date(2019, 1, 1) + dt.timedelta(days=i)).isoformat(), "close": px})
+        full = regime.compute_trend_hysteresis(rows)
+        self.assertTrue(full["available"])
+        for k in range(121, 401, 23):
+            pre = regime.compute_trend_hysteresis(rows[:k])
+            ext = regime.compute_trend_hysteresis(rows[:k] + [{"date": "2099-12-31", "close": rows[k - 1]["close"]}])
+            # 追加一筆與前收相同的未來收盤，只會延長或維持狀態，不可回頭改寫已發生的切換紀錄
+            self.assertEqual([s for s in ext["recent_switches"] if s["date"] <= rows[k - 1]["date"]][-3:],
+                             pre["recent_switches"][-3:])
+            self.assertIn(pre["risk_level"], ("低", "中", "高"))
+            _assert_compliance_and_no_latex(self, "\n".join([pre["state_label"], *pre["notes"]]), "trend_hysteresis")
 
 
 class TestLayer4GoldenQueriesAndRepoGovernance(unittest.TestCase):

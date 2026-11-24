@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
+from itertools import pairwise
 import json
 import statistics
 import sys
@@ -38,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from .crash import adjusted_return
+from .data_integrity import cross_source_conflicts
 from .fundamentals import (
     _compute_single_fin_metrics,
     parse_quarter_label,
@@ -506,15 +508,100 @@ def classify_pit_strategies(rec: dict[str, Any]) -> dict[str, bool]:
     }
 
 
-def _load_price_table(store: Store) -> dict[str, dict[str, float]]:
-    """載入所有可用歷史日收盤價（優先 factor_prices，次取 market_quotes 與 crash_prices 補位）。"""
+PRICE_SOURCE_TABLES = ("crash_prices", "market_quotes", "factor_prices")
+
+
+def _load_price_table_checked(
+    store: Store,
+    *,
+    conflict_tol_pct: float = 1.5,
+) -> tuple[dict[str, dict[str, float]], list[dict[str, Any]]]:
+    """載入歷史日收盤價並做跨來源一致性防呆（紅隊 V8）。
+
+    同一 (代號, 日期) 在不同來源表的收盤價相差超過 conflict_tol_pct% 時，視為壞槽位：
+    從價格表移除（進場日缺價不入母體、出場日缺價計入 missing_exit），並回傳衝突清單供報告揭露，不再靜默採用。
+    """
+    src_rows: list[tuple[str, list[dict[str, Any]]]] = []
+    for tbl in PRICE_SOURCE_TABLES:
+        rows = [
+            {"code": r["code"], "date": r["date"], "close": float(r["close"])}
+            for r in store.db.execute(f"SELECT code, date, close FROM {tbl} WHERE close > 0")
+            if _clean_code(r["code"])
+        ]
+        src_rows.append((tbl, rows))
     px_by_date: dict[str, dict[str, float]] = {}
-    for tbl in ("crash_prices", "market_quotes", "factor_prices"):
-        for r in store.db.execute(f"SELECT code, date, close FROM {tbl} WHERE close > 0"):
-            c = r["code"]
-            if _clean_code(c):
-                px_by_date.setdefault(r["date"], {})[c] = float(r["close"])
-    return px_by_date
+    for _tbl, rows in src_rows:  # 後者覆蓋前者：factor_prices 優先
+        for r in rows:
+            px_by_date.setdefault(r["date"], {})[r["code"]] = r["close"]
+    conflicts = cross_source_conflicts(src_rows, tol_pct=conflict_tol_pct)
+    for cf in conflicts:
+        px_by_date.get(cf["date"], {}).pop(cf["code"], None)
+    return px_by_date, conflicts
+
+
+def _load_price_table(store: Store) -> dict[str, dict[str, float]]:
+    """載入所有可用歷史日收盤價（優先 factor_prices，次取 market_quotes 與 crash_prices 補位；跨來源矛盾槽位已剔除）。"""
+    return _load_price_table_checked(store)[0]
+
+
+def equal_weight_turnover(prev_codes: list[str] | set[str], cur_codes: list[str] | set[str]) -> dict[str, float] | None:
+    """等權組合再平衡換手率，單邊與雙邊明確分開（紅隊 V9：避免 ×50 與 ×100 混用）。
+
+    - 單邊（one-way）= 0.5 × Σ|w_new - w_old|，等於「賣出（或買進）佔組合的比例」。
+    - 雙邊（two-way）= Σ|w_new - w_old| = 2 × 單邊，等於「買進加賣出合計佔組合的比例」。
+    任一期為空組合時回傳 None（從現金建倉或全數清空不計入換手）。
+    """
+    prev_s, cur_s = set(prev_codes), set(cur_codes)
+    if not prev_s or not cur_s:
+        return None
+    w0 = 1.0 / len(prev_s)
+    w1 = 1.0 / len(cur_s)
+    two_way = sum(abs((w1 if c in cur_s else 0.0) - (w0 if c in prev_s else 0.0)) for c in prev_s | cur_s)
+    return {"one_way_pct": round(two_way * 50.0, 2), "two_way_pct": round(two_way * 100.0, 2)}
+
+
+def detect_survivorship_universe(
+    fm_by_code: dict[str, list[dict[str, Any]]],
+    *,
+    recent_quarters: int = 2,
+    min_span_quarters: int = 8,
+    max_stopped_ratio_pct: float = 0.5,
+) -> dict[str, Any]:
+    """偵測財報母體是否只剩「期末仍掛牌」的倖存者（紅隊 V2／V10）。
+
+    判定：資料跨度 >= min_span_quarters 季，且最後一期財報早於「最新 recent_quarters 季」的公司（停止申報＝下市／併購）
+    佔比 < max_stopped_ratio_pct%，即判為倖存者母體，報告必須強制揭露倖存者偏差，不得宣稱零倖存者偏差。
+    """
+    last_q: dict[str, str] = {c: rows[-1]["date"] for c, rows in fm_by_code.items() if rows}
+    all_q = sorted({r["date"] for rows in fm_by_code.values() for r in rows})
+    if not last_q or not all_q:
+        return {"survivor_only": False, "codes_total": 0, "warning": None}
+    latest = all_q[-1]
+    parsed = parse_quarter_label(latest)
+    recent: set[str] = {latest}
+    if parsed:
+        recent = {quarter_label(*shift_quarter(parsed[0], parsed[1], -k)) for k in range(recent_quarters)}
+    stopped = sorted(c for c, q in last_q.items() if q not in recent)
+    total = len(last_q)
+    ratio = round(len(stopped) / total * 100.0, 2) if total else 0.0
+    survivor_only = len(all_q) >= min_span_quarters and ratio < max_stopped_ratio_pct
+    warning = None
+    if survivor_only:
+        warning = (
+            f"倖存者偏差警示：財報母體 {total} 家公司中，最後一期財報早於最新 {recent_quarters} 季（{'、'.join(sorted(recent))}）"
+            f"者僅 {len(stopped)} 家（{ratio}%），{all_q[0]}～{latest} 期間已下市或被併購的公司幾乎未納入選股母體；"
+            "回測報酬與勝率可能高估，本報告不得宣稱零倖存者偏差。產業別亦以最新分類回推，同受此限。"
+        )
+    return {
+        "survivor_only": survivor_only,
+        "codes_total": total,
+        "codes_stopped_reporting": len(stopped),
+        "stopped_ratio_pct": ratio,
+        "span_quarters": len(all_q),
+        "latest_quarter": latest,
+        "recent_window": sorted(recent),
+        "warning": warning,
+    }
 
 
 def _summarize_horizon(
@@ -622,6 +709,7 @@ def run_factor_lab(
             all_quarters_set.add(d["date"])
 
     all_quarters = sorted(all_quarters_set)
+    survivorship = detect_survivorship_universe(fm_by_code)
     if len(all_quarters) < 5:
         return {
             "ready": False,
@@ -635,7 +723,7 @@ def run_factor_lab(
 
     # 2. 載入交易日曆、歷史收盤與官方除權息減資還原表
     trading_days = [r[0] for r in store.db.execute("SELECT date FROM taiex ORDER BY date")]
-    px_by_date = _load_price_table(store)
+    px_by_date, price_conflicts = _load_price_table_checked(store)
 
     # 若 taiex 涵蓋不足，但 price 表本身有完整交易日（例如離線單元測試），以 price 表的日期補齊交易日清單
     all_avail_days = sorted(set(trading_days) | set(px_by_date.keys()))
@@ -691,6 +779,26 @@ def run_factor_lab(
                     picks_by_strat[s].append(rec["code"])
         pit_cache[ql] = (snap, picks_by_strat)
 
+    # 3b. 每季再平衡換手率（單邊／雙邊分開列示；只計相鄰兩個訊號季都有選股的期數）
+    turnover_by_strat: dict[str, dict[str, Any]] = {}
+    for s in STRATEGY_ORDER:
+        tos: list[dict[str, float]] = []
+        for q_prev, q_cur in pairwise(valid_signal_quarters):
+            pp = parse_quarter_label(q_prev)
+            if not pp or quarter_label(*shift_quarter(pp[0], pp[1], 1)) != q_cur:
+                continue
+            t = equal_weight_turnover(pit_cache[q_prev][1][s], pit_cache[q_cur][1][s])
+            if t is not None:
+                tos.append(t)
+        avg_one = round(sum(t["one_way_pct"] for t in tos) / len(tos), 2) if tos else None
+        turnover_by_strat[s] = {
+            "rebalances_counted": len(tos),
+            "avg_one_way_pct_per_rebalance": avg_one,
+            "avg_two_way_pct_per_rebalance": None if avg_one is None else round(avg_one * 2.0, 2),
+            "annual_one_way_pct": None if avg_one is None else round(avg_one * 4.0, 1),
+            "annual_two_way_pct": None if avg_one is None else round(avg_one * 8.0, 1),
+        }
+
     # 4. 針對每個持有期（1Q, 2Q, 4Q）計算所有策略之除權息還原報酬與消融統計
     horizon_results: dict[str, Any] = {}
     any_period = False
@@ -716,6 +824,12 @@ def run_factor_lab(
             snap, picks_by_strat = pit_cache[ql]
             px0_map = px_by_date[d0]
             px1_map = px_by_date[d1]
+            # 防前視硬斷言：訊號（PE／PB、股價門檻）與成交使用同一個進場日收盤價，不得改用之後任何價格
+            for rec in snap:
+                if rec["entry_date"] != d0 or px0_map.get(rec["code"]) != rec["entry_price"]:
+                    raise RuntimeError(
+                        f"factor_lab 防前視斷言失敗：{rec['code']} 訊號價日 {rec['entry_date']} 與成交日 {d0} 或價格不一致"
+                    )
 
             # 先計算當期全市場基準報酬，供同期間 Alpha 與擊敗率計算
             code_ret: dict[str, float | None] = {}
@@ -842,7 +956,12 @@ def run_factor_lab(
             "return_basis": "全數採證交所／櫃買中心歷史收盤價並連乘官方除權息與減資還原係數（crash_adj）。",
             "universe_filter": f"進場日收盤 >= {MIN_ENTRY_PRICE:.0f} 元且已申報當季財報之 4 碼上市櫃普通股（單日全市場覆蓋門檻 >= {min_market_coverage} 檔）。",
             "blowup_def": f"持有期還原報酬 <= {BLOWUP_THRESHOLD_PCT:.0f}% 定義為踩雷樣本。",
+            "execution_assumption": "訊號與成交同為進場日收盤（T 日收盤計算 PE／PB 與股價門檻，T 日收盤成交）；不使用 T 日之後任何價格決定選股，也不以收盤後才知道的資訊在同日開盤成交。",
+            "turnover_definition": "單邊換手 = 0.5 × Σ|新權重 - 舊權重|（等權每季再平衡）；雙邊換手 = 單邊 × 2。年化以每年 4 次再平衡計。",
+            "survivorship": survivorship.get("warning") or "財報母體含期間內停止申報（下市／併購）之公司，倖存者偏差相對有限（仍未含從未進入本機資料庫者）。",
             "limitations": [
+                *([survivorship["warning"]] if survivorship.get("survivor_only") else []),
+                *([f"跨來源收盤價矛盾（相差 > 1.5%）之 {len(price_conflicts)} 個槽位已剔除，不參與進場與出場報酬計算。"] if price_conflicts else []),
                 "未扣除手續費、證交稅與成交量流動性滑價（實際執行小市值標的具較高衝擊成本）。",
                 "進場後若因下市、併購或暫停交易致到期日無收盤價，於 missing_exit_count／missing_exit_pct 揭露並另算「缺出場一律以 -100% 歸零」之最嚴保守下界（worst_case_mean_minus100_pct）。",
                 "未逐家抓取 MOPS 實際申報時間戳記：極少數逾期未於法定期限申報公司及適用較寬裕期限之金融保險業具微幅時間差風險（核心基本面策略 S2/S3/S4 聚焦一般業已自然隔絕金融業）。",
@@ -859,6 +978,15 @@ def run_factor_lab(
             "adj_years_covered": adj_years_cov,
         },
         "horizons": horizon_results,
+        "turnover": {
+            "definition": "單邊 = 0.5 × Σ|Δw|；雙邊 = Σ|Δw| = 2 × 單邊",
+            "by_strategy": turnover_by_strat,
+        },
+        "survivorship_audit": survivorship,
+        "data_integrity": {
+            "price_source_conflicts": len(price_conflicts),
+            "conflict_samples": price_conflicts[:20],
+        },
         "disclaimer": DISCLAIMER,
     }
 
@@ -916,14 +1044,32 @@ def format_factor_lab_markdown(res: dict[str, Any], horizon: str = "all") -> str
     qs = cov["fin_market_quarters"]
     q_span = f"{qs[0]}～{qs[-1]}（共 {len(qs)} 季）" if qs else "—"
 
+    surv = res.get("survivorship_audit") or {}
     L = [
         "# UAnalyze 5.0 Point-in-Time 全市場基本面因子與策略勝率實驗室",
         "",
+        *([f"> **【{surv['warning'].split('：', 1)[0]}】**{surv['warning'].split('：', 1)[-1]}", ""] if surv.get("survivor_only") else []),
         f"> **財報資料覆蓋**：{q_span} ｜ 有效進場訊號季 **{len(cov['signal_quarters_ready'])} 期** ｜ 除權息／減資還原涵蓋年份：{', '.join(cov['adj_years_covered'][-5:])}",
         f"> **防前視隔離**：{meth['point_in_time']}",
         f"> **還原口徑與樣本母體**：{meth['return_basis']} {meth['universe_filter']}",
+        f"> **成交假設**：{meth.get('execution_assumption', '—')}",
         "",
     ]
+    to = (res.get("turnover") or {}).get("by_strategy") or {}
+    if to:
+        L += [
+            f"## 每季再平衡換手率（{meth.get('turnover_definition', '')}）",
+            "",
+            "| 策略實驗組 | 計入再平衡次數 | 每次單邊 | 每次雙邊 | 年化單邊 | 年化雙邊 |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for sid in STRATEGY_ORDER:
+            t = to.get(sid) or {}
+            L.append(
+                f"| {STRATEGY_META[sid]['short']} | {t.get('rebalances_counted', 0)} | {na(t.get('avg_one_way_pct_per_rebalance'), '%')} | "
+                f"{na(t.get('avg_two_way_pct_per_rebalance'), '%')} | {na(t.get('annual_one_way_pct'), '%')} | {na(t.get('annual_two_way_pct'), '%')} |"
+            )
+        L.append("")
 
     h_keys = list(res["horizons"].keys()) if horizon == "all" else [horizon.upper()]
     for hk in h_keys:

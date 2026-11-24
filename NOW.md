@@ -51,4 +51,5 @@ python -X utf8 uanalyze-mcp/test_stage3_research_workbench.py
 python -X utf8 uanalyze-mcp/test_stage4_factor_lab.py
 python -X utf8 uanalyze-mcp/test_ops_5_0.py
 python -X utf8 uanalyze-mcp/test_stage5_5_b1_b2_c.py
+python -X utf8 uanalyze-mcp/test_stage5_6_redteam_guards.py
 ```

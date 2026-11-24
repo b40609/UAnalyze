@@ -1054,6 +1054,140 @@ def compute_sector_rotation(store: Store, taiex_rows: list[dict[str, Any]]) -> d
 
 # ── 五維合成引擎（Regime Synthesizer） ───────────────────────────────────────
 
+TREND_MA_DAYS = 120
+TREND_BAND_PCT = 2.0
+TREND_SOURCE_CODE = "0050"
+
+
+def compute_trend_hysteresis(
+    rows: list[dict[str, Any]],
+    *,
+    ma_n: int = TREND_MA_DAYS,
+    band_pct: float = TREND_BAND_PCT,
+    source_label: str = "",
+) -> dict[str, Any]:
+    """長期均線遲滯（Schmitt trigger）趨勢體制燈號（對應紅隊 T1b 體制定位）。
+
+    規則（確定性、只用當日以前收盤，零前視）：
+    - 收盤 > 均線 × (1 + band) → 切到「多方趨勢體制」；收盤 < 均線 × (1 - band) → 切到「空方趨勢體制」；
+      落在遲滯帶內維持前一狀態（避免在均線附近來回切換）。首個有均線的交易日依收盤相對均線的方向初始化。
+    - 風險等級：多方且在帶外 → 低；多方但已回到遲滯帶內 → 中；空方 → 高。
+    只呈現客觀趨勢位置與風險等級，不含任何部位或操作指示。
+    """
+    rows = [r for r in sorted(rows, key=lambda x: x["date"]) if r.get("close") is not None and r["close"] > 0]
+    if len(rows) < ma_n + 1:
+        return {
+            "available": False,
+            "source": source_label,
+            "reason": f"日收盤僅 {len(rows)} 筆，不足 {ma_n + 1} 筆無法計算 {ma_n} 日均線遲滯體制",
+        }
+    closes = [float(r["close"]) for r in rows]
+    band = band_pct / 100.0
+    state: str | None = None
+    switches: list[dict[str, Any]] = []
+    win_sum = sum(closes[:ma_n])
+    ma = win_sum / ma_n
+    for i in range(ma_n - 1, len(rows)):
+        if i >= ma_n:
+            win_sum += closes[i] - closes[i - ma_n]
+            ma = win_sum / ma_n
+        c = closes[i]
+        new_state = state
+        if c > ma * (1 + band):
+            new_state = "UP"
+        elif c < ma * (1 - band):
+            new_state = "DOWN"
+        elif state is None:
+            new_state = "UP" if c >= ma else "DOWN"
+        if state is not None and new_state != state:
+            switches.append({"date": rows[i]["date"], "to": new_state})
+        state = new_state
+
+    last_c = closes[-1]
+    dist_pct = round((last_c / ma - 1.0) * 100.0, 2)
+    in_band = abs(dist_pct) <= band_pct
+    last_date = rows[-1]["date"]
+    since = switches[-1]["date"] if switches else rows[ma_n - 1]["date"]
+    days_in_state = sum(1 for r in rows if r["date"] > since) if switches else len(rows) - ma_n + 1
+    lookback = rows[-242:][0]["date"] if len(rows) >= 242 else rows[0]["date"]
+    switches_1y = sum(1 for s in switches if s["date"] >= lookback)
+
+    if state == "UP":
+        label = "多方趨勢體制"
+        risk = "中" if in_band else "低"
+    else:
+        label = "空方趨勢體制"
+        risk = "高"
+    whipsaw = switches_1y >= 4
+    notes = [
+        f"收盤距 {ma_n} 日均線 {dist_pct:+.2f}%（遲滯帶 ±{band_pct:g}%，帶內維持前一狀態）",
+        f"目前狀態自 {since} 起已持續 {days_in_state} 個交易日；近一年切換 {switches_1y} 次",
+    ]
+    if whipsaw:
+        notes.append("近一年切換 >= 4 次，屬均線附近來回震盪型態，趨勢燈號可信度偏低（參考 2018 年半年線來回切換案例）")
+    if in_band:
+        notes.append("收盤位於遲滯帶內，下一次狀態切換門檻較近")
+    return {
+        "available": True,
+        "source": source_label,
+        "asof_date": last_date,
+        "ma_days": ma_n,
+        "band_pct": band_pct,
+        "close": round(last_c, 2),
+        "ma": round(ma, 2),
+        "upper_band": round(ma * (1 + band), 2),
+        "lower_band": round(ma * (1 - band), 2),
+        "distance_pct": dist_pct,
+        "in_band": in_band,
+        "state": state,
+        "state_label": label,
+        "risk_level": risk,
+        "state_since": since,
+        "days_in_state": days_in_state,
+        "switches_1y": switches_1y,
+        "whipsaw_warning": whipsaw,
+        "recent_switches": switches[-6:],
+        "notes": notes,
+    }
+
+
+def compute_trend_dimension(store: Store) -> dict[str, Any]:
+    """維度 6：長期均線遲滯趨勢體制。
+
+    優先用本機 prices 表的 0050 還原收盤（先經 data_integrity 掃描，有未還原跳空即不採用）；
+    0050 不足或未通過完整性檢查時，改用加權指數收盤作代理（價格指數，未含息），並在 source 註明。
+    """
+    from .data_integrity import load_ev_factors, scan_price_series
+
+    fallback_reason = None
+    raw = [dict(r) for r in store.db.execute(
+        "SELECT date, close, volume FROM prices WHERE code=? ORDER BY date", (TREND_SOURCE_CODE,)
+    )]
+    if len(raw) >= TREND_MA_DAYS + 1:
+        ev = load_ev_factors(store, TREND_SOURCE_CODE)
+        scan = scan_price_series(raw, code=TREND_SOURCE_CODE, ev_factor=ev)
+        if scan["status"] != "block":
+            adj_rows: list[dict[str, Any]] = []
+            mult = 1.0
+            # 由最新往回還原：事件日之前的收盤除以該事件係數，最新收盤維持原值
+            for r in reversed(raw):
+                adj_rows.append({"date": r["date"], "close": r["close"] / mult if r["close"] else None})
+                f = ev.get(r["date"])
+                if f:
+                    mult *= f
+            res = compute_trend_hysteresis(list(reversed(adj_rows)), source_label=f"{TREND_SOURCE_CODE} 還原收盤（含息）")
+            res["integrity"] = {"status": scan["status"], "issues": scan["issues"][:5]}
+            return res
+        fallback_reason = f"{TREND_SOURCE_CODE} 序列未通過完整性檢查（{scan['issues'][0]['detail']}），改用加權指數代理"
+    else:
+        fallback_reason = f"本機 {TREND_SOURCE_CODE} 日收盤僅 {len(raw)} 筆，改用加權指數代理"
+
+    tx = [dict(r) for r in store.db.execute("SELECT date, close FROM taiex ORDER BY date")]
+    res = compute_trend_hysteresis(tx, source_label="加權指數收盤（0050 半年線體制之代理，價格指數未含息）")
+    res["fallback_reason"] = fallback_reason
+    return res
+
+
 def compute_regime_snapshot(
     store: Store | None = None,
     *,
@@ -1074,6 +1208,7 @@ def compute_regime_snapshot(
     )
     dim3_sent = compute_leverage_sentiment(store)
     dim5_sector = compute_sector_rotation(store, taiex_rows)
+    dim6_trend = compute_trend_dimension(store)
 
     # ── 綜合體制合成（確定性規則） ──
     ndc = dim1_macro["ndc"]
@@ -1166,6 +1301,12 @@ def compute_regime_snapshot(
     if mg_5d is not None and mg_5d <= -4.0:
         reasons.append(f"近 5 日全市場融資餘額減幅達 {mg_5d:+.2f}%（籌碼加速清洗訊號）")
 
+    if dim6_trend.get("available"):
+        reasons.append(
+            f"長期趨勢燈號：{dim6_trend['source']} 處「{dim6_trend['state_label']}」（距 {dim6_trend['ma_days']} 日均線 "
+            f"{dim6_trend['distance_pct']:+.2f}%，風險等級{dim6_trend['risk_level']}，近一年切換 {dim6_trend['switches_1y']} 次）"
+        )
+
     snap = {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "asof_date": taiex.get("last_date") or today.isoformat(),
@@ -1176,6 +1317,10 @@ def compute_regime_snapshot(
             "wacc_adj_pct": wacc_adj,
             "us10y": us10y,
             "reasons": reasons,
+            "trend_regime": {
+                k: dim6_trend.get(k)
+                for k in ("available", "state", "state_label", "risk_level", "distance_pct", "source")
+            },
             "headline": f"【{regime_label}】壓力指數 {stress_score}/100；日曆處「{dim4_cal['earnings_window']['label']}」與「{dim4_cal['monthly_window']['label']}」。",
         },
         "dimensions": {
@@ -1184,6 +1329,7 @@ def compute_regime_snapshot(
             "3_leverage_sentiment": dim3_sent,
             "4_calendar": dim4_cal,
             "5_sector_rotation": dim5_sector,
+            "6_trend_hysteresis": dim6_trend,
         },
         "disclaimer": DISCLAIMER,
     }
@@ -1311,6 +1457,19 @@ def format_regime_markdown(snap: dict[str, Any]) -> str:
             )
     else:
         L.append("- 尚無全市場月營收資料。")
+
+    # 維度 6
+    d6 = dims.get("6_trend_hysteresis") or {}
+    L += ["", "## 維度 6｜長期均線遲滯趨勢體制（半年線 ±2% 遲滯帶）"]
+    if d6.get("available"):
+        L += [
+            f"- **資料來源**：{d6['source']}（基準日 {d6['asof_date']}）" + (f"；{d6['fallback_reason']}" if d6.get("fallback_reason") else ""),
+            f"- **趨勢體制**：**{d6['state_label']}** ｜ 風險等級 **{d6['risk_level']}** ｜ 收盤 {d6['close']}、{d6['ma_days']} 日均線 {d6['ma']}（遲滯帶 {d6['lower_band']} ～ {d6['upper_band']}）",
+            *[f"- {n}" for n in d6.get("notes") or []],
+            "- 判讀邊界：此燈號只描述長期趨勢位置；紅隊回測顯示其價值主要在壓低深度回撤，並非統計顯著的超額報酬來源，且均線附近易來回切換。",
+        ]
+    else:
+        L.append(f"- 尚無足夠日收盤資料：{d6.get('reason') or '未計算'}")
 
     L += ["", f"※ {DISCLAIMER}"]
     return "\n".join(L)
