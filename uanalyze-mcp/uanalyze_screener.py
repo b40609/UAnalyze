@@ -343,6 +343,13 @@ class UAnalyzeScreener:
           - 'quick_screener' (快速選股表): 綜合評選輸出完整矩陣
           - 'custom' (自訂因子組合): 依傳入門檻過濾
         """
+        if strategy == "auto_regime":
+            from holdings.router import run_router
+            rep = run_router(limit=20)
+            rep["strategy"] = "auto_regime"
+            rep["strategy_desc"] = "4.0 五維體制動態策略路由（自動選劇本 × 全市場掃描 × 遺珠探針）"
+            return rep
+
         if strategy == "crash_rebound":
             from holdings.crash import compute_crash_ranking
             codes = None
@@ -520,6 +527,31 @@ class UAnalyzeScreener:
             reverse=True
         )
 
+        # 4. 4.0 門檻彈性梯度與差一項遺珠探針（Seeing like an Agent）
+        pert_rules = []
+        if c_growth is not None:
+            pert_rules.append({"key": "contract_qoq_growth_pct", "label": "合約負債季增率", "op": ">=", "threshold": float(c_growth), "unit": "%"})
+        if r_slope is not None:
+            pert_rules.append({"key": "revision_slope_pct", "label": "法人30天修正斜率", "op": ">=", "threshold": float(r_slope), "unit": "%"})
+        if r_roe is not None:
+            pert_rules.append({"key": "roe_pct", "label": "ROE", "op": ">=", "threshold": float(r_roe), "unit": "%"})
+        if r_roic is not None:
+            pert_rules.append({"key": "roic_pct", "label": "ROIC", "op": ">=", "threshold": float(r_roic), "unit": "%"})
+        if min_eps_growth_pct is not None:
+            pert_rules.append({"key": "eps_longterm_growth_pct", "label": "長期EPS成長", "op": ">=", "threshold": float(min_eps_growth_pct), "unit": "%"})
+
+        pert_info = None
+        valid_factors = [x for x in factors_list if "error" not in x]
+        if pert_rules and valid_factors:
+            from holdings.ontology import screen_with_perturbation
+            pert_info = screen_with_perturbation(
+                valid_factors,
+                pert_rules,
+                code_key="stock_code",
+                name_key="stock_name",
+                industry_key="industry",
+            )
+
         return {
             "strategy": strategy,
             "strategy_desc": strategy_desc,
@@ -527,7 +559,10 @@ class UAnalyzeScreener:
             "total_valid_data": len(factors_list),
             "matched_count": len(matched_stocks),
             "matched_stocks": matched_stocks,
-            "all_scanned_data": factors_list
+            "all_scanned_data": factors_list,
+            "threshold_ladder": pert_info["ladder"] if pert_info else None,
+            "near_misses": pert_info["near_misses"] if pert_info else [],
+            "pool_distribution": pert_info["pool_distribution"] if pert_info else {},
         }
 
     def screen_inventory_turnaround(self, stock_pool_type: str = "focus") -> dict:
@@ -536,6 +571,9 @@ class UAnalyzeScreener:
 
     def generate_markdown_report(self, screen_result: dict) -> str:
         """產出標準化 Markdown 決策矩陣表格（遵守純文字紅線，嚴禁 LaTeX 數學語法）"""
+        if screen_result.get("strategy") == "auto_regime":
+            from holdings.router import format_router_markdown
+            return format_router_markdown(screen_result)
         if screen_result.get("strategy") == "crash_rebound":
             from holdings.crash import format_markdown
             return format_markdown(screen_result)
@@ -547,14 +585,29 @@ class UAnalyzeScreener:
         lines = []
         lines.append(f"# 【量化策略選股矩陣】{strategy_desc}")
         lines.append(f"**掃描範圍**：股票池共 {total} 檔 | **篩選通過標的**：共 {matched_count} 檔 | **資料來源**：{'公開資料（TWSE、TPEx、MOPS）' if self.data_source == 'public' else '優分析 API'}")
+        lad = screen_result.get("threshold_ladder")
+        if lad:
+            lines.append(
+                f"**門檻鬆緊彈性梯度**：{lad['tight']['label']} {lad['tight']['count']} 檔 ｜ "
+                f"標準門檻 {lad['standard']['count']} 檔 ｜ {lad['relax']['label']} {lad['relax']['count']} 檔"
+            )
         lines.append("")
         lines.append("---")
         lines.append("## 一、 核心策略篩選結果矩陣")
         lines.append("")
 
         if not matched:
-            lines.append("> 提示：在當前嚴苛條件下，無標的完全符合所有門檻。建議放寬部分因子或切換策略模式。")
+            lines.append("> 提示：在當前嚴苛條件下，無標的完全符合所有門檻。請參考下方差一項遺珠診斷或切換 `auto_regime` 動態路由。")
             lines.append("")
+            nms = screen_result.get("near_misses") or []
+            if nms:
+                lines.append("## 二、 差一項過關之遺珠診斷（Near-Misses）")
+                for nm in nms[:6]:
+                    note = f" ｜ *提醒：{nm['ontology_note']}*" if nm.get("ontology_note") else ""
+                    lines.append(
+                        f"- **{nm['code']} {nm['name']}**：已過 {nm['passed_count']}/{nm['total_rules']} 項（{nm['passed_summary']}），僅差 **{nm['failed_rule']}**{note}"
+                    )
+                lines.append("")
             return "\n".join(lines)
 
         # 輸出 Markdown 表格
@@ -613,6 +666,18 @@ class UAnalyzeScreener:
             lines.append(f"- **短循環存貨結構**：存銷比軌道 {s.get('inv_ratio_trend')}，最新存貨週轉天數 {days_str}。{reversal_note}")
             lines.append("")
 
+        nms = screen_result.get("near_misses") or []
+        if nms:
+            lines.append("---")
+            lines.append("## 三、 差一項過關之遺珠診斷（Near-Misses — 避免機械式過濾誤殺）")
+            lines.append("")
+            for nm in nms[:6]:
+                note = f" ｜ *商業模式提醒：{nm['ontology_note']}*" if nm.get("ontology_note") else ""
+                lines.append(
+                    f"- **{nm['code']} {nm['name']}**（{nm['business_model']}）：已過 {nm['passed_count']}/{nm['total_rules']} 項（{nm['passed_summary']}），僅差 **{nm['failed_rule']}**{note}"
+                )
+            lines.append("")
+
         return "\n".join(lines)
 
 
@@ -620,7 +685,7 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="UAnalyze Screener Engine")
     parser.add_argument("--strategy", type=str, default="cheat_tool", 
-                        choices=["cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
+                        choices=["auto_regime", "cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
                         help="選股策略模式")
     parser.add_argument("--pool", type=str, default="focus", help="股票池：focus, all, 或代碼清單如 '2467,6187,6274'")
     parser.add_argument("--min-contract", type=float, default=None, help="合約負債季增率門檻 (百分比)")

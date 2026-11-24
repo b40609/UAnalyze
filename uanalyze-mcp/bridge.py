@@ -287,6 +287,62 @@ def handle_request():
             else:
                 print(format_markdown(rep, show_details=len(codes) if codes else 5))
 
+        elif tool_name == "uanalyze_market_regime":
+            from holdings.regime import build_regime_html, compute_regime_snapshot, format_regime_markdown, sync_regime_data
+            from holdings.store import Store
+            store = Store()
+            if bool(args.get("update", False)):
+                width_days = int(args.get("width_days", 25))
+                sync_regime_data(store, width_days=width_days, log=lambda *_: None)
+            snap = compute_regime_snapshot(store, save=True)
+            if bool(args.get("html", False)):
+                build_regime_html(store)
+            fmt = str(args.get("format", "markdown")).strip()
+            if fmt == "json":
+                print(json.dumps(snap, ensure_ascii=False))
+            else:
+                print(format_regime_markdown(snap))
+
+        elif tool_name == "uanalyze_strategy_router":
+            from holdings.router import format_router_markdown, run_router
+            from holdings.store import Store
+            store = Store()
+            ov = (args.get("override_playbook") or "").strip() or None
+            limit = max(1, min(50, int(args.get("limit", 15))))
+            res = run_router(store, override_playbook=ov, limit=limit)
+            fmt = str(args.get("format", "markdown")).strip()
+            if fmt == "json":
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_router_markdown(res))
+
+        elif tool_name == "uanalyze_causal_dcf":
+            from holdings.card import build_card, market_metrics, to_markdown
+            from holdings.store import Store
+            code = str(args.get("stock_code", "")).strip()
+            store = Store()
+            c = build_card(code, store, m=market_metrics(store, code))
+            fmt = str(args.get("format", "markdown")).strip()
+            if fmt == "json":
+                print(json.dumps({
+                    "code": c.get("code"), "name": c.get("name"), "industry": c.get("industry"),
+                    "close": c.get("close"), "lynch": c.get("lynch"),
+                    "business_model": c.get("business_model"), "dcf": c.get("dcf"),
+                    "dcf_causal": c.get("dcf_causal"),
+                }, ensure_ascii=False))
+            else:
+                print(to_markdown(c, mode="pro"))
+
+        elif tool_name == "uanalyze_regime_backtest":
+            from holdings.backtest import format_backtest_markdown, run_crash_parameter_backtest
+            from holdings.store import Store
+            rep = run_crash_parameter_backtest(Store())
+            fmt = str(args.get("format", "markdown")).strip()
+            if fmt == "json":
+                print(json.dumps(rep, ensure_ascii=False))
+            else:
+                print(format_backtest_markdown(rep))
+
         elif tool_name == "uanalyze_peer_matrix":
             from uanalyze_peer_analyzer import UAnalyzePeerAnalyzer
             analyzer = UAnalyzePeerAnalyzer()

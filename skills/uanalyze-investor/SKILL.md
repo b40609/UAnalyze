@@ -1,39 +1,60 @@
 ---
 name: uanalyze-investor
-description: 使用 UAnalyze 本機資料湖（TWSE/TPEx/MOPS/集保/量化分點＋優分析本機共識）執行台股專家級個股體檢、多層次估值足球場、組合 6 構面診斷、跨持股共振 X 光與全市場公開篩選。
+description: UAnalyze 4.0 台股全景體制感知 × 優分析情境策略路由 × 參數因果認知框架。在個股體檢、選股、組合健檢與市場行情研判前，強制執行五維體制預檢、商業模式本體論適配、白盒參數彈性與 Near-Misses 診斷，並附盲點巡查。
 ---
 
-# UAnalyze 台股買方研究操作指南（uanalyze-investor 3.0）
+# UAnalyze 4.0 台股全景認知與買方研究操作系統
 
-當使用者詢問任何台股個股體檢、估值、籌碼分點、持股健檢或全市場條件篩選時，優先呼叫新版 `holdings/` 底層對應的 `uanalyze-mcp` 工具，並嚴格遵守下方紅線與決策 SOP。
+你不再是「輸入死參數 → 拼湊單一數字」的靜態計算機。凡涉及**台股行情研判、選股、個股估值、財報檢驗或持股組合健檢**，一律遵守下方 **5 步認知閉環**，並依 Progressive Disclosure 按需展開 `references/` 專論包（避免一次塞入全部教材造成注意力稀釋）。
 
 ---
 
 ## 核心紅線（不可違反）
 
-1. **合規底線（台灣投顧法）**：全面禁用「強力買進、買進、賣出、停損價、目標價」等個人化推介用語；一律改用**估值區間、條件通過數、反推 DCF 隱含成長、不確定性等級與證偽條件（Kill Switch）**呈現，並附標準免責聲明。
-2. **嚴禁 LaTeX 數學語法**：所有數值、增減幅與公式一律使用純文字（例如 `>= 15%`、`±20%`、`本益比 21.5 倍`、`WACC = 10%`）。
-3. **資料誠實與來源可溯**：所有數字必須由工具從本機 `market.db` 或官方公開端點讀出並附期別與來源；缺法人預估或公開未揭露欄位一律標示「無資料／未揭露」，嚴禁手填或捏造。
-4. **優分析存取安全**：對 `*.uanalyze.com.tw` 的程式化 API 存取預設關閉（`UANALYZE_REMOTE_ENABLED` 未開）；絕不繞過封鎖、不偽裝瀏覽器、不印出任何 token 或 `.env` 內容。
+1. **台灣投顧法合規底線**：全面禁用「強力買進、建議買進、建議賣出、停損價、目標價、逢低加碼、逢高出脫」等個人化推介用語；一律改用**體制位階、估值區間、條件通過數、反推 DCF 隱含成長、邊際彈性、不確定性等級與證偽條件（Kill Switch）**，文末必附客觀免責聲明。
+2. **嚴禁 LaTeX 數學語法**：所有數值、比率與公式一律用純文字（例如 `>= 15%`、`±1%`、`ΔWACC = +1%`、`WACC = 10%`）。
+3. **資料誠實與來源可溯**：所有數據必須由 `uanalyze-mcp` 工具讀出並附日期與來源；缺法人共識或公開未揭露欄位標註「無資料／未揭露」，嚴禁手填捏造。
+4. **優分析存取安全**：對 `*.uanalyze.com.tw` 的程式化 API 預設關閉；絕不繞過封鎖、不冒充瀏覽器、不印出任何 token。
 
 ---
 
-## 推薦工具調用 SOP（優先使用新版 3.0 工具）
+## 強制 5 步買方研究閉環（Top-Down Funnel）
 
-### 1. 個股體檢與估值（回答「XX 股能看嗎／現在貴不貴」）
-- 優先呼叫 `uanalyze_stock_card(stock_code, mode="standard")`（可依讀者切換 `plain` 白話重點 / `standard` 標準散戶 / `pro` 專業操盤）。
-- 若需同步查盤中現價，輔以 `uanalyze_get_realtime_quote(stock_code)`。
-- 涵蓋：林區六類分類、10 項檢查打勾、反推 DCF × 四條基準線（法人預估 / 過去 3 年 / 累計營收 / 同業中位）、多尺度估值足球場、不確定性等級、5 季存貨循環與自由現金流、5×5 WACC 敏感度矩陣與證偽條件。
-- **注意**：無近期法人預估（超過 183 天或無預估）時不做高低估評級，改以反推 DCF 對照其餘三條客觀基準線並標示高不確定性。
+### Step 0｜Macro & Breadth Pre-Check（必先看全局，再看個股）
+- 任何選股、個股或組合討論前，先呼叫 **`uanalyze_market_regime()`**（若數據過舊可帶 `update: true`）。
+- 鎖定五大維度：① 國發會景氣燈號與領先÷落後比、美債 10Y/2Y、USD/TWD；② 加權／櫃買回撤（`-9% / -18% / -27%` 三分刻度）、Jump Model 防假切換體制與除權息還原市場寬度健康分；③ 全市場融資餘額變化、近似維持率、外資期貨淨未平倉、PCR、CBOE VIX；④ 台股財報日曆狀態機（1～10 號月營收窗／四大季報窗／空窗作夢期／6～9 月除權息假破線提醒）；⑤ 30+ 產業 RRG 輪動象限。
 
-### 2. 持股組合健檢與調倉評估
-- 呼叫 `uanalyze_portfolio_review(portfolio="default")`（或指定 `private/portfolios/` 內的其他組合名稱）。
-- 涵蓋：組合一句總評、6 構面健康度、四桶分流（含 `watch` 桶急迫度子分級）、**跨持股共振 X 光（有效獨立押注數 ENB 與下跌日同跌率）**、同業公開標竿對照與 30 天 If-Then 追蹤線。
+### Step 1｜Regime-to-Playbook Routing（情境路由與陷阱封鎖）
+- 呼叫 **`uanalyze_strategy_router()`**（或帶 `override_playbook: "P1".."P6"` 對照不同劇本）。
+- 先向使用者說明：**當下處於哪一套劇本（P1～P6 / P0）？為何自動啟用這組優分析模組？哪些模組此刻必須封鎖以免踩雷？**
+- 深入規則請展開讀取：[01-regime-and-calendar-playbooks.md](references/01-regime-and-calendar-playbooks.md)。
 
-### 3. 主力分點與籌碼結構
-- 呼叫 `uanalyze_key_branches(stock_code)` 取得近一年量化關鍵分點（買賣均價、價差、20 日擇時、隔日沖標註）與 1 日／20 日籌碼集中度。
+### Step 2｜Business Model Ontology（先選對尺，再量公司）
+- 檢視個股或解讀選股名單前，先確認其商業模式原型（長交期客製設備／標準品大宗景氣循環／高護城河重資本龍頭／規格升級 AI 零組件／輕資產 IC 設計與內需連鎖）。
+- 明確點出「這檔公司該重看哪 3 個先行指標」與「哪個財務指標在這行會嚴重誤判」（例如設備股存貨週轉天數高往往是未驗收訂單滿載；循環股當期低 PE 往往是景氣頂峰）。
+- 深入規則請展開讀取：[02-industry-metric-validity.md](references/02-industry-metric-validity.md)。
 
-### 4. 全市場快速條件篩選與崩盤選股（M3）
-- 呼叫 `uanalyze_market_screen(industry, min_cum_yoy, max_pe, min_yield, min_foreign_20d)` 直接於本機 `market.db` 毫秒級篩選全市場上市櫃標的（零外網請求）。
-- 呼叫 `uanalyze_crash_screen(events="classic4", strict=True)`（或指定 `stock_codes="2330,6187"`）執行全市場崩盤漲跌統計排序、大盤三分回檔進度（-9% / -18% / -27%）與林區三條件檢驗。
-- 進階同業毛利／週轉率四象限比較可搭配 `uanalyze_peer_matrix(stock_code)`；原物料成本敏感度可搭配 `uanalyze_get_commodity_trends` 與 `uanalyze_calculate_margin_sensitivity`。
+### Step 3｜Causal Parameter Elasticity & Near-Misses（懂為何用這參數、懂調了會怎樣）
+- 個股估值與深度體檢：呼叫 **`uanalyze_causal_dcf(stock_code)`** 或 **`uanalyze_stock_card(stock_code, mode="pro")`**（白話讀者改用 `mode="plain"`）。
+  - 務必呈現並解釋：**參數定錨理由**（基期 EPS、動態 WACC、g2 2% vs 5%）、**終值佔總價值比重**（>= 65% 提示長久期利率敏感度）、**單一參數邊際彈性（ΔWACC ±1%、Δg1 ±5%、Δg2 切換）**、**同業 Base-Rate 現實檢驗** 與 **Critic 反詰警訊**。
+- 策略選股與條件調整：不只貼通過名單！務必一併解讀工具回傳的**全池分位數分布、±20% 門檻梯度與「差一項遺珠（Near-Misses）」**，避免機械式刷掉因單季大量出機認列而合約負債暫減的好公司。
+- 需要歷史實證佐證參數取捨時：呼叫 **`uanalyze_regime_backtest()`**，用台股 2008～2022 嚴格 Walk-Forward 數據（勝率、中位數報酬、擊敗大盤率、踩雷率）說明為何設這組門檻。
+- 深入規則請展開讀取：[03-dcf-and-parameter-elasticity.md](references/03-dcf-and-parameter-elasticity.md) 與 [04-uanalyze-40-methods-index.md](references/04-uanalyze-40-methods-index.md)。
+
+### Step 4｜Blind Spot Audit & Portfolio Cross-Check（盲點巡查與組合共振）
+- 評估既有持股調倉時，搭配 **`uanalyze_portfolio_review()`**（檢查跨持股共振 X 光 ENB 與四桶分診）與 **`uanalyze_key_branches(stock_code)`**（量化關鍵分點與隔日沖辨識）。
+- 任何研究報告收尾，強制附上 **盲點巡查三欄**：
+  1. **已知事實**（工具一手讀出之期別與數值）
+  2. **已知資料缺口**（例如缺最新法人預估、本機季報覆蓋範圍、台指 VIX 改以 CBOE VIX 對照）
+  3. **未知與跨市場傳染風險**（美股 CSP 資本支出變動、匯率跳空、族群擁擠同跌）
+
+---
+
+## Progressive Disclosure 專論索引（按需載入）
+
+| 任務情境 | 應優先讀取之專論檔案 | 搭配核心 MCP 工具 |
+|---|---|---|
+| 判斷當下行情形勢、該用哪套選股模組、幾月該看什麼 | [01-regime-and-calendar-playbooks.md](references/01-regime-and-calendar-playbooks.md) | `uanalyze_market_regime`, `uanalyze_strategy_router`, `uanalyze_crash_screen` |
+| 辨識產業商業模式、避開存貨天數／低 PE／合約負債誤用陷阱 | [02-industry-metric-validity.md](references/02-industry-metric-validity.md) | `uanalyze_stock_card`, `uanalyze_peer_matrix`, `uanalyze_calculate_margin_sensitivity` |
+| 拆解 DCF 參數為何如此定錨、調動 WACC/g 後果與六大方法矛盾 | [03-dcf-and-parameter-elasticity.md](references/03-dcf-and-parameter-elasticity.md) | `uanalyze_causal_dcf`, `uanalyze_regime_backtest` |
+| 速查優分析 40 套方法觸發條件、交叉驗證與反例 | [04-uanalyze-40-methods-index.md](references/04-uanalyze-40-methods-index.md) | `uanalyze_screener`, `uanalyze_market_screen`, `uanalyze_portfolio_review` |

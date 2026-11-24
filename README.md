@@ -19,6 +19,8 @@
 | **優分析法人共識自動帶入** | **選用（需個人帳號）** | 在本機 Edge 手動登入一次你自己的優分析付費帳號，盤後循序低頻（每檔間隔 15～45 秒）讀取年度／季度法人 EPS 共識與上下修，自動併入體檢卡與估值模型。 |
 | **AI Agent 對話研究（MCP 3.0）** | **立即可用** | 掛載 `uanalyze-mcp/server.js` 到 Claude Desktop、Claude Code 或 Cursor，直接用自然語言問個股體檢、篩選或組合診斷。 |
 | **崩盤漲跌統計全市場排序（M3）** | **立即可用** | 以 TWSE／TPEx 官方歷史收盤＋官方除權息／減資表精算 4 次（2008／2011／2015／2018）或 6 次（加 2020／2022）崩盤後 1 年還原反彈，提供**全市場 1,900+ 檔降冪排序**、大盤三分回檔進度（-9%／-18%／-27%）、歷史 4 中 3 勝率＋單次扭曲排除與獨立互動網頁（補齊優分析只能單檔看的缺口）。 |
+| **4.0 五維全景體制與動態策略路由** | **立即可用** | 100% 免費官方公開源（國發會 6099／TWSE／TPEx／期交所／美財政部／CBOE VIX）合成五維全景雷達（含 Jump Model 防假切換體制、除權息還原市場寬度分與 30+ 產業 RRG 輪動），自動路由 P1～P6 優分析劇本、標紅封鎖陷阱模組，並輸出 ±20% 門檻梯度、差一項遺珠（Near-Misses）與 Walk-Forward 歷史參數回測實證。 |
+| **4.0 商業模式本體論與白盒因果 DCF** | **立即可用** | 內建五大台股商業模式指標有效性字典（辨識設備股存貨天數／循環股低 PE 誤判陷阱），並為 DCF 加上參數定錨理由、終值比重、ΔWACC／Δg1／Δg2 邊際彈性模擬、同業 Base-Rate 現實檢驗與 Critic 反詰關卡。 |
 
 ---
 
@@ -134,6 +136,9 @@ python -X utf8 -m holdings.build
 | 查詢任意個股三版本體檢卡（自動補公開資料） | `python -X utf8 -m holdings.card 2330 --fetch --mode all` |
 | 作弊工具／訂單能見度／ROIC／崩盤策略選股 | `python -X utf8 uanalyze_screener.py --strategy cheat_tool --pool focus` |
 | 崩盤漲跌統計全市場更新、三條件排序與互動網頁 | `python -X utf8 -m holdings.crash --update --strict --html` |
+| 4.0 五維全景體制同步與互動工作台（`regime.html`） | `python -X utf8 -m holdings.regime --update --html` |
+| 4.0 動態情境策略路由與全市場遺珠診斷（可覆寫 P1～P6） | `python -X utf8 -m holdings.router [--override P1]` |
+| 4.0 台股歷次崩盤 Walk-Forward 參數消融實證回測 | `python -X utf8 -m holdings.backtest` |
 | 查詢指定個股歷次崩盤還原明細（免重抓） | `python -X utf8 -m holdings.crash --code 2330,6187 --events all6` |
 | 檢視自己持股的歷史崩盤反彈彈性對照 | `python -X utf8 -m holdings.crash --holdings` |
 | 重抓一年逐日分點並重算量化關鍵分點（約 1 小時） | `python -X utf8 -m holdings.branch_update --rescan` |

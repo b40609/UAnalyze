@@ -14,6 +14,7 @@ import datetime as dt
 import io
 import json
 import sys
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -22,6 +23,13 @@ from public_data import PublicHttp, PublicDataError  # noqa: E402
 TWSE = "https://www.twse.com.tw/rwd/zh"
 TPEX = "https://www.tpex.org.tw/www/zh-tw"
 TDCC_1_5 = "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"
+DATAGOV_NDC_6099 = "https://data.gov.tw/api/v2/rest/dataset/6099"
+TAIFEX_OPENAPI = "https://openapi.taifex.com.tw/v1"
+UST_YIELD_CSV = (
+    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+    "daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve&field_tdr_date_value={year}&page&_format=csv"
+)
+CBOE_VIX_CSV = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
 
 
 def num(s):
@@ -530,7 +538,358 @@ class MarketSource:
         raw, _ = self._get(url, d)
         return parse_tpex_capred(raw, url)
 
+    # ── 4.0 全景體制與總經公開來源 ─────────────────────────────────────────
 
-__all__ = ["MarketSource", "PublicDataError", "num", "roc_to_iso",
-           "parse_twse_taiex", "parse_twse_exright", "parse_tpex_exright",
-           "parse_twse_capred", "parse_tpex_capred"]
+    def tpex_index_month(self, month_first: dt.date) -> list[dict]:
+        """TPEx 櫃買指數某月每日開高低收；過去月份永久快取。"""
+        done = (month_first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) <= self.today
+        d = month_first if done else None
+        url = f"{TPEX}/indexInfo/inx?date={slash(month_first)}&response=json"
+        raw, _ = self._get(url, d)
+        return parse_tpex_index(raw, url)
+
+    def twse_fmtqik_month(self, month_first: dt.date) -> list[dict]:
+        """TWSE 市場成交資訊（每日成交金額與股數）；過去月份永久快取。"""
+        done = (month_first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) <= self.today
+        d = month_first if done else None
+        url = f"{TWSE}/afterTrading/FMTQIK?date={ymd(month_first)}&response=json"
+        raw, _ = self._get(url, d)
+        return parse_twse_fmtqik(raw, url)
+
+    def twse_margin_summary(self, d: dt.date) -> dict | None:
+        """TWSE 全市場信用交易統計（MI_MARGN selectType=MS）。"""
+        url = f"{TWSE}/marginTrading/MI_MARGN?date={ymd(d)}&selectType=MS&response=json"
+        raw, _ = self._get(url, d)
+        return parse_twse_margin_summary(raw, d.isoformat(), url)
+
+    def tpex_margin_summary(self, d: dt.date) -> dict | None:
+        """TPEx 上櫃信用交易合計（margin/balance summary）。"""
+        url = f"{TPEX}/margin/balance?date={slash(d)}&response=json"
+        raw, _ = self._get(url, d)
+        t = _tpex_table(raw)
+        if t and t.get("date") and roc_to_iso(t["date"]) != d.isoformat():
+            return None
+        return parse_tpex_margin_summary(raw, d.isoformat(), url)
+
+    def ndc_macro(self) -> list[dict]:
+        """國發會景氣指標及燈號（經由政府資料開放平臺 6099 動態取得最新官方 ZIP）。"""
+        meta_raw, _ = self.http.fetch(DATAGOV_NDC_6099, ttl=24 * 3600)
+        j = _json(meta_raw)
+        dists = (j.get("result") or {}).get("distribution") or []
+        zip_url = next((d.get("resourceDownloadUrl") for d in dists if d.get("resourceDownloadUrl")), None)
+        if not zip_url:
+            raise PublicDataError("政府資料開放平臺 6099 查無國發會景氣指標下載連結")
+        zraw, _ = self.http.fetch(zip_url, ttl=24 * 3600)
+        return parse_ndc_zip(zraw, zip_url)
+
+    def taifex_insti_futures(self) -> list[dict]:
+        """期交所 OpenAPI：三大法人臺股期貨（TX）最新外資淨未平倉口數。"""
+        url = f"{TAIFEX_OPENAPI}/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate"
+        raw, _ = self.http.fetch(url, ttl=6 * 3600)
+        return parse_taifex_insti_futures(raw, url)
+
+    def taifex_pcr(self) -> list[dict]:
+        """期交所 OpenAPI：臺指選擇權 Put/Call 成交量比與未平倉比。"""
+        url = f"{TAIFEX_OPENAPI}/PutCallRatio"
+        raw, _ = self.http.fetch(url, ttl=6 * 3600)
+        return parse_taifex_pcr(raw, url)
+
+    def taifex_fx(self) -> list[dict]:
+        """期交所 OpenAPI：每日 USD/NTD 官方外匯收盤價。"""
+        url = f"{TAIFEX_OPENAPI}/DailyForeignExchangeRates"
+        raw, _ = self.http.fetch(url, ttl=6 * 3600)
+        return parse_taifex_fx(raw, url)
+
+    def us_treasury_yields(self, year: int | None = None) -> list[dict]:
+        """美國財政部官方每日殖利率曲線 CSV（10Y / 2Y）。"""
+        y = year or self.today.year
+        url = UST_YIELD_CSV.format(year=y)
+        ttl = None if y < self.today.year else 12 * 3600
+        raw, _ = self.http.fetch(url, ttl=ttl)
+        return parse_us_treasury_csv(raw, url)
+
+    def cboe_vix(self) -> list[dict]:
+        """CBOE 官方 VIX 每日歷史 CSV。"""
+        raw, _ = self.http.fetch(CBOE_VIX_CSV, ttl=12 * 3600)
+        return parse_cboe_vix_csv(raw, CBOE_VIX_CSV)
+
+
+# ── 解析：4.0 全景體制、總經與情緒公開資料（純函式，離線可測） ───────────────
+
+def _date_any(s: str) -> str:
+    """同時支援 YYYY/MM/DD、YYYY-MM-DD、YYYYMMDD、MM/DD/YYYY（美債/CBOE）與民國日期。"""
+    t = (s or "").strip().rstrip("*")
+    if not t:
+        raise ValueError("空白日期")
+    if "-" in t and len(t) >= 8 and t[:4].isdigit():
+        y, m, d = t.split("-")[:3]
+        return f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+    if "/" in t:
+        parts = ["".join(ch for ch in x if ch.isdigit()) for x in t.split("/")]
+        if len(parts) == 3:
+            if len(parts[0]) == 4:
+                return f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+            if len(parts[2]) == 4:  # MM/DD/YYYY
+                return f"{int(parts[2]):04d}-{int(parts[0]):02d}-{int(parts[1]):02d}"
+    return _roc_any(t)
+
+
+def parse_tpex_index(raw: bytes, src: str) -> list[dict]:
+    """TPEx indexInfo/inx：櫃買指數每日開高低收。"""
+    t = _tpex_table(raw)
+    if not t:
+        return []
+    out = []
+    for r in t.get("data") or []:
+        try:
+            iso = _date_any(r[0])
+        except ValueError:
+            continue
+        cl = num(r[4])
+        if cl is None:
+            continue
+        out.append({"date": iso, "open": num(r[1]), "high": num(r[2]), "low": num(r[3]), "close": cl, "src": src})
+    return out
+
+
+def parse_twse_fmtqik(raw: bytes, src: str) -> list[dict]:
+    """TWSE afterTrading/FMTQIK：每日大盤成交金額（億元）與成交股數（萬股）。"""
+    j = _json(raw)
+    if j.get("stat") != "OK":
+        return []
+    out = []
+    for r in j.get("data") or []:
+        try:
+            iso = _roc_any(r[0])
+        except ValueError:
+            continue
+        vol = num(r[1])
+        amt = num(r[2])
+        out.append({
+            "date": iso,
+            "taiex_vol": round(vol / 1000.0, 1) if vol is not None else None,  # 換算張數
+            "taiex_turnover": round(amt / 1e8, 2) if amt is not None else None,  # 億元
+            "taiex_close": num(r[4]),
+            "src": src,
+        })
+    return out
+
+
+def parse_twse_margin_summary(raw: bytes, date: str, src: str) -> dict | None:
+    """TWSE MI_MARGN selectType=MS：上市全市場融資張數、融券張數與融資金額（仟元）。"""
+    j = _json(raw)
+    if j.get("stat") != "OK":
+        return None
+    for t in j.get("tables") or []:
+        f = t.get("fields") or []
+        if "項目" in f and "今日餘額" in f:
+            idx_today = f.index("今日餘額")
+            res = {"date": date, "sii_margin_shares": None, "sii_short_shares": None,
+                   "sii_margin_amt": None, "src": src}
+            for r in t.get("data") or []:
+                label = str(r[0])
+                v = num(r[idx_today])
+                if "融資(交易單位)" in label:
+                    res["sii_margin_shares"] = v
+                elif "融券(交易單位)" in label:
+                    res["sii_short_shares"] = v
+                elif "融資金額" in label:
+                    res["sii_margin_amt"] = v
+            if res["sii_margin_amt"] is not None or res["sii_margin_shares"] is not None:
+                return res
+    return None
+
+
+def parse_tpex_margin_summary(raw: bytes, date: str, src: str) -> dict | None:
+    """TPEx margin/balance：上櫃全市場融資張數與融資金（仟元）。"""
+    t = _tpex_table(raw)
+    if not t:
+        return None
+    f = t.get("fields") or []
+    idx_bal = f.index("資餘額") if "資餘額" in f else 6
+    res = {"date": date, "otc_margin_shares": None, "otc_margin_amt": None, "src": src}
+    for srow in t.get("summary") or []:
+        label = "".join(str(x) for x in srow[:2])
+        if len(srow) > idx_bal:
+            v = num(srow[idx_bal])
+            if "合計" in label:
+                res["otc_margin_shares"] = v
+            elif "融資金" in label:
+                res["otc_margin_amt"] = v
+    if res["otc_margin_amt"] is None and res["otc_margin_shares"] is None:
+        return None
+    return res
+
+
+def _decode_csv_bytes(raw: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "cp950", "big5"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_ndc_zip(raw: bytes, src: str) -> list[dict]:
+    """解析國發會 6099 官方 ZIP（含景氣指標與燈號、領先／同時／落後構成項目 CSV）。"""
+    zf = zipfile.ZipFile(io.BytesIO(raw))
+    by_ym: dict[str, dict] = {}
+
+    def _ym(s: str) -> str | None:
+        d = "".join(ch for ch in (s or "") if ch.isdigit())
+        if len(d) == 6:
+            return f"{d[:4]}-{d[4:6]}"
+        return None
+
+    def _read_csv(substr: str) -> list[dict]:
+        name = next((n for n in zf.namelist() if substr in n and not n.startswith("schema-")), None)
+        if not name:
+            return []
+        text = _decode_csv_bytes(zf.read(name))
+        return list(csv.DictReader(io.StringIO(text)))
+
+    for r in _read_csv("景氣指標與燈號"):
+        ym = _ym(r.get("Date") or "")
+        if not ym:
+            continue
+        sc = num(r.get("景氣對策信號綜合分數"))
+        by_ym[ym] = {
+            "ym": ym,
+            "score": int(round(sc)) if sc is not None else None,
+            "light": (r.get("景氣對策信號") or "").strip() or None,
+            "lead_idx": num(r.get("領先指標綜合指數")),
+            "lead_notrend": num(r.get("領先指標不含趨勢指數")),
+            "coinc_idx": num(r.get("同時指標綜合指數")),
+            "coinc_notrend": num(r.get("同時指標不含趨勢指數")),
+            "lag_idx": num(r.get("落後指標綜合指數")),
+            "lag_notrend": num(r.get("落後指標不含趨勢指數")),
+            "export_order_idx": None,
+            "semi_equip_import": None,
+            "mfg_inventory": None,
+            "exports_bn": None,
+            "src": src,
+        }
+
+    for r in _read_csv("領先指標構成項目"):
+        ym = _ym(r.get("Date") or "")
+        if ym not in by_ym:
+            continue
+        for k, v in r.items():
+            if "外銷訂單動向指數" in k:
+                by_ym[ym]["export_order_idx"] = num(v)
+            elif "半導體設備進口" in k:
+                by_ym[ym]["semi_equip_import"] = num(v)
+
+    for r in _read_csv("同時指標構成項目"):
+        ym = _ym(r.get("Date") or "")
+        if ym not in by_ym:
+            continue
+        for k, v in r.items():
+            if "海關出口值" in k:
+                by_ym[ym]["exports_bn"] = num(v)
+
+    for r in _read_csv("落後指標構成項目"):
+        ym = _ym(r.get("Date") or "")
+        if ym not in by_ym:
+            continue
+        for k, v in r.items():
+            if "製造業存貨價值" in k:
+                by_ym[ym]["mfg_inventory"] = num(v)
+
+    return [by_ym[k] for k in sorted(by_ym)]
+
+
+def parse_taifex_insti_futures(raw: bytes, src: str) -> list[dict]:
+    """期交所 OpenAPI：取出臺股期貨（TX）外資及陸資淨未平倉口數。"""
+    arr = json.loads(raw.decode("utf-8-sig"))
+    out = []
+    for r in arr:
+        if r.get("ContractCode") == "臺股期貨" and r.get("Item") in ("外資", "外資及陸資"):
+            try:
+                iso = _date_any(r.get("Date") or "")
+            except ValueError:
+                continue
+            out.append({
+                "date": iso,
+                "taifex_foreign_net_oi": num(r.get("OpenInterest(Net)")),
+                "src": src,
+            })
+    return out
+
+
+def parse_taifex_pcr(raw: bytes, src: str) -> list[dict]:
+    """期交所 OpenAPI：臺指選擇權 Put/Call Ratio。"""
+    arr = json.loads(raw.decode("utf-8-sig"))
+    out = []
+    for r in arr:
+        try:
+            iso = _date_any(r.get("Date") or "")
+        except ValueError:
+            continue
+        out.append({
+            "date": iso,
+            "taifex_pcr_vol": num(r.get("PutCallVolumeRatio%")),
+            "taifex_pcr_oi": num(r.get("PutCallOIRatio%")),
+            "src": src,
+        })
+    return out
+
+
+def parse_taifex_fx(raw: bytes, src: str) -> list[dict]:
+    """期交所 OpenAPI：USD/NTD 每日外匯收盤價。"""
+    arr = json.loads(raw.decode("utf-8-sig"))
+    out = []
+    for r in arr:
+        try:
+            iso = _date_any(r.get("Date") or "")
+        except ValueError:
+            continue
+        fx = num(r.get("USD/NTD"))
+        if fx is not None:
+            out.append({"date": iso, "usdtwd": fx, "src": src})
+    return out
+
+
+def parse_us_treasury_csv(raw: bytes, src: str) -> list[dict]:
+    """美國財政部每日殖利率曲線 CSV：取 10 Yr 與 2 Yr。"""
+    text = _decode_csv_bytes(raw)
+    out = []
+    for r in csv.DictReader(io.StringIO(text)):
+        try:
+            iso = _date_any(r.get("Date") or "")
+        except ValueError:
+            continue
+        y10 = num(r.get("10 Yr"))
+        y2 = num(r.get("2 Yr"))
+        if y10 is not None or y2 is not None:
+            out.append({"date": iso, "us10y": y10, "us2y": y2, "src": src})
+    out.sort(key=lambda x: x["date"])
+    return out
+
+
+def parse_cboe_vix_csv(raw: bytes, src: str) -> list[dict]:
+    """CBOE VIX 每日歷史 CSV：取收盤 VIX。"""
+    text = _decode_csv_bytes(raw)
+    out = []
+    for r in csv.DictReader(io.StringIO(text)):
+        try:
+            iso = _date_any(r.get("DATE") or r.get("Date") or "")
+        except ValueError:
+            continue
+        v = num(r.get("CLOSE") or r.get("Close"))
+        if v is not None:
+            out.append({"date": iso, "vix": round(v, 2), "src": src})
+    out.sort(key=lambda x: x["date"])
+    return out
+
+
+__all__ = [
+    "MarketSource", "PublicDataError", "num", "roc_to_iso",
+    "parse_twse_taiex", "parse_twse_exright", "parse_tpex_exright",
+    "parse_twse_capred", "parse_tpex_capred",
+    "parse_tpex_index", "parse_twse_fmtqik",
+    "parse_twse_margin_summary", "parse_tpex_margin_summary",
+    "parse_ndc_zip", "parse_taifex_insti_futures",
+    "parse_taifex_pcr", "parse_taifex_fx",
+    "parse_us_treasury_csv", "parse_cboe_vix_csv",
+]

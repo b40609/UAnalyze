@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UAnalyze 4.0 全景體制與策略路由工作台</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #161b22; --panel-2: #1c222b; --border: #2a323d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+    --good: #3fb950; --warn: #d29922; --bad: #f85149; --mono: "JetBrains Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif;
+         background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.5; }
+  .wrap { max-width: 1400px; margin: 0 auto; padding: 16px 20px 40px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+           border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 16px; gap: 10px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: 0.2px; }
+  .meta { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+  .banner { background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--accent);
+            border-radius: 6px; padding: 12px 16px; margin-bottom: 16px; }
+  .banner.stress { border-left-color: var(--bad); }
+  .banner.warn { border-left-color: var(--warn); }
+  .banner h2 { margin: 0 0 6px; font-size: 15px; }
+  .grid-5 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; }
+  .card h3 { margin: 0 0 8px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+  .kv { display: flex; justify-content: space-between; margin: 4px 0; gap: 8px; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-family: var(--mono); font-weight: 600; text-align: right; }
+  .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+  .tab { background: var(--panel); border: 1px solid var(--border); color: var(--text);
+         padding: 6px 12px; border-radius: 5px; cursor: pointer; font-size: 12px; }
+  .tab:hover { border-color: var(--accent); }
+  .tab.active { background: #1f334d; border-color: var(--accent); color: #fff; font-weight: 600; }
+  .tab .badge { font-size: 10px; background: var(--bad); color: #fff; padding: 1px 5px; border-radius: 3px; margin-left: 4px; }
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; }
+  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+  .list { margin: 0; padding-left: 18px; }
+  .list li { margin: 4px 0; }
+  .trap-box { background: rgba(248,81,73,0.08); border: 1px solid rgba(248,81,73,0.35); border-radius: 6px; padding: 10px 14px; }
+  .ok-box { background: rgba(63,185,80,0.08); border: 1px solid rgba(63,185,80,0.35); border-radius: 6px; padding: 10px 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; background: var(--panel-2); position: sticky; top: 0; }
+  td.num, th.num { text-align: right; font-family: var(--mono); }
+  .scroll-x { overflow-x: auto; }
+  .pill { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; border: 1px solid var(--border); }
+  .pill.lead { border-color: var(--good); color: var(--good); }
+  .pill.imp { border-color: var(--accent); color: var(--accent); }
+  .pill.weak { border-color: var(--warn); color: var(--warn); }
+  .pill.lag { border-color: var(--bad); color: var(--bad); }
+  .section { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; margin-bottom: 16px; }
+  .section h2 { margin: 0 0 10px; font-size: 14px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .muted { color: var(--muted); }
+  footer { margin-top: 20px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--border); padding-top: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap" id="app">載入中...</div>
+<script>
+const DATA = /*__DATA__*/null;
+function esc(s) { return String(s ?? '—').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function fmt(v, suf='') { return (v === null || v === undefined) ? '—' : `${v}${suf}`; }
+function clsNum(v) { if (v === null || v === undefined) return ''; return v > 0 ? 'good' : (v < 0 ? 'bad' : ''); }
+
+let activePid = DATA ? DATA.auto_primary_id : 'P1';
+
+function render() {
+  if (!DATA) { document.getElementById('app').innerHTML = '無資料'; return; }
+  const snap = DATA.snapshot;
+  const syn = snap.synthesis;
+  const d1 = snap.dimensions['1_macro'];
+  const d2 = snap.dimensions['2_breadth_regime'];
+  const d3 = snap.dimensions['3_leverage_sentiment'];
+  const d4 = snap.dimensions['4_calendar'];
+  const d5 = snap.dimensions['5_sector_rotation'];
+  const curRoute = DATA.routes[activePid];
+  const rt = curRoute.routing;
+  const ps = curRoute.primary_screen;
+  const bt = DATA.backtest;
+
+  const stressCls = syn.stress_score >= 60 ? 'stress' : (syn.stress_score >= 40 ? 'warn' : '');
+
+  const tabsHtml = ['P1','P2','P3','P4','P5','P6','P0'].map(pid => {
+    const meta = DATA.playbooks_meta[pid];
+    const isAuto = pid === DATA.auto_primary_id;
+    const isAct = pid === activePid;
+    return `<button class="tab ${isAct ? 'active' : ''}" onclick="setPid('${pid}')">${pid} ${esc(meta.name.replace('劇本',''))}${isAuto ? '<span class="badge">自動主推</span>' : ''}</button>`;
+  }).join('');
+
+  const topRowsHtml = (ps.top_matches || []).map(x => `
+    <tr>
+      <td><b>${esc(x.code)}</b> ${esc(x.name)}</td>
+      <td>${esc(x.industry)}</td>
+      <td class="muted">${esc((x.business_model||'').slice(0,12))}</td>
+      <td class="num">${fmt(x.price)}</td>
+      <td class="num ${clsNum(x.cum_yoy)}">${fmt(x.cum_yoy,'%')}</td>
+      <td class="num ${clsNum(x.yoy)}">${fmt(x.yoy,'%')}</td>
+      <td class="num">${fmt(x.pe)}</td>
+      <td class="num">${fmt(x.pb)}</td>
+      <td class="num">${fmt(x.yield,'%')}</td>
+      <td class="num ${clsNum(x.foreign_20d)}">${fmt(x.foreign_20d)}</td>
+    </tr>`).join('') || '<tr><td colspan="10" class="muted">標準門檻下目前 0 檔，請參考下方放寬梯度與遺珠診斷。</td></tr>';
+
+  const nmHtml = (ps.near_misses || []).map(nm => `
+    <li><b>${esc(nm.code)} ${esc(nm.name)}</b>（${esc(nm.industry)}｜${esc(nm.business_model)}）：已過 ${nm.passed_count}/${nm.total_rules} 項，僅差 <span class="warn">${esc(nm.failed_rule)}</span>${nm.ontology_note ? `<br><span class="muted">↳ 商業模式提醒：${esc(nm.ontology_note)}</span>` : ''}</li>
+  `).join('') || '<li class="muted">無差一項遺珠</li>';
+
+  const secHtml = (d5.sectors || []).slice(0, 15).map(s => {
+    const q = s.rrg_quadrant || '';
+    const pcls = q.startsWith('領先') ? 'lead' : (q.startsWith('改善') ? 'imp' : (q.startsWith('轉弱') ? 'weak' : 'lag'));
+    return `<tr>
+      <td><b>${esc(s.industry)}</b></td>
+      <td class="num">${s.count}</td>
+      <td class="num ${clsNum(s.cum_yoy_median)}">${fmt(s.cum_yoy_median,'%')}</td>
+      <td class="num ${clsNum(s.yoy_median)}">${fmt(s.yoy_median,'%')}</td>
+      <td class="num">${fmt(s.positive_growth_pct,'%')}</td>
+      <td class="num ${clsNum(s.foreign_20d_net_lots)}">${fmt(s.foreign_20d_net_lots)}</td>
+      <td><span class="pill ${pcls}">${esc(q)}</span></td>
+    </tr>`;
+  }).join('');
+
+  const btHtml = bt && bt.ready ? `
+    <div class="scroll-x"><table>
+      <thead><tr><th>策略消融組（Walk-Forward：${esc((bt.walk_forward_events||[]).join('／'))}）</th><th class="num">樣本次數</th><th class="num">6M中位</th><th class="num">1Y中位</th><th class="num">1Y勝率</th><th class="num">勝大盤率</th><th class="num">踩雷率(&lt;=-20%)</th></tr></thead>
+      <tbody>${bt.strategies.map(s => `<tr>
+        <td>${esc(s.name)}</td><td class="num">${s.overall.count}</td>
+        <td class="num ${clsNum(s.overall.med_6m)}">${fmt(s.overall.med_6m,'%')}</td>
+        <td class="num ${clsNum(s.overall.med_1y)}"><b>${fmt(s.overall.med_1y,'%')}</b></td>
+        <td class="num">${fmt(s.overall.win_rate_1y,'%')}</td>
+        <td class="num">${fmt(s.overall.beat_taiex_rate_1y,'%')}</td>
+        <td class="num bad">${fmt(s.overall.blowup_rate_1y,'%')}</td>
+      </tr>`).join('')}</tbody>
+    </table></div>` : `<div class="muted">${esc(bt ? bt.error : '尚無回測資料')}</div>`;
+
+  document.getElementById('app').innerHTML = `
+    <header>
+      <h1>UAnalyze 4.0 全景體制雷達 × 動態策略路由工作台</h1>
+      <div class="meta">基準日 ${esc(snap.asof_date)} ｜ 生成 ${esc(snap.generated_at)} ｜ 全市場 ${curRoute.universe_meta.universe_size} 檔</div>
+    </header>
+
+    <div class="banner ${stressCls}">
+      <h2>${esc(syn.headline)}</h2>
+      <div class="muted">建議動態 WACC：<b>${(10 + (syn.wacc_adj_pct||0)).toFixed(1)}%</b>（溢酬 ${syn.wacc_adj_pct >= 0 ? '+' : ''}${syn.wacc_adj_pct}%）｜依據：${esc((syn.reasons||[]).join('；'))}</div>
+    </div>
+
+    <div class="grid-5">
+      <div class="card">
+        <h3>1. 總經與利率匯率</h3>
+        <div class="kv"><span class="k">國發會燈號 (${esc(d1.ndc.ym)})</span><span class="v">${esc(d1.ndc.light)}燈 ${fmt(d1.ndc.score,'分')}</span></div>
+        <div class="kv"><span class="k">領先÷落後比</span><span class="v">${fmt(d1.ndc.lead_lag_ratio)}</span></div>
+        <div class="kv"><span class="k">外銷訂單動向</span><span class="v">${fmt(d1.ndc.export_order_idx)}</span></div>
+        <div class="kv"><span class="k">美債 10Y / 2Y</span><span class="v">${fmt(d1.rates.us10y_pct,'%')} / ${fmt(d1.rates.us2y_pct,'%')}</span></div>
+        <div class="kv"><span class="k">USD / TWD</span><span class="v">${fmt(d1.fx.usdtwd)}</span></div>
+      </div>
+      <div class="card">
+        <h3>2. 大盤體制與寬度</h3>
+        <div class="kv"><span class="k">加權回撤 (三分刻度)</span><span class="v ${clsNum(d2.taiex.drawdown_pct)}">${fmt(d2.taiex.drawdown_pct,'%')} (第${d2.taiex.tranches_hit||0}段)</span></div>
+        <div class="kv"><span class="k">Jump Model 體制</span><span class="v">${esc(d2.jump_model.state_label)} (${d2.jump_model.streak_days||0}日)</span></div>
+        <div class="kv"><span class="k">市場寬度健康分</span><span class="v">${fmt(d2.breadth.health_score,'/100')}</span></div>
+        <div class="kv"><span class="k">站上 20MA 比例</span><span class="v">${fmt(d2.breadth.above_ma20_pct,'%')}</span></div>
+        <div class="kv"><span class="k">櫃買相對加權 1M</span><span class="v ${clsNum(d2.otc_vs_sii_1m_pct)}">${fmt(d2.otc_vs_sii_1m_pct,'%')}</span></div>
+      </div>
+      <div class="card">
+        <h3>3. 槓桿與恐慌情緒</h3>
+        <div class="kv"><span class="k">全市場融資餘額</span><span class="v">${fmt(d3.margin.total_margin_bn,'億')}</span></div>
+        <div class="kv"><span class="k">融資 5D / 20D</span><span class="v">${fmt(d3.margin.chg_5d_pct,'%')} / ${fmt(d3.margin.chg_20d_pct,'%')}</span></div>
+        <div class="kv"><span class="k">推估維持率</span><span class="v">${fmt(d3.margin.est_maintenance_ratio_pct,'%')}</span></div>
+        <div class="kv"><span class="k">外資期貨淨未平倉</span><span class="v ${clsNum(d3.taifex_foreign_net_oi.contracts)}">${fmt(d3.taifex_foreign_net_oi.contracts,'口')}</span></div>
+        <div class="kv"><span class="k">CBOE VIX (5D高)</span><span class="v bad">${fmt(d3.vix.close)} (${fmt(d3.vix.peak_5d)})</span></div>
+      </div>
+      <div class="card">
+        <h3>4. 台股財報日曆</h3>
+        <div class="kv"><span class="k">月內窗口</span><span class="v">${esc(d4.monthly_window.id)}</span></div>
+        <div class="kv"><span class="k">財報窗口</span><span class="v">${esc(d4.earnings_window.label.slice(0,14))}</span></div>
+        <div class="kv"><span class="k">季節性</span><span class="v">${esc(d4.seasonality.label.slice(0,12))}</span></div>
+        <div class="kv"><span class="k">除權息失真提醒</span><span class="v">${d4.ex_dividend_distortion_warning ? '已啟動還原修正' : '非密集除息月'}</span></div>
+      </div>
+      <div class="card">
+        <h3>5. 產業輪動摘要</h3>
+        <div class="kv"><span class="k">統計產業數</span><span class="v">${fmt(d5.total_industries,'個')}</span></div>
+        <div class="kv"><span class="k">基本面領頭</span><span class="v">${esc((d5.top_fundamental||[])[0]?.industry)}</span></div>
+        <div class="kv"><span class="k">RRG 領先數</span><span class="v good">${(d5.rrg_leading||[]).length} 族群</span></div>
+        <div class="kv"><span class="k">RRG 改善數</span><span class="v">${(d5.rrg_improving||[]).length} 族群</span></div>
+        <div class="kv"><span class="k">營收基準月</span><span class="v">${esc(d5.rev_date)}</span></div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>動態情境策略路由器（點選按鈕可切換覆寫劇本對照）</h2>
+      <div class="tabs">${tabsHtml}</div>
+      <div class="split">
+        <div class="ok-box">
+          <b>【啟用主力模組】${esc(rt.primary.id)} ${esc(rt.primary.name)}</b>
+          <ul class="list">${rt.primary.active_modules.map(m => `<li>${esc(m)}</li>`).join('')}</ul>
+        </div>
+        <div class="trap-box">
+          <b>【自動封鎖／警戒陷阱】</b>
+          <ul class="list">${rt.blocked_traps.map(t => `<li><b>${esc(t.module)}</b>：${esc(t.why)}</li>`).join('')}</ul>
+        </div>
+      </div>
+      <div class="muted" style="margin-bottom:8px">
+        <b>${esc(ps.title)}</b> ｜ 門檻梯度：收緊 20% <b>${ps.ladder.tight.count}</b> 檔 ｜ 標準 <b>${ps.ladder.standard.count}</b> 檔 ｜ 放寬 20% <b>${ps.ladder.relax.count}</b> 檔
+      </div>
+      <div class="scroll-x">
+        <table>
+          <thead><tr><th>標的</th><th>產業</th><th>商業模式</th><th class="num">現價</th><th class="num">累計年增</th><th class="num">單月年增</th><th class="num">PE</th><th class="num">PB</th><th class="num">殖利率</th><th class="num">外資20D</th></tr></thead>
+          <tbody>${topRowsHtml}</tbody>
+        </table>
+      </div>
+      <h3 style="margin:14px 0 6px;font-size:13px;color:var(--warn)">差一項過關遺珠診斷（Near-Misses）</h3>
+      <ul class="list">${nmHtml}</ul>
+    </div>
+
+    <div class="section">
+      <h2>全市場產業基本面與 RRG 輪動熱圖（前 15 產業）</h2>
+      <div class="scroll-x"><table>
+        <thead><tr><th>產業</th><th class="num">家數</th><th class="num">累計營收中位</th><th class="num">單月中位</th><th class="num">成長佔比</th><th class="num">外資20D(張)</th><th>RRG 象限</th></tr></thead>
+        <tbody>${secHtml}</tbody>
+      </table></div>
+    </div>
+
+    <div class="section">
+      <h2>Walk-Forward 歷史崩盤參數消融實證（2015～2022 嚴格無前視偏差）</h2>
+      ${btHtml}
+    </div>
+
+    <div class="section">
+      <h2>盲點巡查（Blind Spot Audit）</h2>
+      <div class="split">
+        <div><b>已知資料缺口</b><ul class="list">${curRoute.blind_spot_audit.known_gaps.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>
+        <div><b>未知與跨市場傳染風險</b><ul class="list">${curRoute.blind_spot_audit.unknown_risks.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>
+      </div>
+    </div>
+
+    <footer>${esc(snap.disclaimer)}</footer>
+  `;
+}
+function setPid(p) { activePid = p; render(); }
+render();
+</script>
+</body>
+</html>

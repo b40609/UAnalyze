@@ -21,6 +21,7 @@ import statistics
 import sys
 from pathlib import Path
 
+from .ontology import classify_business_model, dcf_causal_probe
 from .portfolio import PRIVATE
 from .store import Store
 
@@ -564,7 +565,7 @@ def valuation_football_field(c: dict, store: Store, m: dict | None = None) -> di
             cands = [x for x in (d.get("past_cagr"), (c.get("revenue") or {}).get("cum_yoy"), ind.get("cum_yoy_median")) if x is not None]
             gm = max(-5.0, min(18.0, statistics.median(cands))) if cands else 5.0
             glo, ghi = max(-10.0, gm - 6.0), min(25.0, gm + 6.0)
-            note = f"無法人預估：以歷史／同業基準線中位 {gm:.1f}% 試算（保守 WACC 11% ～ 樂觀 9%，僅供參考非目標價）"
+            note = f"無法人預估：以歷史／同業基準線中位 {gm:.1f}% 試算（保守 WACC 11% ～ 樂觀 9%，僅供客觀試算參考）"
             kind = "dcf_base"
         add_bar("dcf", "情境 DCF 區間",
                 dcf_value(base, glo / 100.0, g2, 0.11, GT),
@@ -608,7 +609,7 @@ def dcf_sensitivity(c: dict) -> dict | None:
         "waccs": waccs, "growths": growths, "rows": rows, "base_eps": base, "g6_10": d.get("g6_10") or 2.0,
         "has_consensus": has_cons,
         "note": (f"以每股參數 {base}、第 6～10 年 {d.get('g6_10') or 2:.0f}%、永續 2% 試算；"
-                 + ("成長軸以法人預估為中心" if has_cons else "無法人預估，成長軸僅以市場隱含／歷史成長展開試算，非目標價")),
+                 + ("成長軸以法人預估為中心" if has_cons else "無法人預估，成長軸僅以市場隱含／歷史成長展開試算，供區間參照")),
     }
 
 
@@ -841,6 +842,30 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
     }
 
 
+def _peer_growth_samples(store: Store, industry: str | None) -> list[float]:
+    if not industry:
+        return []
+    rev_date = store.latest_date("revenue")
+    if not rev_date:
+        return []
+    return [
+        float(r["cum_yoy"])
+        for r in store.db.execute("SELECT cum_yoy FROM revenue WHERE date=? AND industry=?", (rev_date, industry))
+        if r["cum_yoy"] is not None
+    ]
+
+
+def _load_regime_context() -> dict | None:
+    snap_f = PRIVATE / "data" / "regime_snapshot.json"
+    if not snap_f.exists():
+        return None
+    try:
+        j = json.loads(snap_f.read_text(encoding="utf-8"))
+        return j.get("synthesis")
+    except Exception:
+        return None
+
+
 def build_card(code: str, store: Store | None = None, ua: dict | None = None, m: dict | None = None,
                ind_cache: dict | None = None) -> dict:
     store = store or Store()
@@ -863,6 +888,51 @@ def build_card(code: str, store: Store | None = None, ua: dict | None = None, m:
     c["sensitivity"] = dcf_sensitivity(c)
     c["kill_switches"] = kill_switches(c, m)
     c["plain"] = plain_view(c, m)
+
+    # 4.0 因果認知升級：商業模式本體論適配 × DCF 參數定錨、終值比重、邊際彈性與 Base-Rate 檢驗
+    cls = (c.get("lynch") or {}).get("class", "無法判斷")
+    bm = classify_business_model(code, ind, cls, c.get("fin"))
+    c["business_model"] = bm
+
+    d = c.get("dcf") or {}
+    base_eps = d.get("base_eps")
+    base_how = d.get("base_how") or ""
+    g2_pct = d.get("g6_10") or (5.0 if cls == "快速成長" else 2.0)
+    # 若無優分析共識但有交易所正本益比，以現時隱含近四季 EPS 進行公開透明試算
+    if base_eps is None and c.get("close"):
+        p_now = (c.get("pe_pos") or {}).get("pe") or _mv(m, "pe")
+        if p_now and p_now > 0:
+            base_eps = round(c["close"] / p_now, 2)
+            base_how = f"無法人預估，由最新收盤÷交易所本益比（{p_now} 倍）推算近四季 EPS"
+
+    if d.get("consensus_cagr") is not None:
+        g1_anchor, g1_src = d["consensus_cagr"], "近期法人共識年化預估"
+    elif d.get("implied") is not None:
+        g1_anchor, g1_src = d["implied"], "市場反推隱含成長率（無法人共識基準）"
+    elif d.get("past_cagr") is not None:
+        g1_anchor, g1_src = d["past_cagr"], "過去 3 年實際 EPS 複合成長"
+    elif (c.get("revenue") or {}).get("cum_yoy") is not None:
+        g1_anchor, g1_src = max(-10.0, min(30.0, c["revenue"]["cum_yoy"])), "最新累計月營收年增（夾在 -10%～30% 試算）"
+    else:
+        g1_anchor, g1_src = 8.0, "缺少成長基準，預設 8% 僅供邊際彈性示範"
+
+    c["dcf_causal"] = dcf_causal_probe(
+        code=code,
+        close=c.get("close"),
+        base_eps=base_eps,
+        base_how=base_how,
+        lynch_class=cls,
+        industry=ind,
+        g1_anchor_pct=g1_anchor,
+        g1_anchor_source=g1_src,
+        g2_pct=g2_pct,
+        r_pct=R * 100.0,
+        gt_pct=GT * 100.0,
+        implied_pct=d.get("implied"),
+        business_model=bm,
+        peer_growth_samples=_peer_growth_samples(store, ind),
+        regime_context=_load_regime_context(),
+    )
     return c
 
 
@@ -870,6 +940,8 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict
     store = store or Store()
     nm = store.names().get(code, {})
     px = store.series("prices", code, 1)
+    if not px:
+        px = store.series("market_quotes", code, 1) or store.series("crash_prices", code, 1)
     close = px[-1]["close"] if px else None
     per = store.series("per", code, 1)
     pb = per[-1]["pb"] if per else None
@@ -949,7 +1021,7 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict
 def to_markdown(c: dict, mode: str = "standard") -> str:
     """產出三種讀者版本體檢卡：plain（完全小白）、standard（一般散戶）、pro（專業操盤手）。皆不含買賣字眼。"""
     na = lambda x: "—" if x is None else x
-    disclaimer = "※ 免責聲明：本卡片純屬公開歷史資料與量化公式之客觀呈現，不含任何買進、賣出或目標價建議，投資決策請自行獨立判斷。"
+    disclaimer = "※ 免責聲明：本卡片純屬公開歷史資料與量化公式之客觀呈現，不含任何個人化買賣推介或單一價位預估，投資決策請自行獨立判斷。"
 
     if mode == "plain":
         pl = c.get("plain") or {}
@@ -1003,7 +1075,7 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
               f"最新累計營收年增 {na((c.get('revenue') or {}).get('cum_yoy'))}%｜同產業中位數 {na(ib.get('cum_yoy_median'))}%"]
     ff = c.get("football")
     if ff:
-        L += ["", f"**估值足球場區間對照**（目前股價 {ff['current']} 元，非目標價）"]
+        L += ["", f"**估值足球場區間對照**（目前股價 {ff['current']} 元，客觀區間參照）"]
         for b in ff["bars"]:
             L.append(f"- {b['label']}：{b['low']} ～ {b['high']} 元（中位 {b['mid']} 元；{b['note']}）")
     f = c.get("forward") or {}
@@ -1038,7 +1110,49 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
         else:
             L.append(f"- 自由現金流：{fn.get('fcf_note') or '無'}")
 
+    bm = c.get("business_model")
+    if bm:
+        L += [
+            "",
+            f"**商業模式本體論與指標適配**：{bm['label']}",
+            f"- 歸類依據：{bm['match_reason']}",
+            "- 本業最核心先行指標：" + "；".join(bm["core_metrics"]),
+        ]
+        for inv in bm.get("invalid_or_inverse_metrics") or []:
+            L.append(f"- 【此行失效／反向指標警訊】**{inv['metric']}**：{inv['why']}")
+
     if mode == "pro":
+        dc = c.get("dcf_causal")
+        if dc and dc.get("applicable"):
+            bd = dc.get("tv_breakdown") or {}
+            pr = dc.get("parameter_rationale") or {}
+            L += [
+                "",
+                "**DCF 參數因果定錨與邊際彈性探針（為何用此參數 × 調整後果）**",
+                f"- 基準試算拆解：總值 {na(bd.get('total'))} 元 ＝ 前 5 年現值 {na(bd.get('pv_1_5'))} ＋ 第 6～10 年 {na(bd.get('pv_6_10'))} ＋ 終值現值 {na(bd.get('pv_tv'))}（**終值佔比 {na(bd.get('tv_share_pct'))}%**）",
+                f"- 基期 EPS 定錨：{pr.get('base_eps', '')}",
+                f"- 前 5 年成長基準：{pr.get('g1_anchor', '')}",
+                f"- 第 6～10 年設定：{pr.get('g2_transition', '')}",
+                f"- 折現率 WACC 定錨：{pr.get('wacc_discount', '')}",
+            ]
+            if dc.get("elasticity"):
+                L += [
+                    "",
+                    "| 參數微調情境 | 變動內容 | 試算估值(元) | 估值變動% | 相對現價 | 因果意涵 |",
+                    "| :--- | :--- | ---: | ---: | ---: | :--- |",
+                ]
+                for el in dc["elasticity"]:
+                    L.append(
+                        f"| {el['label']} | {el['param_change']} | {na(el['new_value'])} | "
+                        f"{na(el['delta_pct'])}% | {na(el['vs_close_pct'])}% | {el['interpretation']} |"
+                    )
+            br = dc.get("base_rate") or {}
+            if br.get("available"):
+                L.append(f"- **同產業歷史基準率檢驗（樣本 {br['sample_size']} 家）**：{br['assessment']}")
+            if dc.get("critic_flags"):
+                L += ["- **Critic 反詰關卡（結構性風險檢驗）**："] + [f"  - {cf}" for cf in dc["critic_flags"]]
+        elif dc and dc.get("reason"):
+            L += ["", f"**DCF 因果檢驗**：{dc['reason']}"]
         sens = c.get("sensitivity")
         if sens:
             L += ["", f"**二維 DCF 敏感度矩陣（WACC × 第 1～5 年成長率）**", f"- {sens['note']}",

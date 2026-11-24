@@ -155,8 +155,8 @@ const TOOLS = [
       properties: {
         strategy: {
           type: "string",
-          enum: ["cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
-          description: "選股策略模式：cheat_tool (作弊工具 ALT+3: 存銷比見頂反轉+訂單轉正), order_visibility (訂單能見度 ALT+4: 合約負債季增>15%), roic_growth (ROIC選股 ALT+5: ROIC>10%+法人上修), revenue_flash (營收快報 ALT+1: 合約負債>10%+ROE>12%), quick_screener (快速選股表), crash_rebound (崩盤選股 ALT+6: 歷史崩盤還原漲幅排序), custom (自訂多因子)"
+          enum: ["auto_regime", "cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
+          description: "選股策略模式：auto_regime (4.0 依當前五維體制自動路由全市場選股與遺珠診斷), cheat_tool (作弊工具 ALT+3: 存銷比見頂反轉+訂單轉正), order_visibility (訂單能見度 ALT+4: 合約負債季增>15%), roic_growth (ROIC選股 ALT+5: ROIC>10%+法人上修), revenue_flash (營收快報 ALT+1: 合約負債>10%+ROE>12%), quick_screener (快速選股表), crash_rebound (崩盤選股 ALT+6: 歷史崩盤還原漲幅排序), custom (自訂多因子)"
         },
         stock_pool: {
           type: "string",
@@ -384,6 +384,53 @@ const TOOLS = [
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
     }
+  },
+  {
+    name: "uanalyze_market_regime",
+    description: "（4.0 核心 Step 0）五維全景市場體制感知雷達：整合國發會景氣燈號與領先÷落後比、美債10Y/2Y與匯率、TAIEX/TPEx回撤與 Jump Model 防假切換體制、除權息還原全市場寬度分、融資維持率/外資期貨/PCR/CBOE VIX、台股財報日曆狀態機與 30+ 產業 RRG 輪動熱圖",
+    inputSchema: {
+      type: "object",
+      properties: {
+        update: { type: "boolean", description: "是否先從免費官方公開端點（TWSE/TPEx/TAIFEX/國發會/美財政部/CBOE）更新五維資料，預設 false" },
+        width_days: { type: "number", description: "更新時回補全市場收盤寬度之交易日數，預設 25" },
+        html: { type: "boolean", description: "是否同步產出互動網頁 private/dashboard/regime.html，預設 false" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
+  },
+  {
+    name: "uanalyze_strategy_router",
+    description: "（4.0 核心 Step 1）動態情境策略路由器：依當下五維全景體制自動路由優分析劇本（P1～P6/P0）、自動執行全市場配適模組交集、標紅當下會誤導之陷阱模組、輸出 ±20% 門檻梯度、差一項遺珠（Near-Misses）診斷與盲點巡查三欄",
+    inputSchema: {
+      type: "object",
+      properties: {
+        override_playbook: { type: "string", enum: ["P1", "P2", "P3", "P4", "P5", "P6", "P0"], description: "選填：手動覆寫劇本代號以進行情境對照（留空則依當前體制自動判斷）" },
+        limit: { type: "number", description: "最多顯示筆數（1～50），預設 15" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
+  },
+  {
+    name: "uanalyze_causal_dcf",
+    description: "（4.0 核心 Step 2-3）商業模式本體論適配 × 白盒 DCF 參數因果定錨、終值比重、ΔWACC/Δg1/Δg2 邊際彈性模擬、同產業 Base-Rate 現實檢驗與 Critic 反詰關卡",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股股票代號，例如 '2330'、'6187'、'2327'" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown（輸出完整專業操盤因果版）" }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_regime_backtest",
+    description: "（4.0 核心 Verification Loop）台股歷次系統性崩盤（2008～2022）Walk-Forward 參數消融回測驗證：實證對比盲目抄底 vs 低價防呆 vs 科技上游 vs Walk-Forward M3 之真實勝率、中位數報酬、擊敗大盤率與踩雷率，並附參數調校敏感度表",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
   }
 ];
 
@@ -431,7 +478,7 @@ rl.on('line', async (line) => {
           protocolVersion: "2024-11-05",
           serverInfo: {
             name: "uanalyze-mcp",
-            version: "3.0.0"
+            version: "4.0.0"
           },
           capabilities: {
             tools: {}

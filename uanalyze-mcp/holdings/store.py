@@ -26,10 +26,21 @@ SCHEMA = {
     "crash_prices": "code TEXT, date TEXT, close REAL, src TEXT",
     "crash_adj": "code TEXT, date TEXT, kind TEXT, pre_close REAL, ref_price REAL, factor REAL, src TEXT",
     "taiex": "date TEXT, open REAL, high REAL, low REAL, close REAL, src TEXT",
+    # 4.0 全景體制與全市場寬度底座表（全市場每日收盤、櫃買指數、大盤信用與衍生品／利率／匯率／VIX、國發會景氣燈號）
+    "market_quotes": "code TEXT, date TEXT, market TEXT, close REAL, volume REAL, src TEXT",
+    "tpex_index": "date TEXT, open REAL, high REAL, low REAL, close REAL, src TEXT",
+    "market_stats": "date TEXT, taiex_turnover REAL, taiex_vol REAL, sii_margin_amt REAL, sii_margin_shares REAL, "
+                    "sii_short_shares REAL, otc_margin_amt REAL, otc_margin_shares REAL, "
+                    "taifex_foreign_net_oi REAL, taifex_pcr_vol REAL, taifex_pcr_oi REAL, "
+                    "usdtwd REAL, us10y REAL, us2y REAL, vix REAL, src TEXT",
+    "macro_ndc": "ym TEXT, score INTEGER, light TEXT, lead_idx REAL, lead_notrend REAL, "
+                 "coinc_idx REAL, coinc_notrend REAL, lag_idx REAL, lag_notrend REAL, "
+                 "export_order_idx REAL, semi_equip_import REAL, mfg_inventory REAL, exports_bn REAL, src TEXT",
 }
 KEYS = {"names": "code", "fetch_log": "kind, market, date", "br_top": "code, date, period, side, rank",
         "br_sum": "code, date, period", "br_daily": "code, branch_id, date",
-        "crash_adj": "code, date, kind", "taiex": "date"}
+        "crash_adj": "code, date, kind", "taiex": "date",
+        "tpex_index": "date", "market_stats": "date", "macro_ndc": "ym"}
 
 # sources 的欄位名 → 資料表欄位名
 RENAME = {"foreign": "foreign_net"}

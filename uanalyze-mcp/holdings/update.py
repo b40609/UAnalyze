@@ -39,6 +39,13 @@ def refresh_names(src: MarketSource, store: Store, today: dt.date, log) -> dt.da
         if got["sii"] and got["otc"]:
             for mkt, rows in got.items():
                 store.upsert("names", [{"code": r["code"], "market": mkt, "name": r["name"]} for r in rows])
+                # 零額外請求：同步保留當日全市場 4 碼普通股收盤與成交量供市場寬度與產業輪動計算
+                mq = [{"code": r["code"], "date": d.isoformat(), "market": mkt,
+                       "close": r.get("close"), "volume": r.get("volume"), "src": r.get("src")}
+                      for r in rows if len(r.get("code") or "") == 4 and (r.get("code") or "").isdigit() and r.get("close") is not None]
+                if mq:
+                    store.upsert("market_quotes", mq)
+                    store.mark("mquotes", mkt, d.isoformat(), len(mq))
             log(f"最近交易日 {d}：上市 {len(got['sii'])} 檔、上櫃 {len(got['otc'])} 檔")
             return d
     return None
