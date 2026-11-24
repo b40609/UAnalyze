@@ -266,7 +266,8 @@ class PublicClient:
                 "peer_method": pool["method"], "data_source": "public"}
 
     def get_crash_statistics(self, stock_code: str):
-        return {"stock_code": stock_code, "error": "崩盤漲跌統計尚未改用 TWSE 歷史股價計算（下一個工作包）"}
+        from holdings.crash import stock_crash_report
+        return stock_crash_report(stock_code)
 
     def get_stock_pool(self):
         out = []

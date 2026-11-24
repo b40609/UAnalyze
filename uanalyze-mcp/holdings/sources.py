@@ -208,10 +208,136 @@ def parse_tpex_per(raw: bytes, date: str, src: str) -> list[dict]:
 
 
 def _roc_any(s: str) -> str:
-    """115年11月20日、115/11/20 → 2026-11-20。"""
-    t = s.replace("年", "/").replace("月", "/").replace("日", "").strip("/")
-    y, m, d = t.split("/")
-    return f"{int(y) + 1911}-{int(m):02d}-{int(d):02d}"
+    """115年11月20日、115/11/20、1070102、980715 → 西元 YYYY-MM-DD。"""
+    s = (s or "").strip()
+    if "/" in s or "年" in s:
+        t = s.replace("年", "/").replace("月", "/").replace("日", "").strip("/")
+        parts = ["".join(ch for ch in x if ch.isdigit()) for x in t.split("/")]
+        y, m, d = parts[0], parts[1], parts[2]
+        return f"{int(y) + 1911:04d}-{int(m):02d}-{int(d):02d}"
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if len(digits) == 8 and digits.startswith(("19", "20")):
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    if len(digits) in (6, 7):
+        y, m, d = digits[:-4], digits[-4:-2], digits[-2:]
+        return f"{int(y) + 1911:04d}-{int(m):02d}-{int(d):02d}"
+    raise ValueError(f"無法解析民國日期：{s}")
+
+
+def parse_twse_taiex(raw: bytes, src: str) -> list[dict]:
+    """TWSE TAIEX/MI_5MINS_HIST：加權股價指數每日開高低收。"""
+    j = _json(raw)
+    if j.get("stat") != "OK":
+        return []
+    out = []
+    for r in j.get("data") or []:
+        try:
+            iso = _roc_any(r[0])
+        except ValueError:
+            continue
+        cl = num(r[4])
+        if cl is None:
+            continue
+        out.append({"date": iso, "open": num(r[1]), "high": num(r[2]), "low": num(r[3]), "close": cl, "src": src})
+    return out
+
+
+def _adj_row(code: str, iso: str, kind: str, pre: float | None, ref: float | None, src: str) -> dict | None:
+    if not code or pre is None or ref is None or pre <= 0 or ref <= 0:
+        return None
+    factor = round(pre / ref, 8)
+    # 排除極端異常資料（單次倍數過於離譜，例如 0.01 倍或 100 倍以上）
+    if not (0.05 <= factor <= 20.0):
+        return None
+    return {"code": code, "date": iso, "kind": kind, "pre_close": pre, "ref_price": ref, "factor": factor, "src": src}
+
+
+def parse_twse_exright(raw: bytes, src: str) -> list[dict]:
+    """TWSE exRight/TWT49U：除權除息計算結果表。"""
+    j = _json(raw)
+    if j.get("stat") != "OK":
+        return []
+    f = j.get("fields") or []
+    i_d = f.index("資料日期") if "資料日期" in f else 0
+    i_c = f.index("股票代號") if "股票代號" in f else 1
+    i_pre = f.index("除權息前收盤價") if "除權息前收盤價" in f else 3
+    i_ref = f.index("除權息參考價") if "除權息參考價" in f else 4
+    out = []
+    for r in j.get("data") or []:
+        try:
+            iso = _roc_any(r[i_d])
+        except ValueError:
+            continue
+        row = _adj_row(str(r[i_c]).strip(), iso, "ex", num(r[i_pre]), num(r[i_ref]), src)
+        if row:
+            out.append(row)
+    return out
+
+
+def parse_tpex_exright(raw: bytes, src: str) -> list[dict]:
+    """TPEx bulletin/exDailyQ：上櫃除權除息歷史表。"""
+    t = _tpex_table(raw)
+    if not t:
+        return []
+    f = t.get("fields") or []
+    i_d = f.index("除權息日期") if "除權息日期" in f else 0
+    i_c = f.index("代號") if "代號" in f else 1
+    i_pre = f.index("除權息前收盤價") if "除權息前收盤價" in f else 3
+    i_ref = f.index("除權息參考價") if "除權息參考價" in f else 4
+    out = []
+    for r in t.get("data") or []:
+        try:
+            iso = _roc_any(r[i_d])
+        except ValueError:
+            continue
+        row = _adj_row(str(r[i_c]).strip(), iso, "ex", num(r[i_pre]), num(r[i_ref]), src)
+        if row:
+            out.append(row)
+    return out
+
+
+def parse_twse_capred(raw: bytes, src: str) -> list[dict]:
+    """TWSE reducation/TWTAUU：上市減資恢復買賣參考價表（民國 100 年起提供）。"""
+    j = _json(raw)
+    if j.get("stat") != "OK":
+        return []
+    f = j.get("fields") or []
+    i_d = f.index("恢復買賣日期") if "恢復買賣日期" in f else 0
+    i_c = f.index("股票代號") if "股票代號" in f else 1
+    i_pre = f.index("停止買賣前收盤價格") if "停止買賣前收盤價格" in f else 3
+    i_ref = f.index("恢復買賣參考價") if "恢復買賣參考價" in f else 4
+    out = []
+    for r in j.get("data") or []:
+        try:
+            iso = _roc_any(r[i_d])
+        except ValueError:
+            continue
+        row = _adj_row(str(r[i_c]).strip(), iso, "capred", num(r[i_pre]), num(r[i_ref]), src)
+        if row:
+            out.append(row)
+    return out
+
+
+def parse_tpex_capred(raw: bytes, src: str) -> list[dict]:
+    """TPEx bulletin/revivt：上櫃減資恢復買賣參考價表。"""
+    t = _tpex_table(raw)
+    if not t:
+        return []
+    f = t.get("fields") or []
+    i_d = f.index("恢復買賣日期") if "恢復買賣日期" in f else 0
+    i_c = f.index("股票代號") if "股票代號" in f else 1
+    i_pre = f.index("最後交易日之收盤價格") if "最後交易日之收盤價格" in f else 3
+    i_ref = f.index("減資恢復買賣開始日參考價格") if "減資恢復買賣開始日參考價格" in f else 4
+    out = []
+    for r in t.get("data") or []:
+        try:
+            iso = _roc_any(r[i_d])
+        except ValueError:
+            continue
+        row = _adj_row(str(r[i_c]).strip(), iso, "capred", num(r[i_pre]), num(r[i_ref]), src)
+        if row:
+            out.append(row)
+    return out
 
 
 def parse_stock_per_month(raw: bytes, code: str, src: str) -> list[dict]:
@@ -370,5 +496,41 @@ class MarketSource:
         raw, _ = self.http.fetch(TDCC_1_5, ttl=12 * 3600)
         return parse_tdcc(raw, codes, TDCC_1_5)
 
+    def taiex_month(self, month_first: dt.date) -> list[dict]:
+        """TWSE 加權指數某月每日開高低收；過去月份永久快取。"""
+        done = (month_first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) <= self.today
+        d = month_first if done else None
+        url = f"{TWSE}/TAIEX/MI_5MINS_HIST?date={ymd(month_first)}&response=json"
+        raw, _ = self._get(url, d)
+        return parse_twse_taiex(raw, url)
 
-__all__ = ["MarketSource", "PublicDataError", "num", "roc_to_iso"]
+    def exright_range(self, market: str, start: dt.date, end: dt.date) -> list[dict]:
+        """區間內全市場官方除權除息表；已結束區間永久快取。"""
+        d = end if end < self.today else None
+        if market == "sii":
+            url = f"{TWSE}/exRight/TWT49U?startDate={ymd(start)}&endDate={ymd(end)}&response=json"
+            raw, _ = self._get(url, d)
+            return parse_twse_exright(raw, url)
+        url = f"{TPEX}/bulletin/exDailyQ?startDate={slash(start)}&endDate={slash(end)}&response=json"
+        raw, _ = self._get(url, d)
+        return parse_tpex_exright(raw, url)
+
+    def capred_range(self, market: str, start: dt.date, end: dt.date) -> list[dict]:
+        """區間內全市場官方減資恢復買賣表（TWSE 自 2011-01-01 起提供）；已結束區間永久快取。"""
+        min_d = dt.date(2011, 1, 1)
+        if end < min_d:
+            return []
+        s = max(start, min_d)
+        d = end if end < self.today else None
+        if market == "sii":
+            url = f"{TWSE}/reducation/TWTAUU?startDate={ymd(s)}&endDate={ymd(end)}&response=json"
+            raw, _ = self._get(url, d)
+            return parse_twse_capred(raw, url)
+        url = f"{TPEX}/bulletin/revivt?startDate={slash(s)}&endDate={slash(end)}&response=json"
+        raw, _ = self._get(url, d)
+        return parse_tpex_capred(raw, url)
+
+
+__all__ = ["MarketSource", "PublicDataError", "num", "roc_to_iso",
+           "parse_twse_taiex", "parse_twse_exright", "parse_tpex_exright",
+           "parse_twse_capred", "parse_tpex_capred"]

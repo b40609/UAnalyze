@@ -343,6 +343,18 @@ class UAnalyzeScreener:
           - 'quick_screener' (快速選股表): 綜合評選輸出完整矩陣
           - 'custom' (自訂因子組合): 依傳入門檻過濾
         """
+        if strategy == "crash_rebound":
+            from holdings.crash import compute_crash_ranking
+            codes = None
+            if stock_pool_type == "focus":
+                codes = [c for c, _ in FOCUS_STOCK_POOL]
+            elif stock_pool_type != "all":
+                codes = [c.strip() for c in stock_pool_type.replace("，", ",").split(",") if c.strip()]
+            rep = compute_crash_ranking(codes=codes, strict=False, limit=50 if codes is None else None)
+            rep["strategy"] = "crash_rebound"
+            rep["strategy_desc"] = "崩盤選股 (ALT+6) - 歷次崩盤低點後 1 年官方還原漲幅排序與林區三條件檢驗"
+            return rep
+
         # 1. 解析策略預設門檻
         strategy_desc = ""
         c_growth = min_contract_liabilities_growth_qoq
@@ -524,6 +536,9 @@ class UAnalyzeScreener:
 
     def generate_markdown_report(self, screen_result: dict) -> str:
         """產出標準化 Markdown 決策矩陣表格（遵守純文字紅線，嚴禁 LaTeX 數學語法）"""
+        if screen_result.get("strategy") == "crash_rebound":
+            from holdings.crash import format_markdown
+            return format_markdown(screen_result)
         strategy_desc = screen_result.get("strategy_desc", "")
         total = screen_result.get("total_scanned", 0)
         matched_count = screen_result.get("matched_count", 0)
@@ -605,7 +620,7 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="UAnalyze Screener Engine")
     parser.add_argument("--strategy", type=str, default="cheat_tool", 
-                        choices=["cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "custom"],
+                        choices=["cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
                         help="選股策略模式")
     parser.add_argument("--pool", type=str, default="focus", help="股票池：focus, all, 或代碼清單如 '2467,6187,6274'")
     parser.add_argument("--min-contract", type=float, default=None, help="合約負債季增率門檻 (百分比)")

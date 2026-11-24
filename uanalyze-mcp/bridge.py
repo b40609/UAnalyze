@@ -257,6 +257,36 @@ def handle_request():
                 L += ["", "※ 純屬本機公開市場數據篩選，非買進推薦。"]
                 print("\n".join(L))
 
+        elif tool_name == "uanalyze_crash_screen":
+            from holdings.crash import compute_crash_ranking, format_markdown, sync_crash_data
+            from holdings.store import Store
+            store = Store()
+            if bool(args.get("update", False)):
+                sync_crash_data(store, event_set="all6", log=lambda *_: None)
+            ev_set = str(args.get("events", "classic4")).strip()
+            if ev_set not in ("classic4", "all6"):
+                ev_set = "classic4"
+            raw_codes = (args.get("stock_codes") or "").strip()
+            codes = [c.strip() for c in raw_codes.replace("，", ",").split(",") if c.strip()] if raw_codes else None
+            limit = None if codes else max(1, min(50, int(args.get("limit", 20))))
+            min_price = float(args["min_price"]) if args.get("min_price") is not None else None
+            rep = compute_crash_ranking(
+                store,
+                event_set=ev_set,
+                codes=codes,
+                tech_only=bool(args.get("tech_only", False)),
+                deep_only=bool(args.get("deep_only", False)),
+                strict=bool(args.get("strict", False)),
+                min_price=min_price,
+                holdings_only=bool(args.get("holdings_only", False)),
+                limit=limit,
+            )
+            fmt = str(args.get("format", "markdown")).strip()
+            if fmt == "json":
+                print(json.dumps(rep, ensure_ascii=False))
+            else:
+                print(format_markdown(rep, show_details=len(codes) if codes else 5))
+
         elif tool_name == "uanalyze_peer_matrix":
             from uanalyze_peer_analyzer import UAnalyzePeerAnalyzer
             analyzer = UAnalyzePeerAnalyzer()

@@ -155,8 +155,8 @@ const TOOLS = [
       properties: {
         strategy: {
           type: "string",
-          enum: ["cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "custom"],
-          description: "選股策略模式：cheat_tool (作弊工具 ALT+3: 存銷比見頂反轉+訂單轉正), order_visibility (訂單能見度 ALT+4: 合約負債季增>15%), roic_growth (ROIC選股 ALT+5: ROIC>10%+法人上修), revenue_flash (營收快報 ALT+1: 合約負債>10%+ROE>12%), quick_screener (快速選股表), custom (自訂多因子)"
+          enum: ["cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
+          description: "選股策略模式：cheat_tool (作弊工具 ALT+3: 存銷比見頂反轉+訂單轉正), order_visibility (訂單能見度 ALT+4: 合約負債季增>15%), roic_growth (ROIC選股 ALT+5: ROIC>10%+法人上修), revenue_flash (營收快報 ALT+1: 合約負債>10%+ROE>12%), quick_screener (快速選股表), crash_rebound (崩盤選股 ALT+6: 歷史崩盤還原漲幅排序), custom (自訂多因子)"
         },
         stock_pool: {
           type: "string",
@@ -362,6 +362,25 @@ const TOOLS = [
         min_yield: { type: "number", description: "選填：殖利率下限 (%)" },
         min_foreign_20d: { type: "number", description: "選填：外資近 20 日累計買超張數下限" },
         limit: { type: "number", description: "最多回傳筆數（1～50），預設 20" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
+    }
+  },
+  {
+    name: "uanalyze_crash_screen",
+    description: "（新版主力 M3）台股崩盤漲跌統計全市場排序與單股查詢：以 TWSE/TPEx 官方歷史日收盤＋官方除權息/減資還原計算 4 次（2008/11/15/18）或 6 次（加 2020/22）大崩盤後 1 年反彈幅度、歷史勝率（排除單次極端扭曲）、大盤三分回檔進度（-9%/-18%/-27%）與林區三條件檢驗",
+    inputSchema: {
+      type: "object",
+      properties: {
+        events: { type: "string", enum: ["classic4", "all6"], description: "歷史崩盤組：classic4（2008/11/15/18，預設）或 all6（加 2020/2022）" },
+        stock_codes: { type: "string", description: "選填：查詢指定股票代號（逗號分隔如 '2330,6187,2467'）；留空則排序全市場" },
+        strict: { type: "boolean", description: "選填：是否套用林區完整三條件交集（科技上游＋歷史勝率達標無扭曲＋本次跌深＋營收正成長合理PE），預設 false" },
+        tech_only: { type: "boolean", description: "選填：是否只顯示科技與硬體上游循環族群，預設 false" },
+        deep_only: { type: "boolean", description: "選填：是否只顯示本次波段跌幅深於大盤之標的，預設 false" },
+        holdings_only: { type: "boolean", description: "選填：是否只檢視本機持股清單之歷史崩盤彈性（空頭換股對照），預設 false" },
+        min_price: { type: "number", description: "選填：最低股價門檻（建議 20 排除低價地雷）" },
+        limit: { type: "number", description: "最多回傳筆數（1～50），預設 20" },
+        update: { type: "boolean", description: "是否先從 TWSE/TPEx 官方更新歷史與近期崩盤資料（首次約 2～3 分鐘，之後快取），預設 false" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
     }

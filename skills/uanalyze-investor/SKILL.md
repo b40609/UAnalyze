@@ -33,6 +33,7 @@ description: 使用 UAnalyze 本機資料湖（TWSE/TPEx/MOPS/集保/量化分�
 ### 3. 主力分點與籌碼結構
 - 呼叫 `uanalyze_key_branches(stock_code)` 取得近一年量化關鍵分點（買賣均價、價差、20 日擇時、隔日沖標註）與 1 日／20 日籌碼集中度。
 
-### 4. 全市場快速條件篩選
+### 4. 全市場快速條件篩選與崩盤選股（M3）
 - 呼叫 `uanalyze_market_screen(industry, min_cum_yoy, max_pe, min_yield, min_foreign_20d)` 直接於本機 `market.db` 毫秒級篩選全市場上市櫃標的（零外網請求）。
+- 呼叫 `uanalyze_crash_screen(events="classic4", strict=True)`（或指定 `stock_codes="2330,6187"`）執行全市場崩盤漲跌統計排序、大盤三分回檔進度（-9% / -18% / -27%）與林區三條件檢驗。
 - 進階同業毛利／週轉率四象限比較可搭配 `uanalyze_peer_matrix(stock_code)`；原物料成本敏感度可搭配 `uanalyze_get_commodity_trends` 與 `uanalyze_calculate_margin_sensitivity`。

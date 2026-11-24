@@ -18,7 +18,7 @@
 | **量化關鍵分點與隔日沖** | **立即可用** | 依過去一年逐日券商分點進出，自動算出每檔買低賣高、具備 20 日擇時能力的關鍵分點與隔日沖常客（補齊優分析無分點籌碼的缺口）。 |
 | **優分析法人共識自動帶入** | **選用（需個人帳號）** | 在本機 Edge 手動登入一次你自己的優分析付費帳號，盤後循序低頻（每檔間隔 15～45 秒）讀取年度／季度法人 EPS 共識與上下修，自動併入體檢卡與估值模型。 |
 | **AI Agent 對話研究（MCP 3.0）** | **立即可用** | 掛載 `uanalyze-mcp/server.js` 到 Claude Desktop、Claude Code 或 Cursor，直接用自然語言問個股體檢、篩選或組合診斷。 |
-| **崩盤漲跌統計全市場排序（M3）** | **僅方法庫（待開發）** | 4 次歷史崩盤反彈勝率與「大盤每跌 9% 三等分換股法」已完整整理於 `docs/方法庫-2026-11-21.md`，回溯 2008 年股價自動排序程式尚未接上。 |
+| **崩盤漲跌統計全市場排序（M3）** | **立即可用** | 以 TWSE／TPEx 官方歷史收盤＋官方除權息／減資表精算 4 次（2008／2011／2015／2018）或 6 次（加 2020／2022）崩盤後 1 年還原反彈，提供**全市場 1,900+ 檔降冪排序**、大盤三分回檔進度（-9%／-18%／-27%）、歷史 4 中 3 勝率＋單次扭曲排除與獨立互動網頁（補齊優分析只能單檔看的缺口）。 |
 
 ---
 
@@ -49,6 +49,12 @@ python -X utf8 uanalyze_screener.py --strategy cheat_tool --pool focus
 
 # 3. 執行「訂單能見度（合約負債動能）」選股掃描
 python -X utf8 uanalyze_screener.py --strategy order_visibility --pool focus
+
+# 4. 執行「崩盤選股」全市場排序並產出互動網頁（首次同步 2008～2026 官方歷史行情與除權息約 2～3 分鐘，之後永久快取毫秒級查詢）
+python -X utf8 -m holdings.crash --update --strict --html
+# 完成後直接用瀏覽器打開 private\dashboard\crash.html，可自由切換經典 4 次／完整 6 次並篩選排序
+# 查詢指定個股歷次崩盤還原表現：
+python -X utf8 -m holdings.crash --code 2330,6187,2467
 ```
 
 產出的體檢卡 Markdown 與 JSON 也會同步存放在 `private/cards/`。
@@ -114,6 +120,7 @@ python -X utf8 -m holdings.build
 - 「用 `uanalyze_stock_card` 幫我抓公開資料體檢 `6187` 萬潤，給我白話版跟專業版對照」
 - 「用 `uanalyze_screener` 跑 `cheat_tool` 作弊工具策略，掃描核心池有哪些存銷比反轉標的」
 - 「用 `uanalyze_market_screen` 篩選本機資料庫裡累計營收年增 >= 20%、本益比 <= 25 倍、近 20 日外資買超的半導體股」
+- 「用 `uanalyze_crash_screen` 查全市場符合崩盤選股三條件（經典 4 次至少 3 次大漲且無單次扭曲）的科技上游標的，並看 `2467` 歷次崩盤還原反彈明細」
 - 「用 `uanalyze_key_branches` 查 `3017` 奇鋐的關鍵分點與隔日沖動作」
 
 ---
@@ -125,7 +132,10 @@ python -X utf8 -m holdings.build
 | 盤後更新公開資料＋優分析共識＋分點並重建總表 | `python -X utf8 -m holdings.build --update` |
 | 不連網直接重組本機儀表板 | `python -X utf8 -m holdings.build` |
 | 查詢任意個股三版本體檢卡（自動補公開資料） | `python -X utf8 -m holdings.card 2330 --fetch --mode all` |
-| 作弊工具／訂單能見度／ROIC 策略選股 | `python -X utf8 uanalyze_screener.py --strategy cheat_tool --pool focus` |
+| 作弊工具／訂單能見度／ROIC／崩盤策略選股 | `python -X utf8 uanalyze_screener.py --strategy cheat_tool --pool focus` |
+| 崩盤漲跌統計全市場更新、三條件排序與互動網頁 | `python -X utf8 -m holdings.crash --update --strict --html` |
+| 查詢指定個股歷次崩盤還原明細（免重抓） | `python -X utf8 -m holdings.crash --code 2330,6187 --events all6` |
+| 檢視自己持股的歷史崩盤反彈彈性對照 | `python -X utf8 -m holdings.crash --holdings` |
 | 重抓一年逐日分點並重算量化關鍵分點（約 1 小時） | `python -X utf8 -m holdings.branch_update --rescan` |
 | 匯出乾淨單檔 HTML 與 AES-256-GCM 加密靜態頁 | `python -X utf8 -m holdings.share --export` |
 | 執行全套離線單元測試（零外網請求） | `python -X utf8 -m pytest` |

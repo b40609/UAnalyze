@@ -22,9 +22,14 @@ SCHEMA = {
     # 季財報（date 是 2026Q3 這種季別；金額單位仟元；revenue 等是單季值，fcf 系列是截至該季的近四季，只有最新一季有）
     "fin": "code TEXT, date TEXT, revenue REAL, cogs REAL, net_parent REAL, inventory REAL, contract_liab REAL, "
            "ocf_ttm REAL, capex_ttm REAL, fcf_ttm REAL, fcf_period TEXT, src TEXT",
+    # M3 崩盤漲跌統計專用表（全市場關鍵歷史交易日收盤、官方除權息／減資還原係數、加權指數日收盤）
+    "crash_prices": "code TEXT, date TEXT, close REAL, src TEXT",
+    "crash_adj": "code TEXT, date TEXT, kind TEXT, pre_close REAL, ref_price REAL, factor REAL, src TEXT",
+    "taiex": "date TEXT, open REAL, high REAL, low REAL, close REAL, src TEXT",
 }
 KEYS = {"names": "code", "fetch_log": "kind, market, date", "br_top": "code, date, period, side, rank",
-        "br_sum": "code, date, period", "br_daily": "code, branch_id, date"}
+        "br_sum": "code, date, period", "br_daily": "code, branch_id, date",
+        "crash_adj": "code, date, kind", "taiex": "date"}
 
 # sources 的欄位名 → 資料表欄位名
 RENAME = {"foreign": "foreign_net"}

@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>崩盤漲跌統計與全市場排序 — UAnalyze</title>
+<style>
+:root{
+  --bg:#f6f6f4;--surface:#ffffff;--raised:#fbfbfa;--line:rgba(28,30,33,.09);--line2:rgba(28,30,33,.16);
+  --text:#1c1e21;--text2:#55595f;--muted:#8a8e94;--accent:#22477a;--accent-weak:rgba(34,71,122,.08);
+  --up:#b8382a;--down:#2c7650;--warn:#9a6412;--warn-weak:rgba(154,100,18,.10);
+  --mono:ui-monospace,"Cascadia Mono","Consolas",monospace;
+  --sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif;
+  --ease:cubic-bezier(.2,.7,.2,1);
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#141517;--surface:#1b1c1f;--raised:#212226;--line:rgba(230,232,235,.08);--line2:rgba(230,232,235,.15);
+  --text:#e7e8ea;--text2:#a9adb3;--muted:#767a80;--accent:#8fb0dc;--accent-weak:rgba(143,176,220,.10);
+  --up:#e06a5a;--down:#5fb487;--warn:#d6a24a;--warn-weak:rgba(214,162,74,.12);}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans)}
+.wrap{max-width:1600px;margin:0 auto;padding:24px 32px 56px}
+header{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:20px}
+h1{font-size:20px;font-weight:600;margin:0}
+.meta{color:var(--muted);font:12px/1.5 var(--mono)}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.up{color:var(--up)}.down{color:var(--down)}.warn{color:var(--warn)}.mut{color:var(--muted)}
+.grid-top{display:grid;grid-template-columns:1.3fr 1.7fr;gap:14px;margin-bottom:18px}
+@media (max-width:960px){.grid-top{grid-template-columns:1fr}.wrap{padding:16px}}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 20px}
+.card .lbl{color:var(--text2);font-size:12px}
+.card .big{font:600 22px/1.3 var(--mono);margin-top:4px}
+.card .sub{color:var(--muted);font-size:12px;margin-top:6px}
+.tranches{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
+.tr{border:1px solid var(--line2);border-radius:8px;padding:10px 12px;background:var(--raised)}
+.tr.hit{border-color:var(--accent);background:var(--accent-weak)}
+.tr .t-top{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:500}
+.tr .t-val{font:600 16px/1.4 var(--mono);margin-top:4px}
+.tr .t-sub{font-size:11px;color:var(--muted);margin-top:2px}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:12px}
+.kpi{background:var(--raised);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.kpi .k-n{font:600 18px/1.3 var(--mono)}
+.kpi .k-l{font-size:11px;color:var(--text2);margin-top:2px}
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+input[type=search],select{height:32px;border:1px solid var(--line2);border-radius:8px;padding:0 10px;background:var(--surface);color:var(--text);font:inherit;font-size:13px}
+input[type=search]{width:200px}
+.seg{display:inline-flex;border:1px solid var(--line2);border-radius:8px;overflow:hidden}
+.seg button{height:30px;border:0;background:var(--surface);color:var(--text2);padding:0 12px;font:inherit;font-size:13px;cursor:pointer}
+.seg button+button{border-left:1px solid var(--line2)}
+.seg button[aria-pressed=true]{background:var(--accent-weak);color:var(--accent);font-weight:500}
+label.chk{display:inline-flex;align-items:center;gap:5px;font-size:13px;color:var(--text2);cursor:pointer;user-select:none;padding:4px 8px;border:1px solid var(--line);border-radius:7px;background:var(--raised)}
+label.chk:has(input:checked){border-color:var(--accent);color:var(--accent);background:var(--accent-weak)}
+.tablebox{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:auto;max-height:72vh}
+table{border-collapse:collapse;width:100%;min-width:1240px}
+th,td{padding:0 10px;height:36px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:right;font-size:13px}
+th:first-child,td:first-child,th.left,td.left{text-align:left}
+th:first-child,td:first-child{padding-left:16px}
+th{position:sticky;top:0;z-index:2;background:var(--raised);color:var(--text2);font-weight:500;font-size:12px;cursor:pointer;user-select:none}
+th[aria-sort=ascending]::after{content:" ↑"}th[aria-sort=descending]::after{content:" ↓"}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:var(--raised)}
+tbody tr.sel{background:var(--accent-weak)}
+.code{color:var(--muted);font:12px var(--mono);margin-right:6px}
+.badge{display:inline-flex;align-items:center;font-size:11px;padding:2px 7px;border-radius:6px;border:1px solid var(--line2);background:var(--raised);color:var(--text2)}
+.badge.core{color:var(--down);border-color:rgba(44,118,80,.35);background:rgba(44,118,80,.08);font-weight:500}
+.badge.warn{color:var(--warn);border-color:rgba(154,100,18,.35);background:var(--warn-weak)}
+.badge.high{color:var(--up);border-color:rgba(184,56,42,.35);background:rgba(184,56,42,.08)}
+.marks{font-family:var(--mono);letter-spacing:1px;font-size:12px}
+.m-ok{color:var(--down)}.m-no{color:var(--muted)}
+.star{color:var(--warn);margin-left:4px}
+.detail{position:fixed;top:0;right:0;bottom:0;width:min(680px,100%);background:var(--surface);border-left:1px solid var(--line2);overflow:auto;padding:24px;transform:translateX(100%);transition:transform .2s var(--ease);z-index:20;box-shadow:-8px 0 24px rgba(0,0,0,.08)}
+.detail.open{transform:none}
+.detail .close{float:right;height:30px;border:1px solid var(--line2);border-radius:8px;background:var(--surface);color:var(--text2);padding:0 12px;cursor:pointer}
+.detail h3{margin:0 0 6px;font-size:18px}
+.ev-card{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-top:10px;background:var(--raised)}
+.ev-head{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;font-weight:500;margin-bottom:6px}
+.bar-row{display:grid;grid-template-columns:82px 1fr 72px;gap:8px;align-items:center;font-size:12px;margin:4px 0}
+.bar-track{height:8px;background:var(--line);border-radius:4px;overflow:hidden}
+.bar-fill{height:100%;border-radius:4px;background:var(--accent)}
+.bar-fill.up{background:var(--up)}.bar-fill.down{background:var(--down)}
+.disc{margin-top:16px;font-size:12px;color:var(--muted);line-height:1.6}
+.pager{display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:12px;color:var(--text2)}
+.pager button{height:28px;padding:0 10px;border:1px solid var(--line2);border-radius:6px;background:var(--surface);color:var(--text);cursor:pointer}
+.pager button:disabled{opacity:.45;cursor:default}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>崩盤漲跌統計與全市場排序（M3）</h1>
+    <span class="meta" id="metaLine"></span>
+  </header>
+
+  <div class="grid-top">
+    <section class="card" id="mktCard"></section>
+    <section class="card" id="sumCard"></section>
+  </div>
+
+  <div class="toolbar">
+    <div class="seg" role="group" aria-label="歷史事件範圍">
+      <button id="btn4" aria-pressed="true">經典 4 次（2008/11/15/18）</button>
+      <button id="btn6" aria-pressed="false">完整 6 次（含 2020/2022）</button>
+    </div>
+    <input id="q" type="search" placeholder="搜尋代號、名稱或產業…">
+    <select id="indSel"><option value="">全部產業</option></select>
+    <label class="chk"><input type="checkbox" id="fCore"> 只看符合三條件</label>
+    <label class="chk"><input type="checkbox" id="fTech"> 科技上游</label>
+    <label class="chk"><input type="checkbox" id="fHist" checked> 歷史勝率達標且無單次扭曲</label>
+    <label class="chk"><input type="checkbox" id="fDeep"> 本次跌深（深於大盤）</label>
+    <label class="chk"><input type="checkbox" id="fFund"> 累計營收正成長＋合理 PE</label>
+    <label class="chk"><input type="checkbox" id="fNoLow" checked> 排除股價 &lt; 20 與地雷警示</label>
+    <label class="chk" id="holdWrap" hidden><input type="checkbox" id="fHold"> 只看本機持股</label>
+  </div>
+
+  <div class="tablebox">
+    <table>
+      <thead>
+        <tr>
+          <th data-k="code">代號／名稱</th>
+          <th class="left" data-k="industry">產業</th>
+          <th data-k="price">現價</th>
+          <th data-k="ret_from_peak">波段跌幅</th>
+          <th data-k="ret_1m">近 1 月</th>
+          <th data-k="ret_1y">近 1 年還原</th>
+          <th data-k="avg_1y" aria-sort="descending">低點1年後均漲</th>
+          <th data-k="median_1y">中位數</th>
+          <th data-k="trimmed_avg_1y">去最高值均</th>
+          <th data-k="avg_6m">半年均漲</th>
+          <th data-k="hit_rate">歷史勝率</th>
+          <th data-k="cum_yoy">累計營收</th>
+          <th data-k="pe">本益比</th>
+          <th class="left">條件(科/史/深/基)</th>
+          <th class="left" data-k="status">客觀分級</th>
+        </tr>
+      </thead>
+      <tbody id="tb"></tbody>
+    </table>
+  </div>
+  <div class="pager">
+    <span id="cntInfo"></span>
+    <div>
+      <button id="prevBtn">上一頁</button>
+      <span id="pageInfo" style="margin:0 8px"></span>
+      <button id="nextBtn">下一頁</button>
+    </div>
+  </div>
+
+  <p class="disc" id="disc"></p>
+</div>
+
+<aside class="detail" id="detail" aria-hidden="true">
+  <button class="close" id="closeDetail">關閉</button>
+  <div id="detailBody"></div>
+</aside>
+
+<script>
+(() => {
+'use strict';
+const DATA = /*__DATA__*/null;
+if (!DATA) { document.body.innerHTML = '<p style="padding:24px">缺少內嵌資料。</p>'; return; }
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const fmtPct = v => v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(1) + '%';
+const pctCls = v => v == null ? 'mut' : (v > 0 ? 'up' : (v < 0 ? 'down' : ''));
+
+let curSet = 'classic4';
+let sortKey = 'avg_1y';
+let sortDir = -1;
+let page = 1;
+const PAGE_SIZE = 100;
+
+function renderHeader() {
+  const m = DATA.market_status || {};
+  $('#metaLine').textContent = `產生時間 ${DATA.generated_at} ｜ 營收期別 ${DATA.rev_date || '—'} ｜ 評價日 ${DATA.per_date || '—'} ｜ 大漲認定 >= +${DATA.rebound_threshold_pct}%`;
+  $('#disc').textContent = DATA.disclaimer || '';
+
+  if (m.available) {
+    const trHtml = (m.tranches || []).map(t => `
+      <div class="tr ${t.hit ? 'hit' : ''}">
+        <div class="t-top"><span>第 ${t.step} 份門檻</span><span>${t.hit ? '已觸及' : '未觸及'}</span></div>
+        <div class="t-val">${t.threshold_pct}%</div>
+        <div class="t-sub">差距 ${t.gap_pct > 0 ? '+' : ''}${t.gap_pct}%</div>
+      </div>`).join('');
+    $('#mktCard').innerHTML = `
+      <div class="lbl">台灣加權指數（${esc(m.last_date)}）｜ 歷史三分回檔進度</div>
+      <div class="big">${m.last_close.toLocaleString('zh-TW', {minimumFractionDigits:2})} <span class="${pctCls(m.drawdown_pct)}" style="font-size:15px">自高點 ${fmtPct(m.drawdown_pct)}</span></div>
+      <div class="sub">近 1 年高點 ${m.peak_close.toLocaleString('zh-TW', {minimumFractionDigits:2})}（${esc(m.peak_date)}）｜ 近 1 月 ${fmtPct(m.ret_1m_pct)} ｜ 近 3 月 ${fmtPct(m.ret_3m_pct)}</div>
+      <div class="tranches">${trHtml}</div>`;
+  } else {
+    $('#mktCard').innerHTML = `<div class="lbl">大盤狀態</div><div class="sub">${esc(m.note || '無加權指數資料')}</div>`;
+  }
+}
+
+function renderSummary() {
+  const s = DATA.sets[curSet];
+  const sm = s.summary || {};
+  const evNames = (s.events || []).map(e => `${e.short}(大盤${fmtPct(e.taiex_dd)}→1年${fmtPct(e.taiex_1y)})`).join(' · ');
+  $('#sumCard').innerHTML = `
+    <div class="lbl">全市場統計摘要（${curSet === 'classic4' ? '經典 4 次' : '完整 6 次'}，官方除權息＋減資還原）</div>
+    <div class="kpis">
+      <div class="kpi"><div class="k-n">${sm.total_universe ?? 0}</div><div class="k-l">全市場掃描檔數</div></div>
+      <div class="kpi"><div class="k-n down">${sm.core_matched ?? 0}</div><div class="k-l">符合林區三條件</div></div>
+      <div class="kpi"><div class="k-n">${sm.hist_consistent ?? 0}</div><div class="k-l">歷史勝率達標</div></div>
+      <div class="kpi"><div class="k-n warn">${sm.skew_excluded ?? 0}</div><div class="k-l">單次扭曲標記</div></div>
+    </div>
+    <div class="sub" style="margin-top:10px">歷史基準事件：${esc(evNames)}</div>`;
+
+  // 更新產業下拉選單
+  const prev = $('#indSel').value;
+  const inds = [...new Set((s.rows || []).map(r => r.industry).filter(Boolean))].sort();
+  $('#indSel').innerHTML = '<option value="">全部產業</option>' + inds.map(i => `<option value="${esc(i)}">${esc(i)}</option>`).join('');
+  if (inds.includes(prev)) $('#indSel').value = prev;
+  $('#holdWrap').hidden = !(sm.holdings_count > 0);
+}
+
+function filteredRows() {
+  const rows = (DATA.sets[curSet].rows || []).slice();
+  const q = $('#q').value.trim().toLowerCase();
+  const ind = $('#indSel').value;
+  const fCore = $('#fCore').checked;
+  const fTech = $('#fTech').checked;
+  const fHist = $('#fHist').checked;
+  const fDeep = $('#fDeep').checked;
+  const fFund = $('#fFund').checked;
+  const fNoLow = $('#fNoLow').checked;
+  const fHold = $('#fHold').checked;
+
+  const out = rows.filter(r => {
+    if (q && !(r.code.includes(q) || (r.name || '').toLowerCase().includes(q) || (r.industry || '').toLowerCase().includes(q))) return false;
+    if (ind && r.industry !== ind) return false;
+    if (fCore && r.status !== '符合三條件（核心觀察）') return false;
+    if (fTech && !r.checks.cond1_tech) return false;
+    if (fHist && !r.checks.cond2_hist) return false;
+    if (fDeep && !r.deeper_than_market) return false;
+    if (fFund && !r.checks.cond3_fund) return false;
+    if (fNoLow && (r.zombie_warning || (r.price != null && r.price < 20))) return false;
+    if (fHold && !r.is_holding) return false;
+    return true;
+  });
+
+  out.sort((a, b) => {
+    const va = a[sortKey], vb = b[sortKey];
+    if (va == null && vb == null) return 0;
+    if (va == null) return 1;
+    if (vb == null) return -1;
+    if (typeof va === 'string') return va.localeCompare(vb, 'zh-Hant') * sortDir;
+    return (va - vb) * sortDir;
+  });
+  return out;
+}
+
+function badgeCls(st) {
+  if (st === '符合三條件（核心觀察）') return 'badge core';
+  if (st === '留意基本面惡化') return 'badge high';
+  if (st.includes('歷史高彈性')) return 'badge warn';
+  return 'badge';
+}
+
+function renderTable() {
+  const rows = filteredRows();
+  const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+  if (page > totalPages) page = totalPages;
+  const slice = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
+  $('#cntInfo').textContent = `符合條件 ${rows.length} 檔（總池 ${DATA.sets[curSet].rows.length} 檔），點任一列檢視歷次崩盤明細`;
+  $('#pageInfo').textContent = `第 ${page} / ${totalPages} 頁`;
+  $('#prevBtn').disabled = page <= 1;
+  $('#nextBtn').disabled = page >= totalPages;
+
+  if (!slice.length) {
+    $('#tb').innerHTML = '<tr><td colspan="15" class="left mut" style="padding:18px">目前篩選條件無符合標的，請放寬勾選條件。</td></tr>';
+    return;
+  }
+
+  $('#tb').innerHTML = slice.map(r => {
+    const ck = r.checks;
+    const mk = b => b ? '<span class="m-ok">✓</span>' : '<span class="m-no">✗</span>';
+    const hitTxt = `${r.big_hits}/${r.valid_events}` + (r.single_spike_skew ? ' <span class="warn">(偏)</span>' : '');
+    return `<tr data-code="${esc(r.code)}">
+      <td><span class="code">${esc(r.code)}</span><strong>${esc(r.name)}</strong>${r.is_holding ? '<span class="star" title="目前本機持股">★</span>' : ''}</td>
+      <td class="left mut">${esc(r.industry)}</td>
+      <td class="num">${r.price != null ? r.price.toFixed(1) : '—'}</td>
+      <td class="num ${pctCls(r.ret_from_peak)}">${fmtPct(r.ret_from_peak)}</td>
+      <td class="num ${pctCls(r.ret_1m)}">${fmtPct(r.ret_1m)}</td>
+      <td class="num ${pctCls(r.ret_1y)}">${fmtPct(r.ret_1y)}</td>
+      <td class="num ${pctCls(r.avg_1y)}"><strong>${fmtPct(r.avg_1y)}</strong></td>
+      <td class="num ${pctCls(r.median_1y)}">${fmtPct(r.median_1y)}</td>
+      <td class="num ${pctCls(r.trimmed_avg_1y)}">${fmtPct(r.trimmed_avg_1y)}</td>
+      <td class="num ${pctCls(r.avg_6m)}">${fmtPct(r.avg_6m)}</td>
+      <td class="num">${hitTxt}</td>
+      <td class="num ${pctCls(r.cum_yoy)}">${fmtPct(r.cum_yoy)}</td>
+      <td class="num">${r.pe != null ? r.pe.toFixed(1) : '—'}</td>
+      <td class="left marks">${mk(ck.cond1_tech)}${mk(ck.cond2_hist)}${mk(ck.cond2_deep)}${mk(ck.cond3_fund)}</td>
+      <td class="left"><span class="${badgeCls(r.status)}">${esc(r.status)}</span></td>
+    </tr>`;
+  }).join('');
+}
+
+function openDetail(code) {
+  const r = (DATA.sets[curSet].rows || []).find(x => x.code === code);
+  if (!r) return;
+  document.querySelectorAll('tbody tr.sel').forEach(el => el.classList.remove('sel'));
+  const tr = document.querySelector(`tbody tr[data-code="${CSS.escape(code)}"]`);
+  if (tr) tr.classList.add('sel');
+
+  const warnHtml = r.warn_reasons && r.warn_reasons.length
+    ? `<div style="margin:8px 0;padding:8px 10px;border-radius:8px;background:var(--warn-weak);color:var(--warn);font-size:12px">風險提醒：${esc(r.warn_reasons.join('；'))}</div>`
+    : '';
+  const skewHtml = r.single_spike_skew
+    ? `<div style="margin:8px 0;padding:8px 10px;border-radius:8px;background:var(--warn-weak);color:var(--warn);font-size:12px">單次極端扭曲提示：最高單次漲幅佔比過高且去最高值平均偏低，依方法庫不列為一致反彈。</div>`
+    : '';
+
+  const evCards = (r.events || []).map(ev => {
+    const wStock = ev.r1y == null ? 0 : Math.min(100, Math.max(4, Math.abs(ev.r1y) / 2.2));
+    const wMkt = Math.min(100, Math.max(4, Math.abs(ev.taiex_1y) / 2.2));
+    return `<div class="ev-card">
+      <div class="ev-head">
+        <span>${esc(ev.name)}（低點 ${esc(ev.trough_date)}）</span>
+        <span class="meta">崩盤跌幅 ${fmtPct(ev.crash_dd)} vs 大盤 ${fmtPct(ev.taiex_dd)}</span>
+      </div>
+      <div class="bar-row">
+        <span>個股 1 年</span>
+        <div class="bar-track"><div class="bar-fill ${ev.r1y != null && ev.r1y >= 0 ? 'up' : 'down'}" style="width:${wStock}%"></div></div>
+        <span class="num ${pctCls(ev.r1y)}" style="text-align:right"><strong>${fmtPct(ev.r1y)}</strong></span>
+      </div>
+      <div class="bar-row">
+        <span>大盤 1 年</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${wMkt}%"></div></div>
+        <span class="num" style="text-align:right">${fmtPct(ev.taiex_1y)}</span>
+      </div>
+      <div class="meta" style="margin-top:6px">
+        低點收盤 ${ev.trough_price ?? '—'} → 1 年後 ${ev.y1_price ?? '—'}（還原係數 ${ev.adj_mult_1y ? '×' + ev.adj_mult_1y.toFixed(3) : '—'}）｜
+        3 個月 ${fmtPct(ev.r3m)} ｜ 半年 ${fmtPct(ev.r6m)}
+      </div>
+    </div>`;
+  }).join('');
+
+  $('#detailBody').innerHTML = `
+    <h3>${esc(r.code)} ${esc(r.name)} <span class="${badgeCls(r.status)}" style="margin-left:6px">${esc(r.status)}</span></h3>
+    <div class="meta">${esc(r.industry)} ｜ 現價 ${r.price ?? '—'} ｜ 累計營收 ${fmtPct(r.cum_yoy)} ｜ PE ${r.pe ?? '—'}（同業中位 ${r.ind_pe_median ?? '—'}）｜ PB ${r.pb ?? '—'} ｜ 殖利率 ${r.yield != null ? r.yield + '%' : '—'}</div>
+    ${warnHtml}${skewHtml}
+    <div class="kpis" style="margin-top:12px">
+      <div class="kpi"><div class="k-n ${pctCls(r.avg_1y)}">${fmtPct(r.avg_1y)}</div><div class="k-l">1 年後平均還原</div></div>
+      <div class="kpi"><div class="k-n ${pctCls(r.median_1y)}">${fmtPct(r.median_1y)}</div><div class="k-l">1 年後中位數</div></div>
+      <div class="kpi"><div class="k-n ${pctCls(r.trimmed_avg_1y)}">${fmtPct(r.trimmed_avg_1y)}</div><div class="k-l">去最高單次均</div></div>
+      <div class="kpi"><div class="k-n">${r.big_hits}/${r.valid_events}</div><div class="k-l">歷史勝率（勝大盤 ${r.beat_mkt_hits}）</div></div>
+    </div>
+    <h4 style="margin:18px 0 4px;font-size:14px">歷次崩盤落底後 1 年還原對照</h4>
+    ${evCards}
+    <p class="disc">${esc(DATA.disclaimer)}</p>`;
+
+  $('#detail').classList.add('open');
+  $('#detail').setAttribute('aria-hidden', 'false');
+}
+
+$('#closeDetail').onclick = () => {
+  $('#detail').classList.remove('open');
+  $('#detail').setAttribute('aria-hidden', 'true');
+};
+document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#closeDetail').click(); });
+
+$('#tb').onclick = e => {
+  const tr = e.target.closest('tr[data-code]');
+  if (tr) openDetail(tr.dataset.code);
+};
+
+$('#btn4').onclick = () => { curSet = 'classic4'; $('#btn4').setAttribute('aria-pressed', 'true'); $('#btn6').setAttribute('aria-pressed', 'false'); page = 1; renderSummary(); renderTable(); };
+$('#btn6').onclick = () => { curSet = 'all6'; $('#btn6').setAttribute('aria-pressed', 'true'); $('#btn4').setAttribute('aria-pressed', 'false'); page = 1; renderSummary(); renderTable(); };
+
+['#q', '#indSel', '#fCore', '#fTech', '#fHist', '#fDeep', '#fFund', '#fNoLow', '#fHold'].forEach(sel => {
+  $(sel).addEventListener('input', () => { page = 1; renderTable(); });
+  $(sel).addEventListener('change', () => { page = 1; renderTable(); });
+});
+
+document.querySelectorAll('th[data-k]').forEach(th => {
+  th.onclick = () => {
+    const k = th.dataset.k;
+    if (sortKey === k) sortDir = -sortDir;
+    else { sortKey = k; sortDir = (k === 'code' || k === 'industry' || k === 'status') ? 1 : -1; }
+    document.querySelectorAll('th[data-k]').forEach(x => x.removeAttribute('aria-sort'));
+    th.setAttribute('aria-sort', sortDir === 1 ? 'ascending' : 'descending');
+    renderTable();
+  };
+});
+
+$('#prevBtn').onclick = () => { if (page > 1) { page--; renderTable(); } };
+$('#nextBtn').onclick = () => { page++; renderTable(); };
+
+renderHeader();
+renderSummary();
+renderTable();
+})();
+</script>
+</body>
+</html>
