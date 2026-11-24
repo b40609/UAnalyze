@@ -20,7 +20,7 @@ from .analytics import build_action_playbook, compute_portfolio_analytics
 from .debate import attach_debates, load_debates
 from .metrics import PRICE_DAYS, branch_metrics, chip_metrics, price_metrics, ua_metrics
 from .card import build_card
-from .portfolio import PRIVATE, load, other_portfolios, resolve_codes
+from .portfolio import PRIVATE, has_holdings_csv, load, other_portfolios, resolve_codes
 from .portfolio_review import build_portfolio_review
 from .store import Store
 
@@ -203,24 +203,31 @@ def main(argv=None):
     if a.update:
         from .update import run
         run()
-        try:
-            from .ua_sync import sync as ua_sync  # 用專用瀏覽器設定檔、使用者手動登入，循序讀持股的法人共識
-            ua_sync()
-        except Exception as e:  # 優分析失敗不擋總表
-            print(f"優分析同步失敗：{e}")
-        try:
-            from .branch_update import run as branch_run
-            branch_run()
-        except Exception as e:  # 分點來源失敗不擋總表
-            print(f"分點更新失敗：{e}")
+        if has_holdings_csv():
+            try:
+                from .ua_sync import sync as ua_sync  # 用專用瀏覽器設定檔、使用者手動登入，循序讀持股的法人共識
+                ua_sync()
+            except Exception as e:  # 優分析失敗不擋總表
+                print(f"優分析同步失敗：{e}")
+            try:
+                from .branch_update import run as branch_run
+                branch_run()
+            except Exception as e:  # 分點來源失敗不擋總表
+                print(f"分點更新失敗：{e}")
     others = other_portfolios()
-    nav = [{"name": "主組合", "href": "../index.html"}] + [{"name": n, "href": f"../{n}/index.html"} for n, _ in others]
-    d = build(nav=[{"name": "主組合", "href": "index.html"}] + [{"name": n, "href": f"{n}/index.html"} for n, _ in others])
-    print(f"持股 {len(d['rows'])} 檔，今天有變化 {len(d['changes'])} 則，持續狀態 {len(d['watch'])} 則；"
-          f"輸出 {OUT / 'index.html'}")
-    for name, hs in others:
-        o = build(out=OUT / name, holdings=hs, title=f"{name} 持股健檢", nav=nav)
-        print(f"{name}：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
+    if has_holdings_csv():
+        nav = [{"name": "主組合", "href": "../index.html"}] + [{"name": n, "href": f"../{n}/index.html"} for n, _ in others]
+        d = build(nav=[{"name": "主組合", "href": "index.html"}] + [{"name": n, "href": f"{n}/index.html"} for n, _ in others])
+        print(f"持股 {len(d['rows'])} 檔，今天有變化 {len(d['changes'])} 則，持續狀態 {len(d['watch'])} 則；"
+              f"輸出 {OUT / 'index.html'}")
+        for name, hs in others:
+            o = build(out=OUT / name, holdings=hs, title=f"{name} 持股健檢", nav=nav)
+            print(f"{name}：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
+    else:
+        print("未偵測到 private/holdings-*.csv（全市場研究模式）：已完成全市場公開底座更新，略過個人持股總表建置。")
+        for name, hs in others:
+            o = build(out=OUT / name, holdings=hs, title=f"{name} 持股健檢", nav=[])
+            print(f"{name}：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
 
 
 if __name__ == "__main__":

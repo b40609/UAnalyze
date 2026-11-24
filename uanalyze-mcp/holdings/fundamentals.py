@@ -1,0 +1,1306 @@
+"""UAnalyze 5.0 Stage 1：全市場基本面資料湖 × 兩段式選股與會計品質排雷引擎（免持股 CSV）。
+
+核心設計（依 2026-11-24 一手實測 MOPS 公開端點）：
+1. Stage A（全市場毫秒底座）：
+   - 批次同步 MOPS 全市場單季彙總表（ajax_t163sb04 綜合損益＋ajax_t163sb05 資產負債），
+     涵蓋上市／上櫃一般業與金融、證券、金控、保險、異業逾 1,940 檔。
+   - 自動執行同年度累計 → 真實單季差分還原（Q1=YTD，Q2=Q2-Q1，Q3=Q3-Q2，Q4=Q4-Q3），
+     並回補全市場近 36 個月月營收（MOPS t21sc03，保留原產業分類不覆寫）。
+   - 零外網、毫秒級計算全市場 1,989 檔：三率與 YoY/QoQ、營業費用飛輪（DOL）、本業獲利純度排雷、
+     杜邦三因子（淨利率 × 資產週轉率 × 權益乘數）、ROE / ROA / 投入資本近似 ROIC、
+     流動比率／負債比、公開版 Piotroski F-Score（7 項核心；若有本機 fin OCF 自動升級 9 項）
+     與多月營收新高／連增／3M vs 12M 交叉／同月季節性常模比。
+2. Stage B（候選池精細補齊）：
+   - 全市場彙總表 t163sb05 不含單股「存貨」與「合約負債」細項與現金流量表；
+     針對通過 Stage A 的候選股或指定清單，可按需呼叫 enrich_candidates() 補抓並永久快取
+     MOPS 個股三表（t164sb03/04/05），解鎖精準存銷比、合約負債季增、FCF 與完整 9/9 F-Score。
+
+嚴格遵守：只連官方公開白名單、零買賣推介禁語、零 LaTeX 數學語法、100% 確定性計算。
+
+用法（在 uanalyze-mcp 資料夾）：
+  python -X utf8 -m holdings.fundamentals --sync --quarters 6 --months 13
+  python -X utf8 -m holdings.fundamentals --screen three_margins_up --limit 20
+  python -X utf8 -m holdings.fundamentals --stock 2330
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import statistics
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from public_data import PublicData, PublicDataError  # noqa: E402
+
+from .ontology import classify_business_model, screen_with_perturbation  # noqa: E402
+from .store import Store  # noqa: E402
+
+DISCLAIMER = (
+    "免責聲明：本全市場基本面篩選與財務體質拆解完全由官方公開財報與月營收數據確定性計算，"
+    "僅供客觀研究與條件檢核，不構成任何買進、賣出或個人化投資建議。"
+)
+
+MOPS_SUMMARY_SRC = "公開資訊觀測站 t163sb04／t163sb05 全市場彙總"
+YTD_FLOW_FIELDS = (
+    "revenue", "cogs", "gross", "opex", "op_inc", "non_op", "pretax", "net_parent", "eps",
+)
+
+# ── 一、季度與月份推算工具 ──────────────────────────────────────────────────
+
+def latest_available_quarter(today: dt.date | None = None) -> tuple[int, int]:
+    """依台股法定財報公告截止日（附 2 日緩衝）推算最新已完整公告之 (西元年, 季別)。"""
+    d = today or dt.date.today()
+    md = (d.month, d.day)
+    if md >= (11, 16):
+        return d.year, 3
+    if md >= (8, 16):
+        return d.year, 2
+    if md >= (5, 17):
+        return d.year, 1
+    if md >= (4, 2):
+        return d.year - 1, 4
+    return d.year - 1, 3
+
+
+def prev_quarter(year: int, season: int) -> tuple[int, int]:
+    return (year, season - 1) if season > 1 else (year - 1, 4)
+
+
+def recent_quarters(today: dt.date | None = None, n: int = 12, include_diff_anchor: bool = True) -> list[tuple[int, int]]:
+    """回傳最近 n 個已公告季度（舊 → 新）。
+
+    若 include_diff_anchor=True 且最舊一季非 Q1，會自動往前多帶 1 季，
+    以利同年度累計損益精準差分還原為真實單季。
+    """
+    y, s = latest_available_quarter(today)
+    seq: list[tuple[int, int]] = []
+    for _ in range(max(1, n)):
+        seq.append((y, s))
+        y, s = prev_quarter(y, s)
+    if include_diff_anchor and seq and seq[-1][1] > 1:
+        seq.append(prev_quarter(*seq[-1]))
+    seq.reverse()
+    return seq
+
+
+def latest_closed_revenue_month(today: dt.date | None = None) -> tuple[int, int]:
+    """依月營收 10 號公告截止日推算最新完整已公告之 (西元年, 月份)。"""
+    d = today or dt.date.today()
+    y, m = d.year, d.month
+    steps = 1 if d.day >= 11 else 2
+    for _ in range(steps):
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    return y, m
+
+
+def recent_revenue_months(today: dt.date | None = None, n: int = 36) -> list[tuple[int, int]]:
+    """回傳最近 n 個完整公告月營收之 (西元年, 月份) 清單（舊 → 新）。"""
+    y, m = latest_closed_revenue_month(today)
+    seq: list[tuple[int, int]] = []
+    for _ in range(max(1, n)):
+        seq.append((y, m))
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    seq.reverse()
+    return seq
+
+
+def quarter_label(year: int, season: int) -> str:
+    return f"{year}Q{season}"
+
+
+def parse_quarter_label(label: str) -> tuple[int, int] | None:
+    if not label or len(label) != 6 or label[4] != "Q":
+        return None
+    try:
+        return int(label[:4]), int(label[5])
+    except ValueError:
+        return None
+
+
+# ── 二、同年度累計 → 真實單季差分還原 ────────────────────────────────────────
+
+def recompute_standalone_quarters(store: Store) -> int:
+    """依本機 fin_market 內所有 *_ytd 欄位，同年度精準差分還原 *_q 真實單季值。
+
+    規則：
+    - Q1：單季 = YTD
+    - Q2/Q3/Q4：僅當同公司同年度前一季（Q-1）存在時，單季 = 本季 YTD - 前季 YTD；
+      若缺前季則單季維持 None（絕不以累計值冒充單季）。
+    """
+    rows = [dict(r) for r in store.db.execute("SELECT * FROM fin_market ORDER BY code, date")]
+    by_key: dict[tuple[str, int, int], dict[str, Any]] = {}
+    for r in rows:
+        parsed = parse_quarter_label(r["date"])
+        if parsed:
+            by_key[(r["code"], parsed[0], parsed[1])] = r
+
+    updates: list[tuple[Any, ...]] = []
+    q_cols = [f"{f}_q" for f in YTD_FLOW_FIELDS]
+    for (code, year, season), cur in by_key.items():
+        if season == 1:
+            vals = [cur.get(f"{f}_ytd") for f in YTD_FLOW_FIELDS]
+        else:
+            prev = by_key.get((code, year, season - 1))
+            if prev is None:
+                vals = [None] * len(YTD_FLOW_FIELDS)
+            else:
+                vals = []
+                for f in YTD_FLOW_FIELDS:
+                    a, b = cur.get(f"{f}_ytd"), prev.get(f"{f}_ytd")
+                    vals.append(round(a - b, 2) if (a is not None and b is not None) else None)
+        changed = any(cur.get(col) != v for col, v in zip(q_cols, vals))
+        if changed:
+            updates.append((*vals, code, cur["date"]))
+
+    if updates:
+        set_clause = ", ".join(f"{col}=?" for col in q_cols)
+        store.db.executemany(
+            f"UPDATE fin_market SET {set_clause} WHERE code=? AND date=?",
+            updates,
+        )
+        store.db.commit()
+    return len(updates)
+
+
+# ── 三、全市場批次同步（斷點續抓＋永久快取） ─────────────────────────────────
+
+def sync_market_financials(
+    store: Store | None = None,
+    *,
+    quarters: int = 12,
+    markets: tuple[str, ...] = ("sii", "otc"),
+    today: dt.date | None = None,
+    pd: PublicData | None = None,
+    force: bool = False,
+    log=print,
+) -> dict[str, Any]:
+    """從 MOPS 全市場單季彙總表（t163sb04 + t163sb05）同步全市場損益與資產負債至 fin_market。"""
+    store = store or Store()
+    pd = pd or PublicData()
+    qlist = recent_quarters(today, n=quarters, include_diff_anchor=True)
+    fetched_pairs = 0
+    skipped_pairs = 0
+    total_rows = 0
+    errors: list[str] = []
+
+    for year, season in qlist:
+        q_lbl = quarter_label(year, season)
+        roc_year = year - 1911
+        for mkt in markets:
+            if not force and store.fetched("fin_market", mkt, q_lbl):
+                skipped_pairs += 1
+                continue
+            try:
+                inc_map, _ = pd.market_income_summary(mkt, roc_year, season)
+                bs_map, _ = pd.market_balance_summary(mkt, roc_year, season)
+            except (PublicDataError, Exception) as e:
+                errors.append(f"{q_lbl} {mkt}: {e}")
+                log(f"[fin_market] {q_lbl} {mkt} 抓取失敗：{e}")
+                continue
+
+            all_codes = sorted(set(inc_map) | set(bs_map))
+            if not all_codes:
+                log(f"[fin_market] {q_lbl} {mkt} 尚無公告資料，略過")
+                continue
+
+            batch: list[dict[str, Any]] = []
+            name_batch: list[dict[str, Any]] = []
+            for code in all_codes:
+                inc = inc_map.get(code) or {}
+                bs = bs_map.get(code) or {}
+                nm = inc.get("name") or bs.get("name")
+                if nm and len(code) == 4 and code.isdigit():
+                    name_batch.append({"code": code, "market": mkt, "name": nm})
+                batch.append({
+                    "code": code,
+                    "date": q_lbl,
+                    "market": mkt,
+                    "sector_type": inc.get("sector_type") or "general",
+                    "revenue_q": None, "cogs_q": None, "gross_q": None, "opex_q": None,
+                    "op_inc_q": None, "non_op_q": None, "pretax_q": None, "net_parent_q": None, "eps_q": None,
+                    "revenue_ytd": inc.get("revenue_ytd"),
+                    "cogs_ytd": inc.get("cogs_ytd"),
+                    "gross_ytd": inc.get("gross_ytd"),
+                    "opex_ytd": inc.get("opex_ytd"),
+                    "op_inc_ytd": inc.get("op_inc_ytd"),
+                    "non_op_ytd": inc.get("non_op_ytd"),
+                    "pretax_ytd": inc.get("pretax_ytd"),
+                    "net_parent_ytd": inc.get("net_parent_ytd"),
+                    "eps_ytd": inc.get("eps_ytd"),
+                    "current_assets": bs.get("current_assets"),
+                    "non_current_assets": bs.get("non_current_assets"),
+                    "total_assets": bs.get("total_assets"),
+                    "current_liab": bs.get("current_liab"),
+                    "non_current_liab": bs.get("non_current_liab"),
+                    "total_liab": bs.get("total_liab"),
+                    "share_capital": bs.get("share_capital"),
+                    "equity_parent": bs.get("equity_parent"),
+                    "equity_total": bs.get("equity_total"),
+                    "nav_per_share": bs.get("nav_per_share"),
+                    "src": MOPS_SUMMARY_SRC,
+                })
+            n = store.upsert("fin_market", batch)
+            if name_batch:
+                # 只補寫 names 表中缺席的代號，避免蓋掉主表格式
+                existing = set(store.names().keys())
+                missing_names = [x for x in name_batch if x["code"] not in existing]
+                if missing_names:
+                    store.upsert("names", missing_names)
+            store.mark("fin_market", mkt, q_lbl, n)
+            fetched_pairs += 1
+            total_rows += n
+            log(f"[fin_market] {q_lbl} {mkt}：同步 {n} 檔")
+
+    diff_updated = recompute_standalone_quarters(store)
+    log(f"[fin_market] 完成：新抓 {fetched_pairs} 組（略過已同步 {skipped_pairs} 組），單季差分更新 {diff_updated} 列")
+    return {
+        "quarters_requested": [quarter_label(y, s) for y, s in qlist],
+        "fetched_pairs": fetched_pairs,
+        "skipped_pairs": skipped_pairs,
+        "total_rows_written": total_rows,
+        "standalone_diff_updated": diff_updated,
+        "errors": errors,
+    }
+
+
+def sync_market_revenue_history(
+    store: Store | None = None,
+    *,
+    months: int = 36,
+    markets: tuple[str, ...] = ("sii", "otc"),
+    today: dt.date | None = None,
+    pd: PublicData | None = None,
+    force: bool = False,
+    log=print,
+) -> dict[str, Any]:
+    """回補全市場近 N 個月月營收（MOPS t21sc03），保留既有產業分類欄位不覆寫遺失。"""
+    store = store or Store()
+    pd = pd or PublicData()
+
+    # 先從既有 revenue 表建立 code -> industry 查表（避免 MOPS t21sc03 缺產業別覆蓋為空）
+    ind_map: dict[str, str] = {}
+    for r in store.db.execute("SELECT code, industry FROM revenue WHERE industry IS NOT NULL AND industry != '' ORDER BY date"):
+        ind_map[r["code"]] = r["industry"]
+
+    mlist = recent_revenue_months(today, n=months)
+    fetched = 0
+    skipped = 0
+    total_rows = 0
+    errors: list[str] = []
+
+    for year, month in mlist:
+        ym = f"{year:04d}-{month:02d}"
+        roc_year = year - 1911
+        for mkt in markets:
+            if not force and store.fetched("rev_hist", mkt, ym):
+                skipped += 1
+                continue
+            # 若該月已有 OpenAPI 全市場完整資料（>= 800 檔含產業別），標記並跳過，保留 OpenAPI 產業別
+            existing_cnt = store.db.execute(
+                "SELECT COUNT(*) FROM revenue r JOIN names n ON r.code=n.code WHERE r.date=? AND n.market=? AND r.industry != ''",
+                (ym, mkt),
+            ).fetchone()[0]
+            if not force and existing_cnt >= 700:
+                store.mark("rev_hist", mkt, ym, existing_cnt)
+                skipped += 1
+                continue
+
+            try:
+                table, _ = pd.market_monthly_revenue(mkt, roc_year, month)
+            except (PublicDataError, Exception) as e:
+                errors.append(f"{ym} {mkt}: {e}")
+                log(f"[rev_hist] {ym} {mkt} 抓取失敗：{e}")
+                continue
+
+            if not table:
+                continue
+
+            rows: list[dict[str, Any]] = []
+            for code, rec in table.items():
+                if not (len(code) == 4 and code.isdigit()):
+                    continue
+                rows.append({
+                    "code": code,
+                    "date": ym,
+                    "revenue": rec.get("revenue"),
+                    "yoy": rec.get("yoy_pct"),
+                    "mom": rec.get("mom_pct"),
+                    "cum_yoy": rec.get("cum_yoy_pct"),
+                    "industry": ind_map.get(code, ""),
+                    "src": rec.get("_src") or f"MOPS t21sc03 ({ym})",
+                })
+            if rows:
+                n = store.upsert("revenue", rows)
+                store.mark("rev_hist", mkt, ym, n)
+                fetched += 1
+                total_rows += n
+                log(f"[rev_hist] {ym} {mkt}：回補 {n} 檔")
+
+    log(f"[rev_hist] 完成：新補 {fetched} 組（略過 {skipped} 組），寫入 {total_rows} 列")
+    return {
+        "months_requested": [f"{y:04d}-{m:02d}" for y, m in mlist],
+        "fetched_pairs": fetched,
+        "skipped_pairs": skipped,
+        "total_rows_written": total_rows,
+        "errors": errors,
+    }
+
+
+def enrich_candidates(
+    codes: list[str],
+    store: Store | None = None,
+    *,
+    n_quarters: int = 5,
+    pd: PublicData | None = None,
+    log=print,
+) -> dict[str, str]:
+    """Stage B：針對通過 Stage A 粗篩的候選池按需補抓 MOPS 個股三表（存貨、合約負債、OCF/CAPEX/FCF）。"""
+    from . import fin_update
+    store = store or Store()
+    pd = pd or PublicData()
+    names = store.names()
+    status: dict[str, str] = {}
+    for code in codes:
+        mkt = (names.get(code) or {}).get("market")
+        if mkt not in ("sii", "otc"):
+            status[code] = "非上市櫃或查無市場別，略過"
+            continue
+        try:
+            msg = fin_update.update_code(store, pd, code, mkt, n=n_quarters)
+            status[code] = msg
+            log(f"[Stage B 精煉] {code}：{msg}")
+        except PublicDataError as e:
+            status[code] = f"失敗：{e}"
+            log(f"[Stage B 精煉] {code} 失敗：{e}")
+    return status
+
+
+# ── 四、全市場基本面指標計算（零外網、毫秒級） ──────────────────────────────
+
+def _safe_pct(num: float | None, den: float | None, nd: int = 1) -> float | None:
+    if num is None or den is None or den == 0:
+        return None
+    return round(num / den * 100.0, nd)
+
+
+def _safe_ratio(num: float | None, den: float | None, nd: int = 2) -> float | None:
+    if num is None or den is None or den <= 0:
+        return None
+    return round(num / den, nd)
+
+
+def _avg_pos(a: float | None, b: float | None) -> float | None:
+    vals = [x for x in (a, b) if x is not None and x > 0]
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def _sum4(rows: list[dict[str, Any]], key: str) -> float | None:
+    if len(rows) < 4:
+        return None
+    vals = [r.get(key) for r in rows[-4:]]
+    if any(v is None for v in vals):
+        return None
+    return round(sum(vals), 2)
+
+
+def _compute_revenue_series_metrics(rev_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """從單一標的之多月營收序列（舊→新）計算創高、連增、3M vs 12M 交叉與同月季節性常模。"""
+    if not rev_rows:
+        return {}
+    last = rev_rows[-1]
+    revs = [(r["date"], r["revenue"]) for r in rev_rows if r.get("revenue") is not None and r["revenue"] > 0]
+    n_months = len(revs)
+    out: dict[str, Any] = {
+        "rev_month": last["date"],
+        "rev_latest": last.get("revenue"),
+        "yoy": round(last["yoy"], 1) if last.get("yoy") is not None else None,
+        "mom": round(last["mom"], 1) if last.get("mom") is not None else None,
+        "cum_yoy": round(last["cum_yoy"], 1) if last.get("cum_yoy") is not None else None,
+        "rev_accel": (
+            round(last["yoy"] - last["cum_yoy"], 1)
+            if (last.get("yoy") is not None and last.get("cum_yoy") is not None)
+            else None
+        ),
+        "rev_months_count": n_months,
+        "rev_is_new_high": False,
+        "rev_yoy_streak": 0,
+        "rev_3m_vs_12m_pct": None,
+        "rev_seasonal_ratio": None,
+        "rev_seasonal_z": None,
+    }
+    # 連續單月年增為正之月數
+    streak = 0
+    for r in reversed(rev_rows):
+        if r.get("yoy") is not None and r["yoy"] > 0:
+            streak += 1
+        else:
+            break
+    out["rev_yoy_streak"] = streak
+
+    if n_months >= 6:
+        cur_val = revs[-1][1]
+        prev_max = max(v for _, v in revs[:-1])
+        out["rev_is_new_high"] = bool(cur_val > prev_max)
+
+    if n_months >= 12:
+        ma3 = sum(v for _, v in revs[-3:]) / 3.0
+        ma12 = sum(v for _, v in revs[-12:]) / 12.0
+        if ma12 > 0:
+            out["rev_3m_vs_12m_pct"] = round((ma3 / ma12 - 1.0) * 100.0, 1)
+
+    # 歷年同月季節性常模比（需至少 2 年同月歷史比較）
+    cur_ym, cur_v = revs[-1] if revs else (None, None)
+    if cur_ym and cur_v is not None and len(cur_ym) >= 7:
+        mm = cur_ym[5:7]
+        same_m = [v for ym, v in revs[:-1] if len(ym) >= 7 and ym[5:7] == mm]
+        if same_m:
+            mean_m = statistics.mean(same_m)
+            if mean_m > 0:
+                out["rev_seasonal_ratio"] = round(cur_v / mean_m, 2)
+            if len(same_m) >= 2:
+                sd = statistics.stdev(same_m)
+                if sd > 0:
+                    out["rev_seasonal_z"] = round((cur_v - mean_m) / sd, 2)
+    return out
+
+
+def _compute_single_fin_metrics(
+    fm_rows: list[dict[str, Any]],
+    fin_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """由單股之 fin_market（舊→新）與選用精細 fin（舊→新）計算全套基本面與會計品質指標。"""
+    out: dict[str, Any] = {}
+    if fm_rows:
+        last = fm_rows[-1]
+        prev = fm_rows[-2] if len(fm_rows) >= 2 else None
+        # 找去年同季（exact year-1, same season）
+        by_q = {r["date"]: r for r in fm_rows}
+        parsed_last = parse_quarter_label(last["date"])
+        yago = by_q.get(quarter_label(parsed_last[0] - 1, parsed_last[1])) if parsed_last else None
+
+        sector_type = last.get("sector_type") or "general"
+        out["fin_quarter"] = last["date"]
+        out["fin_quarters_count"] = len(fm_rows)
+        out["sector_type"] = sector_type
+
+        # 單季三率與費用率
+        gm_q = _safe_pct(last.get("gross_q"), last.get("revenue_q")) if (last.get("revenue_q") or 0) > 0 else None
+        om_q = _safe_pct(last.get("op_inc_q"), last.get("revenue_q")) if (last.get("revenue_q") or 0) > 0 else None
+        nm_q = _safe_pct(last.get("net_parent_q"), last.get("revenue_q")) if (last.get("revenue_q") or 0) > 0 else None
+        opex_r_q = _safe_pct(last.get("opex_q"), last.get("revenue_q")) if (last.get("revenue_q") or 0) > 0 else None
+
+        gm_prev = _safe_pct(prev.get("gross_q"), prev.get("revenue_q")) if (prev and (prev.get("revenue_q") or 0) > 0) else None
+        om_prev = _safe_pct(prev.get("op_inc_q"), prev.get("revenue_q")) if (prev and (prev.get("revenue_q") or 0) > 0) else None
+        nm_prev = _safe_pct(prev.get("net_parent_q"), prev.get("revenue_q")) if (prev and (prev.get("revenue_q") or 0) > 0) else None
+
+        gm_yago = _safe_pct(yago.get("gross_q"), yago.get("revenue_q")) if (yago and (yago.get("revenue_q") or 0) > 0) else None
+        om_yago = _safe_pct(yago.get("op_inc_q"), yago.get("revenue_q")) if (yago and (yago.get("revenue_q") or 0) > 0) else None
+        nm_yago = _safe_pct(yago.get("net_parent_q"), yago.get("revenue_q")) if (yago and (yago.get("revenue_q") or 0) > 0) else None
+        opex_r_yago = _safe_pct(yago.get("opex_q"), yago.get("revenue_q")) if (yago and (yago.get("revenue_q") or 0) > 0) else None
+
+        gm_yoy_pp = round(gm_q - gm_yago, 2) if (gm_q is not None and gm_yago is not None) else None
+        om_yoy_pp = round(om_q - om_yago, 2) if (om_q is not None and om_yago is not None) else None
+        nm_yoy_pp = round(nm_q - nm_yago, 2) if (nm_q is not None and nm_yago is not None) else None
+        opex_dilution_pp = round(opex_r_yago - opex_r_q, 2) if (opex_r_yago is not None and opex_r_q is not None) else None
+
+        gm_qoq_pp = round(gm_q - gm_prev, 2) if (gm_q is not None and gm_prev is not None) else None
+        om_qoq_pp = round(om_q - om_prev, 2) if (om_q is not None and om_prev is not None) else None
+        nm_qoq_pp = round(nm_q - nm_prev, 2) if (nm_q is not None and nm_prev is not None) else None
+
+        rev_q_yoy = (
+            round((last["revenue_q"] / yago["revenue_q"] - 1.0) * 100.0, 1)
+            if (yago and last.get("revenue_q") is not None and (yago.get("revenue_q") or 0) > 0)
+            else None
+        )
+        op_inc_q_yoy = (
+            round((last["op_inc_q"] / yago["op_inc_q"] - 1.0) * 100.0, 1)
+            if (yago and last.get("op_inc_q") is not None and (yago.get("op_inc_q") or 0) > 0)
+            else None
+        )
+        dol = (
+            round(op_inc_q_yoy / rev_q_yoy, 2)
+            if (rev_q_yoy is not None and rev_q_yoy >= 5.0 and op_inc_q_yoy is not None and op_inc_q_yoy > 0)
+            else None
+        )
+
+        # 近四季滾動（TTM）——要求最新 4 季連續且皆有真實單季值
+        last4 = fm_rows[-4:] if len(fm_rows) >= 4 else []
+        ttm_rev = _sum4(last4, "revenue_q")
+        ttm_gross = _sum4(last4, "gross_q")
+        ttm_opex = _sum4(last4, "opex_q")
+        ttm_op_inc = _sum4(last4, "op_inc_q")
+        ttm_non_op = _sum4(last4, "non_op_q")
+        ttm_pretax = _sum4(last4, "pretax_q")
+        ttm_net_parent = _sum4(last4, "net_parent_q")
+        ttm_eps = _sum4(last4, "eps_q")
+
+        # 資產負債表與杜邦三因子
+        ta_now, ta_yago = last.get("total_assets"), (yago.get("total_assets") if yago else None)
+        eq_now, eq_yago = last.get("equity_parent"), (yago.get("equity_parent") if yago else None)
+        eqt_now, eqt_yago = last.get("equity_total"), (yago.get("equity_total") if yago else None)
+        ncl_now, ncl_yago = last.get("non_current_liab"), (yago.get("non_current_liab") if yago else None)
+
+        avg_ta = _avg_pos(ta_now, ta_yago)
+        avg_eq = _avg_pos(eq_now, eq_yago)
+
+        roe_ttm = _safe_pct(ttm_net_parent, avg_eq) if (avg_eq and avg_eq > 0 and (eq_now or 0) > 0) else None
+        roa_ttm = _safe_pct(ttm_net_parent, avg_ta) if (avg_ta and avg_ta > 0) else None
+        asset_turnover = _safe_ratio(ttm_rev, avg_ta, 2) if (ttm_rev is not None and avg_ta) else None
+        equity_multiplier = _safe_ratio(avg_ta, avg_eq, 2) if (avg_ta and avg_eq and (eq_now or 0) > 0) else None
+        net_margin_ttm = _safe_pct(ttm_net_parent, ttm_rev) if (ttm_rev and ttm_rev > 0) else None
+
+        # 投入資本近似 ROIC（總權益＋非流動負債；有效稅率採 TTM 實際稅率夾在 0%～35%，無法算則預設 20%）
+        ic_now = ((eqt_now or 0.0) + (ncl_now or 0.0)) if (eqt_now is not None and eqt_now > 0) else None
+        ic_yago = ((eqt_yago or 0.0) + (ncl_yago or 0.0)) if (eqt_yago is not None and eqt_yago > 0) else None
+        avg_ic = _avg_pos(ic_now, ic_yago)
+        if ttm_pretax and ttm_pretax > 0 and ttm_net_parent is not None:
+            eff_tax = max(0.0, min(0.35, 1.0 - (ttm_net_parent / ttm_pretax)))
+        else:
+            eff_tax = 0.20
+        roic_approx = (
+            round(ttm_op_inc * (1.0 - eff_tax) / avg_ic * 100.0, 1)
+            if (sector_type == "general" and ttm_op_inc is not None and avg_ic and avg_ic > 0)
+            else None
+        )
+
+        # 本業獲利純度與業外灌水排雷
+        core_purity = None
+        non_op_share = None
+        non_op_trap = False
+        if sector_type == "general" and ttm_pretax is not None and ttm_pretax > 0 and ttm_op_inc is not None:
+            core_purity = round(ttm_op_inc / ttm_pretax * 100.0, 1)
+            if ttm_non_op is not None:
+                non_op_share = round(ttm_non_op / ttm_pretax * 100.0, 1)
+            non_op_trap = bool(ttm_op_inc <= 0 or (non_op_share is not None and non_op_share > 20.0))
+
+        # 償債與流動性
+        current_ratio = _safe_ratio(last.get("current_assets"), last.get("current_liab"), 2)
+        current_ratio_yago = _safe_ratio(yago.get("current_assets"), yago.get("current_liab"), 2) if yago else None
+        debt_ratio = _safe_pct(last.get("total_liab"), ta_now) if (ta_now and ta_now > 0) else None
+        lt_debt_ratio = _safe_pct(ncl_now, ta_now) if (ta_now and ta_now > 0 and ncl_now is not None) else None
+        lt_debt_ratio_yago = (
+            _safe_pct(ncl_yago, ta_yago)
+            if (yago and ta_yago and ta_yago > 0 and ncl_yago is not None)
+            else None
+        )
+
+        # Piotroski F-Score（公開彙總 7 項核心 ＋ 若 fin 表有 OCF 則升級 9 項）
+        f_items: dict[str, bool | None] = {}
+        # 1. ROA > 0
+        f_items["roa_pos"] = (roa_ttm > 0) if roa_ttm is not None else None
+        # 2. ΔROA > 0（8 季以上比 TTM ROA；5～7 季比單季年化 ROA）
+        if len(fm_rows) >= 8:
+            prev4 = fm_rows[-8:-4]
+            prev_ni4 = _sum4(prev4, "net_parent_q")
+            prev_roa = _safe_pct(prev_ni4, ta_yago) if (prev_ni4 is not None and ta_yago and ta_yago > 0) else None
+            f_items["roa_up"] = (roa_ttm > prev_roa) if (roa_ttm is not None and prev_roa is not None) else None
+        elif yago and last.get("net_parent_q") is not None and yago.get("net_parent_q") is not None and ta_now and ta_yago:
+            r1 = last["net_parent_q"] / ta_now
+            r0 = yago["net_parent_q"] / ta_yago
+            f_items["roa_up"] = r1 > r0
+        else:
+            f_items["roa_up"] = None
+        # 3. 長期負債比未惡化
+        if lt_debt_ratio is not None and lt_debt_ratio_yago is not None:
+            f_items["leverage_down"] = lt_debt_ratio <= lt_debt_ratio_yago + 0.01
+        else:
+            f_items["leverage_down"] = None
+        # 4. 流動比率改善
+        if current_ratio is not None and current_ratio_yago is not None:
+            f_items["liquidity_up"] = current_ratio > current_ratio_yago
+        else:
+            f_items["liquidity_up"] = None
+        # 5. 無股本顯著稀釋（<= +1%）
+        sc_now, sc_yago = last.get("share_capital"), (yago.get("share_capital") if yago else None)
+        if sc_now is not None and sc_yago is not None and sc_yago > 0:
+            f_items["no_dilution"] = sc_now <= sc_yago * 1.01
+        else:
+            f_items["no_dilution"] = None
+        # 6. 毛利率 YoY 改善
+        f_items["gm_up"] = (gm_yoy_pp > 0) if gm_yoy_pp is not None else None
+        # 7. 總資產週轉率改善
+        if len(fm_rows) >= 8:
+            prev_rev4 = _sum4(fm_rows[-8:-4], "revenue_q")
+            prev_at = _safe_ratio(prev_rev4, ta_yago, 4) if (prev_rev4 is not None and ta_yago) else None
+            cur_at = _safe_ratio(ttm_rev, ta_now, 4) if (ttm_rev is not None and ta_now) else None
+            f_items["turnover_up"] = (cur_at > prev_at) if (cur_at is not None and prev_at is not None) else None
+        elif yago and last.get("revenue_q") is not None and yago.get("revenue_q") is not None and ta_now and ta_yago:
+            f_items["turnover_up"] = (last["revenue_q"] / ta_now) > (yago["revenue_q"] / ta_yago)
+        else:
+            f_items["turnover_up"] = None
+
+        # 8 & 9. 若本機 fin 表已有該股最新 OCF，自動納入完整 9 項 Piotroski F-Score
+        ocf_ttm = None
+        if fin_rows:
+            last_fin = fin_rows[-1]
+            if last_fin.get("ocf_ttm") is not None:
+                ocf_ttm = last_fin["ocf_ttm"]
+                f_items["ocf_pos"] = ocf_ttm > 0
+                f_items["accrual_ok"] = (ocf_ttm > ttm_net_parent) if ttm_net_parent is not None else None
+
+        valid_f = [v for v in f_items.values() if v is not None]
+        f_score = sum(1 for v in valid_f if v) if len(valid_f) >= 5 else None
+        f_score_max = len(valid_f) if len(valid_f) >= 5 else None
+
+        out.update({
+            "gross_margin_q": gm_q,
+            "op_margin_q": om_q,
+            "net_margin_q": nm_q,
+            "opex_ratio_q": opex_r_q,
+            "gm_yoy_pp": gm_yoy_pp,
+            "om_yoy_pp": om_yoy_pp,
+            "nm_yoy_pp": nm_yoy_pp,
+            "gm_qoq_pp": gm_qoq_pp,
+            "om_qoq_pp": om_qoq_pp,
+            "nm_qoq_pp": nm_qoq_pp,
+            "opex_dilution_pp": opex_dilution_pp,
+            "rev_q_yoy_pct": rev_q_yoy,
+            "op_inc_q_yoy_pct": op_inc_q_yoy,
+            "dol": dol,
+            "two_margins_up_yoy": bool(gm_yoy_pp is not None and gm_yoy_pp > 0 and om_yoy_pp is not None and om_yoy_pp > 0),
+            "three_margins_up_yoy": bool(
+                gm_yoy_pp is not None and gm_yoy_pp > 0
+                and om_yoy_pp is not None and om_yoy_pp > 0
+                and nm_yoy_pp is not None and nm_yoy_pp > 0
+            ),
+            "opex_flywheel_hit": bool(
+                rev_q_yoy is not None and rev_q_yoy >= 10.0
+                and opex_dilution_pp is not None and opex_dilution_pp >= 1.0
+                and om_yoy_pp is not None and om_yoy_pp > 0
+            ),
+            "ttm_rev": ttm_rev,
+            "ttm_op_inc": ttm_op_inc,
+            "ttm_non_op": ttm_non_op,
+            "ttm_pretax": ttm_pretax,
+            "ttm_net_parent": ttm_net_parent,
+            "ttm_eps": ttm_eps,
+            "net_margin_ttm": net_margin_ttm,
+            "roe_ttm_pct": roe_ttm,
+            "roa_ttm_pct": roa_ttm,
+            "asset_turnover": asset_turnover,
+            "equity_multiplier": equity_multiplier,
+            "roic_approx_pct": roic_approx,
+            "core_purity_pct": core_purity,
+            "non_op_share_pct": non_op_share,
+            "non_op_trap": non_op_trap,
+            "current_ratio": current_ratio,
+            "debt_ratio_pct": debt_ratio,
+            "nav_per_share": last.get("nav_per_share"),
+            "f_score": f_score,
+            "f_score_max": f_score_max,
+            "f_score_pct": round(f_score / f_score_max * 100.0, 1) if (f_score is not None and f_score_max) else None,
+            "f_score_items": f_items,
+        })
+
+    # 若本機 fin 表已有 Stage B 精細科目（存貨、合約負債、FCF），合併附加
+    if fin_rows:
+        lf = fin_rows[-1]
+        pf = fin_rows[-2] if len(fin_rows) >= 2 else None
+        yf = fin_rows[-5] if len(fin_rows) >= 5 else None
+        inv_r_now = _safe_ratio(lf.get("inventory"), lf.get("revenue"), 2)
+        inv_r_prev = _safe_ratio(pf.get("inventory"), pf.get("revenue"), 2) if pf else None
+        inv_r_yago = _safe_ratio(yf.get("inventory"), yf.get("revenue"), 2) if yf else None
+        cl_pct = _safe_pct(lf.get("contract_liab"), lf.get("revenue")) if (lf.get("revenue") or 0) > 0 else None
+        cl_qoq = (
+            round((lf["contract_liab"] - pf["contract_liab"]) / pf["contract_liab"] * 100.0, 1)
+            if (pf and lf.get("contract_liab") is not None and (pf.get("contract_liab") or 0) > 0)
+            else None
+        )
+        inv_peaked_reversing = False
+        if len(fin_rows) >= 3 and inv_r_now is not None and inv_r_prev is not None and inv_r_prev > 0:
+            p2 = fin_rows[-3]
+            inv_r_p2 = _safe_ratio(p2.get("inventory"), p2.get("revenue"), 2)
+            pct_drop = (inv_r_prev - inv_r_now) / inv_r_prev
+            yoy_ok = (inv_r_yago is None) or (inv_r_now < inv_r_yago)
+            if (inv_r_p2 is None or inv_r_prev >= inv_r_p2) and pct_drop >= 0.05 and yoy_ok:
+                inv_peaked_reversing = True
+        out.update({
+            "has_detailed_fin": True,
+            "detailed_quarter": lf["date"],
+            "inv_sales": inv_r_now,
+            "inv_sales_qoq": round(inv_r_now - inv_r_prev, 2) if (inv_r_now is not None and inv_r_prev is not None) else None,
+            "inv_sales_yoy": round(inv_r_now - inv_r_yago, 2) if (inv_r_now is not None and inv_r_yago is not None) else None,
+            "inv_peaked_reversing": inv_peaked_reversing,
+            "cl_pct": cl_pct,
+            "cl_qoq": cl_qoq,
+            "ocf_ttm": lf.get("ocf_ttm"),
+            "capex_ttm": lf.get("capex_ttm"),
+            "fcf_ttm": lf.get("fcf_ttm"),
+        })
+    else:
+        out["has_detailed_fin"] = False
+    return out
+
+
+def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """一次讀取本機 market.db，毫秒級組裝全市場 4 碼上市櫃基本面＋月營收＋估值＋籌碼寬表。"""
+    store = store or Store()
+    names = store.names()
+
+    # 1. 全市場 fin_market 分組（按季度舊→新）
+    fm_by_code: dict[str, list[dict[str, Any]]] = {}
+    fm_quarters: set[str] = set()
+    for r in store.db.execute("SELECT * FROM fin_market ORDER BY code, date"):
+        c = r["code"]
+        if len(c) == 4 and c.isdigit():
+            d = dict(r)
+            fm_by_code.setdefault(c, []).append(d)
+            fm_quarters.add(d["date"])
+
+    # 2. 既有 fin 精細表分組
+    fin_by_code: dict[str, list[dict[str, Any]]] = {}
+    for r in store.db.execute("SELECT * FROM fin ORDER BY code, date"):
+        fin_by_code.setdefault(r["code"], []).append(dict(r))
+
+    # 3. 全市場月營收多月序列分組
+    rev_by_code: dict[str, list[dict[str, Any]]] = {}
+    ind_by_code: dict[str, str] = {}
+    rev_months: set[str] = set()
+    for r in store.db.execute("SELECT code, date, revenue, yoy, mom, cum_yoy, industry FROM revenue ORDER BY code, date"):
+        c = r["code"]
+        if len(c) == 4 and c.isdigit():
+            d = dict(r)
+            rev_by_code.setdefault(c, []).append(d)
+            rev_months.add(d["date"])
+            if d.get("industry"):
+                ind_by_code[c] = d["industry"]
+
+    # 4. 最新估值（per）
+    per_date = store.latest_date("per")
+    per_map: dict[str, dict[str, Any]] = {}
+    if per_date:
+        for r in store.db.execute("SELECT code, pe, pb, yield FROM per WHERE date=?", (per_date,)):
+            per_map[r["code"]] = dict(r)
+
+    # 5. 近 20 交易日三大法人
+    insti_dates = [r[0] for r in store.db.execute("SELECT DISTINCT date FROM insti ORDER BY date DESC LIMIT 20")]
+    f20_map: dict[str, float] = {}
+    t20_map: dict[str, float] = {}
+    if insti_dates:
+        for r in store.db.execute(
+            "SELECT code, SUM(foreign_net) AS fn, SUM(trust) AS tn FROM insti WHERE date>=? GROUP BY code",
+            (insti_dates[-1],),
+        ):
+            f20_map[r["code"]] = round(float(r["fn"] or 0.0), 1)
+            t20_map[r["code"]] = round(float(r["tn"] or 0.0), 1)
+
+    # 6. 最新收盤價與 20 日報酬
+    q_dates = [r[0] for r in store.db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date")]
+    px_now: dict[str, float] = {}
+    ret20_map: dict[str, float] = {}
+    if q_dates:
+        last_q = q_dates[-1]
+        for r in store.db.execute("SELECT code, close FROM market_quotes WHERE date=? AND close>0", (last_q,)):
+            px_now[r["code"]] = float(r["close"])
+        if len(q_dates) >= 5:
+            ref_q = q_dates[-20] if len(q_dates) >= 20 else q_dates[0]
+            for r in store.db.execute("SELECT code, close FROM market_quotes WHERE date=? AND close>0", (ref_q,)):
+                c = r["code"]
+                if c in px_now and r["close"] > 0:
+                    ret20_map[c] = round((px_now[c] / float(r["close"]) - 1.0) * 100.0, 2)
+    else:
+        cp_last = store.latest_date("crash_prices")
+        if cp_last:
+            for r in store.db.execute("SELECT code, close FROM crash_prices WHERE date=? AND close>0", (cp_last,)):
+                px_now[r["code"]] = float(r["close"])
+
+    all_codes = sorted(
+        c for c in (set(rev_by_code) | set(per_map) | set(fm_by_code))
+        if len(c) == 4 and c.isdigit()
+    )
+
+    universe: list[dict[str, Any]] = []
+    for c in all_codes:
+        nm = names.get(c) or {}
+        pm = per_map.get(c) or {}
+        ind = ind_by_code.get(c) or "未分類"
+        bm = classify_business_model(c, ind)
+        rv_m = _compute_revenue_series_metrics(rev_by_code.get(c) or [])
+        fn_m = _compute_single_fin_metrics(fm_by_code.get(c) or [], fin_by_code.get(c) or [])
+
+        # 若無交易所 PE 但有收盤價與正 TTM EPS，註記推算 PE（僅做輔助，主欄位仍採交易所 pe）
+        pe_val = round(pm["pe"], 1) if pm.get("pe") is not None else None
+        if pe_val is None and px_now.get(c) and (fn_m.get("ttm_eps") or 0) > 0:
+            pe_val = round(px_now[c] / fn_m["ttm_eps"], 1)
+
+        rec: dict[str, Any] = {
+            "code": c,
+            "name": (nm.get("name") or c).rstrip("*"),
+            "market": nm.get("market") or ((fm_by_code.get(c) or [{}])[-1].get("market") or ""),
+            "industry": ind,
+            "business_model": bm["label"],
+            "business_model_id": bm["id"],
+            "price": px_now.get(c),
+            "ret_20d": ret20_map.get(c),
+            "pe": pe_val,
+            "pb": round(pm["pb"], 2) if pm.get("pb") is not None else None,
+            "yield": round(pm["yield"], 2) if pm.get("yield") is not None else None,
+            "foreign_20d": f20_map.get(c),
+            "trust_20d": t20_map.get(c),
+        }
+        rec.update(rv_m)
+        rec.update(fn_m)
+        universe.append(rec)
+
+    meta = {
+        "universe_size": len(universe),
+        "fin_market_codes": len(fm_by_code),
+        "fin_market_quarters": sorted(fm_quarters),
+        "fin_market_latest": max(fm_quarters) if fm_quarters else None,
+        "fin_detailed_codes": len(fin_by_code),
+        "rev_codes": len(rev_by_code),
+        "rev_months_count": len(rev_months),
+        "rev_latest": max(rev_months) if rev_months else None,
+        "per_date": per_date,
+        "quote_date": q_dates[-1] if q_dates else None,
+        "insti_days": len(insti_dates),
+    }
+    return universe, meta
+
+
+def compute_stock_fundamental_profile(store: Store, code: str) -> dict[str, Any]:
+    """單股深度基本面體質檔（含近 N 季單季三率與費用率序列、杜邦拆解、本業純度、F-Score 與近 12 月營收軌跡）。"""
+    code = str(code).strip()
+    nm = store.names().get(code) or {}
+    fm_rows = store.series("fin_market", code, 16)
+    fin_rows = store.series("fin", code, 8)
+    rev_rows = store.series("revenue", code, 36)
+    per_rows = store.series("per", code, 1)
+
+    rv_m = _compute_revenue_series_metrics(rev_rows)
+    fn_m = _compute_single_fin_metrics(fm_rows, fin_rows)
+    ind = next((r["industry"] for r in reversed(rev_rows) if r.get("industry")), "未分類")
+    bm = classify_business_model(code, ind)
+
+    quarterly_trend = []
+    for r in fm_rows[-8:]:
+        rev_q = r.get("revenue_q")
+        quarterly_trend.append({
+            "quarter": r["date"],
+            "revenue_q": rev_q,
+            "gross_margin_q": _safe_pct(r.get("gross_q"), rev_q) if (rev_q or 0) > 0 else None,
+            "op_margin_q": _safe_pct(r.get("op_inc_q"), rev_q) if (rev_q or 0) > 0 else None,
+            "net_margin_q": _safe_pct(r.get("net_parent_q"), rev_q) if (rev_q or 0) > 0 else None,
+            "opex_ratio_q": _safe_pct(r.get("opex_q"), rev_q) if (rev_q or 0) > 0 else None,
+            "eps_q": r.get("eps_q"),
+            "nav_per_share": r.get("nav_per_share"),
+        })
+
+    return {
+        "code": code,
+        "name": (nm.get("name") or code).rstrip("*"),
+        "market": nm.get("market") or (fm_rows[-1]["market"] if fm_rows else ""),
+        "industry": ind,
+        "business_model": bm,
+        "valuation": per_rows[-1] if per_rows else {},
+        "revenue_metrics": rv_m,
+        "fundamental_metrics": fn_m,
+        "quarterly_trend": quarterly_trend,
+        "recent_revenues": rev_rows[-12:],
+        "disclaimer": DISCLAIMER,
+    }
+
+
+# ── 五、全市場基本面策略選股引擎（±20% 梯度 ＋ 差一項遺珠 Near-Misses） ─────
+
+STRATEGIES: dict[str, dict[str, Any]] = {
+    "three_margins_up": {
+        "name": "三率雙升／三升＋本業純度排雷（全市場）",
+        "desc": "毛利率與營益率較去年同季同步擴張、本業獲利純度 >= 80%（排除業外灌水假低 PE）、累計營收雙位數成長且估值合理。",
+        "default_sort": "om_yoy_pp",
+        "rules": [
+            {"key": "gm_yoy_pp", "label": "毛利率年增(點)", "op": ">=", "threshold": 1.0, "unit": "點"},
+            {"key": "om_yoy_pp", "label": "營益率年增(點)", "op": ">=", "threshold": 1.0, "unit": "點"},
+            {"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"},
+            {"key": "cum_yoy", "label": "累計月營收年增", "op": ">=", "threshold": 10.0, "unit": "%"},
+            {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 28.0, "unit": "倍", "positive_only": True},
+        ],
+    },
+    "opex_flywheel": {
+        "name": "營業費用飛輪／高營運槓桿（方法庫第 37 節）",
+        "desc": "單季營收年增 >= 15%、營業費用率較去年同季稀釋 >= 1.0 個百分點、營益率同步放大且本業純度達標。",
+        "default_sort": "opex_dilution_pp",
+        "rules": [
+            {"key": "rev_q_yoy_pct", "label": "單季營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
+            {"key": "opex_dilution_pp", "label": "費用率稀釋(點)", "op": ">=", "threshold": 1.0, "unit": "點"},
+            {"key": "om_yoy_pp", "label": "營益率年增(點)", "op": ">=", "threshold": 1.0, "unit": "點"},
+            {"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"},
+        ],
+    },
+    "roic_moat": {
+        "name": "高 ROIC／ROE 護城河選股（全市場版 ALT+5）",
+        "desc": "投入資本近似 ROIC >= 12%、ROE >= 15%、毛利率 >= 25%、本業純度 >= 80%、估值 <= 25 倍。",
+        "default_sort": "roic_approx_pct",
+        "rules": [
+            {"key": "roic_approx_pct", "label": "ROIC(投入資本近似)", "op": ">=", "threshold": 12.0, "unit": "%"},
+            {"key": "roe_ttm_pct", "label": "TTM ROE", "op": ">=", "threshold": 15.0, "unit": "%"},
+            {"key": "gross_margin_q", "label": "最新單季毛利率", "op": ">=", "threshold": 25.0, "unit": "%"},
+            {"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"},
+            {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 25.0, "unit": "倍", "positive_only": True},
+        ],
+    },
+    "revenue_breakout": {
+        "name": "月營收爆發＋族群共振（事件驅動）",
+        "desc": "單月年增 >= 25%、累計年增 >= 15%、單月高於累計 >= 5 個百分點（營收加速）、本業獲利且估值未失控。",
+        "default_sort": "yoy",
+        "rules": [
+            {"key": "yoy", "label": "單月營收年增", "op": ">=", "threshold": 25.0, "unit": "%"},
+            {"key": "cum_yoy", "label": "累計營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
+            {"key": "rev_accel", "label": "營收加速差(單月-累計)", "op": ">=", "threshold": 5.0, "unit": "%"},
+            {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 30.0, "unit": "倍", "positive_only": True},
+        ],
+    },
+    "forensic_turnaround": {
+        "name": "Piotroski F-Score 高體質防禦／轉機排雷",
+        "desc": "公開版 F-Score >= 5/7（體質顯著改善）、流動比率 >= 1.5、負債比 <= 55%、低淨值比 <= 2.0 且營收止跌回溫。",
+        "default_sort": "f_score",
+        "rules": [
+            {"key": "f_score", "label": "Piotroski F-Score", "op": ">=", "threshold": 5.0, "unit": "分"},
+            {"key": "current_ratio", "label": "流動比率", "op": ">=", "threshold": 1.5, "unit": "倍"},
+            {"key": "debt_ratio_pct", "label": "負債比率上限", "op": "<=", "threshold": 55.0, "unit": "%"},
+            {"key": "pb", "label": "股價淨值比上限", "op": "<=", "threshold": 2.0, "unit": "倍", "positive_only": True},
+            {"key": "cum_yoy", "label": "累計營收抗衰退", "op": ">=", "threshold": 0.0, "unit": "%"},
+        ],
+    },
+    "cheat_tool": {
+        "name": "作弊工具全市場兩段式（存銷比反轉／無細項時自動採 Stage A 成長＋營益擴張）",
+        "desc": "對已有精細存貨與合約負債之標的檢驗存銷比見頂反轉與合約負債成長；全市場其餘標的先以 Stage A 條件篩出候選池供按需補抓。",
+        "default_sort": "cum_yoy",
+        "rules": [
+            {"key": "cum_yoy", "label": "累計月營收年增", "op": ">=", "threshold": 15.0, "unit": "%"},
+            {"key": "om_yoy_pp", "label": "營益率年增(點)", "op": ">=", "threshold": 0.5, "unit": "點"},
+            {"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"},
+            {"key": "pe", "label": "本益比上限", "op": "<=", "threshold": 28.0, "unit": "倍", "positive_only": True},
+        ],
+    },
+    "order_visibility": {
+        "name": "訂單能見度全市場兩段式（合約負債＋高成長設備／專案）",
+        "desc": "優先呈現本機已有精細季報且合約負債季增 >= 15% 之標的，並同步從全市場篩選高營收＋高本業成長候選供 Stage B 補抓合約負債。",
+        "default_sort": "cl_qoq",
+        "rules": [
+            {"key": "cum_yoy", "label": "累計月營收年增", "op": ">=", "threshold": 20.0, "unit": "%"},
+            {"key": "gm_yoy_pp", "label": "毛利率年增(點)", "op": ">=", "threshold": 0.5, "unit": "點"},
+            {"key": "core_purity_pct", "label": "本業獲利純度", "op": ">=", "threshold": 80.0, "unit": "%"},
+        ],
+    },
+}
+
+
+def screen_market_fundamentals(
+    store: Store | None = None,
+    *,
+    strategy: str = "custom",
+    industry: str | None = None,
+    min_cum_yoy: float | None = None,
+    min_yoy: float | None = None,
+    min_gross_margin: float | None = None,
+    min_op_margin: float | None = None,
+    min_roe: float | None = None,
+    min_roic: float | None = None,
+    min_fscore: int | None = None,
+    min_core_purity: float | None = None,
+    max_debt_ratio: float | None = None,
+    max_pe: float | None = None,
+    max_pb: float | None = None,
+    min_yield: float | None = None,
+    min_foreign_20d: float | None = None,
+    exclude_non_op_trap: bool = False,
+    revenue_new_high: bool = False,
+    only_detailed_fin: bool = False,
+    min_cl_qoq: float | None = None,
+    require_inv_reversal: bool = False,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """零外網、毫秒級全市場基本面多策略選股器（自動附 ±20% 梯度＋差一項遺珠 Near-Misses＋族群共振）。"""
+    store = store or Store()
+    universe, meta = compute_market_fundamentals(store)
+
+    pool = universe
+    if industry:
+        kw = industry.strip()
+        pool = [x for x in pool if kw in (x.get("industry") or "")]
+    if exclude_non_op_trap:
+        pool = [x for x in pool if not x.get("non_op_trap")]
+    if revenue_new_high:
+        pool = [x for x in pool if x.get("rev_is_new_high")]
+    if only_detailed_fin:
+        pool = [x for x in pool if x.get("has_detailed_fin")]
+    if require_inv_reversal:
+        pool = [x for x in pool if x.get("inv_peaked_reversing")]
+
+    st_key = (strategy or "custom").strip().lower()
+    st_def = STRATEGIES.get(st_key)
+    rules: list[dict[str, Any]] = list(st_def["rules"]) if st_def else []
+    sort_key = st_def["default_sort"] if st_def else "cum_yoy"
+    title = st_def["name"] if st_def else "全市場自訂多因子基本面篩選"
+    desc = st_def["desc"] if st_def else "依使用者指定之全市場財報、月營收、評價與籌碼門檻執行確定性交集篩選。"
+
+    # 若指定 custom 或覆蓋／附加自訂門檻，合併進 rules
+    extra_specs = [
+        ("cum_yoy", "累計月營收年增", ">=", min_cum_yoy, "%", False),
+        ("yoy", "單月月營收年增", ">=", min_yoy, "%", False),
+        ("gross_margin_q", "單季毛利率", ">=", min_gross_margin, "%", False),
+        ("op_margin_q", "單季營益率", ">=", min_op_margin, "%", False),
+        ("roe_ttm_pct", "TTM ROE", ">=", min_roe, "%", False),
+        ("roic_approx_pct", "ROIC(投入資本近似)", ">=", min_roic, "%", False),
+        ("f_score", "Piotroski F-Score", ">=", float(min_fscore) if min_fscore is not None else None, "分", False),
+        ("core_purity_pct", "本業獲利純度", ">=", min_core_purity, "%", False),
+        ("debt_ratio_pct", "負債比率上限", "<=", max_debt_ratio, "%", False),
+        ("pe", "本益比上限", "<=", max_pe, "倍", True),
+        ("pb", "股價淨值比上限", "<=", max_pb, "倍", True),
+        ("yield", "現金殖利率下限", ">=", min_yield, "%", False),
+        ("foreign_20d", "外資近 20 日買超", ">=", min_foreign_20d, "張", False),
+        ("cl_qoq", "合約負債季增率", ">=", min_cl_qoq, "%", False),
+    ]
+    by_rule_key = {r["key"]: i for i, r in enumerate(rules)}
+    for k, lbl, op, val, unit, pos_only in extra_specs:
+        if val is None:
+            continue
+        r_obj: dict[str, Any] = {"key": k, "label": lbl, "op": op, "threshold": float(val), "unit": unit}
+        if pos_only:
+            r_obj["positive_only"] = True
+        if k in by_rule_key:
+            rules[by_rule_key[k]] = r_obj
+        else:
+            rules.append(r_obj)
+
+    # 若無任何門檻（純看排行榜），預設取累計營收年增 > 0
+    if not rules:
+        rules = [{"key": "cum_yoy", "label": "累計月營收年增", "op": ">=", "threshold": 0.0, "unit": "%"}]
+
+    pert = screen_with_perturbation(pool, rules, tighten_pct=0.20, relax_pct=0.20, max_near_misses=8)
+    passed = list(pert["passed"])
+    passed.sort(
+        key=lambda x: (
+            x.get(sort_key) if x.get(sort_key) is not None else -999999.0,
+            x.get("cum_yoy") if x.get("cum_yoy") is not None else -999999.0,
+            x.get("foreign_20d") or 0.0,
+        ),
+        reverse=True,
+    )
+
+    # 同產業共振統計（找出 >= 3 家集體過關之細產業）
+    ind_cnt: dict[str, int] = {}
+    for x in passed:
+        ind_name = x.get("industry") or "未分類"
+        ind_cnt[ind_name] = ind_cnt.get(ind_name, 0) + 1
+    top_sectors = sorted(
+        ({"industry": k, "count": v, "cluster_resonance": v >= 3} for k, v in ind_cnt.items()),
+        key=lambda x: -x["count"],
+    )[:8]
+
+    # 針對 cheat_tool / order_visibility，另外附本機已有 Stage B 精細科目之命中清單
+    detailed_hits = []
+    if st_key in ("cheat_tool", "order_visibility"):
+        for x in universe:
+            if not x.get("has_detailed_fin"):
+                continue
+            if st_key == "cheat_tool" and x.get("inv_peaked_reversing"):
+                detailed_hits.append(x)
+            elif st_key == "order_visibility" and (x.get("cl_qoq") or -999) >= (min_cl_qoq if min_cl_qoq is not None else 15.0):
+                detailed_hits.append(x)
+        detailed_hits.sort(key=lambda x: (x.get("cl_qoq") or -999, x.get("cum_yoy") or -999), reverse=True)
+
+    return {
+        "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "strategy": st_key,
+        "title": title,
+        "description": desc,
+        "filters_applied": {
+            "industry": industry,
+            "exclude_non_op_trap": exclude_non_op_trap,
+            "revenue_new_high": revenue_new_high,
+            "only_detailed_fin": only_detailed_fin,
+            "require_inv_reversal": require_inv_reversal,
+        },
+        "universe_meta": meta,
+        "pool_size_after_pre_filters": len(pool),
+        "passed_count": pert["passed_count"],
+        "rows": passed[:limit],
+        "top_sectors": top_sectors,
+        "ladder": pert["ladder"],
+        "near_misses": pert["near_misses"],
+        "pool_distribution": pert["pool_distribution"],
+        "detailed_stage_b_hits": detailed_hits[:limit],
+        "disclaimer": DISCLAIMER,
+    }
+
+
+# ── 六、Markdown 報告格式化（嚴格零 LaTeX、零買賣禁語） ─────────────────────
+
+def format_fundamental_screen_markdown(res: dict[str, Any]) -> str:
+    na = lambda x, suf="": "—" if x is None else f"{x}{suf}"
+    meta = res["universe_meta"]
+    lad = res["ladder"]
+
+    L = [
+        f"# UAnalyze 5.0 全市場基本面選股報告｜{res['title']}",
+        "",
+        f"> **策略說明**：{res['description']}",
+        f"> **全市場資料底座**：共 {meta['universe_size']} 檔上市櫃 ｜ 全市場季報彙總（`fin_market`）**{meta['fin_market_codes']} 檔**（最新 {meta['fin_market_latest'] or '尚未同步'}） ｜ "
+        f"月營收 **{meta['rev_codes']} 檔 × {meta['rev_months_count']} 個月**（最新 {meta['rev_latest'] or '—'}） ｜ 評價日 {meta['per_date'] or '—'} ｜ 精細存貨／合約負債（`fin`）{meta['fin_detailed_codes']} 檔",
+        f"> **門檻鬆緊彈性梯度**：{lad['tight']['label']} **{lad['tight']['count']} 檔** ｜ 標準門檻 **{lad['standard']['count']} 檔** ｜ {lad['relax']['label']} **{lad['relax']['count']} 檔**",
+        "",
+    ]
+
+    if meta["fin_market_codes"] == 0 and res["strategy"] in ("three_margins_up", "opex_flywheel", "roic_moat", "forensic_turnaround"):
+        L += [
+            "> **提示**：本機 `fin_market` 尚未同步全市場季報彙總表。請先執行：",
+            "> `python -X utf8 -m holdings.fundamentals --sync --quarters 6 --months 13`",
+            "",
+        ]
+
+    if res["top_sectors"]:
+        sec_txt = "、".join(
+            f"{s['industry']}({s['count']}家{'★共振' if s['cluster_resonance'] else ''})"
+            for s in res["top_sectors"][:6]
+        )
+        L.append(f"- **過關產業分布**：{sec_txt}")
+
+    if res.get("pool_distribution"):
+        L += [
+            "",
+            "## 一、全市場因子分位數對照",
+            "| 因子 | 有效家數 | P25 | 中位數 P50 | P75 | P90 | 本次標準門檻 |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for d in res["pool_distribution"].values():
+            u = d["unit"]
+            L.append(f"| {d['label']} | {d['count']} | {d['p25']}{u} | {d['p50']}{u} | {d['p75']}{u} | {d['p90']}{u} | **{d['threshold']}{u}** |")
+
+    rows = res.get("rows") or []
+    L += ["", f"## 二、通過標準門檻之全市場名單（顯示前 {len(rows)} 檔／共 {res['passed_count']} 檔）"]
+    if rows:
+        L += [
+            "| 代號 | 名稱 | 產業 | 累計營收年增 | 毛利率(YoY) | 營益率(YoY) | 費用稀釋 | ROE / ROIC近似 | 本業純度 | F-Score | PE | 外資20日(張) |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",
+        ]
+        for x in rows:
+            gm_s = f"{na(x.get('gross_margin_q'), '%')}({x['gm_yoy_pp']:+.1f})" if x.get("gm_yoy_pp") is not None else na(x.get("gross_margin_q"), "%")
+            om_s = f"{na(x.get('op_margin_q'), '%')}({x['om_yoy_pp']:+.1f})" if x.get("om_yoy_pp") is not None else na(x.get("op_margin_q"), "%")
+            opx_s = f"{x['opex_dilution_pp']:+.1f}點" if x.get("opex_dilution_pp") is not None else "—"
+            rr_s = f"{na(x.get('roe_ttm_pct'), '%')} / {na(x.get('roic_approx_pct'), '%')}"
+            pur_s = f"{x['core_purity_pct']}%{'▲業外' if x.get('non_op_trap') else ''}" if x.get("core_purity_pct") is not None else "—"
+            fs_s = f"{x['f_score']}/{x['f_score_max']}" if x.get("f_score") is not None else "—"
+            L.append(
+                f"| {x['code']} | {x['name']} | {x['industry']} | {na(x.get('cum_yoy'), '%')} | "
+                f"{gm_s} | {om_s} | {opx_s} | {rr_s} | {pur_s} | {fs_s} | {na(x.get('pe'))} | {na(x.get('foreign_20d'))} |"
+            )
+    else:
+        L.append("- 標準門檻下目前 0 檔全數通過，請參考下方放寬梯度與「差一項遺珠（Near-Misses）」進行產業研究。")
+
+    if res.get("detailed_stage_b_hits"):
+        L += [
+            "",
+            f"## 附錄：本機已有 Stage B 精細季報（存貨／合約負債，共 {meta['fin_detailed_codes']} 檔）直接命中清單",
+            "| 代號 | 名稱 | 產業 | 存銷比(季變動) | 合約負債季增 | 合約負債佔營收 | 累計營收年增 | PE |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for x in res["detailed_stage_b_hits"][:10]:
+            inv_s = f"{na(x.get('inv_sales'))}({x['inv_sales_qoq']:+.2f})" if x.get("inv_sales_qoq") is not None else na(x.get("inv_sales"))
+            L.append(
+                f"| {x['code']} | {x['name']} | {x['industry']} | {inv_s} | {na(x.get('cl_qoq'), '%')} | "
+                f"{na(x.get('cl_pct'), '%')} | {na(x.get('cum_yoy'), '%')} | {na(x.get('pe'))} |"
+            )
+
+    if res.get("near_misses"):
+        L += ["", "## 三、差一項過關之遺珠診斷（Near-Misses）"]
+        for nm in res["near_misses"][:6]:
+            note = f" ｜ *商業模式提醒：{nm['ontology_note']}*" if nm.get("ontology_note") else ""
+            L.append(
+                f"- **{nm['code']} {nm['name']}**（{nm['industry']}｜{nm['business_model']}）："
+                f"已過 {nm['passed_count']}/{nm['total_rules']} 項（{nm['passed_summary']}），僅差 **{nm['failed_rule']}**{note}"
+            )
+
+    L += [
+        "",
+        "### 資料口徑說明",
+        "- `ROIC(投入資本近似)` = `TTM 營業利益 × (1 - 有效稅率) ÷ 平均(總權益 + 非流動負債)`；欲看精準存貨、合約負債與自由現金流，請對入選標的執行 Stage B 補抓（`--enrich <代號>` 或 `uanalyze_stock_card(fetch=True)`）。",
+        f"- ※ {DISCLAIMER}",
+    ]
+    return "\n".join(L)
+
+
+def format_stock_profile_markdown(prof: dict[str, Any]) -> str:
+    na = lambda x, suf="": "—" if x is None else f"{x}{suf}"
+    fm = prof.get("fundamental_metrics") or {}
+    rv = prof.get("revenue_metrics") or {}
+    val = prof.get("valuation") or {}
+    bm = prof.get("business_model") or {}
+
+    L = [
+        f"# {prof['code']} {prof['name']} 全市場基本面體質檔（{prof['industry']}）",
+        "",
+        f"- **商業模式原型**：{bm.get('label', '—')}（{bm.get('match_reason', '')}）",
+        f"- **最新評價**（{val.get('date', '—')}）：本益比 {na(val.get('pe'), ' 倍')} ｜ 淨值比 {na(val.get('pb'), ' 倍')} ｜ 現金殖利率 {na(val.get('yield'), '%')} ｜ 每股參考淨值 {na(fm.get('nav_per_share'), ' 元')}",
+        f"- **最新季報**（{fm.get('fin_quarter', '尚未同步')}，庫內 {fm.get('fin_quarters_count', 0)} 季）：TTM EPS **{na(fm.get('ttm_eps'), ' 元')}** ｜ "
+        f"TTM ROE **{na(fm.get('roe_ttm_pct'), '%')}** ｜ ROIC 近似 **{na(fm.get('roic_approx_pct'), '%')}** ｜ ROA {na(fm.get('roa_ttm_pct'), '%')}",
+        f"- **杜邦三因子**：TTM 淨利率 {na(fm.get('net_margin_ttm'), '%')} × 總資產週轉率 {na(fm.get('asset_turnover'), ' 次')} × 權益乘數 {na(fm.get('equity_multiplier'), ' 倍')}",
+        f"- **會計品質與排雷**：本業獲利純度 **{na(fm.get('core_purity_pct'), '%')}**（業外佔稅前 {na(fm.get('non_op_share_pct'), '%')}{'｜【業外偏高警戒】' if fm.get('non_op_trap') else ''}） ｜ "
+        f"流動比率 {na(fm.get('current_ratio'), ' 倍')} ｜ 負債比率 {na(fm.get('debt_ratio_pct'), '%')} ｜ "
+        f"Piotroski F-Score **{fm.get('f_score')}/{fm.get('f_score_max')}**" if fm.get("f_score") is not None else
+        f"- **會計品質與排雷**：本業獲利純度 **{na(fm.get('core_purity_pct'), '%')}** ｜ 流動比率 {na(fm.get('current_ratio'), ' 倍')} ｜ 負債比率 {na(fm.get('debt_ratio_pct'), '%')}",
+        f"- **營業費用飛輪**：單季營收年增 {na(fm.get('rev_q_yoy_pct'), '%')} ｜ 營業利益年增 {na(fm.get('op_inc_q_yoy_pct'), '%')} ｜ "
+        f"費用率稀釋 {na(fm.get('opex_dilution_pp'), ' 點')} ｜ 營運槓桿 DOL {na(fm.get('dol'), ' 倍')}",
+        f"- **月營收動能**（{rv.get('rev_month', '—')}，庫內 {rv.get('rev_months_count', 0)} 個月）：單月年增 {na(rv.get('yoy'), '%')} ｜ 累計年增 {na(rv.get('cum_yoy'), '%')} ｜ "
+        f"連續年增 {rv.get('rev_yoy_streak', 0)} 個月 ｜ 3M vs 12M 均線 {na(rv.get('rev_3m_vs_12m_pct'), '%')} ｜ "
+        f"同月季節常模比 {na(rv.get('rev_seasonal_ratio'), ' 倍')}{' ｜ 【創庫內新高】' if rv.get('rev_is_new_high') else ''}",
+    ]
+
+    qt = prof.get("quarterly_trend") or []
+    if qt:
+        L += [
+            "",
+            "## 近 8 季單季三率與費用率軌跡",
+            "| 季度 | 單季營收(仟元) | 毛利率 | 營業費用率 | 營益率 | 淨利率 | 單季 EPS | 每股淨值 |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for q in qt:
+            rev_s = f"{q['revenue_q']:,.0f}" if q.get("revenue_q") is not None else "—"
+            L.append(
+                f"| {q['quarter']} | {rev_s} | {na(q.get('gross_margin_q'), '%')} | {na(q.get('opex_ratio_q'), '%')} | "
+                f"{na(q.get('op_margin_q'), '%')} | {na(q.get('net_margin_q'), '%')} | {na(q.get('eps_q'))} | {na(q.get('nav_per_share'))} |"
+            )
+
+    L += ["", f"※ {DISCLAIMER}"]
+    return "\n".join(L)
+
+
+# ── 七、CLI 入口 ─────────────────────────────────────────────────────────────
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="UAnalyze 5.0 全市場基本面資料湖與策略選股引擎")
+    ap.add_argument("--sync", action="store_true", help="同步全市場季報彙總表（fin_market）與多月月營收（revenue）")
+    ap.add_argument("--quarters", type=int, default=6, help="同步最近幾季全市場季報（預設 6，最大建議 12）")
+    ap.add_argument("--months", type=int, default=13, help="同步最近幾個月全市場月營收（預設 13，建議 36；設 0 跳過月營收歷史）")
+    ap.add_argument("--screen", type=str, default=None, help=f"執行全市場策略選股：{', '.join(STRATEGIES.keys())}, custom")
+    ap.add_argument("--industry", type=str, default=None, help="產業別關鍵字過濾")
+    ap.add_argument("--stock", type=str, default=None, help="查詢單股全市場基本面體質檔")
+    ap.add_argument("--enrich", type=str, default=None, help="Stage B：逗號分隔代號補抓 MOPS 存貨、合約負債與自由現金流")
+    ap.add_argument("--limit", type=int, default=20)
+    ap.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    a = ap.parse_args(argv)
+
+    store = Store()
+    if a.sync:
+        if a.quarters > 0:
+            sync_market_financials(store, quarters=a.quarters)
+        if a.months > 0:
+            sync_market_revenue_history(store, months=a.months)
+    if a.enrich:
+        codes = [c.strip() for c in a.enrich.replace("，", ",").split(",") if c.strip()]
+        print(json.dumps(enrich_candidates(codes, store), ensure_ascii=False, indent=2))
+    if a.stock:
+        prof = compute_stock_fundamental_profile(store, a.stock)
+        print(json.dumps(prof, ensure_ascii=False, indent=2) if a.format == "json" else format_stock_profile_markdown(prof))
+    if a.screen:
+        res = screen_market_fundamentals(store, strategy=a.screen, industry=a.industry, limit=a.limit)
+        print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_fundamental_screen_markdown(res))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

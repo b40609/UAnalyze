@@ -45,6 +45,8 @@ TPEX_OPENAPI = "https://www.tpex.org.tw/openapi/v1"
 MOPS_BALANCE_SHEET = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb03"
 MOPS_INCOME_STATEMENT = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb04"
 MOPS_CASH_FLOW = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb05"
+MOPS_INCOME_SUMMARY = "https://mopsov.twse.com.tw/mops/web/ajax_t163sb04"
+MOPS_BALANCE_SUMMARY = "https://mopsov.twse.com.tw/mops/web/ajax_t163sb05"
 MOPS_MONTHLY_REVENUE = "https://mopsov.twse.com.tw/nas/t21/{mkt}/t21sc03_{roc_year}_{month}_{kind}.html"
 
 
@@ -243,6 +245,139 @@ def parse_monthly_revenue(html_text: str) -> dict:
     return out
 
 
+def _detect_income_sector(headers: list[str]) -> str:
+    hset = set(headers)
+    if "營業毛利（毛損）" in hset or "營業毛利（毛損）淨額" in hset:
+        return "general"
+    if "保險服務結果" in hset:
+        return "ins"
+    if "淨收益" in hset and "利息淨收益" in hset:
+        return "fh"
+    if "利息淨收益" in hset:
+        return "bank"
+    if "收益" in hset and "支出及費用" in hset:
+        return "sec"
+    return "other"
+
+
+def _col_pick(row: list[str], col_idx: dict[str, int], names: tuple[str, ...]):
+    for n in names:
+        i = col_idx.get(n)
+        if i is not None and i < len(row):
+            v = to_number(row[i])
+            if v is not None:
+                return v
+    return None
+
+
+def parse_mops_income_summary(html_text: str) -> dict[str, dict]:
+    """MOPS ajax_t163sb04 全市場綜合損益表彙總（年初至今累計 YTD）。
+
+    通吃頁面內全部業別子表（一般業、銀行、證券、金控、保險、異業）。
+    回傳 {公司代號: {name, sector_type, revenue_ytd, cogs_ytd, gross_ytd, opex_ytd,
+                      op_inc_ytd, non_op_ytd, pretax_ytd, net_parent_ytd, eps_ytd}}。
+    金額單位：仟元；EPS 單位：元。
+    """
+    if "查無符合條件" in html_text or "資料庫中查無需求資料" in html_text:
+        return {}
+    out: dict[str, dict] = {}
+    col_idx: dict[str, int] = {}
+    sector_type = "general"
+    for cells in _rows(html_text):
+        if len(cells) >= 6 and "公司代號" in cells[:2]:
+            col_idx = {c.strip(): i for i, c in enumerate(cells) if c.strip()}
+            sector_type = _detect_income_sector(cells)
+            continue
+        if not col_idx:
+            continue
+        i_code = col_idx.get("公司代號", 0)
+        i_name = col_idx.get("公司名稱", 1)
+        if i_code >= len(cells):
+            continue
+        code = (cells[i_code] or "").strip()
+        if not re.fullmatch(r"\d{4,6}", code):
+            continue
+        rev = _col_pick(cells, col_idx, ("營業收入", "淨收益", "收益", "收入"))
+        if rev is None and sector_type == "bank":
+            a = _col_pick(cells, col_idx, ("利息淨收益",))
+            b = _col_pick(cells, col_idx, ("利息以外淨損益", "利息以外淨收益"))
+            if a is not None or b is not None:
+                rev = round((a or 0.0) + (b or 0.0), 2)
+        cogs = _col_pick(cells, col_idx, ("營業成本",))
+        gross = _col_pick(cells, col_idx, ("營業毛利（毛損）淨額", "營業毛利（毛損）"))
+        opex = _col_pick(cells, col_idx, ("營業費用", "支出及費用", "支出"))
+        op_inc = _col_pick(cells, col_idx, ("營業利益（損失）", "營業利益"))
+        non_op = _col_pick(cells, col_idx, ("營業外收入及支出", "營業外損益"))
+        pretax = _col_pick(cells, col_idx, (
+            "稅前淨利（淨損）", "繼續營業單位稅前淨利（淨損）",
+            "繼續營業單位稅前損益", "繼續營業單位稅前純益（純損）",
+        ))
+        net_parent = _col_pick(cells, col_idx, (
+            "淨利（淨損）歸屬於母公司業主", "淨利（損）歸屬於母公司業主",
+            "本期淨利（淨損）", "本期稅後淨利（淨損）",
+        ))
+        eps = _col_pick(cells, col_idx, ("基本每股盈餘（元）", "基本每股盈餘"))
+        out[code] = {
+            "name": (cells[i_name] if i_name < len(cells) else "").strip(),
+            "sector_type": sector_type,
+            "revenue_ytd": rev,
+            "cogs_ytd": cogs,
+            "gross_ytd": gross,
+            "opex_ytd": opex,
+            "op_inc_ytd": op_inc,
+            "non_op_ytd": non_op,
+            "pretax_ytd": pretax,
+            "net_parent_ytd": net_parent,
+            "eps_ytd": eps,
+        }
+    return out
+
+
+def parse_mops_balance_summary(html_text: str) -> dict[str, dict]:
+    """MOPS ajax_t163sb05 全市場資產負債表彙總（期末存量）。
+
+    注意：全市場彙總表僅列大分類（流動／非流動資產與負債、總資產、總負債、股本、權益、每股淨值），
+    不含單股存貨與合約負債細項（需另由個股 ajax_t164sb03 取得）。金額單位：仟元；每股淨值：元。
+    """
+    if "查無符合條件" in html_text or "資料庫中查無需求資料" in html_text:
+        return {}
+    out: dict[str, dict] = {}
+    col_idx: dict[str, int] = {}
+    for cells in _rows(html_text):
+        if len(cells) >= 6 and "公司代號" in cells[:2]:
+            col_idx = {c.strip(): i for i, c in enumerate(cells) if c.strip()}
+            continue
+        if not col_idx:
+            continue
+        i_code = col_idx.get("公司代號", 0)
+        i_name = col_idx.get("公司名稱", 1)
+        if i_code >= len(cells):
+            continue
+        code = (cells[i_code] or "").strip()
+        if not re.fullmatch(r"\d{4,6}", code):
+            continue
+        eq_parent = _col_pick(cells, col_idx, (
+            "歸屬於母公司業主之權益合計", "歸屬於母公司業主權益合計", "歸屬於母公司業主之權益",
+        ))
+        eq_total = _col_pick(cells, col_idx, ("權益總計", "權益總額"))
+        if eq_parent is None:
+            eq_parent = eq_total
+        out[code] = {
+            "name": (cells[i_name] if i_name < len(cells) else "").strip(),
+            "current_assets": _col_pick(cells, col_idx, ("流動資產",)),
+            "non_current_assets": _col_pick(cells, col_idx, ("非流動資產",)),
+            "total_assets": _col_pick(cells, col_idx, ("資產總計", "資產總額")),
+            "current_liab": _col_pick(cells, col_idx, ("流動負債",)),
+            "non_current_liab": _col_pick(cells, col_idx, ("非流動負債",)),
+            "total_liab": _col_pick(cells, col_idx, ("負債總計", "負債總額")),
+            "share_capital": _col_pick(cells, col_idx, ("股本",)),
+            "equity_parent": eq_parent,
+            "equity_total": eq_total,
+            "nav_per_share": _col_pick(cells, col_idx, ("每股參考淨值",)),
+        }
+    return out
+
+
 def find_item(items: dict, *keywords: str, exclude: tuple = ()) -> list[tuple[str, list]]:
     return [(k, v) for k, v in items.items() if any(kw in k for kw in keywords) and not any(x in k for x in exclude)]
 
@@ -327,6 +462,40 @@ class PublicData:
                                      f"{roc_year + 1911}-{month:02d}", meta) if isinstance(v, float) else v)
                         for k, v in row.items()}
         return {"error": f"{roc_year + 1911}-{month:02d} 月營收檔查無 {code}"}
+
+    # ── 全市場單季彙總表與全市場單月營收（批次抓取、已結束期別永久快取） ──
+
+    def market_income_summary(self, market: str, roc_year: int, season: int) -> tuple[dict[str, dict], dict]:
+        """全市場單季綜合損益表彙總（ajax_t163sb04），market 為 'sii' 或 'otc'。"""
+        data = {"encodeURIComponent": 1, "step": 1, "firstin": 1, "off": 1, "isQuery": "Y",
+                "TYPEK": market, "year": str(roc_year), "season": f"{season:02d}"}
+        raw, meta = self.http.fetch(MOPS_INCOME_SUMMARY, data=data, ttl=None)
+        return parse_mops_income_summary(decode_html(raw)), meta
+
+    def market_balance_summary(self, market: str, roc_year: int, season: int) -> tuple[dict[str, dict], dict]:
+        """全市場單季資產負債表彙總（ajax_t163sb05），market 為 'sii' 或 'otc'。"""
+        data = {"encodeURIComponent": 1, "step": 1, "firstin": 1, "off": 1, "isQuery": "Y",
+                "TYPEK": market, "year": str(roc_year), "season": f"{season:02d}"}
+        raw, meta = self.http.fetch(MOPS_BALANCE_SUMMARY, data=data, ttl=None)
+        return parse_mops_balance_summary(decode_html(raw)), meta
+
+    def market_monthly_revenue(self, market: str, roc_year: int, month: int) -> tuple[dict[str, dict], list[dict]]:
+        """全市場單月營收（合併國內 kind=0 與國外 KY kind=1）。"""
+        today = _dt.date.today()
+        closed = (roc_year + 1911, month) < (today.year, today.month)
+        merged: dict[str, dict] = {}
+        metas: list[dict] = []
+        for kind in (0, 1):
+            url = MOPS_MONTHLY_REVENUE.format(mkt=market, roc_year=roc_year, month=month, kind=kind)
+            try:
+                raw, meta = self.http.fetch(url, ttl=None if closed else SNAPSHOT_TTL)
+            except Exception:
+                continue
+            metas.append(meta)
+            for code, row in parse_monthly_revenue(decode_html(raw)).items():
+                row_copy = dict(row, _src=meta.get("url") or url)
+                merged[code] = row_copy
+        return merged, metas
 
     # ── 逐季財報（每季 2 個 MOPS 請求；已結束的季度永久快取） ──
 

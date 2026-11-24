@@ -252,112 +252,21 @@ def route_playbooks(
 # ── 二、全市場資料池組裝與劇本篩選執行（零外網、毫秒級） ───────────────────────
 
 def _load_full_market_universe(store: Store) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """從本機 market.db 組裝全市場 4 碼上市櫃寬表（營收、PE/PB/殖利率、20 日法人、近期漲跌幅、季財報）。"""
-    rev_date = store.latest_date("revenue")
-    per_date = store.latest_date("per")
-    names = store.names()
-
-    rev_map: dict[str, dict[str, Any]] = {}
-    if rev_date:
-        for r in store.db.execute("SELECT code, revenue, yoy, mom, cum_yoy, industry FROM revenue WHERE date=?", (rev_date,)):
-            rev_map[r["code"]] = dict(r)
-
-    per_map: dict[str, dict[str, Any]] = {}
-    if per_date:
-        for r in store.db.execute("SELECT code, pe, pb, yield FROM per WHERE date=?", (per_date,)):
-            per_map[r["code"]] = dict(r)
-
-    insti_dates = [r[0] for r in store.db.execute("SELECT DISTINCT date FROM insti ORDER BY date DESC LIMIT 20")]
-    f20_map: dict[str, float] = {}
-    t20_map: dict[str, float] = {}
-    if insti_dates:
-        for r in store.db.execute(
-            "SELECT code, SUM(foreign_net) AS fn, SUM(trust) AS tn FROM insti WHERE date>=? GROUP BY code",
-            (insti_dates[-1],),
-        ):
-            f20_map[r["code"]] = round(float(r["fn"] or 0.0), 1)
-            t20_map[r["code"]] = round(float(r["tn"] or 0.0), 1)
-
-    # 最新收盤價與近 20 日漲跌幅（優先用 market_quotes，次用 crash_prices）
-    q_dates = [r[0] for r in store.db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date")]
-    px_now: dict[str, float] = {}
-    ret20_map: dict[str, float] = {}
-    if q_dates:
-        last_q = q_dates[-1]
-        for r in store.db.execute("SELECT code, close FROM market_quotes WHERE date=? AND close>0", (last_q,)):
-            px_now[r["code"]] = float(r["close"])
-        if len(q_dates) >= 5:
-            ref_q = q_dates[-20] if len(q_dates) >= 20 else q_dates[0]
-            for r in store.db.execute("SELECT code, close FROM market_quotes WHERE date=? AND close>0", (ref_q,)):
-                c = r["code"]
-                if c in px_now and r["close"] > 0:
-                    ret20_map[c] = round((px_now[c] / float(r["close"]) - 1.0) * 100.0, 2)
-    else:
-        cp_last = store.latest_date("crash_prices")
-        if cp_last:
-            for r in store.db.execute("SELECT code, close FROM crash_prices WHERE date=? AND close>0", (cp_last,)):
-                px_now[r["code"]] = float(r["close"])
-
-    # 本機已抓取之季財報補充（合約負債季增與存銷比方向）
-    fin_latest: dict[str, dict[str, Any]] = {}
-    fin_codes = [r[0] for r in store.db.execute("SELECT DISTINCT code FROM fin")]
-    for c in fin_codes:
-        frows = store.series("fin", c, 5)
-        if len(frows) >= 2:
-            last, prev = frows[-1], frows[-2]
-            cl_qoq = (
-                round((last["contract_liab"] - prev["contract_liab"]) / prev["contract_liab"] * 100.0, 1)
-                if (last.get("contract_liab") is not None and prev.get("contract_liab"))
-                else None
-            )
-            inv_r_now = round(last["inventory"] / last["revenue"], 2) if (last.get("inventory") and last.get("revenue")) else None
-            inv_r_prev = round(prev["inventory"] / prev["revenue"], 2) if (prev.get("inventory") and prev.get("revenue")) else None
-            inv_chg = round(inv_r_now - inv_r_prev, 2) if (inv_r_now is not None and inv_r_prev is not None) else None
-            fin_latest[c] = {"quarter": last["date"], "cl_qoq": cl_qoq, "inv_sales": inv_r_now, "inv_sales_qoq": inv_chg}
-
-    all_codes = sorted(c for c in (set(rev_map) | set(per_map)) if len(c) == 4 and c.isdigit())
-    universe = []
-    for c in all_codes:
-        rv = rev_map.get(c) or {}
-        pm = per_map.get(c) or {}
-        fn = fin_latest.get(c) or {}
-        nm = names.get(c) or {}
-        ind = rv.get("industry") or "未分類"
-        bm = classify_business_model(c, ind)
-        yoy = rv.get("yoy")
-        cum_yoy = rv.get("cum_yoy")
-        # 營收加速斜率（單月年增 - 累計年增）
-        rev_accel = round(yoy - cum_yoy, 1) if (yoy is not None and cum_yoy is not None) else None
-        universe.append({
-            "code": c,
-            "name": (nm.get("name") or c).rstrip("*"),
-            "market": nm.get("market") or "",
-            "industry": ind,
-            "business_model": bm["label"],
-            "business_model_id": bm["id"],
-            "price": px_now.get(c),
-            "ret_20d": ret20_map.get(c),
-            "yoy": round(yoy, 1) if yoy is not None else None,
-            "cum_yoy": round(cum_yoy, 1) if cum_yoy is not None else None,
-            "rev_accel": rev_accel,
-            "pe": round(pm["pe"], 1) if pm.get("pe") is not None else None,
-            "pb": round(pm["pb"], 2) if pm.get("pb") is not None else None,
-            "yield": round(pm["yield"], 2) if pm.get("yield") is not None else None,
-            "foreign_20d": f20_map.get(c),
-            "trust_20d": t20_map.get(c),
-            "cl_qoq": fn.get("cl_qoq"),
-            "inv_sales": fn.get("inv_sales"),
-            "inv_sales_qoq": fn.get("inv_sales_qoq"),
-            "is_tech_upstream": ind in TECH_UPSTREAM_INDUSTRIES,
-        })
-
+    """從本機 market.db 組裝全市場 4 碼上市櫃寬表（全市場財報彙總、多月營收、PE/PB/殖利率、20 日法人、近期漲跌幅、精細季報）。"""
+    from .fundamentals import compute_market_fundamentals
+    universe, fmeta = compute_market_fundamentals(store)
+    for rec in universe:
+        rec["is_tech_upstream"] = rec.get("industry") in TECH_UPSTREAM_INDUSTRIES
     meta = {
-        "universe_size": len(universe),
-        "rev_date": rev_date,
-        "per_date": per_date,
-        "quote_date": q_dates[-1] if q_dates else None,
-        "insti_days": len(insti_dates),
-        "fin_covered_codes": len(fin_latest),
+        "universe_size": fmeta["universe_size"],
+        "rev_date": fmeta["rev_latest"],
+        "rev_months_count": fmeta["rev_months_count"],
+        "per_date": fmeta["per_date"],
+        "quote_date": fmeta["quote_date"],
+        "insti_days": fmeta["insti_days"],
+        "fin_market_codes": fmeta["fin_market_codes"],
+        "fin_market_latest": fmeta["fin_market_latest"],
+        "fin_covered_codes": fmeta["fin_detailed_codes"],
     }
     return universe, meta
 
@@ -459,9 +368,18 @@ def _blind_spot_audit(snapshot: dict[str, Any], meta: dict[str, Any], routing: d
         known_gaps.append("本機 market_quotes 寬度天數不足，尚無法算出完整 20MA/60MA 站上比例。")
     elif dims["2_breadth_regime"]["breadth"].get("above_ma60_pct") is None:
         known_gaps.append(f"目前全市場收盤寬度累積 {dims['2_breadth_regime']['breadth']['days_available']} 交易日（達 60 日後將自動補齊站上季線比例）。")
+    if meta.get("fin_market_codes", 0) >= 500:
+        known_facts.append(
+            f"全市場季報彙總（fin_market）已涵蓋 {meta['fin_market_codes']} 檔（最新 {meta.get('fin_market_latest')}），"
+            "具備全市場三率、營業費用飛輪、杜邦三因子、ROIC 近似、本業純度排雷與公開版 F-Score。"
+        )
     if meta["fin_covered_codes"] < 100:
         known_gaps.append(
-            f"本機 MOPS 逐季財報（fin 表）目前涵蓋 {meta['fin_covered_codes']} 檔持股／焦點股，全市場篩選階段尚未含蓋全部 1,989 檔存銷比與合約負債；對候選名單深挖時請呼叫 uanalyze_stock_card(fetch=True)。"
+            f"精細存貨與合約負債（fin 表）採兩段式按需快取，目前涵蓋 {meta['fin_covered_codes']} 檔；對候選名單深挖存銷比與現金流時可呼叫 uanalyze_stock_card(fetch=True) 或 fundamentals --enrich。"
+        )
+    if meta.get("fin_market_codes", 0) < 500:
+        known_gaps.append(
+            f"本機全市場季報彙總（fin_market）目前涵蓋 {meta.get('fin_market_codes', 0)} 檔，請執行 python -X utf8 -m holdings.fundamentals --sync 補齊全市場 1,940+ 檔損益與資產負債。"
         )
     known_gaps.append("全市場公開資料不含法人共識預估與台指 VIX（已以 CBOE VIX 與本機公開財務替代並標註口徑）。")
 

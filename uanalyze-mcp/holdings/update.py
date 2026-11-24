@@ -11,7 +11,7 @@ import argparse
 import datetime as dt
 import sys
 
-from .portfolio import load, resolve_codes, universe
+from .portfolio import load_optional, resolve_codes, universe
 from .sources import MarketSource, PublicDataError
 from .store import Store
 
@@ -70,82 +70,112 @@ def per_history(store: Store, src: MarketSource, holdings, today: dt.date, years
     return n
 
 
+def _recent_trading_days(store: Store, src: MarketSource, today: dt.date, last: dt.date,
+                         days: int, ref_code: str | None) -> list[str]:
+    """取得最近 N 個交易日曆：有持股基準股用其 prices，無持股時依序改用 taiex、2330 月 K 或 market_quotes。"""
+    if ref_code:
+        tdays = [r["date"] for r in store.series("prices", ref_code, days)]
+        if len(tdays) >= min(days, 5):
+            return tdays
+    # 無持股環境：優先取 taiex 交易日曆
+    taiex_rows = [r[0] for r in store.db.execute("SELECT date FROM taiex ORDER BY date DESC LIMIT ?", (days,))]
+    if len(taiex_rows) >= min(days, 5):
+        return taiex_rows[::-1]
+    # 否則抓台積電（2330）近 2 個月日 K 作為官方交易日曆（最多 2 次請求且永久快取）
+    for m0 in month_starts(today, max(2, (days // 18) + 2)):
+        rows = src.stock_month("2330", "sii", m0)
+        if rows:
+            store.upsert("prices", rows)
+    tdays = [r["date"] for r in store.series("prices", "2330", days)]
+    if tdays:
+        return tdays
+    return [last.isoformat()]
+
+
 def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: Store | None = None,
-        src: MarketSource | None = None, log=print) -> dict:
+        src: MarketSource | None = None, log=print, market_only: bool = False) -> dict:
+    """更新全市場公開底座（代號、收盤寬度、籌碼、月營收、集保）；若本機有持股清單則同步更新個股日 K、5 年 PE 與季報。"""
     today = today or dt.date.today()
     store = store or Store()
     src = src or MarketSource(today=today)
-    holdings, asof = load()
+    holdings, asof = ([], None) if market_only else load_optional()
     last = refresh_names(src, store, today, log)
     if last is None:
         raise PublicDataError("最近 10 天找不到交易日行情，停止更新")
     esb = src.esb()
     store.upsert("names", [{"code": r["code"], "market": "esb", "name": r["name"]} for r in esb])
-    missing = resolve_codes(holdings, store.names())
-    holdings = universe(store.names())  # 加上其他人的持股與觀察清單
-    if missing:
-        log(f"對不到代號：{', '.join(missing)}")
+
+    missing: list[str] = []
+    if market_only:
+        holdings = []
+    else:
+        missing = resolve_codes(holdings, store.names()) if holdings else []
+        holdings = universe(store.names())  # 若無任何個人持股或觀察清單則為空，不報錯
+        if missing:
+            log(f"對不到代號：{', '.join(missing)}")
+
     codes = {h.code for h in holdings if h.code}
     by_mkt = {m: {h.code for h in holdings if h.market == m} for m in ("sii", "otc", "esb")}
-    # 興櫃只有當日行情（OpenAPI），歷史日 K 從開始跑這支程式那天起累積
-    store.upsert("prices", esb, by_mkt["esb"])
 
-    # 1. 日 K：逐檔逐月（已有完整月份就跳過）
-    for h in holdings:
-        if not h.code or h.market == "esb":
-            continue
-        have = {r["date"][:7] for r in store.series("prices", h.code, months * 23 + 30)}  # 一個月最多 23 個交易日
-        for m0 in month_starts(today, months):
-            ym = m0.strftime("%Y-%m")
-            if ym in have and ym != today.strftime("%Y-%m") and ym != last.strftime("%Y-%m"):
+    # 1. 個股日 K（僅在有持股／觀察清單時執行）
+    if codes:
+        if by_mkt["esb"]:
+            store.upsert("prices", esb, by_mkt["esb"])
+        for h in holdings:
+            if not h.code or h.market == "esb":
                 continue
-            store.upsert("prices", src.stock_month(h.code, h.market, m0))
-    log(f"日 K 完成：{len(codes)} 檔")
+            have = {r["date"][:7] for r in store.series("prices", h.code, months * 23 + 30)}
+            for m0 in month_starts(today, months):
+                ym = m0.strftime("%Y-%m")
+                if ym in have and ym != today.strftime("%Y-%m") and ym != last.strftime("%Y-%m"):
+                    continue
+                store.upsert("prices", src.stock_month(h.code, h.market, m0))
+        log(f"個股日 K 完成：{len(codes)} 檔")
+    else:
+        log("無個人持股檔（全市場研究模式）：略過個股日 K，直接更新全市場公開底座")
 
-    # 2. 籌碼：最近 N 個交易日（用台積電或任一上市持股的日 K 當交易日曆）
-    ref = next(iter(sorted(by_mkt["sii"])), None) or next(iter(codes))
-    tdays = [r["date"] for r in store.series("prices", ref, days)]
+    # 2. 全市場籌碼與評價（每天全市場一張表，無論有無持股都抓上市＋上櫃）
+    ref = next(iter(sorted(by_mkt["sii"])), None) or (next(iter(codes)) if codes else None)
+    tdays = _recent_trading_days(store, src, today, last, days, ref)
     fetched = 0
     for iso in tdays:
         d = dt.date.fromisoformat(iso)
         for mkt in ("sii", "otc"):
-            if not by_mkt[mkt]:
-                continue
             for kind in CHIP_KINDS:
-                # 全市場都存（每天一張表，跟只存持股一樣是一次請求）：新加進清單的股票不用回補，任何代號的體檢卡也有籌碼
-                # fetch_log 用 kind + "*" 記「已存全市場」；舊的只存持股的紀錄會再抓一次
                 if store.fetched(kind + "*", mkt, iso):
                     continue
                 rows = src.day(kind, mkt, d)
                 n = store.upsert(kind, rows)
-                if rows:  # 空表（資料還沒出）不記，下次再抓
+                if rows:
                     store.mark(kind + "*", mkt, iso, n)
                 fetched += 1
-    log(f"籌碼完成：{len(tdays)} 個交易日，本次新抓 {fetched} 張表")
+    log(f"全市場籌碼與評價完成：{len(tdays)} 個交易日，本次新抓 {fetched} 張表")
 
-    # 3. 月營收（OpenAPI 最新一個月，上市與上櫃各一次）
-    n = store.upsert("revenue", src.revenue())  # 全市場都存（一次兩張表），任何代號的體檢卡都用得到
+    # 3. 全市場月營收（OpenAPI 最新一個月，上市與上櫃各一次）
+    n = store.upsert("revenue", src.revenue())
     log(f"月營收完成：{n} 檔")
 
     # 4. 集保大戶（每週五資料，全市場一次下載即存全市場，零額外請求）
     n = store.upsert("tdcc", src.tdcc(None))
     log(f"集保完成（全市場）：{n} 檔")
 
-    # 5. 本益比歷史（河流圖）
-    per_history(store, src, holdings, today, log=log)
+    # 5. 個股 5 年本益比歷史與個股精細季報（僅對有持股／觀察清單執行）
+    if codes:
+        per_history(store, src, holdings, today, log=log)
+        from . import fin_update
+        fin_update.run(store, holdings, log=log)
 
-    # 6. 季財報（只有新一季出來才抓）
-    from . import fin_update
-    fin_update.run(store, holdings, log=log)
-    return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes), "missing": missing}
+    return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes),
+            "missing": missing, "market_only": not bool(codes)}
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=20)
     ap.add_argument("--months", type=int, default=13)
+    ap.add_argument("--market-only", action="store_true", help="僅更新全市場公開底座，不讀取個人持股檔")
     a = ap.parse_args(argv)
-    print(run(a.days, a.months))
+    print(run(a.days, a.months, market_only=a.market_only))
 
 
 if __name__ == "__main__":

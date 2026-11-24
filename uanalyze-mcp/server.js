@@ -155,8 +155,8 @@ const TOOLS = [
       properties: {
         strategy: {
           type: "string",
-          enum: ["auto_regime", "cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
-          description: "選股策略模式：auto_regime (4.0 依當前五維體制自動路由全市場選股與遺珠診斷), cheat_tool (作弊工具 ALT+3: 存銷比見頂反轉+訂單轉正), order_visibility (訂單能見度 ALT+4: 合約負債季增>15%), roic_growth (ROIC選股 ALT+5: ROIC>10%+法人上修), revenue_flash (營收快報 ALT+1: 合約負債>10%+ROE>12%), quick_screener (快速選股表), crash_rebound (崩盤選股 ALT+6: 歷史崩盤還原漲幅排序), custom (自訂多因子)"
+          enum: ["auto_regime", "three_margins_up", "opex_flywheel", "roic_moat", "revenue_breakout", "forensic_turnaround", "cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
+          description: "選股策略模式：auto_regime (體制自動路由), three_margins_up (5.0 全市場三率雙升＋本業純度排雷), opex_flywheel (5.0 全市場營業費用飛輪), roic_moat (5.0 全市場高ROIC/ROE護城河), revenue_breakout (5.0 全市場月營收爆發共振), forensic_turnaround (5.0 全市場F-Score體質排雷), cheat_tool (作弊工具), order_visibility (訂單能見度), roic_growth, revenue_flash, quick_screener, crash_rebound (崩盤選股), custom (自訂多因子)"
         },
         stock_pool: {
           type: "string",
@@ -352,18 +352,46 @@ const TOOLS = [
   },
   {
     name: "uanalyze_market_screen",
-    description: "（新版主力）零外網、毫秒級查詢本機 market.db 全市場約 1,989 檔上市櫃股票（月營收年增、本益比、淨值比、殖利率、近 20 日外資買賣超）",
+    description: "（5.0 主力免持股）零外網、毫秒級全市場 1,989 檔基本面策略選股與多因子篩選（支援三率雙升、營業費用飛輪、ROIC 護城河、月營收爆發、F-Score 體質排雷、本業純度隔離業外灌水，自動附 ±20% 梯度與 Near-Misses 遺珠診斷）",
     inputSchema: {
       type: "object",
       properties: {
+        strategy: {
+          type: "string",
+          enum: ["custom", "three_margins_up", "opex_flywheel", "roic_moat", "revenue_breakout", "forensic_turnaround", "cheat_tool", "order_visibility"],
+          description: "選填：預設策略（custom / three_margins_up / opex_flywheel / roic_moat / revenue_breakout / forensic_turnaround / cheat_tool / order_visibility），預設 custom"
+        },
         industry: { type: "string", description: "選填：產業別關鍵字，例如 '半導體'、'電子零組件'、'電機機械'" },
         min_cum_yoy: { type: "number", description: "選填：累計月營收年增率下限 (%)" },
+        min_yoy: { type: "number", description: "選填：單月月營收年增率下限 (%)" },
+        min_gross_margin: { type: "number", description: "選填：最新單季毛利率下限 (%)" },
+        min_op_margin: { type: "number", description: "選填：最新單季營益率下限 (%)" },
+        min_roe: { type: "number", description: "選填：近四季 TTM ROE 下限 (%)" },
+        min_roic: { type: "number", description: "選填：投入資本近似 ROIC 下限 (%)" },
+        min_fscore: { type: "number", description: "選填：Piotroski F-Score 下限（公開版滿分 7、含現金流滿分 9）" },
+        min_core_purity: { type: "number", description: "選填：本業獲利純度（營業利益÷稅前淨利）下限 (%)" },
+        max_debt_ratio: { type: "number", description: "選填：負債比率上限 (%)" },
         max_pe: { type: "number", description: "選填：本益比上限（僅含正本益比）" },
+        max_pb: { type: "number", description: "選填：股價淨值比上限" },
         min_yield: { type: "number", description: "選填：殖利率下限 (%)" },
         min_foreign_20d: { type: "number", description: "選填：外資近 20 日累計買超張數下限" },
+        exclude_non_op_trap: { type: "boolean", description: "選填：是否強制排除業外灌水（業外佔稅前 > 20% 或本業虧損），預設 false" },
+        revenue_new_high: { type: "boolean", description: "選填：是否只保留最新月營收創庫內近 N 月新高標的，預設 false" },
         limit: { type: "number", description: "最多回傳筆數（1～50），預設 20" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
+    }
+  },
+  {
+    name: "uanalyze_fundamental_profile",
+    description: "（5.0 主力免持股）零外網查詢任意台股代號之多季基本面體質檔（近 8 季單季三率與營業費用率軌跡、營運槓桿飛輪 DOL、杜邦三因子、ROIC 近似、本業純度排雷、Piotroski F-Score 與多月營收季節性常模）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股股票代號，例如 '2330'、'3324'、'6187'" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["stock_code"]
     }
   },
   {

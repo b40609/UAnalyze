@@ -189,73 +189,47 @@ def handle_request():
                 print("\n".join(L))
 
         elif tool_name == "uanalyze_market_screen":
+            from holdings.fundamentals import format_fundamental_screen_markdown, screen_market_fundamentals
             from holdings.store import Store
             store = Store()
-            ind = (args.get("industry") or "").strip() or None
-            min_cyoy = args.get("min_cum_yoy")
-            max_pe = args.get("max_pe")
-            min_yld = args.get("min_yield")
-            min_f20 = args.get("min_foreign_20d")
             limit = max(1, min(50, int(args.get("limit", 20))))
             fmt = str(args.get("format", "markdown")).strip()
-
-            rev_date = store.latest_date("revenue")
-            per_date = store.latest_date("per")
-            if not rev_date or not per_date:
-                print(json.dumps({"error": "本機 market.db 尚無全市場月營收或本益比資料"}, ensure_ascii=False))
-                return
-            sql = "SELECT code, yoy, cum_yoy, industry FROM revenue WHERE date=?"
-            params = [rev_date]
-            if ind:
-                sql += " AND industry LIKE ?"
-                params.append(f"%{ind}%")
-            rev_rows = [dict(r) for r in store.db.execute(sql, params)]
-            per_map = {r["code"]: dict(r) for r in store.db.execute("SELECT code, pe, pb, yield FROM per WHERE date=?", (per_date,))}
-            insti_dates = [r[0] for r in store.db.execute("SELECT DISTINCT date FROM insti ORDER BY date DESC LIMIT 20")]
-            f20_map = {}
-            if insti_dates:
-                for r in store.db.execute("SELECT code, SUM(foreign_net) f20 FROM insti WHERE date>=? GROUP BY code", (insti_dates[-1],)):
-                    f20_map[r["code"]] = r["f20"] or 0.0
-            names = store.names()
-
-            out_rows = []
-            for r in rev_rows:
-                c = r["code"]
-                if len(c) != 4 or not c.isdigit():
-                    continue
-                pm = per_map.get(c) or {}
-                pe, pb, yld = pm.get("pe"), pm.get("pb"), pm.get("yield")
-                cyoy = r.get("cum_yoy")
-                f20 = f20_map.get(c)
-                if min_cyoy is not None and (cyoy is None or cyoy < float(min_cyoy)):
-                    continue
-                if max_pe is not None and (pe is None or pe <= 0 or pe > float(max_pe)):
-                    continue
-                if min_yld is not None and (yld is None or yld < float(min_yld)):
-                    continue
-                if min_f20 is not None and (f20 is None or f20 < float(min_f20)):
-                    continue
-                out_rows.append({
-                    "code": c, "name": (names.get(c) or {}).get("name", c), "industry": r["industry"],
-                    "cum_yoy": round(cyoy, 1) if cyoy is not None else None,
-                    "yoy": round(r["yoy"], 1) if r.get("yoy") is not None else None,
-                    "pe": round(pe, 1) if pe is not None else None,
-                    "pb": round(pb, 2) if pb is not None else None,
-                    "yield": round(yld, 2) if yld is not None else None,
-                    "foreign_20d": round(f20) if f20 is not None else None,
-                })
-            out_rows.sort(key=lambda x: (x["cum_yoy"] if x["cum_yoy"] is not None else -9999, x["foreign_20d"] or 0), reverse=True)
-            out_rows = out_rows[:limit]
+            res = screen_market_fundamentals(
+                store,
+                strategy=str(args.get("strategy") or "custom").strip(),
+                industry=(args.get("industry") or "").strip() or None,
+                min_cum_yoy=float(args["min_cum_yoy"]) if args.get("min_cum_yoy") is not None else None,
+                min_yoy=float(args["min_yoy"]) if args.get("min_yoy") is not None else None,
+                min_gross_margin=float(args["min_gross_margin"]) if args.get("min_gross_margin") is not None else None,
+                min_op_margin=float(args["min_op_margin"]) if args.get("min_op_margin") is not None else None,
+                min_roe=float(args["min_roe"]) if args.get("min_roe") is not None else None,
+                min_roic=float(args["min_roic"]) if args.get("min_roic") is not None else None,
+                min_fscore=int(args["min_fscore"]) if args.get("min_fscore") is not None else None,
+                min_core_purity=float(args["min_core_purity"]) if args.get("min_core_purity") is not None else None,
+                max_debt_ratio=float(args["max_debt_ratio"]) if args.get("max_debt_ratio") is not None else None,
+                max_pe=float(args["max_pe"]) if args.get("max_pe") is not None else None,
+                max_pb=float(args["max_pb"]) if args.get("max_pb") is not None else None,
+                min_yield=float(args["min_yield"]) if args.get("min_yield") is not None else None,
+                min_foreign_20d=float(args["min_foreign_20d"]) if args.get("min_foreign_20d") is not None else None,
+                exclude_non_op_trap=bool(args.get("exclude_non_op_trap", False)),
+                revenue_new_high=bool(args.get("revenue_new_high", False)),
+                limit=limit,
+            )
             if fmt == "json":
-                print(json.dumps({"rev_date": rev_date, "per_date": per_date, "count": len(out_rows), "rows": out_rows}, ensure_ascii=False))
+                print(json.dumps(res, ensure_ascii=False))
             else:
-                L = [f"# 本機全市場公開篩選結果（營收 {rev_date}｜評價 {per_date}｜共 {len(out_rows)} 檔）", "",
-                     "| 代號 | 名稱 | 產業 | 累計營收年增 | 本益比 | 淨值比 | 殖利率 | 外資 20 日(張) |",
-                     "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"]
-                for x in out_rows:
-                    L.append(f"| {x['code']} | {x['name']} | {x['industry']} | {x['cum_yoy'] if x['cum_yoy'] is not None else '—'}% | {x['pe'] if x['pe'] is not None else '—'} | {x['pb'] if x['pb'] is not None else '—'} | {x['yield'] if x['yield'] is not None else '—'}% | {x['foreign_20d'] if x['foreign_20d'] is not None else '—'} |")
-                L += ["", "※ 純屬本機公開市場數據篩選，非買進推薦。"]
-                print("\n".join(L))
+                print(format_fundamental_screen_markdown(res))
+
+        elif tool_name == "uanalyze_fundamental_profile":
+            from holdings.fundamentals import compute_stock_fundamental_profile, format_stock_profile_markdown
+            from holdings.store import Store
+            code = str(args.get("stock_code", "")).strip()
+            fmt = str(args.get("format", "markdown")).strip()
+            prof = compute_stock_fundamental_profile(Store(), code)
+            if fmt == "json":
+                print(json.dumps(prof, ensure_ascii=False))
+            else:
+                print(format_stock_profile_markdown(prof))
 
         elif tool_name == "uanalyze_crash_screen":
             from holdings.crash import compute_crash_ranking, format_markdown, sync_crash_data

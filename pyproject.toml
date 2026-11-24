@@ -16,4 +16,4 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["uanalyze-mcp"]
-python_files = ["test_holdings.py", "test_crash.py", "test_public_data.py", "test_public_client.py", "test_remote_guard.py", "test_request_throttle.py"]
+python_files = ["test_holdings.py", "test_crash.py", "test_regime_4_0.py", "test_fundamentals_stage1.py", "test_public_data.py", "test_public_client.py", "test_remote_guard.py", "test_request_throttle.py"]

@@ -65,7 +65,7 @@ class UAnalyzeScreener:
             return FOCUS_STOCK_POOL
         elif pool_type == "all":
             if self.data_source == "public":
-                raise ValueError("公開資料版不支援全市場深度掃描：每檔要查 MOPS 10 次、每次間隔 6 秒，全市場約需 30 小時。請用 focus 或自訂代號清單。")
+                raise ValueError("公開資料版禁止以逐檔慢爬（scan_pool）掃描全市場（每檔查 MOPS 10 次約需 30 小時）；全市場篩選請直接呼叫 screen_stocks(..., stock_pool_type='all') 走本機 fin_market 毫秒引擎。")
             raw_pool = self.client.get_stock_pool()
             if isinstance(raw_pool, list):
                 result = []
@@ -362,6 +362,26 @@ class UAnalyzeScreener:
             rep["strategy_desc"] = "崩盤選股 (ALT+6) - 歷次崩盤低點後 1 年官方還原漲幅排序與林區三條件檢驗"
             return rep
 
+        # 5.0 公開模式全市場掃描與新全市場基本面策略：一律走毫秒級本機 fin_market 兩段式引擎（免慢爬 30 小時）
+        fund_strategies = {"three_margins_up", "opex_flywheel", "roic_moat", "revenue_breakout", "forensic_turnaround"}
+        if strategy in fund_strategies or (self.data_source == "public" and stock_pool_type == "all"):
+            from holdings.fundamentals import screen_market_fundamentals
+            mapped = {
+                "roic_growth": "roic_moat",
+                "revenue_flash": "revenue_breakout",
+                "quick_screener": "three_margins_up",
+            }.get(strategy, strategy)
+            rep = screen_market_fundamentals(
+                strategy=mapped,
+                min_roe=min_roe,
+                min_roic=min_roic,
+                min_cl_qoq=min_contract_liabilities_growth_qoq,
+                require_inv_reversal=require_inventory_reversal,
+                limit=30,
+            )
+            rep["_mode"] = "fundamentals_full_market"
+            return rep
+
         # 1. 解析策略預設門檻
         strategy_desc = ""
         c_growth = min_contract_liabilities_growth_qoq
@@ -571,6 +591,9 @@ class UAnalyzeScreener:
 
     def generate_markdown_report(self, screen_result: dict) -> str:
         """產出標準化 Markdown 決策矩陣表格（遵守純文字紅線，嚴禁 LaTeX 數學語法）"""
+        if screen_result.get("_mode") == "fundamentals_full_market":
+            from holdings.fundamentals import format_fundamental_screen_markdown
+            return format_fundamental_screen_markdown(screen_result)
         if screen_result.get("strategy") == "auto_regime":
             from holdings.router import format_router_markdown
             return format_router_markdown(screen_result)
@@ -685,7 +708,8 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="UAnalyze Screener Engine")
     parser.add_argument("--strategy", type=str, default="cheat_tool", 
-                        choices=["auto_regime", "cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
+                        choices=["auto_regime", "three_margins_up", "opex_flywheel", "roic_moat", "revenue_breakout", "forensic_turnaround",
+                                 "cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
                         help="選股策略模式")
     parser.add_argument("--pool", type=str, default="focus", help="股票池：focus, all, 或代碼清單如 '2467,6187,6274'")
     parser.add_argument("--min-contract", type=float, default=None, help="合約負債季增率門檻 (百分比)")

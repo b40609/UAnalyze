@@ -21,7 +21,7 @@
 ## 資料層（2026-11-20 起）
 
 - 預設用 `uanalyze-mcp/public_client.py` 的 `PublicClient`（`make_client()` 決定），資料來自 `public_data.py`：TWSE、TPEx OpenAPI 與公開資訊觀測站。
-- 公開資料沒有：法人預估共識、本業 EPS、自由現金流、ROIC、河流圖歷史分位、法說逐字稿、期交所台指 VIX。這些欄位一律顯示「未揭露」或「無資料」，不准補數字。（註：崩盤漲跌統計已於 `holdings/crash.py` 以 TWSE／TPEx 官方歷史日收盤＋除權息／減資自算；4.0 五維全景體制感知已於 `holdings/regime.py` 串接國發會 6099、TWSE/TPEx、期交所 OpenAPI、美國財政部殖利率與 CBOE 官方 VIX 免費公開源）
+- 公開資料沒有：法人預估共識、本業 EPS、自由現金流、ROIC、河流圖歷史分位、法說逐字稿、期交所台指 VIX。這些欄位一律顯示「未揭露」或「無資料」，不准補數字。（註：崩盤漲跌統計已於 `holdings/crash.py` 以 TWSE／TPEx 官方歷史日收盤＋除權息／減資自算；4.0 五維全景體制感知已於 `holdings/regime.py` 串接國發會 6099、TWSE/TPEx、期交所 OpenAPI、美國財政部殖利率與 CBOE 官方 VIX 免費公開源；5.0 Stage 1 已於 `holdings/fundamentals.py` 串接 MOPS `ajax_t163sb04`／`ajax_t163sb05` 全市場單季彙總表與 `t21sc03` 多月營收建立免持股全市場基本面底座，ROIC 明確標註「投入資本近似」口徑，單股存貨與合約負債則採 Stage B 按需補抓 `t164sb03/05`）
 - 指標定義見 `public_client.py` 開頭（存銷比、存貨週轉天數、近四季 ROE），跟優分析的定義可能不同，等 Ryan 手動核對後再調整。
 - `mops_audit_service.py` 的手填對帳已停用（回 None）。`uanalyze_client.py` 的遠端路徑還留著舊的捏造備援（例如河流圖缺資料時用 EPS 10.0 硬造），打開遠端開關前必須先清掉。
 
@@ -35,4 +35,5 @@ python -X utf8 uanalyze-mcp/test_public_client.py
 python -X utf8 uanalyze-mcp/test_crash.py
 python -X utf8 uanalyze-mcp/test_holdings.py
 python -X utf8 uanalyze-mcp/test_regime_4_0.py
+python -X utf8 uanalyze-mcp/test_fundamentals_stage1.py
 ```

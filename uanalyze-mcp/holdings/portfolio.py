@@ -91,6 +91,11 @@ class Holding:
         return round(pnl / cost * 100, 2) if cost else None
 
 
+def has_holdings_csv(private: Path = PRIVATE) -> bool:
+    """本機是否存在個人持股檔（private/holdings-*.csv）。無持股檔時系統仍可完全作為全市場選股與研究工具運作。"""
+    return bool(list(private.glob("holdings-*.csv")))
+
+
 def latest_holdings_csv(private: Path = PRIVATE) -> Path:
     files = sorted(private.glob("holdings-*.csv"))
     if not files:
@@ -117,6 +122,16 @@ def load(path: Path | None = None) -> tuple[list[Holding], str]:
             h.lots.append(Lot(account=r["帳戶"].strip(), kind=kind, price=_f(r["市價"]) or 0,
                               avg=_f(r["均價"]), shares=_f(r["股數"]) or 0, pnl=_f(r["損益"]) or 0))
     return list(by_name.values()), path.stem.replace("holdings-", "")
+
+
+def load_optional(path: Path | None = None, private: Path = PRIVATE) -> tuple[list[Holding], str | None]:
+    """容錯讀取個人持股清單：找不到 holdings-*.csv 時回傳 ([], None) 而非拋出例外。"""
+    if path is not None:
+        return load(path)
+    files = sorted(private.glob("holdings-*.csv"))
+    if not files:
+        return [], None
+    return load(files[-1])
 
 
 def resolve_codes(holdings: list[Holding], names: dict[str, dict]) -> list[str]:
@@ -171,8 +186,9 @@ def watchlist(path: Path = WATCHLIST) -> list[Holding]:
 
 
 def universe(names: dict[str, dict], holdings_csv: Path | None = None) -> list[Holding]:
-    """每日要抓資料的全部股票：主持股清單＋其他比重組合＋觀察清單（依代號去重）。"""
-    groups = [load(holdings_csv)[0]] + [hs for _, hs in other_portfolios()] + [watchlist()]
+    """每日要抓個股細項資料的清單：主持股（若存在）＋其他比重組合＋觀察清單（依代號去重）。"""
+    main_hs, _ = load_optional(holdings_csv)
+    groups = [main_hs] + [hs for _, hs in other_portfolios()] + [watchlist()]
     out: dict[str, Holding] = {}
     for hs in groups:
         resolve_codes(hs, names)

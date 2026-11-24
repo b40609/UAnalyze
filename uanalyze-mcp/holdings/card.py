@@ -337,8 +337,11 @@ def checklist(c: dict, m: dict | None) -> list[dict]:
         add("近四季獲利為正", bool(pe_now and pe_now > 0), f"本益比 {pe_now if pe_now else '虧損無本益比'}", "近四季 EPS > 0")
     else:
         add("近四季獲利為正", None, "沒有資料", "近四季 EPS > 0")
-    add("本業為主", None if not cc else not cc["flag"],
-        f"{cc['year']} 年業外佔 EPS {cc['non_op_pct']}%" if cc else "沒有本業 EPS", "業外佔 EPS 20% 以內（方法庫第 28 節）")
+    if cc:
+        yr_lbl = f"{cc['year']} 年業外佔 EPS {cc['non_op_pct']}%" if str(cc["year"]).isdigit() else f"{cc['year']} 業外佔稅前 {cc['non_op_pct']}%"
+    else:
+        yr_lbl = "沒有本業 EPS"
+    add("本業為主", None if not cc else not cc["flag"], yr_lbl, "業外佔獲利 20% 以內（方法庫第 28 節）")
     cons = d.get("consensus_cagr")
     add("法人預估成長 10% 以上", None if cons is None else cons >= 10,
         f"法人預估年化 {cons}%" if cons is not None else "沒有法人預估或超過半年沒更新", "法人預估年化成長 >= 10%")
@@ -882,6 +885,23 @@ def build_card(code: str, store: Store | None = None, ua: dict | None = None, m:
         c["industry_bench"] = None
     c["pb_pos"] = pb_position(store, code)
     c["fin"] = fin_section(store, code)
+    # 5.0 全市場基本面補充（即使無優分析共識與個股 fin，也能由 fin_market 補齊 TTM EPS、本業純度、三率、杜邦與 F-Score）
+    fm_rows = store.series("fin_market", code, 12)
+    if fm_rows:
+        from .fundamentals import _compute_single_fin_metrics
+        fm = _compute_single_fin_metrics(fm_rows, store.series("fin", code, 8))
+        c["fin_market"] = fm
+        if c.get("ttm_eps") is None and fm.get("ttm_eps") is not None:
+            c["ttm_eps"] = fm["ttm_eps"]
+        if c.get("core_check") is None and fm.get("non_op_share_pct") is not None and fm.get("fin_quarter"):
+            c["core_check"] = {
+                "year": f"{fm['fin_quarter']} TTM",
+                "eps": fm.get("ttm_eps"),
+                "core": fm.get("core_purity_pct"),
+                "non_op_pct": fm["non_op_share_pct"],
+                "flag": bool(fm.get("non_op_trap")),
+                "src": "MOPS 全市場彙總表（營業利益／稅前淨利口徑）",
+            }
     add_checks(c, m)
     c["uncertainty"] = uncertainty_rating(c, m)
     c["football"] = valuation_football_field(c, store, m)
@@ -1109,6 +1129,24 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
                      + "，資本支出佔營收 " + (f"{fc['capex_to_rev']}%" if fc['capex_to_rev'] is not None else "—"))
         else:
             L.append(f"- 自由現金流：{fn.get('fcf_note') or '無'}")
+
+    fm = c.get("fin_market")
+    if fm and fm.get("fin_quarter"):
+        L += ["", f"**全市場財報體質摘要**（{fm['fin_quarter']}，MOPS t163sb04／05 全市場彙總）"]
+        L.append(
+            f"- 單季三率：毛利率 {na(fm.get('gross_margin_q'))}%（YoY {na(fm.get('gm_yoy_pp'))} 點）｜"
+            f"營益率 {na(fm.get('op_margin_q'))}%（YoY {na(fm.get('om_yoy_pp'))} 點）｜"
+            f"淨利率 {na(fm.get('net_margin_q'))}% ｜ 費用率稀釋 {na(fm.get('opex_dilution_pp'))} 點"
+        )
+        L.append(
+            f"- 資本回報與杜邦：TTM ROE {na(fm.get('roe_ttm_pct'))}% ｜ ROIC 近似 {na(fm.get('roic_approx_pct'))}% ｜"
+            f"總資產週轉 {na(fm.get('asset_turnover'))} 次 ｜ 權益乘數 {na(fm.get('equity_multiplier'))} 倍"
+        )
+        fs_txt = f"{fm['f_score']}/{fm['f_score_max']}" if fm.get("f_score") is not None else "—"
+        L.append(
+            f"- 會計品質排雷：本業獲利純度 {na(fm.get('core_purity_pct'))}%（業外佔稅前 {na(fm.get('non_op_share_pct'))}%）｜"
+            f"流動比率 {na(fm.get('current_ratio'))} 倍 ｜ 負債比 {na(fm.get('debt_ratio_pct'))}% ｜ Piotroski F-Score {fs_txt}"
+        )
 
     bm = c.get("business_model")
     if bm:

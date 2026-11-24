@@ -22,6 +22,15 @@ SCHEMA = {
     # 季財報（date 是 2026Q3 這種季別；金額單位仟元；revenue 等是單季值，fcf 系列是截至該季的近四季，只有最新一季有）
     "fin": "code TEXT, date TEXT, revenue REAL, cogs REAL, net_parent REAL, inventory REAL, contract_liab REAL, "
            "ocf_ttm REAL, capex_ttm REAL, fcf_ttm REAL, fcf_period TEXT, src TEXT",
+    # 5.0 全市場單季財報彙總（MOPS t163sb04 + t163sb05；date 為 2026Q3；*_q 為同年度差分還原之真實單季，*_ytd 為原始累計，單位仟元，EPS 與每股淨值為元）
+    "fin_market": "code TEXT, date TEXT, market TEXT, sector_type TEXT, "
+                  "revenue_q REAL, cogs_q REAL, gross_q REAL, opex_q REAL, op_inc_q REAL, "
+                  "non_op_q REAL, pretax_q REAL, net_parent_q REAL, eps_q REAL, "
+                  "revenue_ytd REAL, cogs_ytd REAL, gross_ytd REAL, opex_ytd REAL, op_inc_ytd REAL, "
+                  "non_op_ytd REAL, pretax_ytd REAL, net_parent_ytd REAL, eps_ytd REAL, "
+                  "current_assets REAL, non_current_assets REAL, total_assets REAL, "
+                  "current_liab REAL, non_current_liab REAL, total_liab REAL, "
+                  "share_capital REAL, equity_parent REAL, equity_total REAL, nav_per_share REAL, src TEXT",
     # M3 崩盤漲跌統計專用表（全市場關鍵歷史交易日收盤、官方除權息／減資還原係數、加權指數日收盤）
     "crash_prices": "code TEXT, date TEXT, close REAL, src TEXT",
     "crash_adj": "code TEXT, date TEXT, kind TEXT, pre_close REAL, ref_price REAL, factor REAL, src TEXT",
