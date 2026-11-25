@@ -38,7 +38,10 @@
   - `holdings/sources.py`：`TPEX_PAR_CHANGES` 補上台股首家上櫃面額變更 `6548 長科*`（`2019-09-09`，10 元改 1 元）；新增 `SUSPENDED_CAPRED_EVENTS` 補齊併同長期停牌而未列於常規表的減資事件（`3073 天方能源` `2021-02-19`、`8101 華冠` `2024-11-19`），官方個股月成交驗證 16/16 全過。
   - `holdings/sources.py`（`parse_twse_exright` / `parse_tpex_exright`）：優先採用官方「減除股利參考價」（排除有償現金增資認購折價灌水，如 `6225 天瀚` 由 `1.478` 修正為 `1.000`），重刷 2007–2026 `crash_adj` 修正 1,338 筆現增污染並補齊 6,741 筆完整官方除權息。
   - `holdings/data_integrity.py`：修正 `adjusted_daily_returns` 跨零成交缺口自動連乘區間 `(prev_d, d]` 還原係數（消除 `3085 新零售` 誤報）；`prices` 掃描維持 `pass`，`market_quotes` 2,000 檔殘餘 8 檔標記經官方逐日核對皆屬合法規則（現增除權日非對稱跌停 3 檔、全額交割多日零成交 4 檔、新上櫃前 5 日無漲跌幅 1 檔），0 筆缺漏公司事件。
-  - 新增 `holdings/tdcc_archive.py` 與 `holdings/run_tdcc_weekly.ps1`（並掛載平日 `update.py` 備援與 Windows 工作排程 `UAnalyze TDCC 每週存檔`，每週六 10:00 執行），將 TDCC id=1-5 全市場 1～17 級原始 CSV 壓縮歸檔至 `private/data/tdcc_snapshots/` 並同步 `market.db`。`test_stage5_6_redteam_guards.py` 擴充至 14/14 PASS。
+  - 新增 `holdings/tdcc_archive.py` 與 `holdings/run_tdcc_weekly.ps1`（並掛載平日 `update.py` 備援與 Windows 工作排程 `UAnalyze TDCC 每週存檔`，每週六 10:00 執行），將 TDCC id=1-5 全市場 1～17 級原始 CSV 壓縮歸檔至 `private/data/tdcc_snapshots/` 並同步 `market.db`。
+- 2026-11-25 紙上模擬追蹤自動化排程與白話策略手冊落地：
+  - 新增 `holdings/paper_runner.py` 與 `holdings/run_paper_daily.ps1`（註冊 Windows 排程 `UAnalyze 紙上模擬追蹤`，週一至週五 19:00 執行，純 Mock 嚴禁實盤下單）：每日增量同步 `0050`／`00631L` 官方日 K 並強制通過 `leveraged_pair_check` 2x 殘差防呆，執行路線 A 15 均線週五收盤三階遲滯切換（週一至週四不提前切檔）滾動記帳至 `private/data/paper_ledgers/route_a_ledger.json`；同時內建路線 B1 每月 10～11 日自動狀態機（`sync-month` → `signal` → 次交易日 `settle`）。`test_stage5_6_redteam_guards.py` 擴充至 15/15 PASS。
+  - 新增 `docs/量化策略進出場機制白話手冊-2026-11-25.md`，整理路線 A、B1 與路線 B2（跨家紅隊最終裁決：`1A`【高優先級觀察】、`3A-2 開盤版`【不予採用】、`3A-2 收盤版`與去庫藏股雙事件合體【降級為觀察】，暫不建排程追蹤器）之具體進出場規則、例外防呆與證偽門檻。
 
 ## 離線測試
 

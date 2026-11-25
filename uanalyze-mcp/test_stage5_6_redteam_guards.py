@@ -509,6 +509,83 @@ def test_suspended_capred_and_tdcc_weekly_archive():
     print("[PASS] 14. 停牌併辦減資驗證（8101 口徑）與 TDCC 全分級每週壓縮歸檔（冪等／更正／同步 DB）通過")
 
 
+def test_paper_runner_route_a_and_b1_schedule_state_machine():
+    """路線 A 15 均線三階遲滯＋雙核混搭帳本守恆＋防呆攔截，以及路線 B1 每月 10 日調度狀態機（零網路）。"""
+    from holdings.paper_runner import compute_route_a_signals, plan_b1_action, step_route_a_ledger
+
+    n = 210
+    ds = _dates(n, start_ord=739200)
+    # 先漲 165 天（強多 1.75x），後跌 45 天（轉空頭防禦 1.00x）
+    c50 = [100.0 + i * 0.4 for i in range(165)] + [166.0 - i * 1.4 for i in range(45)]
+    c63, px = [], 20.0
+    for i, c in enumerate(c50):
+        if i > 0:
+            r = c / c50[i - 1] - 1.0
+            px *= 1.0 + 2.0 * r
+        c63.append(px)
+    r50 = [{"date": d, "open": c, "high": c * 1.01, "low": c * 0.99, "close": c, "volume": 1e4} for d, c in zip(ds, c50)]
+    r63 = [{"date": d, "open": c, "high": c * 1.02, "low": c * 0.98, "close": c, "volume": 1e4} for d, c in zip(ds, c63)]
+
+    # 1. 強多階段（第 165 天）應為多頭擴張 1.75x（75% 00631L + 25% 0050）
+    s_bull = compute_route_a_signals(r50[:165], r63[:165])
+    assert s_bull["ok"] is True and s_bull["ensemble_votes_of_15"] == 15
+    assert s_bull["targets"]["HYBRID_Fix_Dyn"]["w_00631L"] == 0.75 and s_bull["targets"]["HYBRID_Fix_Dyn"]["w_0050"] == 0.25
+
+    # 2. 空頭階段（第 210 天）應轉為空頭防禦 1.00x（25% 00631L + 50% 0050 + 25% 現金）
+    s_bear = compute_route_a_signals(r50, r63)
+    assert s_bear["ok"] is True and s_bear["ensemble_votes_of_15"] == 0
+    assert s_bear["targets"]["HYBRID_Fix_Dyn"]["w_00631L"] == 0.25 and s_bear["targets"]["HYBRID_Fix_Dyn"]["w_cash"] == 0.25
+
+    # 3. 紙上帳本推進：初始建倉 → 同日重跑冪等 → 切換日掛單 → 次日收盤結算（現金 >= 0）
+    led1 = step_route_a_ledger(None, s_bull)
+    assert step_route_a_ledger(led1, s_bull) == led1, "同日重複執行必須完全冪等"
+    s_bear_prev = compute_route_a_signals(r50[:-1], r63[:-1])
+    led2 = step_route_a_ledger(led1, s_bear_prev)
+    assert led2["pending_order"] is not None and led2["pending_order"]["w_00631L"] == 0.25
+    led3 = step_route_a_ledger(led2, s_bear)
+    assert led3["pending_order"] is None and led3["cash_ntd"] > 0 and len(led3["trades"]) == 2
+
+    # 4. 週頻防提早切換驗證：週三單日急跌破所有均線（vote=0）時，週三不提前切檔，等到週五收盤才切至空頭防禦
+    # 找一個上週五維持強多（idx >= 164 且 weekday == 4）的切點，往後接週一～週五急跌
+    import datetime as dt
+    fri_idx = next(i for i in range(160, 166) if dt.date.fromisoformat(ds[i]).weekday() == 4)
+    w_r50 = list(r50[: fri_idx + 1])
+    w_r63 = list(r63[: fri_idx + 1])
+    last_d = dt.date.fromisoformat(ds[fri_idx])
+    p50_cur, p63_cur = w_r50[-1]["close"], w_r63[-1]["close"]
+    for add_days in (3, 4, 5, 6, 7):  # 週一、二、三、四、五
+        nd = (last_d + dt.timedelta(days=add_days)).isoformat()
+        p50_cur *= 0.92
+        p63_cur *= 0.84
+        w_r50.append({"date": nd, "open": p50_cur, "high": p50_cur * 1.01, "low": p50_cur * 0.99, "close": p50_cur, "volume": 1e4})
+        w_r63.append({"date": nd, "open": p63_cur, "high": p63_cur * 1.02, "low": p63_cur * 0.98, "close": p63_cur, "volume": 1e4})
+    s_wed = compute_route_a_signals(w_r50[:-2], w_r63[:-2])  # 週三（跌破均線但尚未週五）
+    assert s_wed["ok"] and s_wed["ensemble_votes_of_15"] == 0
+    assert s_wed["targets"]["HYBRID_Fix_Dyn"]["w_00631L"] == 0.75, f"週三不應提前降階，實際：{s_wed['targets']['HYBRID_Fix_Dyn']}"
+    s_fri = compute_route_a_signals(w_r50, w_r63)  # 週五收盤正式確認切換
+    assert s_fri["ok"] and s_fri["targets"]["HYBRID_Fix_Dyn"]["w_00631L"] == 0.25
+
+    # 5. 反向錯接 00631L 必須被殘差防呆閘門攔截
+    bad63 = [{"date": d, "close": 100.0 / (c / 20.0), "volume": 1e4} for d, c in zip(ds, c63)]
+    assert compute_route_a_signals(r50, bad63)["ok"] is False
+
+    # 6. 路線 B1 自動排程狀態機：12/09 idle → 12/10 signal → 12/11 settle → 12/12 idle
+    b1_empty = {"pending_signal": None, "history": []}
+    assert plan_b1_action("2026-12-09", b1_empty)["action"] == "idle"
+    p_sig = plan_b1_action("2026-12-10", b1_empty)
+    assert p_sig["action"] == "signal" and p_sig["rev_ym"] == "2026-11"
+    b1_pend = {"pending_signal": {"rev_ym": "2026-11", "sig_date": "2026-12-10"}, "history": []}
+    assert plan_b1_action("2026-12-10", b1_pend)["action"] == "idle"
+    p_set = plan_b1_action("2026-12-11", b1_pend)
+    assert p_set["action"] == "settle" and p_set["exec_date"] == "2026-12-11"
+    b1_done = {"pending_signal": None, "history": [{"rev_ym": "2026-11"}]}
+    assert plan_b1_action("2026-12-14", b1_done)["action"] == "idle"
+
+    # 6. 文案合規檢查（零禁語、零 LaTeX）
+    _assert_clean(s_bull["disclaimer"] + "\n" + s_bull["regime_label"], "paper_runner")
+    print("[PASS] 15. 路線 A 雙核混搭紙上帳本（防呆／冪等／守恆）與 B1 每月 10 日調度狀態機通過")
+
+
 if __name__ == "__main__":
     test_scan_price_series_detects_bad_slots()
     test_leveraged_pair_residual_guard()
@@ -524,4 +601,5 @@ if __name__ == "__main__":
     test_exright_prefers_dividend_only_ref_price()
     test_data_integrity_applies_factor_across_zero_volume_gap()
     test_suspended_capred_and_tdcc_weekly_archive()
-    print("\nALL 14/14 STAGE 5.6 RED-TEAM GUARD TESTS PASSED")
+    test_paper_runner_route_a_and_b1_schedule_state_machine()
+    print("\nALL 15/15 STAGE 5.6 RED-TEAM GUARD TESTS PASSED")
