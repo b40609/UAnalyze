@@ -307,6 +307,99 @@ def test_trend_dimension_source_and_integrity_fallback():
     print("[PASS] 8. 趨勢體制資料源：0050 未還原分割自動退回加權指數代理；補還原係數後改用 0050")
 
 
+class _FakeHttp:
+    """依網址關鍵字回傳預錄 JSON 的假 HTTP（零網路）。"""
+
+    def __init__(self, routes: dict[str, bytes]):
+        self.routes, self.urls = routes, []
+
+    def fetch(self, url, data=None, ttl=None):
+        self.urls.append(url)
+        for key, raw in self.routes.items():
+            if key in url:
+                return raw, {"url": url}
+        return b'{"stat":"OK","fields":[],"data":[]}', {"url": url}
+
+
+def test_official_split_tables_parse_and_factor_bounds():
+    import datetime as dt
+    import json
+
+    from holdings.sources import MarketSource, parse_twse_etf_split, parse_twse_par_change
+
+    tb8u = json.dumps({"stat": "OK", "fields": ["恢復買賣日期", "股票代號", "名稱", "停止買賣前收盤價格", "恢復買賣參考價"],
+                       "data": [["114/08/25", "2327", "國巨", "546.00", "136.50"]]}).encode()
+    tcau = json.dumps({"stat": "OK", "fields": ["恢復買賣日期", "ETF代號", "名稱", "分割(反分割)", "停止買賣前收盤價格", "恢復買賣參考價"],
+                       "data": [["115/03/31", "00631L", "元大台灣50正2", "", "443.15", "20.14"],
+                                ["113/12/11", "00632R", "元大台灣50反1", "反分割", "3.28", "22.96"],
+                                ["114/06/18", "0050", "元大台灣50", "分割", "1,000.00", "1.00"]]}).encode()
+    par = parse_twse_par_change(tb8u, "u")
+    assert par == [{"code": "2327", "date": "2025-08-25", "kind": "par_split", "pre_close": 546.0, "ref_price": 136.5, "factor": 4.0, "src": "u"}]
+    etf = parse_twse_etf_split(tcau, "u")
+    # 22 拆 1 必須保留（舊的 20 倍上限會丟掉）；反分割係數 < 1；1000 倍的離譜資料仍被擋下
+    assert [(r["code"], round(r["factor"], 2)) for r in etf] == [("00631L", 22.0), ("00632R", 0.14)]
+
+    src = MarketSource(http=_FakeHttp({"change/TWTB8U": tb8u, "split/TWTCAU": tcau}), today=dt.date(2026, 11, 25))
+    rows = src.split_range("sii", dt.date(2014, 1, 1), dt.date(2026, 11, 25))
+    assert {r["kind"] for r in rows} == {"par_split", "etf_split"} and len(rows) == 3
+    print("[PASS] 9. 官方分割表：TWTB8U 面額變更與 TWTCAU ETF 分割／反分割解析，22 拆 1 保留、離譜倍數擋下")
+
+
+def test_tpex_par_change_derived_from_official_quotes():
+    import datetime as dt
+    import json
+
+    import holdings.sources as S
+
+    def month(rows):
+        return json.dumps({"tables": [{"fields": ["日期", "成交張數", "成交仟元", "開盤", "最高", "最低", "收盤", "漲跌", "筆數"],
+                                       "data": rows}]}).encode()
+
+    # 合騏* 2026-04-13 面額 10 元改 2.5 元：停止買賣前最後收盤 145.5（3/31），首日收 38.0
+    routes = {
+        "code=8937&date=2026/04/01": month([["115/04/13", "500", "1", "37", "39", "36", "38.00", "", "1"]]),
+        "code=8937&date=2026/03/01": month([["115/03/30", "900", "1", "140", "146", "139", "144.00", "", "1"],
+                                            ["115/03/31", "800", "1", "144", "147", "143", "145.50", "", "1"]]),
+    }
+    old = S.TPEX_PAR_CHANGES
+    try:
+        S.TPEX_PAR_CHANGES = [("8937", "2026-04-13", 10.0, 2.5), ("9999", "2026-05-04", 10.0, 1.0)]
+        src = S.MarketSource(http=_FakeHttp(routes), today=dt.date(2026, 11, 25))
+        checks: list[dict] = []
+        rows = src.split_range("otc", dt.date(2026, 1, 1), dt.date(2026, 11, 25), checks=checks)
+    finally:
+        S.TPEX_PAR_CHANGES = old
+    assert len(rows) == 1 and rows[0]["code"] == "8937" and rows[0]["pre_close"] == 145.5
+    assert math.isclose(rows[0]["ref_price"], 36.375) and math.isclose(rows[0]["factor"], 4.0)
+    c_ok = next(c for c in checks if c["code"] == "8937")
+    assert c_ok["ok"] and c_ok["pre_date"] == "2026-03-31" and c_ok["first_ret_pct"] == 4.47
+    c_bad = next(c for c in checks if c["code"] == "9999")
+    assert not c_bad["ok"] and "讀不到" in c_bad["reason"]  # 讀不到官方收盤就不寫入，不手填
+    print("[PASS] 10. 上櫃面額變更：前收由官方個股日成交讀出、首日落在漲跌幅內才寫入，讀不到就不寫")
+
+
+def test_same_day_factors_multiply_and_split_clears_breach():
+    from holdings.data_integrity import load_ev_factors, scan_store_prices
+    from holdings.store import plausible_adj_factor
+
+    ds = _dates(30, start_ord=739400)
+    st = Store(":memory:")
+    px = _walk(30, 21, start=500.0)
+    # 第 20 天同時除息（係數 1.02）與一拆四：未補分割前是單日約 -75% 的假跳空
+    closes = [c / (4.0 * 1.02) if i >= 20 else c for i, c in enumerate(px)]
+    st.upsert("prices", [{"code": "2327", "date": d, "open": c, "high": c, "low": c, "close": c, "volume": 1e3, "src": "t"}
+                         for d, c in zip(ds, closes)])
+    st.upsert("crash_adj", [{"code": "2327", "date": ds[20], "kind": "ex", "pre_close": 1.02, "ref_price": 1.0, "factor": 1.02, "src": "t"}])
+    assert scan_store_prices(st)["blocked"] == ["2327"]
+    st.upsert("crash_adj", [{"code": "2327", "date": ds[20], "kind": "par_split", "pre_close": 4.0, "ref_price": 1.0, "factor": 4.0, "src": "t"}])
+    assert math.isclose(load_ev_factors(st, "2327")[ds[20]], 4.08)  # 相乘，不互相覆蓋
+    assert scan_store_prices(st)["status"] == "pass"
+    adj = st.adjusted_prices("2327")
+    assert math.isclose(adj[0]["adj_close"], round(px[0] / 4.08, 4), rel_tol=1e-6)
+    assert plausible_adj_factor(22.0) and plausible_adj_factor(0.14) and not plausible_adj_factor(1000.0)
+    print("[PASS] 11. 同日除息＋分割係數相乘、補分割後完整性掃描由 block 轉 pass、還原價用到 22 倍級係數")
+
+
 if __name__ == "__main__":
     test_scan_price_series_detects_bad_slots()
     test_leveraged_pair_residual_guard()
@@ -316,4 +409,7 @@ if __name__ == "__main__":
     test_factor_lab_signal_and_fill_same_close_no_future_price()
     test_trend_hysteresis_regime()
     test_trend_dimension_source_and_integrity_fallback()
-    print("\nALL 8/8 STAGE 5.6 RED-TEAM GUARD TESTS PASSED")
+    test_official_split_tables_parse_and_factor_bounds()
+    test_tpex_par_change_derived_from_official_quotes()
+    test_same_day_factors_multiply_and_split_clears_breach()
+    print("\nALL 11/11 STAGE 5.6 RED-TEAM GUARD TESTS PASSED")

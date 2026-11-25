@@ -28,7 +28,7 @@ from typing import Any
 from .crash import compute_market_status
 from .portfolio import PRIVATE
 from .sources import MarketSource
-from .store import Store
+from .store import Store, plausible_adj_factor
 
 SNAPSHOT_PATH = PRIVATE / "data" / "regime_snapshot.json"
 OUT_HTML = PRIVATE / "dashboard" / "regime.html"
@@ -654,7 +654,7 @@ def compute_breadth_dimension(
             "SELECT code, date, factor FROM crash_adj WHERE date>? AND date<=? ORDER BY date",
             (start_d, last_d),
         ):
-            if r["factor"] and 0.05 <= r["factor"] <= 20.0:
+            if plausible_adj_factor(r["factor"]):
                 adj_map.setdefault(r["code"], []).append((r["date"], float(r["factor"])))
 
         series_by_code: dict[str, list[tuple[str, float]]] = {}

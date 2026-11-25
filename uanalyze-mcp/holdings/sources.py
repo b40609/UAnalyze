@@ -16,6 +16,7 @@ import json
 import sys
 import zipfile
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from public_data import PublicHttp, PublicDataError  # noqa: E402
@@ -250,14 +251,94 @@ def parse_twse_taiex(raw: bytes, src: str) -> list[dict]:
     return out
 
 
-def _adj_row(code: str, iso: str, kind: str, pre: float | None, ref: float | None, src: str) -> dict | None:
+def _adj_row(
+    code: str, iso: str, kind: str, pre: float | None, ref: float | None, src: str,
+    *, lo: float = 0.05, hi: float = 20.0,
+) -> dict | None:
     if not code or pre is None or ref is None or pre <= 0 or ref <= 0:
         return None
     factor = round(pre / ref, 8)
-    # 排除極端異常資料（單次倍數過於離譜，例如 0.01 倍或 100 倍以上）
-    if not (0.05 <= factor <= 20.0):
+    # 排除極端異常資料（單次倍數過於離譜，例如 0.01 倍或 100 倍以上）。
+    # 除權息、減資用預設 0.05～20；官方分割表（面額變更、ETF 分割）允許到 50（00631L 22 拆 1、00685L 24 拆 1）。
+    if not (lo <= factor <= hi):
         return None
     return {"code": code, "date": iso, "kind": kind, "pre_close": pre, "ref_price": ref, "factor": factor, "src": src}
+
+
+# 官方分割表的係數上下限（`store.ADJ_FACTOR_MIN／MAX` 讀取端同口徑）
+SPLIT_FACTOR_LO = 0.02
+SPLIT_FACTOR_HI = 50.0
+
+
+def parse_twse_par_change(raw: bytes, src: str) -> list[dict]:
+    """TWSE change/TWTB8U：上市股票變更面額恢復買賣參考價（2014 起，例如 2327 國巨 2025-08-25 一拆四）。"""
+    j = _json(raw)
+    if j.get("stat") != "OK":
+        return []
+    f = j.get("fields") or []
+    i_d = f.index("恢復買賣日期") if "恢復買賣日期" in f else 0
+    i_c = f.index("股票代號") if "股票代號" in f else 1
+    i_pre = f.index("停止買賣前收盤價格") if "停止買賣前收盤價格" in f else 3
+    i_ref = f.index("恢復買賣參考價") if "恢復買賣參考價" in f else 4
+    out = []
+    for r in j.get("data") or []:
+        try:
+            iso = _roc_any(r[i_d])
+        except (ValueError, IndexError):
+            continue
+        row = _adj_row(str(r[i_c]).strip(), iso, "par_split", num(r[i_pre]), num(r[i_ref]), src,
+                       lo=SPLIT_FACTOR_LO, hi=SPLIT_FACTOR_HI)
+        if row:
+            out.append(row)
+    return out
+
+
+def parse_twse_etf_split(raw: bytes, src: str) -> list[dict]:
+    """TWSE split/TWTCAU：ETF 分割（反分割）恢復買賣參考價（例如 0050 2025-06-18 一拆四、00631L 2026-03-31 二十二拆一）。"""
+    j = _json(raw)
+    if j.get("stat") != "OK":
+        return []
+    f = j.get("fields") or []
+    i_d = f.index("恢復買賣日期") if "恢復買賣日期" in f else 0
+    i_c = f.index("ETF代號") if "ETF代號" in f else 1
+    i_pre = f.index("停止買賣前收盤價格") if "停止買賣前收盤價格" in f else 4
+    i_ref = f.index("恢復買賣參考價") if "恢復買賣參考價" in f else 5
+    out = []
+    for r in j.get("data") or []:
+        try:
+            iso = _roc_any(r[i_d])
+        except (ValueError, IndexError):
+            continue
+        row = _adj_row(str(r[i_c]).strip(), iso, "etf_split", num(r[i_pre]), num(r[i_ref]), src,
+                       lo=SPLIT_FACTOR_LO, hi=SPLIT_FACTOR_HI)
+        if row:
+            out.append(row)
+    return out
+
+
+# 上櫃股票變更面額（彈性面額，簡稱加註 *）。
+# 櫃買中心沒有結構化的面額變更表：2026-11-25 查過 TPEx OpenAPI 全部 225 個端點（只有 tpex_spendi_history
+# 暫停／恢復交易，沒有原因與面額欄位，且只留當年）與網站，只有「市場公告」。所以這裡只登記公告的事實
+# （新股開始買賣日、舊面額、新面額），停止買賣前收盤價一律由程式從櫃買個股日成交（tradingStock）讀出，
+# 參考價 = 前收 × 新面額 ÷ 舊面額，並用恢復買賣首日收盤是否落在漲跌幅內驗證。
+# 清單來源：2026-11-24 路線 B1 全面掃描上櫃 * 號股並核實的 13 筆（private/research/route_b1_monthly/outputs/extra_splits.json）。
+# 新的上櫃面額變更不會自動進來：data_integrity 的 limit_breach 會擋下，屆時查櫃買公告後補進這裡。
+TPEX_PAR_CHANGES: list[tuple[str, str, float, float]] = [
+    # (代號, 新股開始買賣日, 舊面額, 新面額)
+    ("6613", "2022-08-29", 10.0, 5.0),   # 朋億*
+    ("6548", "2022-09-05", 1.0, 0.4),    # 長科*
+    ("5536", "2022-09-19", 10.0, 5.0),   # 聖暉*
+    ("3093", "2022-12-12", 10.0, 2.5),   # 港建*
+    ("6763", "2024-09-09", 10.0, 1.0),   # 綠界科技*
+    ("8932", "2024-09-09", 10.0, 5.0),   # 智通*
+    ("5278", "2024-12-09", 10.0, 1.0),   # 尚凡*
+    ("5314", "2025-03-31", 10.0, 0.5),   # 世紀*
+    ("8932", "2026-03-09", 5.0, 2.5),    # 智通*（第二次）
+    ("8937", "2026-04-13", 10.0, 2.5),   # 合騏*
+    ("3086", "2026-04-20", 10.0, 1.0),   # 華義*
+    ("5904", "2026-08-10", 10.0, 1.0),   # 寶雅*
+    ("4747", "2026-08-31", 10.0, 5.0),   # 強生*
+]
 
 
 def parse_twse_exright(raw: bytes, src: str) -> list[dict]:
@@ -537,6 +618,81 @@ class MarketSource:
         url = f"{TPEX}/bulletin/revivt?startDate={slash(s)}&endDate={slash(end)}&response=json"
         raw, _ = self._get(url, d)
         return parse_tpex_capred(raw, url)
+
+    def split_range(self, market: str, start: dt.date, end: dt.date, checks: list[dict] | None = None) -> list[dict]:
+        """區間內官方分割類還原係數：上市面額變更（TWTB8U）＋ETF 分割／反分割（TWTCAU）；上櫃面額變更（TPEX_PAR_CHANGES）。
+
+        checks 傳入 list 時，上櫃每筆的驗證結果（前收、參考價、首日收盤、是否通過）會附加進去。
+        """
+        d = end if end < self.today else None
+        if market == "sii":
+            out: list[dict] = []
+            url = f"{TWSE}/change/TWTB8U?startDate={ymd(start)}&endDate={ymd(end)}&response=json"
+            raw, _ = self._get(url, d)
+            out += parse_twse_par_change(raw, url)
+            url = f"{TWSE}/split/TWTCAU?startDate={ymd(start)}&endDate={ymd(end)}&response=json"
+            raw, _ = self._get(url, d)
+            out += parse_twse_etf_split(raw, url)
+            return out
+        out = []
+        for code, resume, old_par, new_par in TPEX_PAR_CHANGES:
+            r_day = dt.date.fromisoformat(resume)
+            if not (start <= r_day <= end) or r_day > self.today:
+                continue
+            row, chk = self._tpex_par_row(code, r_day, old_par, new_par)
+            if checks is not None:
+                checks.append(chk)
+            if row:
+                out.append(row)
+        return out
+
+    def _tpex_par_row(self, code: str, r_day: dt.date, old_par: float, new_par: float) -> tuple[dict | None, dict]:
+        """從官方個股日成交讀出停止買賣前收盤，推算上櫃面額變更參考價並驗證恢復買賣首日收盤。"""
+        months = []
+        m = r_day.replace(day=1)
+        for _ in range(3):  # 停止買賣期間約 1～2 週，往前看 2 個月足夠
+            months.append(m)
+            m = (m - dt.timedelta(days=1)).replace(day=1)
+        rows: list[dict] = []
+        used_mkt = "otc"
+        for mkt in ("otc", "sii"):  # 之後轉上市的公司，櫃買個股頁可能查不到
+            rows = []
+            for mf in months:
+                try:
+                    rows += self.stock_month(code, mkt, mf)
+                except PublicDataError:
+                    continue
+            if rows:
+                used_mkt = mkt
+                break
+        rows = sorted((r for r in rows if r.get("close")), key=lambda r: r["date"])
+        iso = r_day.isoformat()
+        before = [r for r in rows if r["date"] < iso and (r.get("volume") or 0) > 0]
+        first = next((r for r in rows if r["date"] >= iso), None)
+        chk: dict[str, Any] = {"code": code, "date": iso, "ratio": round(old_par / new_par, 6), "market_page": used_mkt,
+                               "pre_date": None, "pre_close": None, "ref_price": None,
+                               "first_date": None, "first_close": None, "first_ret_pct": None, "ok": False, "reason": ""}
+        if not before:
+            chk["reason"] = "讀不到停止買賣前的官方收盤"
+            return None, chk
+        pre = float(before[-1]["close"])
+        ref = round(pre * new_par / old_par, 4)
+        chk.update(pre_date=before[-1]["date"], pre_close=pre, ref_price=ref)
+        if first is None:
+            chk["reason"] = "讀不到恢復買賣後的官方收盤"
+            return None, chk
+        ret = (float(first["close"]) / ref - 1.0) * 100.0
+        chk.update(first_date=first["date"], first_close=first["close"], first_ret_pct=round(ret, 2))
+        if abs(ret) > 10.6:
+            chk["reason"] = f"恢復買賣首日相對參考價 {ret:+.2f}%，超出漲跌幅，比例可能不對"
+            return None, chk
+        src = (f"{rows[-1].get('src') or TPEX}"
+               f"（櫃買公告：面額 {old_par:g} 元改 {new_par:g} 元，參考價 = 前收 × {new_par:g} ÷ {old_par:g}）")
+        row = _adj_row(code, iso, "par_split", pre, ref, src, lo=SPLIT_FACTOR_LO, hi=SPLIT_FACTOR_HI)
+        chk["ok"] = row is not None
+        if row is None:
+            chk["reason"] = "係數超出合理範圍"
+        return row, chk
 
     # ── 4.0 全景體制與總經公開來源 ─────────────────────────────────────────
 

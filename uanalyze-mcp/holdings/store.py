@@ -4,6 +4,14 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+# crash_adj 還原係數的合理範圍（讀取端共用）：除權息、減資約 0.05～20；官方分割表到 50（00631L 22 拆 1、00685L 24 拆 1）。
+ADJ_FACTOR_MIN = 0.02
+ADJ_FACTOR_MAX = 50.0
+
+
+def plausible_adj_factor(f) -> bool:
+    return f is not None and ADJ_FACTOR_MIN <= float(f) <= ADJ_FACTOR_MAX
+
 DEFAULT_DB = Path(__file__).resolve().parents[2] / "private" / "data" / "market.db"
 
 SCHEMA = {
@@ -162,7 +170,7 @@ class Store:
                 "SELECT date, factor FROM crash_adj WHERE code=? AND date>? AND date<=? ORDER BY date",
                 (str(code).strip(), d_first, d_last),
             )
-            if r["factor"] is not None and 0.05 <= float(r["factor"]) <= 20.0
+            if plausible_adj_factor(r["factor"])
         ]
         if not adjs:
             out = []

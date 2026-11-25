@@ -30,7 +30,7 @@ from typing import Any
 
 from .portfolio import PRIVATE, load as load_holdings, resolve_codes
 from .sources import MarketSource, PublicDataError
-from .store import Store
+from .store import Store, plausible_adj_factor
 
 HERE = Path(__file__).resolve().parent
 OUT_HTML = PRIVATE / "dashboard" / "crash.html"
@@ -186,7 +186,7 @@ def adjusted_return(
         ed = ev.get("date") or ""
         if d0 < ed <= d1:
             f = ev.get("factor")
-            if f is not None and 0.05 <= f <= 20.0:
+            if plausible_adj_factor(f):
                 mult *= float(f)
     ret = round((p1 / p0 * mult - 1.0) * 100.0, 2)
     return ret, round(mult, 4)
@@ -396,6 +396,10 @@ def sync_crash_data(
                 combined.extend(src.capred_range(mkt, s_d, e_d))
             except Exception as e:
                 errors.append(f"{mkt} capred {tag}: {e}")
+            try:
+                combined.extend(src.split_range(mkt, s_d, e_d))
+            except Exception as e:
+                errors.append(f"{mkt} split {tag}: {e}")
             adj_results.append((tag, f"{s_iso}_{e_iso}", combined))
             log(f"  [{mkt.upper()}] 除權息＋減資還原表 {tag}（{s_iso}～{e_iso}）：{len(combined)} 筆")
 

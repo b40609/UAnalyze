@@ -336,6 +336,10 @@ def sync_factor_lab_data(
                 comb.extend(src.capred_range(mkt, s_d, e_d))
             except Exception as e:
                 errs.append(f"{mkt} capred {y}: {e}")
+            try:
+                comb.extend(src.split_range(mkt, s_d, e_d))
+            except Exception as e:
+                errs.append(f"{mkt} split {y}: {e}")
             a_out.append((y, comb))
             log(f"  [{mkt.upper()}] 官方除權息＋減資還原表 {y} 年：{len(comb)} 筆")
         return {"mkt": mkt, "quotes": q_out, "adj": a_out, "errors": errs}

@@ -258,11 +258,14 @@ def cross_source_conflicts(
 
 
 def load_ev_factors(store: Any, code: str) -> dict[str, float]:
-    """讀取 crash_adj 的官方還原係數（date → factor）。"""
+    """讀取 crash_adj 的官方還原係數（date → factor）。
+
+    同一天可能同時有除權息與分割（kind 不同、主鍵不同），係數要相乘，不能互相覆蓋。
+    """
     out: dict[str, float] = {}
     for r in store.db.execute("SELECT date, factor FROM crash_adj WHERE code=?", (code,)):
         if r["factor"] is not None:
-            out[r["date"]] = float(r["factor"])
+            out[r["date"]] = out.get(r["date"], 1.0) * float(r["factor"])
     return out
 
 
