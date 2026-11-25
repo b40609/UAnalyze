@@ -325,8 +325,9 @@ def parse_twse_etf_split(raw: bytes, src: str) -> list[dict]:
 # 新的上櫃面額變更不會自動進來：data_integrity 的 limit_breach 會擋下，屆時查櫃買公告後補進這裡。
 TPEX_PAR_CHANGES: list[tuple[str, str, float, float]] = [
     # (代號, 新股開始買賣日, 舊面額, 新面額)
+    ("6548", "2019-09-09", 10.0, 1.0),   # 長科*（台股首家上櫃彈性面額 10 元改 1 元，1 拆 10）
     ("6613", "2022-08-29", 10.0, 5.0),   # 朋億*
-    ("6548", "2022-09-05", 1.0, 0.4),    # 長科*
+    ("6548", "2022-09-05", 1.0, 0.4),    # 長科*（第二次）
     ("5536", "2022-09-19", 10.0, 5.0),   # 聖暉*
     ("3093", "2022-12-12", 10.0, 2.5),   # 港建*
     ("6763", "2024-09-09", 10.0, 1.0),   # 綠界科技*
@@ -340,9 +341,22 @@ TPEX_PAR_CHANGES: list[tuple[str, str, float, float]] = [
     ("4747", "2026-08-31", 10.0, 5.0),   # 強生*
 ]
 
+# 併同長期停止買賣而未收錄於常規減資表（TWTAUU／revivt）的減資恢復買賣事件（2026-11-25 異常跳價全盤點核實）。
+# 只登記公告事實（代號、市場、恢復買賣日、減資換股率 new_shares / old_shares、事由）；
+# 停止買賣前最後收盤價一律由程式向官方日成交讀出，推算參考價 = 前收 ÷ 換股率，並驗證恢復首日落在漲跌幅內才寫入。
+SUSPENDED_CAPRED_EVENTS: list[tuple[str, str, str, float, str]] = [
+    # (代號, 市場, 恢復買賣日, 換股率, 備註)
+    ("3073", "otc", "2021-02-19", 17099556.0 / 24743895.0, "停牌 6 個月併辦減資彌補虧損 30.89%"),
+    ("8101", "sii", "2024-11-19", 0.20, "財報停牌併辦減資彌補虧損 80%"),
+]
+
 
 def parse_twse_exright(raw: bytes, src: str) -> list[dict]:
-    """TWSE exRight/TWT49U：除權除息計算結果表。"""
+    """TWSE exRight/TWT49U：除權除息計算結果表。
+
+    優先採用「減除股利參考價」（只扣除現金股利與無償配股，排除需自掏腰包認購之有償現金增資折價），
+    避免純現金增資除權日（開盤競價基準維持前收，如 6225、6834）被憑空灌出假暴漲；欄位不存在或無效時退回「除權息參考價」。
+    """
     j = _json(raw)
     if j.get("stat") != "OK":
         return []
@@ -351,20 +365,23 @@ def parse_twse_exright(raw: bytes, src: str) -> list[dict]:
     i_c = f.index("股票代號") if "股票代號" in f else 1
     i_pre = f.index("除權息前收盤價") if "除權息前收盤價" in f else 3
     i_ref = f.index("除權息參考價") if "除權息參考價" in f else 4
+    i_div_ref = f.index("減除股利參考價") if "減除股利參考價" in f else None
     out = []
     for r in j.get("data") or []:
         try:
             iso = _roc_any(r[i_d])
         except ValueError:
             continue
-        row = _adj_row(str(r[i_c]).strip(), iso, "ex", num(r[i_pre]), num(r[i_ref]), src)
+        div_ref = num(r[i_div_ref]) if (i_div_ref is not None and i_div_ref < len(r)) else None
+        ref_val = div_ref if (div_ref is not None and div_ref > 0) else num(r[i_ref])
+        row = _adj_row(str(r[i_c]).strip(), iso, "ex", num(r[i_pre]), ref_val, src)
         if row:
             out.append(row)
     return out
 
 
 def parse_tpex_exright(raw: bytes, src: str) -> list[dict]:
-    """TPEx bulletin/exDailyQ：上櫃除權除息歷史表。"""
+    """TPEx bulletin/exDailyQ：上櫃除權除息歷史表（優先採用「減除股利參考價」，排除有償現金增資灌水）。"""
     t = _tpex_table(raw)
     if not t:
         return []
@@ -373,13 +390,16 @@ def parse_tpex_exright(raw: bytes, src: str) -> list[dict]:
     i_c = f.index("代號") if "代號" in f else 1
     i_pre = f.index("除權息前收盤價") if "除權息前收盤價" in f else 3
     i_ref = f.index("除權息參考價") if "除權息參考價" in f else 4
+    i_div_ref = f.index("減除股利參考價") if "減除股利參考價" in f else None
     out = []
     for r in t.get("data") or []:
         try:
             iso = _roc_any(r[i_d])
         except ValueError:
             continue
-        row = _adj_row(str(r[i_c]).strip(), iso, "ex", num(r[i_pre]), num(r[i_ref]), src)
+        div_ref = num(r[i_div_ref]) if (i_div_ref is not None and i_div_ref < len(r)) else None
+        ref_val = div_ref if (div_ref is not None and div_ref > 0) else num(r[i_ref])
+        row = _adj_row(str(r[i_c]).strip(), iso, "ex", num(r[i_pre]), ref_val, src)
         if row:
             out.append(row)
     return out
@@ -581,9 +601,12 @@ class MarketSource:
             out += parse_revenue(rows, meta["url"])
         return out
 
-    def tdcc(self, codes: set[str]) -> list[dict]:
-        raw, _ = self.http.fetch(TDCC_1_5, ttl=12 * 3600)
-        return parse_tdcc(raw, codes, TDCC_1_5)
+    def tdcc_raw(self, ttl: float | None = 12 * 3600) -> bytes:
+        raw, _ = self.http.fetch(TDCC_1_5, ttl=ttl)
+        return raw
+
+    def tdcc(self, codes: set[str] | None) -> list[dict]:
+        return parse_tdcc(self.tdcc_raw(), codes, TDCC_1_5)
 
     def taiex_month(self, month_first: dt.date) -> list[dict]:
         """TWSE 加權指數某月每日開高低收；過去月份永久快取。"""
@@ -604,8 +627,8 @@ class MarketSource:
         raw, _ = self._get(url, d)
         return parse_tpex_exright(raw, url)
 
-    def capred_range(self, market: str, start: dt.date, end: dt.date) -> list[dict]:
-        """區間內全市場官方減資恢復買賣表（TWSE 自 2011-01-01 起提供）；已結束區間永久快取。"""
+    def capred_range(self, market: str, start: dt.date, end: dt.date, checks: list[dict] | None = None) -> list[dict]:
+        """區間內全市場官方減資恢復買賣表（TWSE 自 2011-01-01 起提供），並補入併同長期停牌之核實減資事件；已結束區間永久快取。"""
         min_d = dt.date(2011, 1, 1)
         if end < min_d:
             return []
@@ -614,10 +637,69 @@ class MarketSource:
         if market == "sii":
             url = f"{TWSE}/reducation/TWTAUU?startDate={ymd(s)}&endDate={ymd(end)}&response=json"
             raw, _ = self._get(url, d)
-            return parse_twse_capred(raw, url)
-        url = f"{TPEX}/bulletin/revivt?startDate={slash(s)}&endDate={slash(end)}&response=json"
-        raw, _ = self._get(url, d)
-        return parse_tpex_capred(raw, url)
+            out = parse_twse_capred(raw, url)
+        else:
+            url = f"{TPEX}/bulletin/revivt?startDate={slash(s)}&endDate={slash(end)}&response=json"
+            raw, _ = self._get(url, d)
+            out = parse_tpex_capred(raw, url)
+        have = {(r["code"], r["date"]) for r in out}
+        for code, mkt, resume, ratio, note in SUSPENDED_CAPRED_EVENTS:
+            if mkt != market:
+                continue
+            r_day = dt.date.fromisoformat(resume)
+            if not (s <= r_day <= end) or r_day > self.today or (code, resume) in have:
+                continue
+            row, chk = self._suspended_capred_row(code, mkt, r_day, ratio, note)
+            if checks is not None:
+                checks.append(chk)
+            if row:
+                out.append(row)
+        return out
+
+    def _suspended_capred_row(
+        self, code: str, mkt: str, r_day: dt.date, keep_ratio: float, note: str,
+    ) -> tuple[dict | None, dict]:
+        """從官方個股月成交讀出停牌前最後收盤，推算併同長期停牌之減資參考價並驗證恢復首日收盤。"""
+        months = []
+        m = r_day.replace(day=1)
+        for _ in range(9):  # 長期停牌最長可達 6～8 個月
+            months.append(m)
+            m = (m - dt.timedelta(days=1)).replace(day=1)
+        rows: list[dict] = []
+        for mf in months:
+            try:
+                rows += self.stock_month(code, mkt, mf)
+            except PublicDataError:
+                continue
+        rows = sorted((r for r in rows if r.get("close")), key=lambda r: r["date"])
+        iso = r_day.isoformat()
+        before = [r for r in rows if r["date"] < iso and (r.get("volume") or 0) > 0]
+        first = next((r for r in rows if r["date"] >= iso), None)
+        chk: dict[str, Any] = {
+            "code": code, "date": iso, "ratio": round(keep_ratio, 6), "market_page": mkt, "kind": "capred",
+            "pre_date": None, "pre_close": None, "ref_price": None,
+            "first_date": None, "first_close": None, "first_ret_pct": None, "ok": False, "reason": "",
+        }
+        if not before:
+            chk["reason"] = "讀不到停牌前的官方收盤"
+            return None, chk
+        pre = float(before[-1]["close"])
+        ref = round(pre / keep_ratio, 4)
+        chk.update(pre_date=before[-1]["date"], pre_close=pre, ref_price=ref)
+        if first is None:
+            chk["reason"] = "讀不到恢復買賣後的官方收盤"
+            return None, chk
+        ret = (float(first["close"]) / ref - 1.0) * 100.0
+        chk.update(first_date=first["date"], first_close=first["close"], first_ret_pct=round(ret, 2))
+        if abs(ret) > 10.6:
+            chk["reason"] = f"恢復買賣首日相對參考價 {ret:+.2f}%，超出漲跌幅，比例可能不對"
+            return None, chk
+        src = f"{rows[-1].get('src') or (TWSE if mkt == 'sii' else TPEX)}（{note}，換股率 {keep_ratio:.6f}）"
+        row = _adj_row(code, iso, "capred", pre, ref, src)
+        chk["ok"] = row is not None
+        if row is None:
+            chk["reason"] = "係數超出合理範圍"
+        return row, chk
 
     def split_range(self, market: str, start: dt.date, end: dt.date, checks: list[dict] | None = None) -> list[dict]:
         """區間內官方分割類還原係數：上市面額變更（TWTB8U）＋ETF 分割／反分割（TWTCAU）；上櫃面額變更（TPEX_PAR_CHANGES）。

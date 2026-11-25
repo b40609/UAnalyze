@@ -400,6 +400,115 @@ def test_same_day_factors_multiply_and_split_clears_breach():
     print("[PASS] 11. 同日除息＋分割係數相乘、補分割後完整性掃描由 block 轉 pass、還原價用到 22 倍級係數")
 
 
+def test_exright_prefers_dividend_only_ref_price():
+    """現金增資除權回歸（2026-11-25 抓漏：6225、3691、6834、2464）：優先採用減除股利參考價，排除有償現增灌水。"""
+    import json
+    from holdings.sources import parse_tpex_exright, parse_twse_exright
+
+    # 6225 天瀚：純現金增資，除權息參考價 30.04 但減除股利參考價 44.40（= 前收）→ factor 應為 1.0，不得灌水 1.478
+    twse_raw = json.dumps({
+        "stat": "OK",
+        "fields": ["資料日期", "股票代號", "股票名稱", "除權息前收盤價", "除權息參考價", "權值+息值", "權/息", "漲停價格", "跌停價格", "開盤競價基準", "減除股利參考價"],
+        "data": [
+            ["115年08月18日", "6225", "天瀚", "44.40", "30.04", "14.355834", "權", "48.80", "27.05", "44.40", "44.40"],
+            ["115年09月02日", "2464", "盟立", "184.50", "182.30", "2.192145", "權息", "202.00", "164.50", "184.00", "184.02"],
+        ],
+    }).encode("utf-8")
+    res_sii = parse_twse_exright(twse_raw, "u")
+    assert len(res_sii) == 2
+    assert math.isclose(res_sii[0]["factor"], 1.0, rel_tol=1e-6) and res_sii[0]["ref_price"] == 44.4
+    assert math.isclose(res_sii[1]["factor"], 184.5 / 184.02, rel_tol=1e-6)
+
+    # 5314 世紀*（純無償配股 3157 股）兩參考價相同 = 14.75，完整保留 4.1559；3691 碩禾純現增 = 1.0
+    tpex_raw = json.dumps({
+        "tables": [{
+            "fields": ["除權息日期", "代號", "名稱", "除權息前收盤價", "除權息參考價", "權值", "息值", "權值+息值", "權/息", "漲停價", "跌停價", "開始交易基準價", "減除股利參考價"],
+            "data": [
+                ["115/08/14", "5314", "世紀*", "61.30", "14.75", "46.55", "0", "46.55", "除權", "16.20", "13.30", "14.75", "14.75"],
+                ["115/10/27", "3691", "碩禾", "109.00", "106.15", "2.85", "0", "2.85", "除權", "119.50", "95.60", "109.00", "109.00"],
+            ],
+        }]
+    }).encode("utf-8")
+    res_otc = parse_tpex_exright(tpex_raw, "u")
+    assert math.isclose(res_otc[0]["factor"], 61.3 / 14.75, rel_tol=1e-6)
+    assert math.isclose(res_otc[1]["factor"], 1.0, rel_tol=1e-6)
+
+    # 向下相容：舊精簡格式沒有「減除股利參考價」欄時，退回「除權息參考價」
+    legacy = json.dumps({"stat": "OK", "fields": ["資料日期", "股票代號", "名稱", "除權息前收盤價", "除權息參考價"],
+                         "data": [["114/07/01", "2330", "台積電", "1000.00", "995.00"]]}).encode("utf-8")
+    assert math.isclose(parse_twse_exright(legacy, "u")[0]["factor"], 1000.0 / 995.0, rel_tol=1e-6)
+    print("[PASS] 12. 官方除權息優先取「減除股利參考價」排除有償現增灌水，無償配股與舊格式完全相容")
+
+
+def test_data_integrity_applies_factor_across_zero_volume_gap():
+    """3085 新零售回歸：減資恢復買賣首日零成交未入表，次日成交須累乘區間 (prev_d, d] 內所有還原係數。"""
+    rows = [
+        {"date": "2026-09-30", "close": 12.10, "volume": 4.5},
+        # 2026-10-12 減資恢復首日零成交缺漏；2026-10-13 才成交收 16.20（相對參考價 15.59 為 +3.91%）
+        {"date": "2026-10-13", "close": 16.20, "volume": 3.4},
+    ]
+    assert scan_price_series(rows, code="3085")["status"] == "block"
+    rep = scan_price_series(rows, code="3085", ev_factor={"2026-10-12": 12.10 / 15.59})
+    assert rep["status"] == "pass", f"應套用區間內 2026-10-12 減資係數轉 pass，實際：{rep}"
+    print("[PASS] 13. 價格完整性掃描跨零成交缺口自動連乘 (prev_d, d] 還原係數，不再誤報")
+
+
+def test_suspended_capred_and_tdcc_weekly_archive():
+    """停牌併辦減資驗證（8101/3073）與 TDCC 每週壓縮歸檔離線測試。"""
+    import datetime as dt
+    import gzip
+    import json
+    import tempfile
+
+    import holdings.sources as S
+    from holdings.tdcc_archive import archive_tdcc_snapshot, list_archived_snapshots
+
+    # 8101 華冠停牌 90 天併辦減資 80%（換股率 0.20）：停牌前收 1.90 → 參考價 9.50 → 恢復首日收 10.45 (+10.00%)
+    twse_aug = json.dumps({"stat": "OK", "data": [["113/08/21", "652,867", "0", "1.9", "1.9", "1.9", "1.90", "0", "1"]]}).encode()
+    twse_nov = json.dumps({"stat": "OK", "data": [["113/11/19", "64,874", "0", "10.45", "10.45", "10.45", "10.45", "0", "1"]]}).encode()
+    old_ev = S.SUSPENDED_CAPRED_EVENTS
+    try:
+        S.SUSPENDED_CAPRED_EVENTS = [("8101", "sii", "2024-11-19", 0.20, "測試減資80%")]
+        src = S.MarketSource(
+            http=_FakeHttp({
+                "reducation/TWTAUU": b'{"stat":"OK","fields":[],"data":[]}',
+                "date=20240801&stockNo=8101": twse_aug,
+                "date=20241101&stockNo=8101": twse_nov,
+            }),
+            today=dt.date(2026, 11, 25),
+        )
+        checks: list[dict] = []
+        rows = src.capred_range("sii", dt.date(2024, 1, 1), dt.date(2024, 12, 31), checks=checks)
+    finally:
+        S.SUSPENDED_CAPRED_EVENTS = old_ev
+    assert len(rows) == 1 and rows[0]["code"] == "8101" and math.isclose(rows[0]["factor"], 0.20, rel_tol=1e-6)
+    assert checks and checks[0]["ok"] is True and checks[0]["first_ret_pct"] == 10.0
+
+    # TDCC 每週壓縮歸檔：首次 archived、重複 unchanged、更正 updated、manifest 與 DB 同步
+    csv_v1 = (
+        "\ufeff資料日期,證券代號,持股分級,人數,股數,占集保庫存數比例%\n"
+        "20261120,2330,12,10,1000000,3.00\n"
+        "20261120,2330,15,50,10000000,72.50\n"
+        "20261120,2330,17,1200000,25000000,100.00\n"
+    ).encode("utf-8")
+    csv_v2 = csv_v1.replace(b"72.50", b"73.00")
+    with tempfile.TemporaryDirectory() as td:
+        adir = Path(td)
+        st = Store(":memory:")
+        r1 = archive_tdcc_snapshot(csv_v1, archive_dir=adir, store=st)
+        assert r1["status"] == "archived" and r1["date"] == "2026-11-20" and r1["db_rows"] == 1
+        assert gzip.decompress(Path(r1["file"]).read_bytes()) == csv_v1
+        r2 = archive_tdcc_snapshot(csv_v1, archive_dir=adir, store=st)
+        assert r2["status"] == "unchanged"
+        r3 = archive_tdcc_snapshot(csv_v2, archive_dir=adir, store=st)
+        assert r3["status"] == "updated"
+        info = list_archived_snapshots(adir)
+        assert info["weeks"] == 1 and info["last_date"] == "2026-11-20"
+        row_db = st.series("tdcc", "2330", 5)[0]
+        assert row_db["big1000_pct"] == 73.0 and row_db["big400_pct"] == 76.0
+    print("[PASS] 14. 停牌併辦減資驗證（8101 口徑）與 TDCC 全分級每週壓縮歸檔（冪等／更正／同步 DB）通過")
+
+
 if __name__ == "__main__":
     test_scan_price_series_detects_bad_slots()
     test_leveraged_pair_residual_guard()
@@ -412,4 +521,7 @@ if __name__ == "__main__":
     test_official_split_tables_parse_and_factor_bounds()
     test_tpex_par_change_derived_from_official_quotes()
     test_same_day_factors_multiply_and_split_clears_breach()
-    print("\nALL 11/11 STAGE 5.6 RED-TEAM GUARD TESTS PASSED")
+    test_exright_prefers_dividend_only_ref_price()
+    test_data_integrity_applies_factor_across_zero_volume_gap()
+    test_suspended_capred_and_tdcc_weekly_archive()
+    print("\nALL 14/14 STAGE 5.6 RED-TEAM GUARD TESTS PASSED")

@@ -294,9 +294,14 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     n = store.upsert("revenue", src.revenue())
     log(f"月營收完成：{n} 檔")
 
-    # 4. 集保大戶（每週五資料，全市場一次下載即存全市場，零額外請求）
-    n = store.upsert("tdcc", src.tdcc(None))
-    log(f"集保完成（全市場）：{n} 檔")
+    # 4. 集保大戶（每週五資料，全市場一次下載即存全市場，並同步壓縮歸檔原始 1～17 級 CSV 作為平日備援）
+    if hasattr(src, "tdcc_raw") and str(store.path) != ":memory:":
+        from .tdcc_archive import archive_tdcc_snapshot
+        arch = archive_tdcc_snapshot(src.tdcc_raw(), store=store)
+        log(f"集保完成（全市場）：{arch['db_rows']} 檔（期別 {arch['date']}，歸檔狀態 {arch['status']}，累計 {arch['total_weeks_archived']} 週）")
+    else:
+        n = store.upsert("tdcc", src.tdcc(None))
+        log(f"集保完成（全市場）：{n} 檔")
 
     # 5. 個股 5 年本益比歷史與個股精細季報（僅對有持股／觀察清單執行）
     if codes:

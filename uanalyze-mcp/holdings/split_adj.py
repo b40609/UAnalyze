@@ -29,7 +29,7 @@ from .store import Store
 DEFAULT_START = dt.date(2014, 1, 1)  # TWTB8U／TWTCAU 實測最早事件在 2020、2024，2014 起涵蓋彈性面額制度上路後全部
 
 
-def collect(src: MarketSource, start: dt.date, end: dt.date) -> dict[str, Any]:
+def collect(src: MarketSource, start: dt.date, end: dt.date, *, include_suspended_capred: bool = True) -> dict[str, Any]:
     checks: list[dict] = []
     rows: list[dict] = []
     errors: list[str] = []
@@ -37,25 +37,53 @@ def collect(src: MarketSource, start: dt.date, end: dt.date) -> dict[str, Any]:
         try:
             rows += src.split_range(mkt, start, end, checks=checks)
         except (PublicDataError, ValueError, KeyError) as e:  # 單一市場失敗不擋另一個，錯誤照實列出
-            errors.append(f"{mkt}: {e}")
+            errors.append(f"{mkt} split: {e}")
+        if include_suspended_capred:
+            try:
+                from .sources import SUSPENDED_CAPRED_EVENTS
+                for code, ev_mkt, resume, ratio, note in SUSPENDED_CAPRED_EVENTS:
+                    if ev_mkt != mkt:
+                        continue
+                    r_day = dt.date.fromisoformat(resume)
+                    if not (start <= r_day <= end) or r_day > src.today:
+                        continue
+                    row, chk = src._suspended_capred_row(code, mkt, r_day, ratio, note)
+                    checks.append(chk)
+                    if row:
+                        rows.append(row)
+            except (PublicDataError, ValueError, KeyError) as e:
+                errors.append(f"{mkt} suspended_capred: {e}")
     return {"rows": rows, "checks": checks, "errors": errors}
 
 
+def refresh_exright(src: MarketSource, start: dt.date, end: dt.date) -> list[dict]:
+    """逐年重刷官方除權息表（改用減除股利參考價，覆蓋先前因有償現金增資誤算的係數；舊年份永久快取）。"""
+    rows: list[dict] = []
+    for y in range(start.year, end.year + 1):
+        s = max(start, dt.date(y, 1, 1))
+        e = min(end, dt.date(y, 12, 31))
+        for mkt in ("sii", "otc"):
+            rows += src.exright_range(mkt, s, e)
+    return rows
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="補齊 crash_adj 的面額變更與 ETF 分割還原係數")
+    ap = argparse.ArgumentParser(description="補齊 crash_adj 的面額變更、ETF 分割、停牌減資與修正現金增資除權係數")
     ap.add_argument("--update", action="store_true", help="寫入 crash_adj（預設只列出）")
+    ap.add_argument("--refresh-ex", action="store_true", help="一併以「減除股利參考價」重刷歷史除權息表（排除有償現金增資灌水）")
     ap.add_argument("--start", default=DEFAULT_START.isoformat())
     a = ap.parse_args(argv)
 
     src = MarketSource()
-    res = collect(src, dt.date.fromisoformat(a.start), src.today)
+    start_d = dt.date.fromisoformat(a.start)
+    res = collect(src, start_d, src.today)
     rows, checks, errors = res["rows"], res["checks"], res["errors"]
 
-    print(f"# 分割類還原係數：{len(rows)} 筆")
+    print(f"# 分割類與停牌減資還原係數：{len(rows)} 筆")
     for r in sorted(rows, key=lambda x: (x["date"], x["code"])):
         print(f"- {r['date']} {r['code']} {r['kind']} 前收 {r['pre_close']:g} → 參考價 {r['ref_price']:g}，係數 {r['factor']:g}")
     if checks:
-        print(f"\n## 上櫃面額變更驗證：通過 {sum(1 for c in checks if c['ok'])}／{len(checks)}")
+        print(f"\n## 官方個股日成交驗證：通過 {sum(1 for c in checks if c['ok'])}／{len(checks)}")
         for c in checks:
             mark = "通過" if c["ok"] else f"未通過（{c['reason']}）"
             print(f"- {c['code']} {c['date']} 比例 {c['ratio']:g}：前收 {c['pre_close']}（{c['pre_date']}）→ 參考價 {c['ref_price']}，"
@@ -63,10 +91,16 @@ def main(argv=None) -> int:
     for e in errors:
         print(f"- 錯誤：{e}")
 
-    if a.update and rows:
+    ex_rows: list[dict] = []
+    if a.refresh_ex:
+        ex_rows = refresh_exright(src, dt.date(2007, 1, 1), src.today)
+        print(f"\n# 重算官方除權息係數（減除股利參考價口徑）：{len(ex_rows)} 筆")
+
+    if a.update and (rows or ex_rows):
         store = Store()
-        n = store.upsert("crash_adj", rows)
-        print(f"\n已寫入 crash_adj：{n} 筆")
+        n = store.upsert("crash_adj", rows) if rows else 0
+        n_ex = store.upsert("crash_adj", ex_rows) if ex_rows else 0
+        print(f"\n已寫入 crash_adj：分割／停牌減資 {n} 筆，除權息 {n_ex} 筆")
     elif not a.update:
         print("\n（未寫入；加 --update 才會寫進 crash_adj）")
     return 1 if errors else 0

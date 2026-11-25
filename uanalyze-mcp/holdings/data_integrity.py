@@ -50,19 +50,27 @@ def adjusted_daily_returns(
     """以 crash_adj 同口徑的還原係數（事件日 factor = 前收 ÷ 參考價）計算日報酬（小數）。
 
     rows 需依日期升冪排序且含 `date`、`close`。回傳 [(date, ret)]，第一筆與價格無效者為 None。
+    若事件日當日因停牌或零成交未出現於價格列中，會自動將區間 `(prev_d, d]` 內之所有還原係數連乘，
+    避免恢復成交次日誤報未還原跳空（例如 3085 於 2026-10-12 減資恢復首日零成交、10-13 才成交）。
     """
-    ev_factor = ev_factor or {}
+    ev_items = sorted((k, float(v)) for k, v in (ev_factor or {}).items() if v is not None)
     out: list[tuple[str, float | None]] = []
     prev_c: float | None = None
+    prev_d: str | None = None
     for r in rows:
         d = r["date"]
         c = r.get("close")
-        if c is None or c <= 0 or prev_c is None or prev_c <= 0:
+        if c is None or c <= 0 or prev_c is None or prev_c <= 0 or prev_d is None:
             out.append((d, None))
         else:
-            f = ev_factor.get(d, 1.0) or 1.0
+            f = 1.0
+            for ed, fv in ev_items:
+                if prev_d < ed <= d:
+                    f *= fv
             out.append((d, c * f / prev_c - 1.0))
-        prev_c = c if (c is not None and c > 0) else prev_c
+        if c is not None and c > 0:
+            prev_c = c
+            prev_d = d
     return out
 
 
