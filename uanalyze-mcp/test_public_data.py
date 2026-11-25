@@ -140,6 +140,77 @@ def test_fcf_ttm():
     print("PASS 6: 現金流量表解析與近四季自由現金流（6187：-248,007 仟元，2025Q4～2026Q3）")
 
 
+def test_transient_retry_policy():
+    import http.client
+    import io
+    import urllib.error
+
+    class Resp:
+        def __init__(self, b):
+            self.b = b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self.b
+
+    def make(script):
+        calls = []
+
+        def opener(req, context=None, timeout=None):
+            calls.append(req.full_url)
+            step = script.pop(0)
+            if isinstance(step, BaseException):
+                raise step
+            return Resp(step)
+
+        http = p.PublicHttp(cache_dir=Path(tempfile.mkdtemp()), opener=opener)
+        http.retry_delays = (0.0, 0.0)
+        return http, calls
+
+    for h in ("openapi.twse.com.tw", "mopsov.twse.com.tw"):
+        p.HOST_MIN_INTERVAL[h] = 0.0
+    twse = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
+    mops = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb03"
+
+    # 1. 讀取逾時兩次後成功：重試 2 次拿到資料（2026-11-24 18:30 排程的失敗情境）
+    http, calls = make([TimeoutError("The read operation timed out"), http.client.IncompleteRead(b""), b"[1]"])
+    raw, _ = http.fetch(twse)
+    assert raw == b"[1]" and len(calls) == 3
+    # 2. 連續 3 次逾時：用完 2 次重試後照實丟出，不無限重試
+    http, calls = make([TimeoutError(), TimeoutError(), TimeoutError()])
+    try:
+        http.fetch(twse)
+        raise AssertionError("重試用完應該丟出")
+    except TimeoutError:
+        pass
+    assert len(calls) == 3
+    # 3. HTTP 429 不重試（不對限流硬撞）
+    http, calls = make([urllib.error.HTTPError(twse, 429, "Too Many Requests", {}, io.BytesIO(b"")), b"[1]"])
+    try:
+        http.fetch(twse)
+        raise AssertionError("429 應該直接丟出")
+    except urllib.error.HTTPError:
+        pass
+    assert len(calls) == 1
+    # 4. MOPS 連線被重設（WinError 10054）視為限流，不重試；但 MOPS 讀取逾時仍可重試
+    http, calls = make([ConnectionResetError(10054, "reset"), b"x"])
+    try:
+        http.fetch(mops)
+        raise AssertionError("MOPS 連線重設應該直接丟出")
+    except ConnectionResetError:
+        pass
+    assert len(calls) == 1
+    http, calls = make([urllib.error.URLError(TimeoutError("timed out")), b"<html>ok</html>"])
+    raw, _ = http.fetch(mops)
+    assert raw == b"<html>ok</html>" and len(calls) == 2
+    print("PASS 7: 暫時性逾時有限次重試（最多 2 次）、429 與 MOPS 連線重設不重試")
+
+
 if __name__ == "__main__":
     test_parse_balance_sheet()
     test_parse_monthly_revenue()
@@ -147,4 +218,5 @@ if __name__ == "__main__":
     test_http_cache_and_empty()
     test_summary_with_sources()
     test_fcf_ttm()
+    test_transient_retry_policy()
     print("全部通過")

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import hashlib
+import http.client
 import html as _html
 import json
 import os
@@ -22,6 +23,7 @@ import ssl
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -44,6 +46,12 @@ HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "fubon-e
                      "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5, "data.sec.gov": 0.25}
 DEFAULT_MIN_INTERVAL = 2.0
 SNAPSHOT_TTL = 12 * 3600
+# 單次讀取逾時、伺服器中途斷線這類暫時性錯誤的有限次退避重試（2026-11-24 18:30 排程在 resp.read() 逾時一次就整批 build exit 1）。
+# 只重試網路層錯誤；HTTP 錯誤（含 403、429）一律不重試。MOPS 連線被重設（WinError 10054）視為限流訊號，不重試，照紅線停手。
+RETRY_DELAYS = (2.0, 5.0)
+RETRYABLE_ERRORS = (TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected,
+                    ConnectionResetError, ConnectionAbortedError)
+NO_RESET_RETRY_HOSTS = {"mopsov.twse.com.tw"}
 CACHE_DIR = Path(__file__).parent / "cache" / "public"
 
 TWSE_OPENAPI = "https://openapi.twse.com.tw/v1/opendata"
@@ -74,6 +82,7 @@ class PublicHttp:
         # 只關嚴格旗標；憑證鏈與主機名稱驗證仍然開啟（不要改成 _create_unverified_context）。
         self.ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
         self._urlopen = opener or urllib.request.urlopen
+        self.retry_delays = RETRY_DELAYS
 
     @staticmethod
     def check_host(url: str) -> str:
@@ -99,6 +108,36 @@ class PublicHttp:
         if wait > 0:
             time.sleep(wait)
 
+    @staticmethod
+    def _retryable(err: BaseException, host: str) -> bool:
+        if isinstance(err, urllib.error.HTTPError):
+            return False
+        if isinstance(err, urllib.error.URLError):
+            err = err.reason if isinstance(err.reason, BaseException) else err
+        if not isinstance(err, RETRYABLE_ERRORS):
+            return False
+        if host in NO_RESET_RETRY_HOSTS and isinstance(err, (ConnectionResetError, ConnectionAbortedError)):
+            return False
+        return True
+
+    def _request(self, url: str, host: str, body: bytes | None) -> bytes:
+        """送出一次請求；暫時性網路錯誤依 retry_delays 退避重試，每次重試仍經過同主機節流。"""
+        attempt = 0
+        while True:
+            self._throttle(host)
+            req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+                                         method="POST" if body else "GET")
+            try:
+                with self._urlopen(req, context=self.ctx, timeout=30) as resp:
+                    return resp.read()
+            except (urllib.error.URLError, *RETRYABLE_ERRORS) as e:
+                if attempt >= len(self.retry_delays) or not self._retryable(e, host):
+                    raise
+                print(f"[public_data] {host} 暫時性錯誤（{type(e).__name__}），{self.retry_delays[attempt]:g} 秒後重試 "
+                      f"{attempt + 1}/{len(self.retry_delays)}", file=sys.stderr)
+                time.sleep(self.retry_delays[attempt])
+                attempt += 1
+
     def fetch(self, url: str, data: dict | None = None, ttl: float | None = SNAPSHOT_TTL) -> tuple[bytes, dict]:
         """回傳 (原始位元組, meta)。ttl=None 代表永久快取（已結束的期別）。"""
         host = self.check_host(url)
@@ -112,11 +151,7 @@ class PublicHttp:
                 meta["from_cache"] = True
                 return cf.read_bytes(), meta
 
-        self._throttle(host)
-        req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
-                                     method="POST" if body else "GET")
-        with self._urlopen(req, context=self.ctx, timeout=30) as resp:
-            raw = resp.read()
+        raw = self._request(url, host, body)
         if not raw.strip():
             raise PublicDataError(f"來源回傳空白內容，不寫入快取：{url}")
         meta = {"url": url, "post": data or None, "fetched_at": _dt.datetime.now().isoformat(timespec="seconds")}
