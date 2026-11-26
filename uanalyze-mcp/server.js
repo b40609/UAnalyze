@@ -25,291 +25,55 @@ const rl = readline.createInterface({
   terminal: false
 });
 
+// K1 瘦身收斂（Phase 3）：以下舊版 v1–v3 冗餘工具已自 tools/list 暴露清單下架以降低 LLM 選工具雜訊，
+// 但仍透過 LEGACY_BRIDGE_TOOLS 保留 tools/call 向下相容轉發至 bridge.py（不破壞既有呼叫端）。
+const LEGACY_BRIDGE_TOOLS = new Set([
+  "uanalyze_get_valuation_metrics",
+  "uanalyze_get_consensus_revisions",
+  "uanalyze_get_contract_liabilities",
+  "uanalyze_get_peer_pool",
+  "uanalyze_calculate_dcf",
+  "uanalyze_generate_decision_report",
+  "uanalyze_screener",
+  "uanalyze_peer_matrix",
+  "uanalyze_analyze_transcript",
+  "uanalyze_calculate_margin_sensitivity",
+]);
+
 const TOOLS = [
   {
-    name: "uanalyze_get_valuation_metrics",
-    description: "取得官方折現模型專用每股財務數據（含每股本業EPS、自由現金流、EBITDA、ROE、ROIC）",
-    inputSchema: {
-      type: "object",
-      properties: {
-        stock_code: {
-          type: "string",
-          description: "台股股票代號，例如 '2467' (志聖) 或 '6187' (萬潤)"
-        }
-      },
-      required: ["stock_code"]
-    }
-  },
-  {
-    name: "uanalyze_get_consensus_revisions",
-    description: "取得外資與本土法人 EPS 預估修正動態矩陣（含 2026/2027 共識平均與 30天 vs 90天修正斜率）",
-    inputSchema: {
-      type: "object",
-      properties: {
-        stock_code: {
-          type: "string",
-          description: "台股股票代號，例如 '2467' 或 '6274'"
-        }
-      },
-      required: ["stock_code"]
-    }
-  },
-  {
-    name: "uanalyze_get_contract_liabilities",
-    description: "取得合約負債（預收款）與每季營收之滾動對照表與佔比趨勢",
-    inputSchema: {
-      type: "object",
-      properties: {
-        stock_code: {
-          type: "string",
-          description: "台股股票代號，例如 '2467'"
-        }
-      },
-      required: ["stock_code"]
-    }
-  },
-  {
-    name: "uanalyze_get_peer_pool",
-    description: "取得標的之所屬產業同儕比較群體與上下游標的池",
-    inputSchema: {
-      type: "object",
-      properties: {
-        stock_code: {
-          type: "string",
-          description: "台股股票代號，例如 '2449'"
-        }
-      },
-      required: ["stock_code"]
-    }
-  },
-  {
-    name: "uanalyze_calculate_dcf",
-    description: "執行機構級兩階段 DCF 折現估值模型（含二維敏感度矩陣、Reverse DCF 隱含成長率逆推與終值佔比檢驗）",
-    inputSchema: {
-      type: "object",
-      properties: {
-        base_param: {
-          type: "number",
-          description: "每股基礎參數 (建議採用本業核心EPS或自由現金流)"
-        },
-        growth_1_5: {
-          type: "number",
-          description: "前 1~5 年複合年成長率 (%)，例如 18 或 28"
-        },
-        growth_6_10: {
-          type: "number",
-          description: "後 6~10 年複合成長率 (%)，預設 5"
-        },
-        discount_rate: {
-          type: "number",
-          description: "加權平均資金成本 WACC / 折現率 (%)，預設 10"
-        },
-        terminal_growth: {
-          type: "number",
-          description: "永續成長率 (%)，預設 2"
-        },
-        current_price: {
-          type: "number",
-          description: "當前股票價格，用於計算安全邊際與 Reverse DCF"
-        }
-      },
-      required: ["base_param", "growth_1_5"]
-    }
-  },
-  {
-    name: "uanalyze_generate_decision_report",
-    description: "一鍵產生 100% 真實數據驅動的決策評分卡或買方投委會 IC 投資備忘錄",
-    inputSchema: {
-      type: "object",
-      properties: {
-        stock_code: {
-          type: "string",
-          description: "台股股票代號，例如 '2449'、'2467'、'6187'、'6274'"
-        },
-        report_type: {
-          type: "string",
-          enum: ["scorecard", "institutional", "both"],
-          description: "報告類型：scorecard (快速評分卡), institutional (買方投委會深度備忘錄), both (兩者皆產出)"
-        },
-        growth_1_5: {
-          type: "number",
-          description: "選填：自訂 1~5 年複合成長率 (%)"
-        },
-        discount_rate: {
-          type: "number",
-          description: "選填：自訂折現率 WACC (%)"
-        },
-        current_price: {
-          type: "number",
-          description: "選填：自訂當前股價"
-        }
-      },
-      required: ["stock_code"]
-    }
-  },
-  {
-    name: "uanalyze_screener",
-    description: "［舊版相容轉接 → 預設已收斂至 5.0 全市場引擎；新對話請優先用 uanalyze_strategy_router 或 uanalyze_market_screen］全市場策略選股掃描器",
-    inputSchema: {
-      type: "object",
-      properties: {
-        strategy: {
-          type: "string",
-          enum: ["auto_regime", "three_margins_up", "opex_flywheel", "roic_moat", "revenue_breakout", "forensic_turnaround", "cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],
-          description: "選股策略模式（預設 auto_regime 自動路由全市場）"
-        },
-        stock_pool: {
-          type: "string",
-          default: "all",
-          description: "選填：股票池類型，預設 'all' (全市場上市櫃 1,988 檔)，亦可填 'focus' 或自訂代號如 '2467,6187,6274'"
-        },
-        min_contract_liabilities_growth_qoq: {
-          type: "number",
-          description: "選填：合約負債季增率下限 (%)"
-        },
-        min_revision_slope: {
-          type: "number",
-          description: "選填：法人 30 天 vs 90 天上修斜率下限 (%)"
-        },
-        min_roe: {
-          type: "number",
-          description: "選填：股東權益報酬率 ROE 下限 (%)"
-        },
-        min_roic: {
-          type: "number",
-          description: "選填：資本回報率 ROIC 下限 (%)"
-        },
-        require_inventory_reversal: {
-          type: "boolean",
-          description: "選填：是否強制要求存銷比見頂反轉"
-        }
-      }
-    }
-  },
-  {
-    name: "uanalyze_peer_matrix",
-    description: "同業橫斷面比價矩陣與財報熱圖（含 Cross-Sectional 比價矩陣、毛利率 vs 存貨週轉率四象限定位、杜邦三因子族群散佈、存貨五大細項一階與二階斜率追蹤）",
-    inputSchema: {
-      type: "object",
-      properties: {
-        stock_code: {
-          type: "string",
-          description: "台股股票代號，例如 '2467' (志聖)、'6187' (萬潤)、'3017' (奇鋐)"
-        },
-        max_peers: {
-          type: "number",
-          description: "選填：最多對比同業數量，預設 5"
-        },
-        format: {
-          type: "string",
-          enum: ["markdown", "json"],
-          description: "選填：輸出格式，預設 'markdown'"
-        }
-      },
-      required: ["stock_code"]
-    }
-  },
-  {
-    name: "uanalyze_analyze_transcript",
-    description: "優分析法說會逐字稿 NLP 與管理層指引分析引擎（含資本支出 CAPEX 展望、訂單能見度、多空語意情緒 Bullish/Bearish/Neutral 與信心指數評分、CoWoS/液冷/ASIC/車用/庫存週期關鍵字強度追蹤、法人問答 Q&A 提煉與供應鏈外溢連動）",
-    inputSchema: {
-      type: "object",
-      properties: {
-        stock_code: {
-          type: "string",
-          description: "股票代號，例如 '2330' (台積電)、'3017' (奇鋐)、'2467' (志聖)、'6187' (萬潤)、'NVDA' (輝達)"
-        },
-        transcript_id: {
-          type: "string",
-          description: "選填：指定之法說會逐字稿 ID (留空則自動載入最新一季)"
-        },
-        custom_text: {
-          type: "string",
-          description: "選填：自訂法說會逐字稿文字或外部會議摘要"
-        },
-        format: {
-          type: "string",
-          enum: ["markdown", "json"],
-          description: "選填：輸出格式，預設 'markdown'"
-        }
-      },
-      required: ["stock_code"]
-    }
-  },
-  {
     name: "uanalyze_get_commodity_trends",
-    description: "優分析全球關鍵原物料行情監控（含紐約期銅、黃金、白銀、鋁、WTI/布蘭特原油、天然氣、鈀金、白金、錫產業即時行情、近30/90天斜率、歷史1年分位點與趨勢研判）",
+    description: "全球關鍵原物料行情監控（銅、金、銀、鋁、原油、天然氣等近 30/90 天斜率與歷史分位）",
     inputSchema: {
       type: "object",
       properties: {
-        commodities: {
-          type: "string",
-          description: "選填：原物料代碼，例如 'COPPER'、'GOLD'、'SILVER'、'ALUMINUM'、'OIL_WTI' 或逗號分隔 'COPPER,GOLD,OIL_WTI'，留空則追蹤全清單"
-        },
-        force_refresh: {
-          type: "boolean",
-          description: "選填：是否強制穿透重新抓取最新線上行情，預設 false (使用快取)"
-        },
-        format: {
-          type: "string",
-          enum: ["markdown", "json"],
-          description: "選填：輸出格式，預設 'markdown'"
-        }
-      }
-    }
-  },
-  {
-    name: "uanalyze_calculate_margin_sensitivity",
-    description: "原物料價格波動對個股/產業毛利率成本敏感度連動模型（輸出銷貨成本COGS結構拆解、二維敏感度矩陣、實際30/90天趨勢衝擊與抗震防禦力評級）",
-    inputSchema: {
-      type: "object",
-      properties: {
-        stock_code: {
-          type: "string",
-          description: "選填：台股股票代號，例如 '3017' (奇鋐)、'3324' (雙鴻)、'2351' (順德)、'3533' (嘉澤)、'2383' (台光電)、'2467' (志聖)"
-        },
-        industry_name: {
-          type: "string",
-          description: "選填：產業名稱，例如 '散熱模組'、'導線架'、'連接器與線束'、'CCL與PCB'、'被動元件'、'特用化學與塑化'"
-        },
-        commodity: {
-          type: "string",
-          description: "選填：連動關鍵原物料代碼，例如 'COPPER'、'GOLD'、'SILVER'、'ALUMINUM'、'OIL_WTI'"
-        },
-        base_margin: {
-          type: "number",
-          description: "選填：自訂基準毛利率 (%)，未指定則自動由個股最新財報或產業常模代入"
-        },
-        material_ratio: {
-          type: "number",
-          description: "選填：原材料佔營業成本比重 (0.0~1.0)，例如 0.65 代表 65%"
-        },
-        commodity_weight: {
-          type: "number",
-          description: "選填：關鍵原物料佔總原料比重 (0.0~1.0)，例如 0.40 代表 40%"
-        },
-        pass_through_rate: {
-          type: "number",
-          description: "選填：客戶成本轉嫁能力 (0.0~1.0)，例如 0.50 代表 50%"
-        },
-        format: {
-          type: "string",
-          enum: ["markdown", "json"],
-          description: "選填：輸出格式，預設 'markdown'"
-        }
+        commodities: { type: "string", description: "選填：原物料代碼逗號分隔（如 'COPPER,GOLD,OIL_WTI'），留空為全清單" },
+        force_refresh: { type: "boolean", description: "選填：是否強制重抓，預設 false" },
+        format: { type: "string", enum: ["markdown", "json"], description: "選填：輸出格式，預設 'markdown'" }
       }
     }
   },
   {
     name: "uanalyze_get_realtime_quote",
-    description: "取得台股上市 (TWSE) 與上櫃 (TPEX) 即時現貨行情 (含雙源容災、60秒快取、現價、漲跌幅、跌停判定、交易時間戳記)",
+    description: "取得台股上市 (TWSE) 與上櫃 (TPEX) 即時現貨行情 (含雙源容災與 60 秒快取)",
     inputSchema: {
       type: "object",
       properties: {
-        stock_code: {
-          type: "string",
-          description: "台股股票代號，例如 '6187' (萬潤), '2330' (台積電), '2327' (國巨)"
-        }
+        stock_code: { type: "string", description: "台股股票代號，例如 '6187'、'2330'" }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_stock_charts",
+    description: "（5.5 Chart Studio）以本機公開 market.db 產出優分析同款 6 大離線互動圖表（PE/PB 河流圖、月營收 3M/12M 均線、單季三率與費用率、存貨與存銷比、合約負債 5% 線、年度 EPS 軌跡＋選配法人預估虛線）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股股票代號，例如 '3017'、'2330'、'6187'" },
+        html: { type: "boolean", description: "是否輸出單檔離線互動網頁 private/dashboard/chart_<代號>.html，預設 false" },
+        include_ua: { type: "boolean", description: "是否於本機疊加個人法人預估虛線（標記 ua_private_data），預設 true" },
+        format: { type: "string", enum: ["markdown", "json"], description: "未開 html 時之輸出格式，預設 json" }
       },
       required: ["stock_code"]
     }
@@ -702,9 +466,11 @@ function runPythonTool(toolName, argsObj) {
 // 處理 JSON-RPC 訊息
 rl.on('line', async (line) => {
   if (!line.trim()) return;
+  let reqId = null;
   try {
     const msg = JSON.parse(line);
     const { id, method, params } = msg;
+    reqId = id !== undefined ? id : null;
 
     if (method === 'initialize') {
       const resp = {
@@ -734,10 +500,10 @@ rl.on('line', async (line) => {
       };
       process.stdout.write(JSON.stringify(resp) + '\n');
     } else if (method === 'tools/call') {
-      const { name, arguments: args } = params;
+      const { name, arguments: args } = params || {};
 
       const matchedTool = TOOLS.find(t => t.name === name);
-      if (!matchedTool) {
+      if (!matchedTool && !LEGACY_BRIDGE_TOOLS.has(name)) {
         const resp = {
           jsonrpc: "2.0",
           id,
@@ -748,17 +514,26 @@ rl.on('line', async (line) => {
       }
 
       const result = await runPythonTool(name, args);
+      const isErr = Boolean(result && typeof result === 'object' && result.error);
       const textOutput = typeof result === 'string' ? result : (result.text ? result.text : JSON.stringify(result, null, 2));
       const resp = {
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: textOutput }]
+          content: [{ type: "text", text: textOutput }],
+          ...(isErr ? { isError: true } : {})
         }
       };
       process.stdout.write(JSON.stringify(resp) + '\n');
     }
   } catch (err) {
-    // 忽略格式錯誤
+    if (reqId !== null) {
+      const resp = {
+        jsonrpc: "2.0",
+        id: reqId,
+        error: { code: -32603, message: String(err && err.message ? err.message : err) }
+      };
+      process.stdout.write(JSON.stringify(resp) + '\n');
+    }
   }
 });

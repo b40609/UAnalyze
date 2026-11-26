@@ -30,7 +30,7 @@ from .fundamentals import compute_market_fundamentals, compute_stock_fundamental
 from .ontology import classify_business_model
 from .peers import compare_peers, resolve_supply_chain
 from .portfolio import PRIVATE
-from .store import Store
+from .store import Store, plausible_adj_factor
 from .valuation import what_if_dcf
 
 DISCLAIMER = (
@@ -60,6 +60,7 @@ def _build_stock_context(store: Store, code: str) -> dict[str, Any] | None:
     val = prof.get("valuation") or {}
     px_rows = store.series("market_quotes", code, 25) or store.series("prices", code, 25)
     close = float(px_rows[-1]["close"]) if px_rows else None
+    price_date = str(px_rows[-1]["date"]) if px_rows else None
     ret20 = None
     if len(px_rows) >= 5 and px_rows[0].get("close") and px_rows[-1].get("close"):
         ref_i = -20 if len(px_rows) >= 20 else 0
@@ -107,6 +108,7 @@ def _build_stock_context(store: Store, code: str) -> dict[str, Any] | None:
         "chain": chain,
         "peer_rank": peer_rank,
         "price": close,
+        "price_date": price_date,
         "ret_20d": ret20,
         "pe": pe,
         "pb": pb,
@@ -300,8 +302,26 @@ def stock_debate(store: Store | None, code: str) -> dict[str, Any]:
         "情境 C（系統性估值重定價）：無風險利率走高或市場進入去槓桿體制（WACC +1%～+1.5%），高久期估值中樞被全面壓縮。",
     ]
 
+    # 回灌同代號既有論點時光機紀錄（記憶體資料庫測試不讀正式檔；僅查同代號，不吞除錯外之磁碟錯誤）
+    prior_theses: list[dict[str, Any]] = []
+    is_mem_db = str(store.path) == ":memory:"
+    if (not is_mem_db) and THESIS_LEDGER_PATH.exists():
+        prev_audit = audit_thesis_ledger(store, path=THESIS_LEDGER_PATH, filter_code=ctx["code"])
+        for pe in (prev_audit.get("entries") or []):
+            prior_theses.append({
+                "id": pe.get("id"),
+                "created_at": pe.get("created_at"),
+                "stance": pe.get("stance"),
+                "thesis": pe.get("thesis"),
+                "verdict": pe.get("verdict"),
+                "price_change_pct": pe.get("price_change_pct"),
+                "excess_return_pct": pe.get("excess_return_pct"),
+                "excess_band": pe.get("excess_band"),
+            })
+
     result = {
         "ok": True,
+        "engine_role": "deterministic_fact_sheet",
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "code": ctx["code"],
         "name": ctx["name"],
@@ -319,6 +339,7 @@ def stock_debate(store: Store | None, code: str) -> dict[str, Any]:
         "the_crux": the_crux,
         "pre_mortem": pre_mortem,
         "suggested_kill_switches": _default_kill_switches(ctx),
+        "prior_theses": prior_theses[:5],
         "disclaimer": DISCLAIMER,
     }
     assert_clean_debate(result)
@@ -469,6 +490,103 @@ def save_thesis_ledger(entries: list[dict[str, Any]], path: Path = THESIS_LEDGER
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+EXCESS_NEUTRAL_BAND_PCT = 2.0
+BENCHMARK_MAX_LAG_DAYS = 5  # 約 3 個交易日，超過即視為基準停更
+
+
+def _lookup_specific_benchmark(store: Store, bm_code: str) -> list[tuple[str, float]]:
+    """嚴格查詢指定基準代碼序列（絕不跨商品退回，避免 0050 元與 TAIEX 點數混除）。"""
+    c = str(bm_code or "").strip().upper()
+    if c == "TAIEX":
+        rows = store.db.execute("SELECT date, close FROM taiex WHERE close>0 ORDER BY date ASC").fetchall()
+        return [(str(r["date"]), float(r["close"])) for r in rows]
+    px = store.unified_prices(c, limit=1000, include_crash_prices=False)
+    pts = [(str(p["date"]), float(p["close"])) for p in px if p.get("close") and float(p["close"]) > 0]
+    return sorted(pts, key=lambda x: x[0])
+
+
+def _lookup_benchmark_series(store: Store) -> tuple[str, list[tuple[str, float]]]:
+    """建卡預設基準：優先查詢本機官方 0050 收盤價序列；若無則改採加權指數 TAIEX。"""
+    pts_0050 = _lookup_specific_benchmark(store, "0050")
+    if pts_0050:
+        return "0050", pts_0050
+    pts_taiex = _lookup_specific_benchmark(store, "TAIEX")
+    if pts_taiex:
+        return "TAIEX", pts_taiex
+    return "0050", []
+
+
+def _price_on_or_before(series: list[tuple[str, float]], iso_date: str) -> tuple[str | None, float | None]:
+    if not series or not iso_date:
+        return None, None
+    best_d: str | None = None
+    best_px: float | None = None
+    for d, px in series:
+        if d <= iso_date:
+            best_d, best_px = d, px
+        else:
+            break
+    return best_d, best_px
+
+
+def _adj_factor_between(store: Store, code: str, start_date: str, end_date: str) -> tuple[float, int, bool]:
+    """回傳 (還原倍數連乘積, crash_adj 事件數, 是否有無係數之除權息事件)。
+    若期間內有官方 crash_adj 還原係數，實際含息報酬 = (end_px * factor / start_px) - 1。
+    """
+    if not code or not start_date or not end_date or end_date <= start_date:
+        return 1.0, 0, False
+    adjs = [
+        float(r["factor"])
+        for r in store.db.execute(
+            "SELECT factor FROM crash_adj WHERE code=? AND date>? AND date<=? ORDER BY date ASC",
+            (str(code).strip(), start_date, end_date),
+        )
+        if plausible_adj_factor(r["factor"])
+    ]
+    mult = 1.0
+    for f in adjs:
+        mult *= f
+    has_unadj_ex = False
+    if not adjs:
+        ev = store.db.execute(
+            "SELECT 1 FROM corporate_events WHERE code=? AND event_type='ex_dividend' AND event_date>? AND event_date<=? LIMIT 1",
+            (str(code).strip(), start_date, end_date),
+        ).fetchone()
+        has_unadj_ex = ev is not None
+    return mult, len(adjs), has_unadj_ex
+
+
+def _date_gap_days(d1: str | None, d2: str | None) -> int | None:
+    if not d1 or not d2:
+        return None
+    try:
+        return abs((dt.date.fromisoformat(d1[:10]) - dt.date.fromisoformat(d2[:10])).days)
+    except ValueError:
+        return None
+
+
+def _classify_excess_band(
+    excess_pct: float | None,
+    *,
+    band: float = EXCESS_NEUTRAL_BAND_PCT,
+    stance: str = "看多研究",
+) -> str:
+    if excess_pct is None:
+        return "無基準資料"
+    is_bear = ("偏空" in str(stance)) or (str(stance).lower() in ("bear", "short"))
+    if is_bear:
+        if excess_pct <= -band:
+            return "論點方向吻合（相對落後）"
+        if excess_pct >= band:
+            return "論點方向背離（相對領先）"
+        return f"中性帶內(±{int(band)}%)"
+    if excess_pct >= band:
+        return "領先基準"
+    if excess_pct <= -band:
+        return "落後基準"
+    return f"中性帶內(±{int(band)}%)"
+
+
 def add_thesis_entry(
     store: Store | None,
     *,
@@ -478,18 +596,25 @@ def add_thesis_entry(
     kill_switches: list[dict[str, Any]] | None = None,
     tags: list[str] | None = None,
     notes: str = "",
+    horizon_days: int = 90,
     path: Path = THESIS_LEDGER_PATH,
 ) -> dict[str, Any]:
-    """新增一筆免綁持股之研究論點卡：鎖定建卡日股價、基本面快照與 3 條量化證偽線。"""
+    """新增一筆免綁持股之研究論點卡：鎖定建卡日股價、基準（0050/TAIEX）價格與日期、基本面快照與 3 條量化證偽線。"""
     store = store or Store()
     ctx = _build_stock_context(store, code)
     if not ctx:
         return {"ok": False, "error": f"本機 market.db 查無 {code} 資料，無法建立論點卡。"}
 
+    today_iso = dt.date.today().isoformat()
+    bm_code, bm_series = _lookup_benchmark_series(store)
+    bm_date = bm_series[-1][0] if bm_series else None
+    bm_px = bm_series[-1][1] if bm_series else None
+
     ks = kill_switches if kill_switches else _default_kill_switches(ctx)
     entry = {
         "id": uuid.uuid4().hex[:8],
-        "created_at": dt.date.today().isoformat(),
+        "created_at": today_iso,
+        "horizon_days": int(horizon_days),
         "code": ctx["code"],
         "name": ctx["name"],
         "industry": ctx["industry"],
@@ -500,6 +625,10 @@ def add_thesis_entry(
         "status": "active",
         "entry_snapshot": {
             "price": ctx["price"],
+            "price_date": ctx.get("price_date") or today_iso,
+            "benchmark_code": bm_code,
+            "benchmark_price": bm_px,
+            "benchmark_date": bm_date,
             "pe": ctx["pe"],
             "pb": ctx["pb"],
             "cum_yoy": ctx["rv"].get("cum_yoy"),
@@ -571,12 +700,26 @@ def audit_thesis_ledger(
     store: Store | None = None,
     *,
     path: Path = THESIS_LEDGER_PATH,
+    filter_code: str | None = None,
 ) -> dict[str, Any]:
-    """拿本機最新 market.db 數據自動對所有已存論點卡對答案：判定「假設強化 / 持平觀察 / 已觸發證偽」。"""
+    """拿本機最新 market.db 數據自動對已存論點卡對答案：判定「假設強化 / 持平觀察 / 已觸發證偽」，
+    並以建卡同一基準商品、日期對齊檢核、除權息還原（或未還原標記）計算超額報酬與 ±2% 中性帶。
+    """
     store = store or Store()
     entries = load_thesis_ledger(path)
+    if filter_code:
+        fc = str(filter_code).strip()
+        entries = [e for e in entries if str(e.get("code") or "").strip() == fc]
     audited: list[dict[str, Any]] = []
     ctx_cache: dict[str, dict[str, Any] | None] = {}
+    default_bm_code, _ = _lookup_benchmark_series(store)
+    bm_cache: dict[str, list[tuple[str, float]]] = {}
+
+    def _get_bm(bm_c: str) -> list[tuple[str, float]]:
+        k = str(bm_c or "").strip().upper()
+        if k not in bm_cache:
+            bm_cache[k] = _lookup_specific_benchmark(store, k)
+        return bm_cache[k]
 
     for e in entries:
         code = e["code"]
@@ -584,15 +727,75 @@ def audit_thesis_ledger(
             ctx_cache[code] = _build_stock_context(store, code)
         ctx = ctx_cache[code]
         es = e.get("entry_snapshot") or {}
+        target_bm = str(es.get("benchmark_code") or default_bm_code)
+        bm_series = _get_bm(target_bm)
+        bm_latest_date = bm_series[-1][0] if bm_series else None
+        bm_latest = bm_series[-1][1] if bm_series else None
+
         if not ctx:
-            audited.append({**e, "verdict": "資料缺席", "price_change_pct": None, "ks_checks": []})
+            audited.append({
+                **e,
+                "verdict": "資料缺席",
+                "price_change_pct": None,
+                "benchmark_code": target_bm,
+                "benchmark_change_pct": None,
+                "excess_return_pct": None,
+                "excess_band": "無基準資料",
+                "return_basis": "unavailable",
+                "ks_checks": [],
+            })
             continue
 
-        px_chg = (
-            round((ctx["price"] / es["price"] - 1.0) * 100.0, 1)
-            if (ctx.get("price") and es.get("price") and es["price"] > 0)
-            else None
+        entry_date = str(es.get("price_date") or e.get("created_at") or "")
+        stock_date = ctx.get("price_date")
+        # 除權息還原係數：有 crash_adj 則算含息還原報酬；無還原係數但有除權息日則顯式標記未還原
+        stk_mult, stk_adj_n, stk_unadj_ex = _adj_factor_between(store, code, entry_date, stock_date or "")
+        px_chg_raw: float | None = None
+        if ctx.get("price") and es.get("price") and es["price"] > 0:
+            px_chg_raw = ((float(ctx["price"]) * stk_mult) / float(es["price"]) - 1.0) * 100.0
+        px_chg = round(px_chg_raw, 1) if px_chg_raw is not None else None
+
+        # 基準比對：僅限同一商品（target_bm），並檢核基準最新日期是否落後個股超過 5 個日曆日
+        gap_days = _date_gap_days(stock_date, bm_latest_date)
+        bm_stale = (gap_days is not None and gap_days > BENCHMARK_MAX_LAG_DAYS)
+        bm_entry = es.get("benchmark_price")
+        bm_entry_date = es.get("benchmark_date") or str(e.get("created_at") or "")
+        if bm_entry is None:
+            bm_entry_date_found, bm_entry = _price_on_or_before(bm_series, str(e.get("created_at") or ""))
+            if bm_entry_date_found:
+                bm_entry_date = bm_entry_date_found
+
+        bm_mult, bm_adj_n, bm_unadj_ex = (
+            _adj_factor_between(store, target_bm, str(bm_entry_date or ""), bm_latest_date or "")
+            if target_bm != "TAIEX"
+            else (1.0, 0, False)
         )
+        bm_chg_raw: float | None = None
+        if (not bm_stale) and bm_latest is not None and bm_entry and float(bm_entry) > 0:
+            bm_chg_raw = ((bm_latest * bm_mult) / float(bm_entry) - 1.0) * 100.0
+        bm_chg = round(bm_chg_raw, 1) if bm_chg_raw is not None else None
+
+        # 用未四捨五入原始值相減再取位（消除雙重四捨五入邊界漂移）
+        excess_pct = round(px_chg_raw - bm_chg_raw, 1) if (px_chg_raw is not None and bm_chg_raw is not None) else None
+        if stk_unadj_ex or bm_unadj_ex:
+            return_basis = "price_return_unadjusted_ex_div"
+            excess_band = "期間含除權息(未還原)"
+        else:
+            return_basis = "total_return_adjusted" if (stk_adj_n > 0 or bm_adj_n > 0) else "price_return"
+            if bm_stale:
+                excess_band = "無基準資料（基準停更）"
+            else:
+                excess_band = _classify_excess_band(excess_pct, stance=str(e.get("stance") or "看多研究"))
+
+        # 檢核追蹤期間（horizon_days）是否已屆滿
+        horizon_days = int(e.get("horizon_days") or 90)
+        elapsed_days = _date_gap_days(str(e.get("created_at") or ""), stock_date or dt.date.today().isoformat())
+        horizon_status = (
+            f"已屆滿（{elapsed_days}/{horizon_days}天）"
+            if (elapsed_days is not None and elapsed_days >= horizon_days)
+            else f"觀察中（{elapsed_days or 0}/{horizon_days}天）"
+        )
+
         checks = [_eval_kill_switch(ks, ctx, es.get("price")) for ks in (e.get("kill_switches") or [])]
         hit_cnt = sum(1 for c in checks if c["triggered"])
 
@@ -621,7 +824,11 @@ def audit_thesis_ledger(
         audited.append({
             **e,
             "current_snapshot": {
-                "price": ctx["price"], "pe": ctx["pe"], "pb": ctx["pb"],
+                "price": ctx["price"], "price_date": stock_date,
+                "pe": ctx["pe"], "pb": ctx["pb"],
+                "benchmark_code": target_bm,
+                "benchmark_price": bm_latest,
+                "benchmark_date": bm_latest_date,
                 "cum_yoy": cur_cy, "gross_margin_q": cur_gm,
                 "op_margin_q": ctx["fm"].get("op_margin_q"),
                 "core_purity_pct": ctx["fm"].get("core_purity_pct"),
@@ -630,6 +837,12 @@ def audit_thesis_ledger(
                 "rev_month": ctx["rv"].get("rev_month"),
             },
             "price_change_pct": px_chg,
+            "benchmark_code": target_bm,
+            "benchmark_change_pct": bm_chg,
+            "excess_return_pct": excess_pct,
+            "excess_band": excess_band,
+            "return_basis": return_basis,
+            "horizon_status": horizon_status,
             "ks_checks": checks,
             "triggered_count": hit_cnt,
             "verdict": verdict,
@@ -639,6 +852,8 @@ def audit_thesis_ledger(
     return {
         "ok": True,
         "audited_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "benchmark_code": default_bm_code,
+        "neutral_band_pct": EXCESS_NEUTRAL_BAND_PCT,
         "total": len(audited),
         "falsified_count": sum(1 for x in audited if x.get("verdict_code") == "falsified"),
         "strengthened_count": sum(1 for x in audited if x.get("verdict_code") == "strengthened"),
@@ -753,10 +968,16 @@ def format_ledger_markdown(audit_res: dict[str, Any]) -> str:
         es = e.get("entry_snapshot") or {}
         cs = e.get("current_snapshot") or {}
         px_s = f"{e['price_change_pct']:+}%" if e.get("price_change_pct") is not None else "—"
+        bm_code = e.get("benchmark_code") or "0050"
+        ex_s = (
+            f"｜相對 {bm_code} 超額 {e['excess_return_pct']:+}%（{e.get('excess_band', '')}）"
+            if e.get("excess_return_pct") is not None
+            else ""
+        )
         L += [
             f"## [{e['verdict']}] {e['code']} {e['name']}（`#{e['id']}`｜建卡 {e['created_at']}｜{e['stance']}）",
             f"- **核心假設**：{e['thesis']}",
-            f"- **建卡 vs 現況**：股價 {na(es.get('price'))} → {na(cs.get('price'))}（{px_s}）｜累計營收年增 {na(es.get('cum_yoy'), '%')} → {na(cs.get('cum_yoy'), '%')}｜毛利率 {na(es.get('gross_margin_q'), '%')} → {na(cs.get('gross_margin_q'), '%')}",
+            f"- **建卡 vs 現況**：股價 {na(es.get('price'))} → {na(cs.get('price'))}（{px_s}{ex_s}）｜累計營收年增 {na(es.get('cum_yoy'), '%')} → {na(cs.get('cum_yoy'), '%')}｜毛利率 {na(es.get('gross_margin_q'), '%')} → {na(cs.get('gross_margin_q'), '%')}",
             "- **證偽線對帳**：",
         ]
         for ck in e.get("ks_checks") or []:

@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "UAnalyze 看盤被動側錄（零額外請求）",
+  "version": "1.0.0",
+  "description": "僅在你主動點擊圖示掛載後，重新整理或切換優分析分頁時被動記錄白名單資料 JSON 並匯出本機檔；零額外請求、絕不讀取或儲存 Cookie 與帳密。",
+  "permissions": [
+    "debugger",
+    "activeTab",
+    "downloads"
+  ],
+  "action": {
+    "default_title": "點擊開始／停止並匯出優分析當前分頁資料 JSON"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

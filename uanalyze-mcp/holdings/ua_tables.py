@@ -402,6 +402,24 @@ def compute_eps_growth_cagr(
     return cagr_pct, [yr for yr, _ in picked]
 
 
+_CODE_RE = re.compile(r"^[0-9A-Za-z]{4,6}$")
+_ASOF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _validate_code(code: str) -> str:
+    s = str(code or "").strip()
+    if not _CODE_RE.match(s):
+        raise ValueError(f"無效股票代號（僅允許 4~6 碼英數）：{code!r}")
+    return s
+
+
+def _validate_asof(asof: str) -> str:
+    s = str(asof or "").strip()
+    if not _ASOF_RE.match(s):
+        raise ValueError(f"無效日期格式（須為 YYYY-MM-DD）：{asof!r}")
+    return s
+
+
 def merge_and_save_market_tables(
     asof: str,
     eps_parsed: dict[str, Any] | None,
@@ -410,34 +428,63 @@ def merge_and_save_market_tables(
     high120: list[dict[str, Any]] | None = None,
     high240: list[dict[str, Any]] | None = None,
     tables_dir: Path = MARKET_TABLES_DIR,
+    incremental: bool = False,
 ) -> dict[str, Any]:
-    """合併 2 張全市場整表與新高名單並落地 `latest.json` 與 `{asof}.json`（全部帶 source_tier）。"""
+    """合併 2 張全市場整表與新高名單並落地 `latest.json` 與 `{asof}.json`（全部帶 source_tier）。
+    incremental=True 時（供被動側錄使用），先讀取既有 `latest.json` 保留其餘表與代號，僅更新本次有抓到的部分。
+    """
+    asof = _validate_asof(asof)
     eps_stocks = (eps_parsed or {}).get("stocks") or {}
     ov_stocks = (ov_parsed or {}).get("stocks") or {}
-    hi120_set = {x["code"] for x in (high120 or []) if x.get("code")}
-    hi240_set = {x["code"] for x in (high240 or []) if x.get("code")}
+    has_eps = bool(eps_parsed is not None and eps_stocks)
+    has_ov = bool(ov_parsed is not None and ov_stocks)
+    has_h120 = high120 is not None
+    has_h240 = high240 is not None
+    hi120_set = {x["code"] for x in (high120 or []) if x.get("code") and _CODE_RE.match(str(x["code"]))}
+    hi240_set = {x["code"] for x in (high240 or []) if x.get("code") and _CODE_RE.match(str(x["code"]))}
 
-    all_codes = sorted(set(eps_stocks.keys()) | set(ov_stocks.keys()))
-    asof_year = int(asof[:4]) if (asof and len(asof) >= 4 and asof[:4].isdigit()) else dt.date.today().year
+    prev_payload = load_market_tables(tables_dir) if incremental else {}
+    prev_stocks: dict[str, dict[str, Any]] = (
+        dict(prev_payload.get("stocks") or {}) if isinstance(prev_payload, dict) else {}
+    )
+    if incremental:
+        if not has_h120:
+            hi120_set = set(prev_payload.get("high_120_codes") or [])
+        if not has_h240:
+            hi240_set = set(prev_payload.get("high_240_codes") or [])
+
+    all_codes = sorted(
+        (set(prev_stocks.keys()) if incremental else set())
+        | set(eps_stocks.keys())
+        | set(ov_stocks.keys())
+        | (hi120_set if has_h120 else set())
+        | (hi240_set if has_h240 else set())
+    )
+    asof_year = int(asof[:4])
     merged_stocks: dict[str, dict[str, Any]] = {}
     for code in all_codes:
-        er = eps_stocks.get(code) or {}
-        orr = ov_stocks.get(code) or {}
-        g_est = er.get("eps_growth_est") or {}
-        cagr_3y, cagr_yrs = compute_eps_growth_cagr(g_est, asof_year=asof_year, max_years=3)
-        rec: dict[str, Any] = {
-            "code": code,
-            "name": er.get("name") or orr.get("name") or "",
-            "asof": asof,
-            "sub_industry": er.get("sub_industry") or orr.get("sub_industry"),
-            "eps_growth_est": g_est,
-            "eps_growth_cagr_est": cagr_3y,
-            "eps_growth_cagr_years": cagr_yrs,
-            "chg_3d_pct": er.get("chg_3d_pct"),
-            "foreign_5d_ua": er.get("foreign_5d_ua"),
-            "is_120d_high": code in hi120_set,
-            "is_240d_high": code in hi240_set,
-            "order_visibility": {
+        if not _CODE_RE.match(str(code)):
+            continue
+        prev_rec = prev_stocks.get(code) or {}
+        er = eps_stocks.get(code)
+        orr = ov_stocks.get(code)
+
+        if er is not None:
+            g_est = er.get("eps_growth_est") or {}
+            cagr_3y, cagr_yrs = compute_eps_growth_cagr(g_est, asof_year=asof_year, max_years=3)
+            chg_3d = er.get("chg_3d_pct")
+            f5_ua = er.get("foreign_5d_ua")
+        elif incremental and prev_rec:
+            g_est = prev_rec.get("eps_growth_est") or {}
+            cagr_3y = prev_rec.get("eps_growth_cagr_est")
+            cagr_yrs = prev_rec.get("eps_growth_cagr_years") or []
+            chg_3d = prev_rec.get("chg_3d_pct")
+            f5_ua = prev_rec.get("foreign_5d_ua")
+        else:
+            g_est, cagr_3y, cagr_yrs, chg_3d, f5_ua = {}, None, [], None, None
+
+        if orr is not None:
+            ov_obj = {
                 "report_date": orr.get("report_date"),
                 "rev_yoy_pct": orr.get("rev_yoy_pct"),
                 "rev_trend": orr.get("rev_trend"),
@@ -448,17 +495,48 @@ def merge_and_save_market_tables(
                 "cl_qoq_pct": orr.get("cl_qoq_pct"),
                 "role_note": "全市場粗篩標籤（原始存貨與合約負債金額仍以 MOPS Stage B 為準）",
                 "source_tier": TIER_UA_DATA,
-            } if orr else None,
+            }
+        elif incremental and prev_rec:
+            ov_obj = prev_rec.get("order_visibility")
+        else:
+            ov_obj = None
+
+        rec: dict[str, Any] = {
+            "code": code,
+            "name": (er or {}).get("name") or (orr or {}).get("name") or prev_rec.get("name") or "",
+            "asof": asof if (er is not None or orr is not None) else (prev_rec.get("asof") or asof),
+            "sub_industry": (er or {}).get("sub_industry") or (orr or {}).get("sub_industry") or prev_rec.get("sub_industry"),
+            "eps_growth_est": g_est,
+            "eps_growth_cagr_est": cagr_3y,
+            "eps_growth_cagr_years": cagr_yrs,
+            "chg_3d_pct": chg_3d,
+            "foreign_5d_ua": f5_ua,
+            "is_120d_high": code in hi120_set,
+            "is_240d_high": code in hi240_set,
+            "order_visibility": ov_obj,
         }
         merged_stocks[code] = tag_record(rec, TIER_UA_DATA)
 
+    table_asofs = dict((prev_payload.get("table_asofs") or {}) if incremental else {})
+    if has_eps:
+        table_asofs["eps_growth"] = asof
+    if has_ov:
+        table_asofs["order_visibility"] = asof
+    if has_h120:
+        table_asofs["high_120"] = asof
+    if has_h240:
+        table_asofs["high_240"] = asof
+
+    eps_total = sum(1 for r in merged_stocks.values() if r.get("eps_growth_est"))
+    ov_total = sum(1 for r in merged_stocks.values() if r.get("order_visibility"))
     payload = tag_record({
-        "asof": asof,
+        "asof": max([asof] + [v for v in table_asofs.values() if _ASOF_RE.match(str(v))]),
+        "table_asofs": table_asofs,
         "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "schema_version": "phase1a_v1",
-        "eps_growth_count": len(eps_stocks),
-        "eps_growth_years": (eps_parsed or {}).get("growth_years") or [],
-        "order_visibility_count": len(ov_stocks),
+        "eps_growth_count": eps_total,
+        "eps_growth_years": (eps_parsed or {}).get("growth_years") or (prev_payload.get("eps_growth_years") if incremental else []) or [],
+        "order_visibility_count": ov_total,
         "high_120_codes": sorted(hi120_set),
         "high_240_codes": sorted(hi240_set),
         "total_codes": len(merged_stocks),
@@ -504,7 +582,9 @@ def save_stock_extras(
     """儲存單股免費隨頁附帶 3 件套（guides / stock-questions / StockComparisonStockPool）。"""
     if not any((guides, questions, pool)):
         return None
-    code = str(code).strip()
+    code = _validate_code(code)
+    if asof is not None:
+        asof = _validate_asof(asof)
     extras_dir = Path(extras_dir)
     extras_dir.mkdir(parents=True, exist_ok=True)
     p = extras_dir / f"{code}.json"

@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .charts import build_workbench_chart_packs, load_echarts_vendor_js
 from .factor_lab import run_factor_lab
 from .fundamentals import STRATEGIES, compute_market_fundamentals, screen_market_fundamentals
 from .peers import COMMODITY_SENSITIVITY_PROFILES, load_supply_chains
@@ -223,6 +224,20 @@ def build_research_payload(
         for ch in chains.values()
     ]
 
+    # 精選核心池（16 條供應鏈成員 ＋ 精選亮點 ＋ 論點卡標的 ＋ 前段高分股）建置離線 6 圖資料包（控體積、秒開）
+    chart_focus: list[str] = []
+    for ch in chains.values():
+        for m in ch.get("members", []):
+            chart_focus.append(str(m.get("code") or ""))
+    for hl_v in highlights.values():
+        for item in (hl_v.get("top") or []):
+            chart_focus.append(str(item.get("code") or ""))
+    for ent in (ledger_audit.get("entries") or []):
+        chart_focus.append(str(ent.get("code") or ""))
+    for r in universe[:25]:
+        chart_focus.append(str(r.get("code") or ""))
+    chart_packs = build_workbench_chart_packs(store, chart_focus, max_codes=80)
+
     return {
         "version": "5.5.0",
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -244,6 +259,7 @@ def build_research_payload(
         "ind_growth": ind_growth,
         "ledger": ledger_audit,
         "factor_lab": factor_lab,
+        "chart_packs": chart_packs,
         "stocks": slim_stocks,
         "disclaimer": DISCLAIMER,
     }
@@ -269,12 +285,13 @@ def build_research_workbench(
     out_dir.mkdir(parents=True, exist_ok=True)
     tpl_path = HERE / "research_workbench.html"
     tpl = tpl_path.read_text(encoding="utf-8")
-    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
-    html_text = tpl.replace("/*__WORKBENCH_DATA__*/null", blob)
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
+    echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
+    html_text = tpl.replace("/*__ECHARTS_VENDOR__*/", echarts_js).replace("/*__WORKBENCH_DATA__*/null", blob)
     out_html = out_dir / "research.html"
     out_html.write_text(html_text, encoding="utf-8")
     (out_dir / "research_data.json").write_text(
-        json.dumps({k: v for k, v in payload.items() if k != "stocks"}, ensure_ascii=False, indent=1),
+        json.dumps({k: v for k, v in payload.items() if k not in ("stocks", "chart_packs")}, ensure_ascii=False, indent=1),
         encoding="utf-8",
     )
     return out_html

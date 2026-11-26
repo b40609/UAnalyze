@@ -24,15 +24,156 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import hashlib
+
 from .build import OUT
+from .debate import assert_clean_debate
 from .portfolio import PRIVATE
+from .source_tier import PUBLIC_ONLY_TIERS, strip_non_public
 
 MAX_ITEMS = 12
+MAX_TRAFFIC_LIGHTS = 10
+DEFAULT_COOLDOWN_HOURS = 24.0
 RESEARCH_PATH = OUT / "research_data.json"
 STATE_PATH = OUT / "notify_state.json"
 RESEARCH_SYNC_STATE = PRIVATE / "data" / "research_sync_state.json"
 FRESHNESS_STATE_PATH = PRIVATE / "data" / "freshness_state.json"
 EXIT_NO_CHANNEL = 3  # 有訊息要推但沒有設定推播管道
+
+_QUIET_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*[-–~]\s*(\d{1,2}):(\d{2})$")
+_DATE_HDR_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+
+
+def is_in_quiet_hours(now: _dt.datetime | None = None, quiet_spec: str | None = None) -> bool:
+    """檢查目前時刻是否落於靜音時段（格式 HH:MM-HH:MM，支援跨午夜如 23:00-07:30；格式錯誤印出警告）。"""
+    spec = (quiet_spec if quiet_spec is not None else os.getenv("NOTIFY_QUIET_HOURS", "")).strip()
+    if not spec:
+        return False
+    m = _QUIET_RE.match(spec)
+    if not m:
+        print(f"[WARN] NOTIFY_QUIET_HOURS / --quiet-hours 格式無效：{spec!r}（應為 HH:MM-HH:MM）", file=sys.stderr)
+        return False
+    sh, sm, eh, em = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    if not (0 <= sh <= 23 and 0 <= eh <= 23 and 0 <= sm <= 59 and 0 <= em <= 59):
+        print(f"[WARN] 靜音時段時間超出 00:00~23:59：{spec!r}", file=sys.stderr)
+        return False
+    now = now or _dt.datetime.now()
+    cur_m = now.hour * 60 + now.minute
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m == end_m:
+        return False
+    if start_m < end_m:
+        return start_m <= cur_m < end_m
+    return cur_m >= start_m or cur_m < end_m
+
+
+def message_fingerprint(text: str) -> str:
+    """對通知正文產生雜湊指紋（忽略標題日期 YYYY-MM-DD，使跨日完全相同的未解除異常可於 24h 冷卻視窗去重）。"""
+    normalized = _DATE_HDR_RE.sub("<DATE>", text.strip())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def is_cooled_down(
+    fp: str,
+    prev_state: dict[str, Any] | None,
+    *,
+    now: _dt.datetime | None = None,
+    cooldown_hours: float = DEFAULT_COOLDOWN_HOURS,
+) -> bool:
+    """回傳 True 代表該訊息仍在冷卻視窗內、應壓抑免洗版。"""
+    if cooldown_hours <= 0 or not isinstance(prev_state, dict):
+        return False
+    sent_map = prev_state.get("sent_fingerprints")
+    if not isinstance(sent_map, dict) or fp not in sent_map:
+        return False
+    try:
+        last_at = _dt.datetime.fromisoformat(str(sent_map[fp]))
+    except ValueError:
+        return False
+    now = now or _dt.datetime.now()
+    return (now - last_at).total_seconds() < cooldown_hours * 3600.0
+
+
+def build_watchlist_traffic_lights(
+    data: dict[str, Any] | None = None,
+    research: dict[str, Any] | None = None,
+    *,
+    max_items: int = MAX_TRAFFIC_LIGHTS,
+) -> list[str]:
+    """產出持股與研究論點名單之「一句話客觀燈號摘要」（每檔 <= 1 行，僅用公開白名單欄位、零買賣禁語）。"""
+    pub_data = strip_non_public(data or {}, allowed_tiers=PUBLIC_ONLY_TIERS, drop_private_keys=True) if data else {}
+    pub_res = strip_non_public(research or {}, allowed_tiers=PUBLIC_ONLY_TIERS, drop_private_keys=True) if research else {}
+    rows = pub_data.get("rows") or []
+    entries = ((pub_res.get("ledger") or {}).get("entries") or [])
+
+    # 從 review.buckets 反查每檔真實分桶（因 data.json 的 row 本身不帶 bucket 鍵）
+    bucket_by_code: dict[str, str] = {}
+    for b in ((pub_data.get("review") or {}).get("buckets") or []):
+        bkey = str(b.get("key") or "")
+        for it in (b.get("items") or []):
+            c = str(it.get("code") or "").strip()
+            if c and bkey:
+                bucket_by_code[c] = bkey
+
+    falsified_codes = {
+        str(e.get("code") or "")
+        for e in entries
+        if e.get("verdict_code") == "falsified" or (e.get("triggered_count") or 0) > 0
+    }
+    lines: list[str] = []
+    seen: set[str] = set()
+
+    # 1. 持股或觀察列（每檔嚴格 <= 1 行純公開客觀燈號，不引用可能帶法人共識語句的 plain.headline）
+    for r in rows:
+        code = str(r.get("code") or "").strip()
+        name = str(r.get("name") or code).strip()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        m = r.get("m") or {}
+        rev = (r.get("card") or {}).get("revenue") or m.get("revenue") or {}
+        cy = rev.get("cum_yoy")
+        vs240 = m.get("vs_ma240", {}).get("v") if isinstance(m.get("vs_ma240"), dict) else None
+        bucket = bucket_by_code.get(code) or str(r.get("bucket") or "")
+
+        red = (code in falsified_codes) or (bucket == "review") or (cy is not None and cy < -10)
+        green = (not red) and ((cy is not None and cy >= 15) and (vs240 is None or vs240 >= 0))
+        lamp = "🔴" if red else ("🟢" if green else "🟡")
+        parts: list[str] = []
+        if code in falsified_codes:
+            parts.append("證偽觸發")
+        elif bucket == "review":
+            parts.append("優先檢視")
+        if cy is not None:
+            parts.append(f"累計營收 {cy:+.1f}%")
+        if vs240 is not None:
+            parts.append(f"距年線 {vs240:+.1f}%")
+        summary = "｜".join(parts) if parts else "常態追蹤"
+        lines.append(f"{lamp} {name} {code}：{summary}")
+        if len(lines) >= max_items:
+            break
+
+    # 2. 免持股模式：補入研究論點時光機標的（統一紅燈判準：verdict_code == falsified 或 triggered_count > 0）
+    if len(lines) < max_items:
+        for e in entries:
+            code = str(e.get("code") or "").strip()
+            name = str(e.get("name") or code).strip()
+            if not code or code in seen:
+                continue
+            seen.add(code)
+            is_red = e.get("verdict_code") == "falsified" or (e.get("triggered_count") or 0) > 0
+            vc = e.get("verdict_code")
+            lamp = "🔴" if is_red else ("🟢" if vc == "strengthened" else "🟡")
+            ex = e.get("excess_return_pct")
+            ex_s = f"｜超額 {ex:+.1f}%" if ex is not None else ""
+            lines.append(f"{lamp} {name} {code}：{e.get('verdict', '追蹤中')}{ex_s}")
+            if len(lines) >= max_items:
+                break
+
+    if lines:
+        assert_clean_debate(lines)
+    return lines
 
 _Q_RE = re.compile(r"^(\d{4})Q([1-4])$")
 _YM_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
@@ -214,6 +355,7 @@ def format_message(
     prev_state: dict[str, Any] | None = None,
     sync_state: dict[str, Any] | None = None,
     freshness_state: dict[str, Any] | None = None,
+    include_traffic_lights: bool = False,
 ) -> str | None:
     """從持股 data.json 與／或 5.0 research_data.json 組裝例外通知文字；沒有任何變化與異常時回傳 None。"""
     data = data or {}
@@ -222,8 +364,9 @@ def format_message(
     research_lines, _ = extract_research_signals(
         research, prev_state, sync_state=sync_state, freshness_state=freshness_state
     )
+    lights = build_watchlist_traffic_lights(data, research) if (include_traffic_lights or changes or research_lines) else []
 
-    if not changes and not notice and not research_lines:
+    if not changes and not notice and not research_lines and not (include_traffic_lights and lights):
         return None
 
     day = (
@@ -258,11 +401,17 @@ def format_message(
     if xray.get("enb_weighted"):
         lines.append(f"🔗 有效獨立押注：{xray['enb_weighted']} 檔（平均相關 {xray.get('avg_corr', '—')}）")
 
+    if lights:
+        lines.append(f"\n🚦 一句話燈號摘要（純公開指標，共 {len(lights)} 檔）：")
+        lines.extend(lights)
+
     if research_lines:
         lines.extend(research_lines)
 
     lines.append("\n※ 純屬公開數據客觀提醒，非投資推介。")
-    return "\n".join(lines)
+    msg = "\n".join(lines)
+    assert_clean_debate(msg)
+    return msg
 
 
 def send_telegram(text: str, token: str, chat_id: str, opener=None) -> dict:
@@ -293,6 +442,9 @@ def main(argv=None) -> int:
     ap.add_argument("--freshness-state", default=str(FRESHNESS_STATE_PATH), help="日更表新鮮度守衛狀態檔路徑（選用）")
     ap.add_argument("--state", default=str(STATE_PATH), help="上次推播基準狀態檔路徑")
     ap.add_argument("--dry-run", action="store_true", help="只印出推播內容，不對外發送且不修改狀態檔")
+    ap.add_argument("--with-summary", action="store_true", help="即使無例外變動，仍附上持股／論點名單一句話燈號摘要")
+    ap.add_argument("--quiet-hours", default=None, help="靜音時段 HH:MM-HH:MM（如 23:00-07:30；緊急 --ops-alert 不受靜音限制）")
+    ap.add_argument("--cooldown-hours", type=float, default=DEFAULT_COOLDOWN_HOURS, help="相同內容冷卻時數（預設 24 小時防洗版）")
     ap.add_argument("--ops-alert", action="append", default=[], metavar="TEXT",
                     help="排程異常說明（可重複）；有帶就一定會組出訊息，給 run_daily.ps1 回報失敗步驟")
     ap.add_argument("--ops-only", action="store_true", help="只推排程異常，不讀持股與研究訊號（build 失敗時避免重送舊變化）")
@@ -314,23 +466,51 @@ def main(argv=None) -> int:
     _, cur_state = extract_research_signals(
         research, prev_state, sync_state=sync_state, freshness_state=freshness_state
     )
-    msg = format_message(
-        data, research=research, prev_state=prev_state, sync_state=sync_state, freshness_state=freshness_state
-    )
+    compliance_blocked = False
+    try:
+        msg = format_message(
+            data,
+            research=research,
+            prev_state=prev_state,
+            sync_state=sync_state,
+            freshness_state=freshness_state,
+            include_traffic_lights=a.with_summary,
+        )
+    except ValueError as e:
+        # 合規斷言命中時不讓排程靜默崩潰，改發固定安全告警文字並回傳非 0（讓失敗看得見）
+        compliance_blocked = True
+        print(f"[COMPLIANCE BLOCK] {e}", file=sys.stderr)
+        ops_alerts = list(ops_alerts) + ["推播內容觸及合規禁語，已自動攔下（詳見本機 stderr 日誌）"]
+        msg = None
+
     if ops_alerts:
         ops_block = "\n".join(
             [f"【UAnalyze 排程異常】{_dt.date.today().isoformat()}"] + [f"🚨 {x}" for x in ops_alerts]
         )
         msg = f"{ops_block}\n\n{msg}" if msg else f"{ops_block}\n\n※ 純屬系統運作狀態通知，非投資推介。"
     if not msg:
-        # 無訊息且非 dry-run 時同步更新 cur_state，確保已解除之證偽指紋被清除、後續再觸發不漏報
-        if not a.dry_run and cur_state and prev_state != cur_state:
-            state_p.parent.mkdir(parents=True, exist_ok=True)
-            state_p.write_text(json.dumps(cur_state, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 無訊息且非 dry-run 時同步更新基準狀態，同時保留既有的 sent_fingerprints 防被洗掉
+        if not a.dry_run and cur_state:
+            merged_idle = dict(cur_state)
+            if isinstance((prev_state or {}).get("sent_fingerprints"), dict):
+                merged_idle["sent_fingerprints"] = dict(prev_state["sent_fingerprints"])
+            if prev_state != merged_idle:
+                state_p.parent.mkdir(parents=True, exist_ok=True)
+                state_p.write_text(json.dumps(merged_idle, ensure_ascii=False, indent=2), encoding="utf-8")
         print("今天沒有異常變化或 5.0 例外訊號，無需推播")
-        return 0
+        return 1 if compliance_blocked else 0
     if a.dry_run:
         print(msg)
+        return 1 if compliance_blocked else 0
+
+    now = _dt.datetime.now()
+    # 靜音時段與冷卻防洗版（緊急 --ops-alert 永遠穿透不壓抑）
+    if not ops_alerts and is_in_quiet_hours(now, a.quiet_hours):
+        print("目前處於靜音時段，略過非緊急推播（既有基準狀態維持不變）")
+        return 0
+    fp = message_fingerprint(msg)
+    if not ops_alerts and is_cooled_down(fp, prev_state, now=now, cooldown_hours=a.cooldown_hours):
+        print("相同推播內容仍在冷卻視窗內，略過重複發送")
         return 0
 
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -346,10 +526,16 @@ def main(argv=None) -> int:
     res = send_telegram(msg, token, chat_id)
     ok = bool(res.get("ok"))
     print(f"Telegram 推播完成：ok={ok}")
-    if ok and cur_state and not a.ops_only:
+    if ok and not a.ops_only and not compliance_blocked:
+        # 若當日 research 檔缺席導致 cur_state 為空，以 prev_state 為底只更新 sent_fingerprints，絕不洗掉既有基準
+        merged_state = dict(cur_state) if cur_state else dict(prev_state or {})
+        sent_fps = dict((prev_state or {}).get("sent_fingerprints") or {})
+        sent_fps[fp] = now.isoformat(timespec="seconds")
+        # 僅保留最近 50 筆指紋避免狀態檔膨脹
+        merged_state["sent_fingerprints"] = dict(list(sent_fps.items())[-50:])
         state_p.parent.mkdir(parents=True, exist_ok=True)
-        state_p.write_text(json.dumps(cur_state, ensure_ascii=False, indent=2), encoding="utf-8")
-    return 0 if ok else 1
+        state_p.write_text(json.dumps(merged_state, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 1 if (compliance_blocked or not ok) else 0
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from .build import HERE, UA_DIR, build
+from .debate import build_data_draft
 from .portfolio import PRIVATE, other_portfolios
 from .source_tier import PUBLIC_ONLY_TIERS, TIER_PUBLIC, TIER_UA_DATA, assert_no_private_leak, strip_non_public
 from .store import Store
@@ -94,6 +95,38 @@ def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
         for it in rv.get("matrix") or []:
             it.pop("thesis", None)
 
+    # P0-1 外流防線：依允許白名單檢查 AI 辯論（無標記之歷史 ic_debate 視同 ua_private_data），超權者一律退回純公開數據初稿
+    allowed_debate_tiers = set(PUBLIC_ONLY_TIERS) if public_only else {TIER_PUBLIC, TIER_UA_DATA}
+    replaced_drafts: dict[str, dict] = {}
+    for r in d.get("rows", []):
+        db = r.get("debate")
+        if isinstance(db, dict):
+            db_tier = db.get("source_tier") or (TIER_UA_DATA if db.get("mode") == "ic_debate" else TIER_PUBLIC)
+            if db_tier not in allowed_debate_tiers:
+                draft = build_data_draft(r, public_only=True)
+                r["debate"] = draft
+                if r.get("code"):
+                    replaced_drafts[str(r["code"])] = {
+                        "code": r.get("code"),
+                        "name": r.get("name", ""),
+                        "weight": r.get("weight", 0.0),
+                        **draft,
+                    }
+
+    if isinstance(d.get("debates"), list):
+        clean_debates = []
+        for item in d["debates"]:
+            if not isinstance(item, dict):
+                continue
+            code_k = str(item.get("code") or "")
+            if code_k in replaced_drafts:
+                clean_debates.append(replaced_drafts[code_k])
+                continue
+            item_tier = item.get("source_tier") or (TIER_UA_DATA if item.get("mode") == "ic_debate" else TIER_PUBLIC)
+            if item_tier in allowed_debate_tiers:
+                clean_debates.append(item)
+        d["debates"] = clean_debates
+
     if public_only:
         # 預設白名單防線：任何帶非 public_official source_tier 或私有鍵（含 card.ua / card.ua_market / card.ua_extras）一律遞迴剔除
         for r in d.get("rows", []):
@@ -118,7 +151,7 @@ def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
 def render_html(data: dict) -> str:
     """將資料 dict 塞入 dashboard.html 模板，回傳完整單檔 HTML。"""
     tpl = (HERE / "dashboard.html").read_text(encoding="utf-8")
-    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace("</", "<\\/")
     return tpl.replace("/*__DATA__*/null", payload)
 
 
@@ -153,9 +186,11 @@ def sanitize_research_for_share(payload: dict, *, include_ledger: bool = False) 
 
 def render_research_html(payload: dict) -> str:
     """將清理後之 5.0 研究工作檯載荷塞入 research_workbench.html 模板，回傳完整單檔 HTML。"""
+    from .charts import load_echarts_vendor_js
     tpl = (HERE / "research_workbench.html").read_text(encoding="utf-8")
-    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
-    return tpl.replace("/*__WORKBENCH_DATA__*/null", blob)
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
+    echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
+    return tpl.replace("/*__ECHARTS_VENDOR__*/", echarts_js).replace("/*__WORKBENCH_DATA__*/null", blob)
 
 
 def encrypt_payload(plaintext: bytes, password: str, *, iterations: int = PBKDF2_ITERATIONS) -> dict:

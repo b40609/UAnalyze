@@ -84,7 +84,7 @@ html,body{margin:0;padding:0;min-height:100dvh;background:var(--bg);color:var(--
 .field{display:flex;flex-direction:column;gap:4px;min-width:0}
 .field label{font-size:11px;color:var(--muted);font-weight:600}
 input[type=text],input[type=search],input[type=number],select,textarea{
-  border:1px solid var(--line2);border-radius:8px;padding:6px 10px;background:var(--surface);color:var(--text);font:13px/1.4 var(--sans);max-width:100%
+  border:1px solid var(--line2);border-radius:8px;padding:6px 10px;background:var(--surface);color:var(--text);font:16px/1.4 var(--sans);max-width:100%
 }
 textarea{width:100%;resize:vertical}
 label.chk{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;min-height:36px;border:1px solid var(--line2);border-radius:8px;background:var(--raised);font-size:12px;color:var(--text2);cursor:pointer;user-select:none}
@@ -132,6 +132,8 @@ tbody tr.hl{background:var(--accent-weak)}
 .ledger-card{border:1px solid var(--line2);border-radius:10px;padding:12px 14px;background:var(--raised);margin-bottom:10px}
 .trap-box{border:1px solid rgba(178,55,42,.35);background:var(--bad-weak);border-radius:10px;padding:10px 14px}
 .ok-box{border:1px solid rgba(35,108,72,.35);background:var(--good-weak);border-radius:10px;padding:10px 14px}
+.chart-box{width:100%;height:290px;touch-action:pan-y}
+.chart-empty{height:220px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:13px;background:var(--raised);border-radius:8px;padding:12px;text-align:center}
 footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
 @media (max-width:767px){
   .wrap{padding:12px 12px 44px}
@@ -142,6 +144,7 @@ footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--line);font-si
   input[type=range]{min-height:36px}
 }
 </style>
+<script>/*__ECHARTS_VENDOR__*/</script>
 </head>
 <body>
 <div class="wrap" id="root">載入 UAnalyze 5.0 全市場資料底座中...</div>
@@ -187,6 +190,10 @@ const state = {
   chThesis: '',
   chResult: null,
   localLedger: [],
+  // Tab: Chart Studio
+  chartCode: '3017',
+  chartRiverMode: 'pe',
+  chart6Mode: 'eps',
 };
 
 const STOCK_MAP = new Map();
@@ -206,6 +213,10 @@ function initMaps() {
     state.dcfCode = pick.c;
     state.debCodeA = pick.c;
     state.debCodeB = (D.stocks[1] || pick).c;
+  }
+  const cpKeys = Object.keys(D.chart_packs || {});
+  if (cpKeys.length && !((D.chart_packs || {})[state.chartCode])) {
+    state.chartCode = cpKeys[0];
   }
   try {
     const saved = localStorage.getItem('uanalyze_5_local_ledger');
@@ -601,6 +612,7 @@ function renderScreenTab() {
       <td class="num">${fmt(s.ig, '%')}</td>
       <td class="num ${clsNum(s.f20)}">${s.f20 !== null ? Math.round(s.f20).toLocaleString() : '—'}</td>
       <td class="left">
+        <button class="btn sm" data-act="jumpChart" data-arg="${esc(s.c)}">看圖</button>
         <button class="btn sm" data-act="jumpDcf" data-arg="${esc(s.c)}">估值</button>
         <button class="btn sm" data-act="jumpDebate" data-arg="${esc(s.c)}">思辨</button>
       </td>
@@ -1420,6 +1432,291 @@ function renderUsEventsTab() {
   return usHtml + radarHtml + govHtml;
 }
 
+// ── Tab: 優分析同款 6 大離線互動圖表（Chart Studio） ───────────────────────
+let __uaCharts = [];
+function disposeChartStudio() {
+  for (const inst of __uaCharts) {
+    try { inst.dispose(); } catch {}
+  }
+  __uaCharts = [];
+}
+
+function renderChartsTab() {
+  const packs = D.chart_packs || {};
+  const codes = Object.keys(packs);
+  const curCode = state.chartCode;
+  const pack = packs[curCode];
+  const opts = codes.map(c => {
+    const p = packs[c];
+    return `<option value="${esc(c)}" ${c === curCode ? 'selected' : ''}>${esc(c)} ${esc(p.name || '')}</option>`;
+  }).join('');
+
+  const headHtml = `
+    <div class="panel">
+      <div class="panel-head">
+        <h2>優分析同款 6 大離線互動圖表工作檯（Chart Studio）</h2>
+        <span class="badge ok">100% 本機官方公開資料 · 離線內嵌 Apache ECharts · 零額外優分析請求</span>
+      </div>
+      <div class="filters">
+        <div class="field" style="min-width:210px">
+          <label for="chartSelect">切換精選核心股（共 ${codes.length} 檔）</label>
+          <select id="chartSelect" onchange="selectChart(this.value)">${opts || '<option value="">無內嵌圖表</option>'}</select>
+        </div>
+        <div class="field" style="min-width:160px">
+          <label for="chartCodeInput">或輸入代號切換</label>
+          <input id="chartCodeInput" type="search" value="${esc(curCode)}" placeholder="如 3017、2330" onchange="selectChart(this.value.trim())">
+        </div>
+        <div class="field">
+          <label>河流圖模式</label>
+          <button class="btn sm" data-act="chartRiverMode" data-arg="${state.chartRiverMode === 'pe' ? 'pb' : 'pe'}">${state.chartRiverMode === 'pe' ? '目前：PE 河流（切 PB）' : '目前：PB 河流（切 PE）'}</button>
+        </div>
+        <div class="field">
+          <label>圖 6 視角</label>
+          <button class="btn sm" data-act="chart6Mode" data-arg="${state.chart6Mode === 'cf' ? 'eps' : 'cf'}">${state.chart6Mode === 'cf' ? '目前：CAPEX／FCF（切 EPS）' : '目前：年度 EPS（切 CAPEX／FCF）'}</button>
+        </div>
+        ${STOCK_MAP.has(curCode) ? `<div class="field"><label>快速跳轉</label><div style="display:flex;gap:6px"><button class="btn sm" data-act="jumpDcf" data-arg="${esc(curCode)}">估值滑桿</button><button class="btn sm" data-act="jumpDebate" data-arg="${esc(curCode)}">紅藍思辨</button></div></div>` : ''}
+      </div>
+    </div>`;
+
+  if (!pack) {
+    const s = STOCK_MAP.get(curCode);
+    const label = s ? `${s.c} ${s.n}` : (curCode || '未指定');
+    const localHint = D.shared
+      ? `<p class="muted">此檔未收錄於本次公開分享的精選圖表包（為兼顧手機開啟速度，分享版僅收錄精選供應鏈與焦點股）。</p>`
+      : `<p class="muted">為確保單檔離線網頁在手機與桌面皆能秒開，本頁僅預先內嵌供應鏈與精選焦點股。全市場任一檔皆可在本機一鍵產生獨立離線 6 圖網頁：</p>
+         <pre style="background:var(--raised);padding:10px 12px;border-radius:8px;overflow-x:auto;font-family:var(--mono);font-size:12px">python -X utf8 -m holdings.charts ${esc(curCode || '2330')} --html</pre>`;
+    return headHtml + `
+      <div class="panel">
+        <h3>${esc(label)} 尚未收錄於本頁精選快速圖表包</h3>
+        ${localHint}
+      </div>`;
+  }
+
+  return headHtml + `
+    <div class="grid-2" id="chartStudioGrid" data-code="${esc(curCode)}" data-rmode="${esc(state.chartRiverMode)}">
+      <div class="panel">
+        <div class="panel-head"><h3>1. ${state.chartRiverMode === 'pe' ? '本益比（PE）' : '股價淨值比（PB）'}河流圖</h3><span class="badge neu" id="csTagRiver">—</span></div>
+        <div class="chart-box" data-chart-id="river" id="csChartRiver"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>2. 月營收＋3M／12M 均線與 YoY%</h3><span class="badge neu" id="csTagRev">—</span></div>
+        <div class="chart-box" data-chart-id="rev" id="csChartRev"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>3. 單季三率與營業費用率飛輪</h3><span class="badge neu" id="csTagMar">—</span></div>
+        <div class="chart-box" data-chart-id="mar" id="csChartMar"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>4. 存貨結構與存銷比轉折（作弊工具主圖）</h3><span class="badge neu" id="csTagInv">—</span></div>
+        <div class="chart-box" data-chart-id="inv" id="csChartInv"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>5. 合約負債與佔單季營收比重（5% 顯著基準）</h3><span class="badge neu" id="csTagCl">—</span></div>
+        <div class="chart-box" data-chart-id="cl" id="csChartCl"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>6. 年度 EPS 軌跡與法人預估銜接／現金流</h3><span class="badge neu" id="csTagEps">—</span></div>
+        <div class="chart-box" data-chart-id="eps" id="csChartEps"></div>
+      </div>
+    </div>`;
+}
+
+function mountChartStudio() {
+  disposeChartStudio();
+  if (state.tab !== 'charts') return;
+  const pack = (D.chart_packs || {})[state.chartCode];
+  if (!pack) return;
+  if (!window.echarts) {
+    for (const id of ['csChartRiver', 'csChartRev', 'csChartMar', 'csChartInv', 'csChartCl', 'csChartEps']) {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = '<div class="chart-empty">未內嵌離線 ECharts 腳本，無法繪圖</div>';
+    }
+    return;
+  }
+  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  const tc = css('--text'), mc = css('--muted'), lc = css('--line'), ac = css('--accent'), gc = css('--good'), bc = css('--bad'), wc = css('--warn');
+  const baseGrid = { left: 48, right: 48, top: 34, bottom: 42 };
+  const setTag = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  const mount = (id, opt) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.innerHTML = '';
+    const inst = window.echarts.init(el, null, { devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2) });
+    inst.setOption(opt);
+    __uaCharts.push(inst);
+  };
+  const empty = (id, msg) => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = `<div class="chart-empty">${esc(msg)}</div>`;
+  };
+
+  // 1. River（等權月頻分位帶；真實收盤與缺日收盤推估價分線；僅留滑桿免攔住手機捲動）
+  const rv = pack.river || {};
+  const isPe = state.chartRiverMode === 'pe';
+  const mults = isPe ? (rv.pe_mults || []) : (rv.pb_mults || []);
+  const bands = isPe ? (rv.pe_bands || []) : (rv.pb_bands || []);
+  if (rv.ready && mults.length) {
+    const curV = isPe ? rv.pe_current : rv.pb_current;
+    const pct = isPe ? rv.pe_percentile : rv.pb_percentile;
+    const spanTxt = rv.span_label || '歷史月頻';
+    setTag('csTagRiver', curV == null
+      ? `${isPe ? '目前無本益比（虧損或無資料）' : '目前無本淨比'}｜${spanTxt}`
+      : `${isPe ? 'PE' : 'PB'} ${curV}x（${spanTxt} ${pct ?? '—'}% 分位）`);
+    const colors = ['#2a9d8f', '#52b788', '#e9c46a', '#f4a261', '#e76f51'];
+    const series = mults.map((m, i) => ({
+      name: `${m}x`, type: 'line', data: bands[i] || [], showSymbol: false,
+      lineStyle: { width: 1, color: colors[i % colors.length] },
+      areaStyle: { opacity: 0.08, color: colors[i % colors.length] },
+    }));
+    series.push({ name: '收盤價', type: 'line', data: rv.price, showSymbol: false, lineStyle: { width: 2.2, color: tc }, z: 10 });
+    if (Array.isArray(rv.est_price) && rv.est_price.some(x => x != null)) {
+      series.push({ name: '推估參考價(缺日收盤)', type: 'line', data: rv.est_price, showSymbol: false, lineStyle: { width: 1.4, type: 'dashed', color: mc }, z: 9 });
+    }
+    mount('csChartRiver', {
+      tooltip: { trigger: 'axis' }, legend: { top: 0, textStyle: { color: mc, fontSize: 11 } }, grid: baseGrid,
+      dataZoom: [{ type: 'slider', height: 14, bottom: 4 }],
+      xAxis: { type: 'category', data: rv.dates, axisLabel: { color: mc, fontSize: 10 } },
+      yAxis: { type: 'value', scale: true, axisLabel: { color: mc, fontSize: 10 }, splitLine: { lineStyle: { color: lc } } },
+      series,
+    });
+  } else empty('csChartRiver', '本機尚無足夠本益比／本淨比歷史資料');
+
+  // 2. Revenue
+  const rev = pack.revenue || {};
+  if (rev.ready) {
+    const lastIdx = rev.months.length - 1;
+    setTag('csTagRev', `最新 ${rev.months[lastIdx]}｜YoY ${fmt(rev.yoy[lastIdx], '%', true)}`);
+    mount('csChartRev', {
+      tooltip: { trigger: 'axis' }, legend: { top: 0, textStyle: { color: mc, fontSize: 11 } }, grid: baseGrid,
+      xAxis: { type: 'category', data: rev.months, axisLabel: { color: mc, fontSize: 10 } },
+      yAxis: [
+        { type: 'value', name: '億元', nameTextStyle: { color: mc, fontSize: 10 }, axisLabel: { color: mc, fontSize: 10 }, splitLine: { lineStyle: { color: lc } } },
+        { type: 'value', name: 'YoY%', nameTextStyle: { color: mc, fontSize: 10 }, axisLabel: { color: mc, fontSize: 10 }, splitLine: { show: false } },
+      ],
+      series: [
+        { name: '單月營收', type: 'bar', data: rev.rev_b, itemStyle: { color: ac, opacity: 0.45 } },
+        { name: '3M均', type: 'line', data: rev.ma3_b, showSymbol: false, lineStyle: { width: 2, color: bc } },
+        { name: '12M均', type: 'line', data: rev.ma12_b, showSymbol: false, lineStyle: { width: 2, color: gc } },
+        { name: 'YoY%', type: 'line', yAxisIndex: 1, data: rev.yoy, showSymbol: false, lineStyle: { width: 1.4, type: 'dashed', color: wc } },
+      ],
+    });
+  } else empty('csChartRev', '本機尚無月營收資料');
+
+  // 3. Margins
+  const ma = pack.margins || {};
+  if (ma.ready) {
+    setTag('csTagMar', `近 ${ma.quarters.length} 季（至 ${ma.quarters[ma.quarters.length - 1]}）`);
+    mount('csChartMar', {
+      tooltip: { trigger: 'axis' }, legend: { top: 0, textStyle: { color: mc, fontSize: 11 } }, grid: baseGrid,
+      xAxis: { type: 'category', data: ma.quarters, axisLabel: { color: mc, fontSize: 10 } },
+      yAxis: { type: 'value', name: '%', axisLabel: { color: mc, fontSize: 10 }, splitLine: { lineStyle: { color: lc } } },
+      series: [
+        { name: '毛利率%', type: 'line', data: ma.gm_pct, lineStyle: { width: 2, color: ac } },
+        { name: '營益率%', type: 'line', data: ma.om_pct, lineStyle: { width: 2, color: gc } },
+        { name: '淨利率%', type: 'line', data: ma.nm_pct, lineStyle: { width: 1.6, color: wc } },
+        { name: '費用率%', type: 'line', data: ma.opex_pct, lineStyle: { width: 1.6, type: 'dashed', color: bc } },
+      ],
+    });
+  } else empty('csChartMar', '本機尚無季財報三率資料');
+
+  // 4. Inventory
+  const inv = pack.inventory || {};
+  if (inv.ready) {
+    setTag('csTagInv', inv.has_split ? '附註原料／在製／製成品' : '總存貨＋存銷比');
+    const invSeries = inv.has_split ? [
+      { name: '原料', type: 'bar', stack: 'inv', data: inv.inv_raw_b },
+      { name: '在製品', type: 'bar', stack: 'inv', data: inv.inv_wip_b },
+      { name: '製成品', type: 'bar', stack: 'inv', data: inv.inv_fg_b },
+      { name: '存銷比', type: 'line', yAxisIndex: 1, data: inv.inv_to_sales, lineStyle: { width: 2.2, color: bc } },
+    ] : [
+      { name: '總存貨(億)', type: 'bar', data: inv.inv_b, itemStyle: { color: ac, opacity: 0.55 } },
+      { name: '存銷比', type: 'line', yAxisIndex: 1, data: inv.inv_to_sales, lineStyle: { width: 2.2, color: bc } },
+    ];
+    mount('csChartInv', {
+      tooltip: { trigger: 'axis' }, legend: { top: 0, textStyle: { color: mc, fontSize: 11 } }, grid: baseGrid,
+      xAxis: { type: 'category', data: inv.quarters, axisLabel: { color: mc, fontSize: 10 } },
+      yAxis: [
+        { type: 'value', name: '億元', axisLabel: { color: mc, fontSize: 10 }, splitLine: { lineStyle: { color: lc } } },
+        { type: 'value', name: '存銷比', axisLabel: { color: mc, fontSize: 10 }, splitLine: { show: false } },
+      ],
+      series: invSeries,
+    });
+  } else empty('csChartInv', '尚未抓此股 Stage B 存貨明細（可跑 holdings.card --fetch 補齊）');
+
+  // 5. Contract Liabilities
+  const cl = pack.contract_liab || {};
+  if (cl.ready) {
+    setTag('csTagCl', '顯著性門檻 >= 5%');
+    mount('csChartCl', {
+      tooltip: { trigger: 'axis' }, legend: { top: 0, textStyle: { color: mc, fontSize: 11 } }, grid: baseGrid,
+      xAxis: { type: 'category', data: cl.quarters, axisLabel: { color: mc, fontSize: 10 } },
+      yAxis: [
+        { type: 'value', name: '億元', axisLabel: { color: mc, fontSize: 10 }, splitLine: { lineStyle: { color: lc } } },
+        { type: 'value', name: '佔營收%', axisLabel: { color: mc, fontSize: 10 }, splitLine: { show: false } },
+      ],
+      series: [
+        { name: '合約負債(億)', type: 'bar', data: cl.cl_b, itemStyle: { color: gc, opacity: 0.55 } },
+        {
+          name: '佔單季營收%', type: 'line', yAxisIndex: 1, data: cl.cl_to_rev_pct, lineStyle: { width: 2, color: wc },
+          markLine: { silent: true, symbol: 'none', data: [{ yAxis: 5, lineStyle: { type: 'dashed', color: bc }, label: { formatter: '5% 顯著線' } }] },
+        },
+      ],
+    });
+  } else empty('csChartCl', '尚未抓此股合約負債明細（可跑 holdings.card --fetch 補齊）');
+
+  // 6. EPS 軌跡 ／ CAPEX・折舊・FCF 可一鍵切換
+  const eb = pack.eps_bridge || {};
+  const cf = pack.cashflow || {};
+  const actYrs = Object.keys(eb.actual_years || {});
+  const fcObj = (eb.ua_forecast && eb.ua_forecast.eps) || {};
+  const fcYrs = Object.keys(fcObj);
+  if (state.chart6Mode === 'cf' && cf.ready) {
+    setTag('csTagEps', 'CAPEX vs 折舊與 FCF(TTM)');
+    mount('csChartEps', {
+      tooltip: { trigger: 'axis' }, legend: { top: 0, textStyle: { color: mc, fontSize: 11 } }, grid: baseGrid,
+      xAxis: { type: 'category', data: cf.quarters, axisLabel: { color: mc, fontSize: 10 } },
+      yAxis: { type: 'value', name: '億元', axisLabel: { color: mc, fontSize: 10 }, splitLine: { lineStyle: { color: lc } } },
+      series: [
+        { name: 'CAPEX', type: 'bar', data: cf.capex_b, itemStyle: { color: wc } },
+        { name: '折舊攤提', type: 'bar', data: cf.dep_amort_b, itemStyle: { color: ac } },
+        { name: 'FCF(TTM)', type: 'line', data: cf.fcf_b, lineStyle: { width: 2, color: gc } },
+      ],
+    });
+  } else if (state.chart6Mode === 'cf' && !cf.ready) {
+    setTag('csTagEps', 'CAPEX／FCF 待補抓');
+    empty('csChartEps', '尚未抓此股 Stage B 現金流量表（可跑 holdings.card --fetch 補齊）');
+  } else if (actYrs.length || fcYrs.length) {
+    const allYrs = [...actYrs, ...fcYrs.filter(y => !actYrs.includes(y))].sort();
+    const actData = allYrs.map(y => eb.actual_years[y] ?? null);
+    const fcData = allYrs.map((y, idx) => {
+      if (fcObj[y] !== undefined) return fcObj[y];
+      if (idx === actYrs.length - 1 && fcYrs.length) return eb.actual_years[y] ?? null;
+      return null;
+    });
+    setTag('csTagEps', fcYrs.length ? '含個人本機法人預估虛線' : '純公開年度 EPS 軌跡');
+    const series = [{ name: '實際年度 EPS', type: 'bar', data: actData, itemStyle: { color: ac } }];
+    if (fcYrs.length) series.push({ name: '法人預估 EPS(估)', type: 'line', data: fcData, lineStyle: { width: 2.4, type: 'dashed', color: bc } });
+    mount('csChartEps', {
+      tooltip: { trigger: 'axis' }, legend: { top: 0, textStyle: { color: mc, fontSize: 11 } }, grid: baseGrid,
+      xAxis: { type: 'category', data: allYrs, axisLabel: { color: mc, fontSize: 10 } },
+      yAxis: { type: 'value', name: '元', axisLabel: { color: mc, fontSize: 10 }, splitLine: { lineStyle: { color: lc } } },
+      series,
+    });
+  } else if (cf.ready) {
+    setTag('csTagEps', 'CAPEX vs 折舊與 FCF(TTM)');
+    mount('csChartEps', {
+      tooltip: { trigger: 'axis' }, legend: { top: 0, textStyle: { color: mc, fontSize: 11 } }, grid: baseGrid,
+      xAxis: { type: 'category', data: cf.quarters, axisLabel: { color: mc, fontSize: 10 } },
+      yAxis: { type: 'value', name: '億元', axisLabel: { color: mc, fontSize: 10 }, splitLine: { lineStyle: { color: lc } } },
+      series: [
+        { name: 'CAPEX', type: 'bar', data: cf.capex_b, itemStyle: { color: wc } },
+        { name: '折舊攤提', type: 'bar', data: cf.dep_amort_b, itemStyle: { color: ac } },
+        { name: 'FCF(TTM)', type: 'line', data: cf.fcf_b, lineStyle: { width: 2, color: gc } },
+      ],
+    });
+  } else empty('csChartEps', '尚無年度 EPS 或現金流資料');
+}
+
 function render() {
   if (!D) { document.getElementById('root').innerHTML = '無資料'; return; }
   const ol = D.optional_links || {};
@@ -1433,8 +1730,10 @@ function render() {
   const flCnt = flReady ? ((D.factor_lab.horizons['1Q'] && D.factor_lab.horizons['1Q'].periods_available) || 0) + ' 期' : '待同步';
   const usCnt = (D.us_customers && D.us_customers.ready) ? Object.keys(D.us_customers.companies || {}).length + ' 美股' : '待同步';
 
+  const cpCnt = Object.keys(D.chart_packs || {}).length + ' 檔';
   const tabs = [
     ['screen', '全市場選股與遺珠', D.meta.universe_size],
+    ['charts', '個股互動 6 圖', cpCnt],
     ['pk_dcf', '供應鏈 PK × 估值滑桿', (D.chains || []).length + ' 鏈'],
     ['debate', '反討好思辨 × 論點時光機', ((D.ledger && D.ledger.total) || 0) + state.localLedger.length],
     ['regime', '全景體制與輪動', D.routing ? D.routing.primary_id : '—'],
@@ -1445,6 +1744,7 @@ function render() {
   ).join('');
 
   const body = state.tab === 'screen' ? renderScreenTab()
+    : state.tab === 'charts' ? renderChartsTab()
     : state.tab === 'pk_dcf' ? renderPkDcfTab()
     : state.tab === 'debate' ? renderDebateTab()
     : state.tab === 'factor' ? renderFactorLabTab()
@@ -1466,6 +1766,7 @@ function render() {
     <main>${body}</main>
     <footer>${esc(D.disclaimer)}</footer>
   `);
+  mountChartStudio();
 }
 
 // ── 就地更新 DOM（B-01）────────────────────────────────────────────────────
@@ -1538,6 +1839,10 @@ function selectDcf(c) {
 }
 function setSlider(k, v) { state[k] = v; render(); }
 function jumpToDcf(c) { selectDcf(c); state.tab = 'pk_dcf'; render(); window.scrollTo(0, 0); }
+function jumpToChart(c) { if (c) state.chartCode = c; state.tab = 'charts'; render(); window.scrollTo(0, 0); }
+function selectChart(c) { if (c) { state.chartCode = c; render(); } }
+function setChartRiverMode(m) { state.chartRiverMode = m === 'pb' ? 'pb' : 'pe'; render(); }
+function setChart6Mode(m) { state.chart6Mode = m === 'cf' ? 'cf' : 'eps'; render(); }
 function jumpToDebate(c) { state.debCodeA = c; state.debateMode = 'single'; state.chResult = null; state.tab = 'debate'; render(); window.scrollTo(0, 0); }
 function setDebMode(m) { state.debateMode = m; state.chResult = null; render(); }
 function runChallenge() {
@@ -1598,7 +1903,9 @@ function copyLedgerMarkdown() {
 function toggleTheme() {
   const cur = document.documentElement.getAttribute('data-theme');
   document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
+  mountChartStudio();
 }
+window.addEventListener('resize', () => { for (const c of __uaCharts) { try { c.resize(); } catch {} } });
 
 // 統一事件委派（消除所有動態 onclick 字串插值 XSS 風險）
 document.getElementById('root').addEventListener('click', (ev) => {
@@ -1609,6 +1916,9 @@ document.getElementById('root').addEventListener('click', (ev) => {
   if (act === 'tab') setTab(arg);
   else if (act === 'strategy') setStrategy(arg);
   else if (act === 'sort') toggleSort(arg);
+  else if (act === 'jumpChart') jumpToChart(arg);
+  else if (act === 'chartRiverMode') setChartRiverMode(arg);
+  else if (act === 'chart6Mode') setChart6Mode(arg);
   else if (act === 'jumpDcf') jumpToDcf(arg);
   else if (act === 'jumpDebate') jumpToDebate(arg);
   else if (act === 'pkChain') setPkChain(arg);

@@ -722,6 +722,32 @@ def handle_request():
             else:
                 print(model.format_sensitivity_markdown(res))
 
+        elif tool_name == "uanalyze_stock_charts":
+            from holdings.charts import build_stock_chart_pack, render_standalone_chart_html
+            from holdings.store import Store
+            code = str(args.get("stock_code", "")).strip()
+            include_ua = _parse_bool(args.get("include_ua"), True)
+            make_html = _parse_bool(args.get("html"), False)
+            fmt = str(args.get("format", "json")).strip()
+            st = Store()
+            if make_html:
+                out_p = render_standalone_chart_html(st, code, include_ua=include_ua)
+                print(json.dumps({"ok": True, "code": code, "html_path": str(out_p), "size_kb": round(out_p.stat().st_size / 1024, 1)}, ensure_ascii=False))
+            else:
+                pack = build_stock_chart_pack(st, code, include_ua=include_ua)
+                if fmt == "markdown":
+                    rv = pack["river"]
+                    span_s = rv.get("span_label") or "歷史月頻"
+                    print(
+                        f"# {pack['code']} {pack['name']} 優分析同款 6 圖資料摘要\n"
+                        f"- 河流圖：{len(rv['dates'])} 點（PE {rv.get('pe_current')}x / {span_s} {rv.get('pe_percentile')}% 分位；PB {rv.get('pb_current')}x）\n"
+                        f"- 月營收：{len(pack['revenue']['months'])} 月｜單季三率：{len(pack['margins']['quarters'])} 季｜"
+                        f"存貨：{len(pack['inventory']['quarters'])} 季｜合約負債：{len(pack['contract_liab']['quarters'])} 季\n"
+                        f"- 年度 EPS：{list(pack['eps_bridge']['actual_years'].items())[-3:]}"
+                    )
+                else:
+                    print(json.dumps(pack, ensure_ascii=False))
+
         else:
             print(json.dumps({"error": f"Tool not implemented in bridge: {tool_name}"}))
 
