@@ -722,6 +722,30 @@ class TestLayer4GoldenQueriesAndRepoGovernance(unittest.TestCase):
         mcp_cfg = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
         self.assertIn("uanalyze", mcp_cfg.get("mcpServers", {}))
 
+    def test_offline_tests_never_save_regime_snapshot_to_production_path(self) -> None:
+        """UA-X-01：測試呼叫 build_regime_html／compute_regime_snapshot(save=True) 時必須傳暫存 snapshot_path，
+        否則夾具體制會覆寫正式 private/data/regime_snapshot.json，體檢卡讀到假大盤體制。"""
+        test_files = sorted({*MCP_DIR.glob("test_*.py"), *(MCP_DIR / "tests").rglob("test_*.py")})
+        self.assertTrue(test_files, "找不到任何 test_*.py")
+        offenders: list[str] = []
+        for tf in test_files:
+            tree = ast.parse(tf.read_text(encoding="utf-8"), filename=str(tf))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn_name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                kw_map = {kw.arg: kw.value for kw in node.keywords}
+                if fn_name == "build_regime_html":
+                    saves = True
+                elif fn_name == "compute_regime_snapshot":
+                    save_kw = kw_map.get("save")
+                    saves = save_kw is not None and not (isinstance(save_kw, ast.Constant) and save_kw.value is False)
+                else:
+                    continue
+                if saves and "snapshot_path" not in kw_map:
+                    offenders.append(f"{tf.name}:{node.lineno} {fn_name}")
+        self.assertEqual(offenders, [], f"測試會寫正式體制快照（請傳暫存 snapshot_path）：{offenders}")
+
     def test_20_golden_taiwan_stock_queries(self) -> None:
         st = self.store
         rt_p1 = router.run_router(st, override_playbook="P1", limit=15)

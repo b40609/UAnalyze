@@ -1193,8 +1193,13 @@ def compute_regime_snapshot(
     *,
     today: dt.date | None = None,
     save: bool = False,
+    snapshot_path: Path | None = None,
 ) -> dict[str, Any]:
-    """從本機 market.db 毫秒級計算完整五維全景體制快照。"""
+    """從本機 market.db 毫秒級計算完整五維全景體制快照。
+
+    save=True 時寫入 snapshot_path；未指定則寫正式的 SNAPSHOT_PATH（體檢卡 card._load_regime_context 會讀它），
+    測試與夾具資料一律要傳暫存路徑，避免覆寫正式快照。
+    """
     store = store or Store()
     today = today or dt.date.today()
 
@@ -1335,8 +1340,9 @@ def compute_regime_snapshot(
     }
 
     if save:
-        SNAPSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SNAPSHOT_PATH.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
+        dest = snapshot_path or SNAPSHOT_PATH
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return snap
 
@@ -1480,13 +1486,18 @@ def build_regime_html(
     *,
     out_path: Path = OUT_HTML,
     today: dt.date | None = None,
+    snapshot_path: Path | None = None,
 ) -> Path:
-    """產出 UAnalyze 4.0 全景體制 × 動態策略路由 × Walk-Forward 回測互動工作台（unslop 風格）。"""
+    """產出 UAnalyze 4.0 全景體制 × 動態策略路由 × Walk-Forward 回測互動工作台（unslop 風格）。
+
+    會順便存體制快照：snapshot_path 未指定時寫正式 SNAPSHOT_PATH（每日排程用）；
+    out_path 只管 HTML，測試必須另傳暫存的 snapshot_path。
+    """
     from .backtest import run_crash_parameter_backtest
     from .router import PLAYBOOKS, run_router
 
     store = store or Store()
-    snap = compute_regime_snapshot(store, today=today, save=True)
+    snap = compute_regime_snapshot(store, today=today, save=True, snapshot_path=snapshot_path)
     auto_route = run_router(store, override_playbook=None, limit=15, today=today)
     all_playbooks = {}
     for pid in ("P1", "P2", "P3", "P4", "P5", "P6", "P0"):

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import io
 import json
 import sys
@@ -43,6 +44,15 @@ def check(name: str, cond: bool, msg: str = ""):
 
 def j(obj) -> bytes:
     return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _prod_snapshot_digest() -> str | None:
+    """正式 private/data/regime_snapshot.json 的 SHA256（不存在回 None）；用來確認測試沒覆寫正式快照。"""
+    p = reg.SNAPSHOT_PATH
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
+
+
+PROD_SNAPSHOT_DIGEST_AT_START = _prod_snapshot_digest()
 
 
 # ── 1. Phase A：官方公開來源解析器（全離線純函式） ───────────────────────────
@@ -328,10 +338,16 @@ check("Walk-Forward 回測驗證：實戰組 D 濾掉低價地雷(5002)後勝率
 
 # 互動 HTML 與全套 Markdown 輸出合規紅線（零買賣禁語、零 LaTeX）
 with tempfile.TemporaryDirectory() as tmp:
-    hp = reg.build_regime_html(st, out_path=Path(tmp) / "regime.html", today=dt.date(2026, 11, 24))
+    tmp_snap = Path(tmp) / "regime_snapshot.json"
+    hp = reg.build_regime_html(st, out_path=Path(tmp) / "regime.html", today=dt.date(2026, 11, 24),
+                               snapshot_path=tmp_snap)
     html_txt = hp.read_text(encoding="utf-8")
     check("全景體制互動 HTML 產出：成功嵌入五維快照與 P1～P6 切換包",
           "/*__DATA__*/null" not in html_txt and "PLATEAU_SHARP_PULLBACK" in html_txt and '"P6"' in html_txt)
+    tmp_snap_ok = tmp_snap.exists() and json.loads(tmp_snap.read_text(encoding="utf-8"))["asof_date"] == snap["asof_date"]
+    check("UA-X-01 防呆：build_regime_html 的夾具快照寫到暫存 snapshot_path，正式 regime_snapshot.json 雜湊不變",
+          tmp_snap_ok and _prod_snapshot_digest() == PROD_SNAPSHOT_DIGEST_AT_START,
+          f"tmp_snap_ok={tmp_snap_ok}, prod={str(_prod_snapshot_digest())[:12]}")
 
 all_mds = "\n".join([
     reg.format_regime_markdown(snap),
@@ -344,6 +360,10 @@ hit_ban = [w for w in db_mod.BANNED_PHRASES if w in all_mds]
 check("全 4.0 報告合規與純文字紅線：零買賣推介禁語、零 LaTeX 語法",
       not hit_ban and "$$" not in all_mds and "\\frac" not in all_mds,
       f"hit_ban={hit_ban}")
+
+check("UA-X-01 防呆：整支 test_regime_4_0 跑完，正式 private/data/regime_snapshot.json 雜湊與開跑前相同",
+      _prod_snapshot_digest() == PROD_SNAPSHOT_DIGEST_AT_START,
+      f"start={str(PROD_SNAPSHOT_DIGEST_AT_START)[:12]}, end={str(_prod_snapshot_digest())[:12]}")
 
 print(f"\n{passed}/{passed + fails} PASS")
 if fails:
