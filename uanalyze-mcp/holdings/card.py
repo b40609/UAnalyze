@@ -364,9 +364,9 @@ def _mv(m: dict | None, k: str):
 
 
 def market_metrics(store: Store, code: str) -> dict:
-    """單獨跑體檢卡時補行情與籌碼指標（優先用官方除權息還原＋全市場統一價格底座，解決非持股無價格與除息假破線）。"""
+    """單獨跑體檢卡時補行情與籌碼指標（優先用官方除權息還原＋全市場統一價格底座，禁止混入歷史稀疏 crash_prices 汙染均線與 52 週高點）。"""
     from .metrics import PRICE_DAYS, price_metrics, chip_metrics, branch_metrics
-    px = store.adjusted_prices(code, PRICE_DAYS)
+    px = store.adjusted_prices(code, PRICE_DAYS, include_crash_prices=False)
     m = dict(price_metrics(px))
     try:
         m.update(branch_metrics(code, store, None, px))
@@ -572,14 +572,23 @@ def valuation_football_field(c: dict, store: Store, m: dict | None = None) -> di
         mid_v = round(mid, 1) if (mid is not None and lo_v <= mid <= hi_v) else round((lo_v + hi_v) / 2, 1)
         bars.append({"id": bid, "label": label, "low": lo_v, "mid": mid_v, "high": hi_v, "note": note, "kind": kind})
 
-    # 1. 近 52 週實際股價區間（使用統一價格查詢底座，非持股亦可從 market_quotes / crash_prices 取得）
-    px = store.unified_prices(c["code"], 250)
+    # 1. 近 52 週實際股價區間（嚴格限最新日起 366 日曆日內之 prices/market_quotes，禁止混入舊年 crash_prices）
+    px_recent = store.unified_prices(c["code"], 260, include_crash_prices=False)
+    if px_recent:
+        latest_d_str = px_recent[-1].get("date")
+        if latest_d_str:
+            cutoff_52w = (dt.date.fromisoformat(latest_d_str) - dt.timedelta(days=366)).isoformat()
+            px = [r for r in px_recent if (r.get("date") or "") >= cutoff_52w]
+        else:
+            px = px_recent
+    else:
+        px = []
     if len(px) >= 20:
         lows = [r["low"] if r.get("low") else r["close"] for r in px if r.get("close")]
         highs = [r["high"] if r.get("high") else r["close"] for r in px if r.get("close")]
         if lows and highs:
             add_bar("w52", "近 52 週股價", min(lows), (min(lows) + max(highs)) / 2, max(highs),
-                    f"近 {len(px)} 交易日實際高低點（{round(min(lows), 1)}～{round(max(highs), 1)} 元）", "price")
+                    f"近 52 週內 {len(px)} 交易日（{px[0]['date']}～{px[-1]['date']}）高低點（{round(min(lows), 1)}～{round(max(highs), 1)} 元）", "price")
 
     # 推算與交易所本益比一致的現時 EPS
     eps_cur = (close / p["pe"]) if (p.get("pe") and p["pe"] > 0) else (c.get("ttm_eps") if (c.get("ttm_eps") or 0) > 0 else None)

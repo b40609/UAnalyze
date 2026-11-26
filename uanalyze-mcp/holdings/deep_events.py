@@ -610,8 +610,14 @@ def analyze_stock_deep_structure(store: Store, code: str) -> dict[str, Any]:
     inv_prev = prev_fin.get("inventory")
     cl_cur = latest_fin.get("contract_liab")
     cl_prev = prev_fin.get("contract_liab")
+    latest_rev_q = (fm[-1].get("revenue_q") if fm else None) or latest_fin.get("revenue")
     inv_qoq = round((inv_cur - inv_prev) / abs(inv_prev) * 100.0, 1) if (inv_cur is not None and inv_prev) else None
     cl_qoq = round((cl_cur - cl_prev) / abs(cl_prev) * 100.0, 1) if (cl_cur is not None and cl_prev) else None
+    cl_to_rev_pct = (
+        round(cl_cur / latest_rev_q * 100.0, 2)
+        if (cl_cur is not None and latest_rev_q and latest_rev_q > 0)
+        else None
+    )
     doih = round(365.0 * inv_cur / ttm_cogs, 1) if (inv_cur is not None and ttm_cogs and ttm_cogs > 0) else None
     inv_to_sales = round(inv_cur / (fm[-1]["revenue_q"]), 3) if (inv_cur is not None and fm and fm[-1].get("revenue_q")) else None
 
@@ -643,11 +649,15 @@ def analyze_stock_deep_structure(store: Store, code: str) -> dict[str, Any]:
         else:
             inv_verdict = "存貨三細項配置均衡"
     else:
+        cl_material = cl_to_rev_pct is not None and cl_to_rev_pct >= 5.0
         if inv_cur is None:
             inv_verdict = "尚未同步 Stage B 個股資產負債表（執行 --deep CODE --fetch 補抓）"
-        elif (inv_qoq or 0) > 10.0 and (cl_qoq or 0) >= 10.0:
+        elif (inv_qoq or 0) > 10.0 and (cl_qoq or 0) >= 10.0 and cl_material:
             inv_verdict = "存貨與合約負債同步擴張（客製備料訊號；附註三細項公開表未揭露）"
-        elif (inv_qoq or 0) > 15.0 and (cl_qoq is not None and cl_qoq < -10.0):
+        elif (inv_qoq or 0) > 10.0 and (cl_qoq or 0) >= 10.0 and not cl_material:
+            pct_s = f"{cl_to_rev_pct:.2f}%" if cl_to_rev_pct is not None else "未知"
+            inv_verdict = f"存貨擴張，但合約負債佔單季營收僅 {pct_s}（< 5% 門檻，不採信為客製備料訊號）"
+        elif (inv_qoq or 0) > 15.0 and (cl_qoq is not None and cl_qoq < -10.0) and cl_material:
             inv_verdict = "存貨大增但合約負債下滑（庫存堆積警戒；建議核查財報附註製成品比例）"
         else:
             inv_verdict = "存貨變動平穩（公開彙總表未列原料／WIP／製成品細項，可按需補錄附註）"
@@ -689,6 +699,8 @@ def analyze_stock_deep_structure(store: Store, code: str) -> dict[str, Any]:
             "doih_days": doih,
             "contract_liab_k": cl_cur,
             "cl_qoq_pct": cl_qoq,
+            "contract_liab_to_rev_pct": cl_to_rev_pct,
+            "contract_liab_material": bool(cl_to_rev_pct is not None and cl_to_rev_pct >= 5.0),
             "receivables_k": rec_cur,
             "dso_days": dso,
             "receivables_yoy_pct": rec_growth,

@@ -536,9 +536,23 @@ class MarketSource:
         self.http = http or PublicHttp()
         self.today = today or dt.date.today()
 
-    def _get(self, url: str, d: dt.date | None):
+    def _get(self, url: str, d: dt.date | None, *, force_refresh: bool = False):
         ttl = None if (d is not None and d < self.today) else 12 * 3600
+        if force_refresh:
+            return self.http.fetch(url, ttl=ttl, force_refresh=True)
         return self.http.fetch(url, ttl=ttl)
+
+    def _refresh_empty_cache_if_stale(self, url: str, d: dt.date, meta: dict) -> tuple[bytes, dict] | None:
+        """若命中『於目標資料當日寫入的空回應快取』（例如 18:30 融資融券／借券尚未公布），隔日自動重抓；
+        若目標為當日且仍空，移除該空快取，避免晚間重跑被 12 小時快取卡死或隔日轉成永久快取毒化。
+        """
+        iso = d.isoformat()
+        fetched_day = str(meta.get("fetched_at") or "")[:10]
+        if d < self.today and meta.get("from_cache") and fetched_day and fetched_day <= iso:
+            return self._get(url, d, force_refresh=True)
+        if d >= self.today and hasattr(self.http, "invalidate"):
+            self.http.invalidate(url)
+        return None
 
     def stock_month(self, code: str, market: str, month_first: dt.date) -> list[dict]:
         done = (month_first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) <= self.today
@@ -569,12 +583,19 @@ class MarketSource:
                 "sbl": (f"{TPEX}/margin/sbl?date={slash(d)}&response=json", parse_tpex_sbl),
                 "per": (f"{TPEX}/afterTrading/peQryDate?date={slash(d)}&response=json", parse_tpex_per),
             }[kind]
-        raw, _ = self._get(url, d)
+        raw, meta = self._get(url, d)
         rows = parser(raw, iso, url)
+        if not rows:
+            refreshed = self._refresh_empty_cache_if_stale(url, d, meta)
+            if refreshed is not None:
+                raw, _ = refreshed
+                rows = parser(raw, iso, url)
         # TPEx 對非交易日會回最近一個交易日的資料；用回應裡的日期核對，對不上就當沒資料。
         if market == "otc" and rows:
             t = _tpex_table(raw)
             if t and t.get("date") and roc_to_iso(t["date"]) != iso:
+                if d >= self.today and hasattr(self.http, "invalidate"):
+                    self.http.invalidate(url)
                 return []
         return rows
 
@@ -797,17 +818,34 @@ class MarketSource:
     def twse_margin_summary(self, d: dt.date) -> dict | None:
         """TWSE 全市場信用交易統計（MI_MARGN selectType=MS）。"""
         url = f"{TWSE}/marginTrading/MI_MARGN?date={ymd(d)}&selectType=MS&response=json"
-        raw, _ = self._get(url, d)
-        return parse_twse_margin_summary(raw, d.isoformat(), url)
+        raw, meta = self._get(url, d)
+        res = parse_twse_margin_summary(raw, d.isoformat(), url)
+        if res is None:
+            refreshed = self._refresh_empty_cache_if_stale(url, d, meta)
+            if refreshed is not None:
+                raw, _ = refreshed
+                res = parse_twse_margin_summary(raw, d.isoformat(), url)
+        return res
 
     def tpex_margin_summary(self, d: dt.date) -> dict | None:
         """TPEx 上櫃信用交易合計（margin/balance summary）。"""
         url = f"{TPEX}/margin/balance?date={slash(d)}&response=json"
-        raw, _ = self._get(url, d)
+        raw, meta = self._get(url, d)
         t = _tpex_table(raw)
         if t and t.get("date") and roc_to_iso(t["date"]) != d.isoformat():
+            if d >= self.today and hasattr(self.http, "invalidate"):
+                self.http.invalidate(url)
             return None
-        return parse_tpex_margin_summary(raw, d.isoformat(), url)
+        res = parse_tpex_margin_summary(raw, d.isoformat(), url)
+        if res is None:
+            refreshed = self._refresh_empty_cache_if_stale(url, d, meta)
+            if refreshed is not None:
+                raw, _ = refreshed
+                t = _tpex_table(raw)
+                if t and t.get("date") and roc_to_iso(t["date"]) != d.isoformat():
+                    return None
+                res = parse_tpex_margin_summary(raw, d.isoformat(), url)
+        return res
 
     def ndc_macro(self) -> list[dict]:
         """國發會景氣指標及燈號（經由政府資料開放平臺 6099 動態取得最新官方 ZIP）。"""

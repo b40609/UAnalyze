@@ -1078,7 +1078,7 @@ def screen_market_fundamentals(
     min_yield: float | None = None,
     min_foreign_20d: float | None = None,
     exclude_non_op_trap: bool = False,
-    exclude_cyclical_peak: bool = False,
+    exclude_cyclical_peak: bool | None = None,
     exclude_construction: bool = True,
     revenue_new_high: bool = False,
     only_detailed_fin: bool = False,
@@ -1121,7 +1121,13 @@ def screen_market_fundamentals(
     if exclude_non_op_trap:
         pool = [x for x in pool if not x.get("non_op_trap")]
         pre_steps.append(("排除本業虧損／業外灌水", len(pool)))
-    if exclude_cyclical_peak:
+    # 預設隔離循環／電子通路低 PE 高峰股（除非使用者明確傳 exclude_cyclical_peak=False 或直接查循環／通路產業）
+    _cyc_ind_kw = ("鋼鐵", "塑膠", "航運", "水泥", "造紙", "橡膠", "玻璃", "油電", "電子通路")
+    if exclude_cyclical_peak is None:
+        eff_exc_cyc = not bool(industry and any(k in industry for k in _cyc_ind_kw))
+    else:
+        eff_exc_cyc = bool(exclude_cyclical_peak)
+    if eff_exc_cyc:
         before_cyc = len(pool)
         pool = [x for x in pool if not x.get("cyclical_peak_warning")]
         if len(pool) != before_cyc:

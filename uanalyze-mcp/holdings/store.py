@@ -120,29 +120,55 @@ class Store:
         rows = self.db.execute(f"SELECT * FROM {table} WHERE code=? ORDER BY date DESC LIMIT ?", (code, limit))
         return [dict(r) for r in rows][::-1]
 
-    def unified_prices(self, code: str, limit: int = 500) -> list[dict]:
-        """統一價格查詢底座：優先讀取個人持股詳細日 K（prices），不足時自動合併全市場日收盤（market_quotes / crash_prices）。
+    def unified_prices(
+        self,
+        code: str,
+        limit: int = 500,
+        *,
+        include_crash_prices: bool = True,
+        since_date: str | None = None,
+    ) -> list[dict]:
+        """統一價格查詢底座：優先讀取個人持股詳細日 K（prices），不足時自動合併全市場日收盤（market_quotes／可選 crash_prices）。
         解決非持股 1,960+ 檔股票在體檢卡、流動性與組合沙盒查詢時價格孤島斷裂問題。
+        註：查詢「近 52 週」或「近期均線」等連續窗口時應傳 include_crash_prices=False 與 since_date，
+        避免歷史崩盤事件關鍵日（如 2008 年）混入近期高低點。
         """
         code = str(code).strip()
         px = self.series("prices", code, limit)
+        if since_date:
+            px = [p for p in px if (p.get("date") or "") >= since_date]
         if len(px) >= min(limit, 240):
             return px
         by_date: dict[str, dict] = {}
-        for r in self.db.execute(
-            "SELECT date, close, src FROM crash_prices WHERE code=? AND close>0 ORDER BY date DESC LIMIT ?",
-            (code, limit),
-        ):
-            c = float(r["close"])
-            by_date[r["date"]] = {
-                "code": code, "date": r["date"],
-                "open": c, "high": c, "low": c, "close": c, "volume": None,
-                "src": r["src"] or "crash_prices",
-            }
-        for r in self.db.execute(
-            "SELECT date, close, volume, src FROM market_quotes WHERE code=? AND close>0 ORDER BY date DESC LIMIT ?",
-            (code, limit),
-        ):
+        if include_crash_prices:
+            if since_date:
+                cur_cp = self.db.execute(
+                    "SELECT date, close, src FROM crash_prices WHERE code=? AND close>0 AND date>=? ORDER BY date DESC LIMIT ?",
+                    (code, since_date, limit),
+                )
+            else:
+                cur_cp = self.db.execute(
+                    "SELECT date, close, src FROM crash_prices WHERE code=? AND close>0 ORDER BY date DESC LIMIT ?",
+                    (code, limit),
+                )
+            for r in cur_cp:
+                c = float(r["close"])
+                by_date[r["date"]] = {
+                    "code": code, "date": r["date"],
+                    "open": c, "high": c, "low": c, "close": c, "volume": None,
+                    "src": r["src"] or "crash_prices",
+                }
+        if since_date:
+            cur_mq = self.db.execute(
+                "SELECT date, close, volume, src FROM market_quotes WHERE code=? AND close>0 AND date>=? ORDER BY date DESC LIMIT ?",
+                (code, since_date, limit),
+            )
+        else:
+            cur_mq = self.db.execute(
+                "SELECT date, close, volume, src FROM market_quotes WHERE code=? AND close>0 ORDER BY date DESC LIMIT ?",
+                (code, limit),
+            )
+        for r in cur_mq:
             c = float(r["close"])
             by_date[r["date"]] = {
                 "code": code, "date": r["date"],
@@ -155,13 +181,20 @@ class Store:
         merged = [by_date[d] for d in sorted(by_date.keys())]
         return merged[-limit:] if limit > 0 else merged
 
-    def adjusted_prices(self, code: str, limit: int = 500) -> list[dict]:
+    def adjusted_prices(
+        self,
+        code: str,
+        limit: int = 500,
+        *,
+        include_crash_prices: bool = True,
+        since_date: str | None = None,
+    ) -> list[dict]:
         """回傳附帶官方除權息與減資向前還原價（adj_close / adj_high / adj_low / adj_open）之統一價格序列。
 
         對齊最新一天真實市價（最新日還原係數 = 1.0），歷史除權息日之前價格除以連乘 factor（pre_close / ref_price），
         消除除權息或減資當日之假破均線、假回撤與分點擇時假暴賠。
         """
-        raw = self.unified_prices(code, limit)
+        raw = self.unified_prices(code, limit, include_crash_prices=include_crash_prices, since_date=since_date)
         if not raw:
             return []
         d_first, d_last = raw[0]["date"], raw[-1]["date"]

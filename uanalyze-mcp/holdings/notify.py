@@ -30,6 +30,7 @@ MAX_ITEMS = 12
 RESEARCH_PATH = OUT / "research_data.json"
 STATE_PATH = OUT / "notify_state.json"
 RESEARCH_SYNC_STATE = PRIVATE / "data" / "research_sync_state.json"
+FRESHNESS_STATE_PATH = PRIVATE / "data" / "freshness_state.json"
 
 _Q_RE = re.compile(r"^(\d{4})Q([1-4])$")
 _YM_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
@@ -70,9 +71,10 @@ def _falsified_key(entry: dict[str, Any]) -> str:
 def build_notify_state(
     research: dict[str, Any] | None,
     sync_state: dict[str, Any] | None = None,
+    freshness_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """從 research_data.json（與研究同步錯誤檔）萃取最新基準狀態。"""
-    if not isinstance(research, dict) and not isinstance(sync_state, dict):
+    """從 research_data.json（與研究同步錯誤／新鮮度守衛狀態檔）萃取最新基準狀態。"""
+    if not isinstance(research, dict) and not isinstance(sync_state, dict) and not isinstance(freshness_state, dict):
         return {}
     research = research if isinstance(research, dict) else {}
     meta = research.get("meta") or {}
@@ -86,6 +88,12 @@ def build_notify_state(
     )
     sync_errs = list((sync_state or {}).get("errors") or []) if isinstance(sync_state, dict) else []
     sync_sig = f"{sync_state.get('date', '')}|{'|'.join(sync_errs)}" if sync_errs and isinstance(sync_state, dict) else ""
+    fresh_blocked = sorted((freshness_state or {}).get("blocked_tables") or []) if isinstance(freshness_state, dict) else []
+    fresh_sig = (
+        f"{freshness_state.get('ref_date', '')}|{'|'.join(fresh_blocked)}"
+        if fresh_blocked and isinstance(freshness_state, dict)
+        else ""
+    )
     return {
         "regime_code": syn.get("regime_code"),
         "regime_label": syn.get("regime_label"),
@@ -94,6 +102,7 @@ def build_notify_state(
         "rev_latest": meta.get("rev_latest"),
         "falsified_keys": falsified_keys,
         "research_sync_err_sig": sync_sig,
+        "freshness_block_sig": fresh_sig,
     }
 
 
@@ -102,10 +111,11 @@ def extract_research_signals(
     prev_state: dict[str, Any] | None = None,
     *,
     sync_state: dict[str, Any] | None = None,
+    freshness_state: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
-    """偵測 5.0 例外事件（論點證偽觸發、五維體制切換、新季報/月營收期別就緒、同步錯誤），回傳（提醒段落行列表, 最新狀態）。"""
-    cur_state = build_notify_state(research, sync_state)
-    if not isinstance(research, dict) and not isinstance(sync_state, dict):
+    """偵測 5.0 例外事件（論點證偽觸發、五維體制切換、新季報/月營收期別就緒、同步錯誤、日更表新鮮度斷檔），回傳（提醒段落行列表, 最新狀態）。"""
+    cur_state = build_notify_state(research, sync_state, freshness_state)
+    if not isinstance(research, dict) and not isinstance(sync_state, dict) and not isinstance(freshness_state, dict):
         return [], cur_state
     prev = prev_state or {}
     lines: list[str] = []
@@ -115,6 +125,19 @@ def extract_research_signals(
     cur_sig = cur_state.get("research_sync_err_sig") or ""
     if sync_errs and cur_sig != (prev.get("research_sync_err_sig") or ""):
         lines.append(f"⚠️ 5.0 研究底座增量同步異常（共 {len(sync_errs)} 項）：{'；'.join(sync_errs[:3])}")
+
+    # 0.5 日更資料表新鮮度斷檔告警（連續落後超過容許交易日時觸發）
+    fresh_blocked = list((freshness_state or {}).get("blocked_tables") or []) if isinstance(freshness_state, dict) else []
+    cur_fresh_sig = cur_state.get("freshness_block_sig") or ""
+    if fresh_blocked and cur_fresh_sig != (prev.get("freshness_block_sig") or ""):
+        ref_d = (freshness_state or {}).get("ref_date") or ""
+        details = [
+            f"{t.get('table')}({t.get('latest_date')})"
+            for t in ((freshness_state or {}).get("tables") or [])
+            if t.get("status") == "block"
+        ]
+        summary_s = "、".join(details[:6]) if details else "、".join(fresh_blocked[:6])
+        lines.append(f"🚨 日更資料表斷檔警報（基準日 {ref_d}）：{summary_s}")
 
     if not isinstance(research, dict):
         return lines, cur_state
@@ -188,12 +211,15 @@ def format_message(
     research: dict[str, Any] | None = None,
     prev_state: dict[str, Any] | None = None,
     sync_state: dict[str, Any] | None = None,
+    freshness_state: dict[str, Any] | None = None,
 ) -> str | None:
     """從持股 data.json 與／或 5.0 research_data.json 組裝例外通知文字；沒有任何變化與異常時回傳 None。"""
     data = data or {}
     changes = data.get("changes") or []
     notice = data.get("ua_notice")
-    research_lines, _ = extract_research_signals(research, prev_state, sync_state=sync_state)
+    research_lines, _ = extract_research_signals(
+        research, prev_state, sync_state=sync_state, freshness_state=freshness_state
+    )
 
     if not changes and not notice and not research_lines:
         return None
@@ -203,6 +229,7 @@ def format_message(
         or ((research or {}).get("regime") or {}).get("asof_date")
         or str((research or {}).get("generated_at") or "")[:10]
         or str((sync_state or {}).get("date") or "")
+        or str((freshness_state or {}).get("ref_date") or "")
     )
     lines = [f"【UAnalyze 盤後異常追蹤】{day}"]
     if notice:
@@ -261,6 +288,7 @@ def main(argv=None) -> int:
     ap.add_argument("--data", default=str(OUT / "data.json"), help="持股儀表板 data.json 路徑（選用）")
     ap.add_argument("--research", default=str(RESEARCH_PATH), help="5.0 研究工作檯 research_data.json 路徑（選用）")
     ap.add_argument("--sync-state", default=str(RESEARCH_SYNC_STATE), help="5.0 增量同步狀態檔路徑（選用）")
+    ap.add_argument("--freshness-state", default=str(FRESHNESS_STATE_PATH), help="日更表新鮮度守衛狀態檔路徑（選用）")
     ap.add_argument("--state", default=str(STATE_PATH), help="上次推播基準狀態檔路徑")
     ap.add_argument("--dry-run", action="store_true", help="只印出推播內容，不對外發送且不修改狀態檔")
     a = ap.parse_args(argv)
@@ -268,14 +296,19 @@ def main(argv=None) -> int:
     data = _read_json_optional(Path(a.data))
     research = _read_json_optional(Path(a.research))
     sync_state = _read_json_optional(Path(a.sync_state))
-    if data is None and research is None and sync_state is None:
+    freshness_state = _read_json_optional(Path(a.freshness_state))
+    if data is None and research is None and sync_state is None and freshness_state is None:
         print(f"找不到 {a.data} 與 {a.research}，略過推播")
         return 0
 
     state_p = Path(a.state)
     prev_state = _read_json_optional(state_p)
-    _, cur_state = extract_research_signals(research, prev_state, sync_state=sync_state)
-    msg = format_message(data, research=research, prev_state=prev_state, sync_state=sync_state)
+    _, cur_state = extract_research_signals(
+        research, prev_state, sync_state=sync_state, freshness_state=freshness_state
+    )
+    msg = format_message(
+        data, research=research, prev_state=prev_state, sync_state=sync_state, freshness_state=freshness_state
+    )
     if not msg:
         # 無訊息且非 dry-run 時同步更新 cur_state，確保已解除之證偽指紋被清除、後續再觸發不漏報
         if not a.dry_run and cur_state and prev_state != cur_state:

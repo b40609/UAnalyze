@@ -20,6 +20,10 @@ $buildCode = $LASTEXITCODE
 python -X utf8 test_system_invariants.py 2>&1 | Out-File -Append -Encoding utf8 $log
 $invCode = $LASTEXITCODE
 "invariants exit $invCode" | Out-File -Append -Encoding utf8 $log
+# 1.6 日更表新鮮度守衛（落後超過容許交易日即寫入 freshness_state.json 並回傳非零碼供盤後推播告警）
+python -X utf8 -m holdings.data_integrity --check-freshness --write-state 2>&1 | Out-File -Append -Encoding utf8 $log
+$freshCode = $LASTEXITCODE
+"freshness exit $freshCode" | Out-File -Append -Encoding utf8 $log
 # 2. 若已啟用 auto_publish，自動加密發佈朋友持股頁與（已啟用之）5.0 研究工作檯 research.html
 if ($buildCode -eq 0 -and (Test-Path (Join-Path $repo 'private\share_config.json'))) {
   try {

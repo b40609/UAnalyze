@@ -590,7 +590,14 @@ def main(argv=None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         print(DISCLAIMER)
-    return 0 if res["route_a"].get("ok") else 1
+    ra_ok = bool(res["route_a"].get("ok"))
+    b1_plan_act = (res.get("route_b1") or {}).get("plan", {}).get("action")
+    b1_expected = (not a.no_sync) and b1_plan_act in ("signal", "settle") and ROUTE_B1_SCRIPT.exists()
+    b1_ok = (not b1_expected) or bool((res.get("route_b1") or {}).get("executed"))
+    if b1_expected and not b1_ok:
+        err_msg = (res.get("route_b1") or {}).get("stderr") or "B1 子腳本回傳非零退出碼"
+        print(f"[路線 B1 紙上追蹤] 執行失敗（{b1_plan_act}）：{err_msg}", file=sys.stderr)
+    return 0 if (ra_ok and b1_ok) else 1
 
 
 if __name__ == "__main__":

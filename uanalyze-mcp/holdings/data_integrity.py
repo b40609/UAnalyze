@@ -19,12 +19,30 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import math
 import statistics
 import sys
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
+
+from .portfolio import PRIVATE
+
+FRESHNESS_STATE = PRIVATE / "data" / "freshness_state.json"
+
+# 每日盤後應持續推進的核心資料表（依最後交易日比對）
+DAILY_FRESHNESS_TABLES: tuple[str, ...] = (
+    "market_quotes",
+    "taiex",
+    "tpex_index",
+    "insti",
+    "margin",
+    "sbl",
+    "per",
+    "market_stats",
+)
 
 # 台股漲跌幅限制：2015-06-01 起 10%，之前 7%
 LIMIT_CHANGE_DATE = "2015-06-01"
@@ -302,18 +320,132 @@ def scan_store_prices(store: Any, codes: list[str] | None = None) -> dict[str, A
     }
 
 
+def check_table_freshness(
+    store: Any,
+    *,
+    daily_tables: Iterable[str] = DAILY_FRESHNESS_TABLES,
+    max_lag_trading_days: int = 1,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """日更表新鮮度守衛（零網路、純查 SQLite）：比對各日更表最新日期與本機最近交易日，防靜默斷檔。
+
+    - 容忍設計：平日 18:30 排程時融資融券／借券可能尚未公布（20:00 後公布），預設 `max_lag_trading_days=1`
+      代表落後 1 個交易日為 `warn`，連續落後 >= 2 個交易日直接升級 `block`（`strict=True` 時落後 >= 1 日即 `block`）。
+    - 額外檢核 `market_stats` 之 `sii_margin_amt` 非空最新日，避免大盤成交更新了但大盤融資餘額靜默斷檔。
+    """
+    ref_candidates: list[str] = []
+    for rt in ("prices", "market_quotes", "taiex"):
+        try:
+            d = store.latest_date(rt)
+            if d:
+                ref_candidates.append(str(d))
+        except Exception:
+            continue
+    if not ref_candidates:
+        return {
+            "status": "warn",
+            "ref_date": None,
+            "tables": [],
+            "blocked_tables": [],
+            "warned_tables": [],
+            "checked_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "note": "本機尚無任何基準日 K 資料，無法計算新鮮度落後",
+        }
+    ref_date = max(ref_candidates)
+
+    # 建置本機交易日曆（降冪）以精準計算落後幾個交易日（不受週末／連假干擾）
+    cal_dates: set[str] = set()
+    for cal_tbl in ("taiex", "prices", "market_quotes"):
+        try:
+            for (d,) in store.db.execute(f"SELECT DISTINCT date FROM {cal_tbl} WHERE date <= ? ORDER BY date DESC LIMIT 40", (ref_date,)):
+                if d:
+                    cal_dates.add(str(d))
+        except Exception:
+            continue
+    cal_desc = sorted(cal_dates, reverse=True)
+
+    def _lag_tdays(tbl_date: str | None) -> int | None:
+        if not tbl_date:
+            return None
+        if tbl_date >= ref_date:
+            return 0
+        # 計算在 cal_desc 中嚴格大於 tbl_date 的交易日數
+        return sum(1 for d in cal_desc if d > tbl_date)
+
+    eff_max_lag = 0 if strict else max(0, int(max_lag_trading_days))
+    entries: list[dict[str, Any]] = []
+    blocked: list[str] = []
+    warned: list[str] = []
+
+    def _eval_one(name: str, latest: str | None, note: str = "") -> None:
+        lag = _lag_tdays(latest)
+        if latest is None:
+            st = "warn"
+            detail = "表為空（尚未初始化）"
+        elif lag == 0:
+            st = "pass"
+            detail = f"已同步至 {latest}"
+        elif lag is not None and lag > eff_max_lag:
+            st = "block"
+            detail = f"停在 {latest}，已落後基準日 {ref_date} 達 {lag} 個交易日（超過容許 {eff_max_lag} 日）"
+        else:
+            st = "warn"
+            detail = f"停在 {latest}，落後基準日 {ref_date} {lag} 個交易日（待晚間公布補齊）"
+        if note:
+            detail = f"{detail}；{note}"
+        entries.append({"table": name, "latest_date": latest, "lag_trading_days": lag, "status": st, "detail": detail})
+        if st == "block":
+            blocked.append(name)
+        elif st == "warn":
+            warned.append(name)
+
+    for tbl in daily_tables:
+        try:
+            latest = store.latest_date(tbl)
+        except Exception:
+            latest = None
+        _eval_one(tbl, latest)
+
+    # 額外細部檢核：market_stats 裡的上市融資金額（sii_margin_amt）與上櫃融資金額（otc_margin_amt）
+    try:
+        r_ms = store.db.execute("SELECT MAX(date) FROM market_stats WHERE sii_margin_amt IS NOT NULL").fetchone()
+        ms_margin_latest = r_ms[0] if r_ms else None
+        if ms_margin_latest is not None:
+            _eval_one("market_stats.sii_margin_amt", ms_margin_latest, "大盤上市融資餘額非空最新日")
+    except Exception:
+        pass
+
+    overall = _worst(*[e["status"] for e in entries]) if entries else "pass"
+    return {
+        "status": overall,
+        "ref_date": ref_date,
+        "max_lag_trading_days": eff_max_lag,
+        "tables": entries,
+        "blocked_tables": blocked,
+        "warned_tables": warned,
+        "checked_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+
+
 def main(argv=None):
     from .store import Store
 
-    ap = argparse.ArgumentParser(description="UAnalyze 價格序列資料完整性防呆掃描（零網路）")
+    ap = argparse.ArgumentParser(description="UAnalyze 價格序列資料完整性與日更表新鮮度防呆掃描（零網路）")
     ap.add_argument("--codes", nargs="*", help="只掃描指定代號（預設 prices 表全部）")
     ap.add_argument("--pair", nargs=2, metavar=("BASE", "LEV"), help="槓桿 ETF 對原型 ETF 殘差檢查，例如 0050 00631L")
     ap.add_argument("--leverage", type=float, default=2.0)
+    ap.add_argument("--check-freshness", action="store_true", help="同時執行日更表新鮮度守衛（落後超過容許交易日即回傳非零退出碼 2）")
+    ap.add_argument("--strict-freshness", action="store_true", help="嚴格新鮮度模式：任何日更表落後 >= 1 交易日即 block")
+    ap.add_argument("--max-lag", type=int, default=1, help="新鮮度容許落後交易日數（預設 1，配合 18:30 排程）")
+    ap.add_argument("--write-state", action="store_true", help="將新鮮度檢查結果寫入 private/data/freshness_state.json 供盤後推播告警")
+    ap.add_argument("--state-path", default=str(FRESHNESS_STATE), help="自訂新鮮度狀態檔路徑")
     ap.add_argument("--format", choices=["markdown", "json"], default="markdown")
     a = ap.parse_args(argv)
 
     store = Store()
-    out: dict[str, Any] = {"series": scan_store_prices(store, a.codes)}
+    out: dict[str, Any] = {}
+    if not a.check_freshness or a.codes or a.pair:
+        out["series"] = scan_store_prices(store, a.codes)
     if a.pair:
         b, lv = a.pair
         rows_b = [dict(r) for r in store.db.execute("SELECT date, close FROM prices WHERE code=? ORDER BY date", (b,))]
@@ -322,21 +454,44 @@ def main(argv=None):
             rows_b, rows_l, leverage=a.leverage, base_code=b, lev_code=lv,
             base_ev_factor=load_ev_factors(store, b), lev_ev_factor=load_ev_factors(store, lv),
         )
+    if a.check_freshness or a.strict_freshness:
+        fr = check_table_freshness(store, max_lag_trading_days=a.max_lag, strict=a.strict_freshness)
+        out["freshness"] = fr
+        if a.write_state:
+            sp = Path(a.state_path)
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text(json.dumps(fr, ensure_ascii=False, indent=2), encoding="utf-8")
+
     if a.format == "json":
         print(json.dumps(out, ensure_ascii=False, indent=2))
-        return
-    s = out["series"]
-    print(f"# 價格序列完整性掃描：{s['codes_scanned']} 檔，整體狀態 {s['status']}")
-    print(f"- 擋下（block）：{'、'.join(s['blocked']) or '無'}")
-    print(f"- 警示（warn）：{'、'.join(s['warned']) or '無'}")
-    for r in s["reports"]:
-        for it in r["issues"][:5]:
-            print(f"  - {r['code']} {it['type']} {it['date']}：{it['detail']}")
-    if "pair" in out:
-        p = out["pair"]
-        print(f"\n## {p['lev_code']} 對 {p['base_code']} × {p['leverage']:g} 殘差：{p['status']}（重疊 {p['overlap_days']} 日，相關 {p['corr']}，殘差標準差 {p['resid_std_pp']} 點）")
-        for x in p["reasons"]:
-            print(f"- {x}")
+    else:
+        if "series" in out:
+            s = out["series"]
+            print(f"# 價格序列完整性掃描：{s['codes_scanned']} 檔，整體狀態 {s['status']}")
+            print(f"- 擋下（block）：{'、'.join(s['blocked']) or '無'}")
+            print(f"- 警示（warn）：{'、'.join(s['warned']) or '無'}")
+            for r in s["reports"]:
+                for it in r["issues"][:5]:
+                    print(f"  - {r['code']} {it['type']} {it['date']}：{it['detail']}")
+        if "pair" in out:
+            p = out["pair"]
+            print(f"\n## {p['lev_code']} 對 {p['base_code']} × {p['leverage']:g} 殘差：{p['status']}（重疊 {p['overlap_days']} 日，相關 {p['corr']}，殘差標準差 {p['resid_std_pp']} 點）")
+            for x in p["reasons"]:
+                print(f"- {x}")
+        if "freshness" in out:
+            fr = out["freshness"]
+            print(f"\n## 日更表新鮮度守衛（基準日 {fr['ref_date']}，容許落後 {fr.get('max_lag_trading_days', 1)} 交易日）：{fr['status']}")
+            print(f"- 斷檔告警（block）：{'、'.join(fr['blocked_tables']) or '無'}")
+            print(f"- 延遲觀察（warn）：{'、'.join(fr['warned_tables']) or '無'}")
+            for e in fr["tables"]:
+                if e["status"] != "pass":
+                    print(f"  - [{e['status'].upper()}] {e['table']}：{e['detail']}")
+
+    if out.get("freshness", {}).get("status") == "block":
+        return 2
+    if out.get("series", {}).get("status") == "block" or out.get("pair", {}).get("status") == "block":
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

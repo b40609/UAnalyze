@@ -138,13 +138,32 @@ class PublicHttp:
                 time.sleep(self.retry_delays[attempt])
                 attempt += 1
 
-    def fetch(self, url: str, data: dict | None = None, ttl: float | None = SNAPSHOT_TTL) -> tuple[bytes, dict]:
-        """回傳 (原始位元組, meta)。ttl=None 代表永久快取（已結束的期別）。"""
+    def invalidate(self, url: str, data: dict | None = None) -> bool:
+        """刪除指定請求的本機快取（例如當日尚未公布之空資料表，避免隔日被永久快取鎖死）。"""
+        body = urllib.parse.urlencode(data).encode("ascii") if data else None
+        cf = self._cache_file(url, body)
+        meta_f = cf.with_suffix(".json")
+        removed = False
+        for p in (cf, meta_f):
+            if p.exists():
+                p.unlink()
+                removed = True
+        return removed
+
+    def fetch(
+        self,
+        url: str,
+        data: dict | None = None,
+        ttl: float | None = SNAPSHOT_TTL,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[bytes, dict]:
+        """回傳 (原始位元組, meta)。ttl=None 代表永久快取（已結束的期別）；force_refresh=True 強制重抓並覆寫快取。"""
         host = self.check_host(url)
         body = urllib.parse.urlencode(data).encode("ascii") if data else None
         cf = self._cache_file(url, body)
         meta_f = cf.with_suffix(".json")
-        if cf.exists() and meta_f.exists():
+        if not force_refresh and cf.exists() and meta_f.exists():
             age = time.time() - cf.stat().st_mtime
             if ttl is None or age < ttl:
                 meta = json.loads(meta_f.read_text(encoding="utf-8"))

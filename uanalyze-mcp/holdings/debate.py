@@ -240,6 +240,60 @@ def _call_gemini_debate(prompt: str, api_key: str) -> dict:
     raise RuntimeError(f"Gemini API 調用失敗：{last_err}")
 
 
+def build_debate_dossier(card: dict[str, Any], max_chars: int = 12000) -> dict[str, Any]:
+    """依優先級組裝合法 JSON 辯論卷宗，永遠不從字串中間硬切（取代 json.dumps(card)[:12000]）。"""
+    # 依投資研究決策權重排序：由最重要到次要，超過上限時整欄移除並誠實列於 _omitted_fields
+    ordered_keys = (
+        "code", "name", "market", "industry", "close", "close_date",
+        "lynch", "business_model", "core_check", "dcf", "forward",
+        "fin_market", "fin", "revenue", "pe_pos", "pb_pos",
+        "industry_bench", "uncertainty", "kill_switches", "checks",
+        "football", "dcf_causal", "ua", "sensitivity",
+    )
+    dossier: dict[str, Any] = {}
+    omitted: list[str] = []
+
+    def _size(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+    # 先放入不可省略的最小核心識別
+    for core_k in ("code", "name", "market", "industry", "close"):
+        if core_k in card and card[core_k] is not None:
+            dossier[core_k] = card[core_k]
+
+    for k in ordered_keys:
+        if k in dossier or k not in card or card[k] is None:
+            continue
+        val = card[k]
+        # 針對特別肥大的明細子欄做結構化瘦身（保持合法 JSON）
+        if k == "dcf_causal" and isinstance(val, dict):
+            val = {
+                sk: val[sk]
+                for sk in ("applicable", "reason", "implied_growth_pct", "tv_breakdown", "dual_track_dcf", "base_rate", "critic_flags")
+                if sk in val
+            }
+        elif k == "football" and isinstance(val, dict):
+            val = {
+                "close": val.get("close"),
+                "bars": [
+                    {bk: b[bk] for bk in ("id", "label", "low", "mid", "high") if bk in b}
+                    for b in (val.get("bars") or [])
+                ],
+            }
+        cand = dict(dossier)
+        cand[k] = val
+        if omitted:
+            cand["_omitted_fields"] = omitted
+        if _size(cand) <= max_chars:
+            dossier[k] = val
+        else:
+            omitted.append(k)
+
+    if omitted:
+        dossier["_omitted_fields"] = omitted
+    return dossier
+
+
 def run_debate_for_code(code: str, store=None) -> dict:
     """為單一代號執行 AI 多代理投委會紅藍軍辯論並寫回 private/data/ic_debates.json。"""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -250,6 +304,8 @@ def run_debate_for_code(code: str, store=None) -> dict:
 
     st = store or Store()
     card = build_card(code, st)
+    dossier = build_debate_dossier(card, max_chars=12000)
+    dossier_json = json.dumps(dossier, ensure_ascii=False)
     prompt = (
         "你是獨立、公正客觀的買方研究投委會（由多方分析師、空方做空研究員、風控長三人組成）。"
         "必須主動同時剖析公司的「真實產業定位、技術護城河、市占與客戶」以及「主要競爭對手、量產瓶頸、財報與估值硬傷」，"
@@ -264,7 +320,7 @@ def run_debate_for_code(code: str, store=None) -> dict:
         "risk_officer({verdict,note,cite}), the_crux({metric,timeline,bull_trigger,bear_trigger}), "
         "plain({why_watch,pro,con,watch_next}，全白話且零專業縮寫)。"
         "嚴禁使用買進、賣出、目標價、停損價等推介禁語，嚴禁編造 JSON 外數字。\n\n"
-        + json.dumps(card, ensure_ascii=False)[:12000]
+        + dossier_json
     )
     out = _call_gemini_debate(prompt, api_key)
     out["mode"] = "ic_debate"

@@ -763,12 +763,12 @@ class TestLayer4GoldenQueriesAndRepoGovernance(unittest.TestCase):
         # GQ03：電子通路代理商（6265 方土昶、3702 大聯大）獨立歸類為 tech_distributor，觸發循環低 PE 高峰警訊且排雷後精準濾除
         self.assertEqual(ontology.classify_business_model("6265", "電子通路業")["id"], "tech_distributor")
         self.assertNotIn("6265", p1_codes, "GQ03 失敗：6265 方土昶通路庫存漲價高峰混入 P1")
-        moat_raw = fundamentals.screen_market_fundamentals(st, strategy="roic_moat")
+        moat_raw = fundamentals.screen_market_fundamentals(st, strategy="roic_moat", exclude_cyclical_peak=False)
         self.assertTrue(any(r["code"] == "6265" and r["cyclical_peak_warning"] for r in moat_raw["rows"]),
                         "GQ03 失敗：電子通路商 6265 未亮起 cyclical_peak_warning 警訊")
-        moat_res = fundamentals.screen_market_fundamentals(st, strategy="roic_moat", exclude_cyclical_peak=True)
+        moat_res = fundamentals.screen_market_fundamentals(st, strategy="roic_moat")
         moat_codes = {r["code"] for r in moat_res["rows"]}
-        self.assertNotIn("6265", moat_codes, "GQ03 失敗：exclude_cyclical_peak=True 未排除 6265")
+        self.assertNotIn("6265", moat_codes, "GQ03 失敗：roic_moat 預設未排除 6265 循環通路高峰")
 
         # GQ04：高 PE（36~39 倍）且外資近 20 日賣超之真高成長龍頭（3017 奇鋐、6187 萬潤、3661 世芯）不被靜態 PE 與外資張數誤殺
         for leader in ("3017", "6187", "3661", "2330", "2383"):

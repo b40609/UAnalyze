@@ -157,9 +157,9 @@ check("自訂跨賽道 PK 同時呈現水冷龍頭與記憶體循環低 PE 高�
 
 # ── 3. 景氣循環高峰低 PE 警訊與選股過濾測試 ──────────────────────────────────
 
-sc_all = fnd.screen_market_fundamentals(st, strategy="roic_moat")
-sc_no_cyc = fnd.screen_market_fundamentals(st, strategy="roic_moat", exclude_cyclical_peak=True)
-check("roic_moat 偵測 3006 循環高峰低 PE 警訊，exclude_cyclical_peak=True 精準排除",
+sc_all = fnd.screen_market_fundamentals(st, strategy="roic_moat", exclude_cyclical_peak=False)
+sc_no_cyc = fnd.screen_market_fundamentals(st, strategy="roic_moat")
+check("roic_moat 在關閉循環排除時偵測 3006 循環高峰低 PE 警訊，預設即精準排除",
       any(r["code"] == "3006" and r["cyclical_peak_warning"] for r in sc_all["rows"])
       and not any(r["code"] == "3006" for r in sc_no_cyc["rows"]))
 
