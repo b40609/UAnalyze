@@ -558,6 +558,17 @@ def run_daily(
             b1_result["stdout"] = (p2.stdout if p2 else p1.stdout)[-1200:]
             b1_result["stderr"] = (p2.stderr if p2 else p1.stderr)[-500:]
     log(f"[路線 B1 紙上追蹤] 動作={b1_plan['action']}｜{b1_plan['reason']}")
+    # 實際在跑的 B1 程式（private/，不進版控）與 repo 內凍結快照每天對照一次，不一致就寫進 log（A-06）
+    try:
+        import frozen_snapshot
+
+        fz = frozen_snapshot.check()
+        b1_result["code_check"] = {"ok": fz["ok"], "code_sha256": fz["code_sha256"], "problems": fz["problems"]}
+        if not fz["ok"]:
+            log("[路線 B1 紙上追蹤] 【注意】程式與凍結快照不一致：" + "；".join(fz["problems"]))
+    except Exception as e:  # noqa: BLE001  對照失敗不擋紙上追蹤本身
+        b1_result["code_check"] = {"ok": False, "code_sha256": None, "problems": [f"對照失敗：{e}"]}
+        log(f"[路線 B1 紙上追蹤] 【注意】凍結快照對照失敗：{e}")
     return {"sync": sync_info, "route_a": route_a_result, "route_b1": b1_result, "disclaimer": DISCLAIMER}
 
 

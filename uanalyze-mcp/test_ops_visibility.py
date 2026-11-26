@@ -25,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import app_config
+import frozen_snapshot
 from holdings import data_integrity, notify, share, update
 from holdings.sources import MarketSource
 from holdings.store import Store
@@ -310,6 +311,40 @@ class TestFreshnessGate(unittest.TestCase):
                 rc2 = share.main(["--publish-if-auto"])
             self.assertEqual(rc2, 0)
             pub2.assert_called_once()
+
+
+class TestFrozenB1Snapshot(unittest.TestCase):
+    """A-06＋B-05：實際在跑的 B1 程式在 private/（不進版控），repo 內要有凍結快照，改了看得出來。"""
+
+    def test_repo_snapshot_matches_manifest_and_live_code(self):
+        res = frozen_snapshot.check()
+        self.assertTrue(res["ok"], "；".join(res["problems"]))
+        self.assertRegex(res["code_sha256"] or "", r"^[0-9a-f]{16}$")
+
+    def test_tampering_live_or_snapshot_is_detected(self):
+        with tempfile.TemporaryDirectory() as td:
+            live, frozen = Path(td) / "live", Path(td) / "frozen"
+            live.mkdir()
+            for name in frozen_snapshot.CODE_FILES + frozen_snapshot.EXTRA_FILES:
+                (live / name).write_text(f"# {name}\nX = 1\n", encoding="utf-8")
+            man_p = frozen / "MANIFEST.json"
+            man = frozen_snapshot.update(live_dir=live, frozen_dir=frozen, manifest_path=man_p, note="init")
+            self.assertTrue(frozen_snapshot.check(live, frozen, man_p)["ok"])
+            # 只有換行不同不算變動
+            (live / "paper_tracker.py").write_bytes(b"# paper_tracker.py\r\nX = 1\r\n")
+            self.assertTrue(frozen_snapshot.check(live, frozen, man_p)["ok"])
+            # 改了實際程式但沒更新快照
+            (live / "b1_monthly_lab.py").write_text("# b1_monthly_lab.py\nX = 2\n", encoding="utf-8")
+            res = frozen_snapshot.check(live, frozen, man_p)
+            self.assertFalse(res["ok"])
+            self.assertIn("b1_monthly_lab.py", "；".join(res["problems"]))
+            # 更新快照後恢復一致，指紋改變並留下歷史
+            man2 = frozen_snapshot.update(live_dir=live, frozen_dir=frozen, manifest_path=man_p, note="改門檻")
+            self.assertNotEqual(man2["code_sha256"], man["code_sha256"])
+            self.assertEqual([h["note"] for h in man2["history"]], ["init", "改門檻"])
+            # 直接改 repo 內的快照檔
+            (frozen / "fetch_b1_data.py").write_text("# 被改過\n", encoding="utf-8")
+            self.assertFalse(frozen_snapshot.check(live, frozen, man_p)["ok"])
 
 
 FAKE_PYTHON_CMD = r"""@echo off
