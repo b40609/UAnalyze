@@ -359,7 +359,7 @@ def test_workbench_highlights_and_notify_5_0():
         assert "新月營收彙總就緒：2026-11" in msg2 and "台積電(2330)" in msg2
         assert not any(w in msg2 for w in BANNED_WORDS)
 
-        # 4. CLI --dry-run 不修改 state 檔；無 token 時靜默略過亦不覆寫 state 檔
+        # 4. CLI --dry-run 不修改 state 檔；有訊息卻沒有 token 是「應推而沒推」：回非 0、不覆寫 state 檔（A-03）
         r_path = tmp / "research_data.json"
         s_path = tmp / "notify_state.json"
         r_path.write_text(json.dumps(res_hit, ensure_ascii=False), encoding="utf-8")
@@ -368,7 +368,7 @@ def test_workbench_highlights_and_notify_5_0():
 
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_CHAT_ID": ""}, clear=False):
             rc2 = nf.main(["--data", str(tmp / "no_data.json"), "--research", str(r_path), "--state", str(s_path)])
-            assert rc2 == 0 and not s_path.exists()
+            assert rc2 == nf.EXIT_NO_CHANNEL and rc2 != 0 and not s_path.exists()
 
         # P1-3 回歸：證偽解除且無其他訊息時應同步清除舊指紋，之後同一條件再觸發須重新推播
         s_path.write_text(json.dumps(st1, ensure_ascii=False), encoding="utf-8")

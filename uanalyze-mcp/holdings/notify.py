@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 import os
 import re
@@ -31,6 +32,7 @@ RESEARCH_PATH = OUT / "research_data.json"
 STATE_PATH = OUT / "notify_state.json"
 RESEARCH_SYNC_STATE = PRIVATE / "data" / "research_sync_state.json"
 FRESHNESS_STATE_PATH = PRIVATE / "data" / "freshness_state.json"
+EXIT_NO_CHANNEL = 3  # 有訊息要推但沒有設定推播管道
 
 _Q_RE = re.compile(r"^(\d{4})Q([1-4])$")
 _YM_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
@@ -291,13 +293,19 @@ def main(argv=None) -> int:
     ap.add_argument("--freshness-state", default=str(FRESHNESS_STATE_PATH), help="日更表新鮮度守衛狀態檔路徑（選用）")
     ap.add_argument("--state", default=str(STATE_PATH), help="上次推播基準狀態檔路徑")
     ap.add_argument("--dry-run", action="store_true", help="只印出推播內容，不對外發送且不修改狀態檔")
+    ap.add_argument("--ops-alert", action="append", default=[], metavar="TEXT",
+                    help="排程異常說明（可重複）；有帶就一定會組出訊息，給 run_daily.ps1 回報失敗步驟")
+    ap.add_argument("--ops-only", action="store_true", help="只推排程異常，不讀持股與研究訊號（build 失敗時避免重送舊變化）")
     a = ap.parse_args(argv)
+    ops_alerts = [str(x).strip() for x in (a.ops_alert or []) if str(x).strip()]
 
     data = _read_json_optional(Path(a.data))
     research = _read_json_optional(Path(a.research))
     sync_state = _read_json_optional(Path(a.sync_state))
     freshness_state = _read_json_optional(Path(a.freshness_state))
-    if data is None and research is None and sync_state is None and freshness_state is None:
+    if a.ops_only:
+        data = research = sync_state = None
+    if data is None and research is None and sync_state is None and freshness_state is None and not ops_alerts:
         print(f"找不到 {a.data} 與 {a.research}，略過推播")
         return 0
 
@@ -309,6 +317,11 @@ def main(argv=None) -> int:
     msg = format_message(
         data, research=research, prev_state=prev_state, sync_state=sync_state, freshness_state=freshness_state
     )
+    if ops_alerts:
+        ops_block = "\n".join(
+            [f"【UAnalyze 排程異常】{_dt.date.today().isoformat()}"] + [f"🚨 {x}" for x in ops_alerts]
+        )
+        msg = f"{ops_block}\n\n{msg}" if msg else f"{ops_block}\n\n※ 純屬系統運作狀態通知，非投資推介。"
     if not msg:
         # 無訊息且非 dry-run 時同步更新 cur_state，確保已解除之證偽指紋被清除、後續再觸發不漏報
         if not a.dry_run and cur_state and prev_state != cur_state:
@@ -323,12 +336,17 @@ def main(argv=None) -> int:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
-        print("未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，靜默略過推播")
-        return 0
+        # 有訊息要推卻沒有管道，是「應推而沒推」：回傳非 0 讓排程與 log 看得見，且不更新基準狀態（之後補上設定仍會推）。
+        print(
+            "應推播但未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID（請寫進 repo 根目錄 .env）："
+            f"本次有 {len(msg.splitlines())} 行訊息沒有送出",
+            file=sys.stderr,
+        )
+        return EXIT_NO_CHANNEL
     res = send_telegram(msg, token, chat_id)
     ok = bool(res.get("ok"))
     print(f"Telegram 推播完成：ok={ok}")
-    if ok and cur_state:
+    if ok and cur_state and not a.ops_only:
         state_p.parent.mkdir(parents=True, exist_ok=True)
         state_p.write_text(json.dumps(cur_state, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0 if ok else 1

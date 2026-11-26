@@ -208,6 +208,8 @@ def sync_research_base(
         summary["errors"].append(f"governance: {e}")
         log(f"[5.5 增量] 董監質押與公司行事曆同步略過：{e}")
 
+    summary["errors"] = merge_step_errors(summary)
+
     # 寫入最近一次研究底座同步狀態（供盤後例外推播揭露同步異常；無錯誤時自動清空）
     if state_path is not None:
         try:
@@ -228,6 +230,21 @@ def sync_research_base(
             pass
 
     return summary
+
+
+SYNC_STEPS = ("financials", "revenue_history", "regime", "factor_lab", "us_sec", "governance")
+
+
+def merge_step_errors(summary: dict) -> list[str]:
+    """子步驟自己接住、放在回傳 dict 裡的 errors 也要往上彙總，否則狀態檔會把部分失敗寫成全綠（A-04）。"""
+    out = list(summary.get("errors") or [])
+    for step in SYNC_STEPS:
+        sub = summary.get(step)
+        sub_errs = sub.get("errors") if isinstance(sub, dict) else None
+        if isinstance(sub_errs, (list, tuple)) and sub_errs:
+            head = "；".join(str(x)[:120] for x in list(sub_errs)[:3])
+            out.append(f"{step}: {len(sub_errs)} 項失敗（{head}）")
+    return out
 
 
 def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: Store | None = None,

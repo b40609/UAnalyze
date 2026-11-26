@@ -28,6 +28,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import app_config  # noqa: E402  單一設定載入點（讀 repo 根目錄 .env，不覆寫既有環境變數）
+
+app_config.load_env()
 _SEC_CONTACT = os.getenv("UANALYZE_SEC_CONTACT", "").strip()
 USER_AGENT = (
     f"UAnalyze-Research/5.5 ({_SEC_CONTACT})"

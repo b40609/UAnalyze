@@ -1,5 +1,7 @@
 ﻿# 每日盤後更新 UAnalyze 5.0 全市場研究工作檯與持股總表（公開資料），由 Windows 工作排程器在平日 18:30 執行。
 # 手動執行：pwsh -File uanalyze-mcp\holdings\run_daily.ps1
+# 僅供排程使用：這支會連網同步全市場、對外發佈朋友持股頁並推播。只是要看組合診斷請用唯讀入口（見 AGENTS.md 路由表第 8 列）。
+# 結束碼：0 全部成功；10 build 失敗；11 不變量測試失敗；12 新鮮度沒通過；13 發佈失敗；14 推播失敗或應推而沒推。
 # 注意：使用 Continue + $LASTEXITCODE 檢查，避免 Windows PowerShell 5.1 下 Python 輸出 stderr warning 時 2>&1 觸發中止。
 $ErrorActionPreference = 'Continue'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -25,20 +27,49 @@ python -X utf8 -m holdings.data_integrity --check-freshness --write-state 2>&1 |
 $freshCode = $LASTEXITCODE
 "freshness exit $freshCode" | Out-File -Append -Encoding utf8 $log
 # 2. 若已啟用 auto_publish，自動加密發佈朋友持股頁與（已啟用之）5.0 研究工作檯 research.html
-if ($buildCode -eq 0 -and (Test-Path (Join-Path $repo 'private\share_config.json'))) {
-  try {
+#    發佈條件：build 成功、不變量測試通過、新鮮度沒有 block。任何一項不成立就不發佈，並把原因寫進 log。
+$blockReasons = @()
+if ($buildCode -ne 0) { $blockReasons += "build exit $buildCode" }
+if ($invCode -ne 0) { $blockReasons += "不變量測試失敗（invariants exit $invCode）" }
+if ($freshCode -ne 0) { $blockReasons += "新鮮度沒通過（freshness exit $freshCode）" }
+$hasShare = Test-Path (Join-Path $repo 'private\share_config.json')
+$shareCode = 0
+if ($hasShare) {
+  if ($blockReasons.Count -eq 0) {
     python -X utf8 -m holdings.share --publish-if-auto 2>&1 | Out-File -Append -Encoding utf8 $log
-    "share exit $LASTEXITCODE" | Out-File -Append -Encoding utf8 $log
-  } catch {
-    "share error: $_" | Out-File -Append -Encoding utf8 $log
+    $shareCode = $LASTEXITCODE
+    "share exit $shareCode" | Out-File -Append -Encoding utf8 $log
+  } else {
+    "share skipped：這次不發佈，原因：$($blockReasons -join '；')" | Out-File -Append -Encoding utf8 $log
   }
 }
 # 3. 盤後例外推播（整合持股變化 + 5.0 論點證偽觸發 + 五維體制切換 + 新季報/月營收就緒；無變化不洗版）
-if ($buildCode -eq 0) {
-  try {
-    python -X utf8 -m holdings.notify 2>&1 | Out-File -Append -Encoding utf8 $log
-    "notify exit $LASTEXITCODE" | Out-File -Append -Encoding utf8 $log
-  } catch {
-    "notify error: $_" | Out-File -Append -Encoding utf8 $log
-  }
+#    有步驟失敗時一併推「排程異常」；build 失敗時只推異常（--ops-only），不重送前一天的持股變化。
+$notifyArgs = @()
+foreach ($r in $blockReasons) { $notifyArgs += @('--ops-alert', $r) }
+if ($shareCode -ne 0) { $notifyArgs += @('--ops-alert', "發佈失敗或被新鮮度閘門擋下（share exit $shareCode）") }
+if ($buildCode -ne 0) { $notifyArgs += '--ops-only' }
+python -X utf8 -m holdings.notify @notifyArgs 2>&1 | Out-File -Append -Encoding utf8 $log
+$notifyCode = $LASTEXITCODE
+"notify exit $notifyCode" | Out-File -Append -Encoding utf8 $log
+# 4. 結束碼與本次執行摘要：排程器的「上次執行結果」與 private\data\last_run.json 只看這裡
+$final = 0
+if ($buildCode -ne 0) { $final = 10 }
+elseif ($invCode -ne 0) { $final = 11 }
+elseif ($freshCode -ne 0) { $final = 12 }
+elseif ($shareCode -ne 0) { $final = 13 }
+elseif ($notifyCode -ne 0) { $final = 14 }
+$summary = [ordered]@{
+  finished_at = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss')
+  exit = $final
+  build = $buildCode
+  invariants = $invCode
+  freshness = $freshCode
+  share = $shareCode
+  notify = $notifyCode
+  published = ($hasShare -and $blockReasons.Count -eq 0 -and $shareCode -eq 0)
+  not_published_reasons = $blockReasons
 }
+[System.IO.File]::WriteAllText((Join-Path $repo 'private\data\last_run.json'), ($summary | ConvertTo-Json -Depth 4), $utf8NoBom)
+"run_daily exit $final" | Out-File -Append -Encoding utf8 $log
+exit $final

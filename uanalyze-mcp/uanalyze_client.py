@@ -14,19 +14,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from mops_audit_service import MopsAuditService
 
-# 讀取 .env 檔案
+# 讀取 .env：統一走 app_config 單一載入點（不覆寫行程既有環境變數；測試行程預設不讀）
+import app_config
+
+
 def load_env():
-    env_path = Path(__file__).parent / ".env"
-    if not env_path.exists():
-        env_path = Path(__file__).parent.parent / ".env"
-    
-    if env_path.exists():
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    os.environ[k.strip()] = v.strip()
+    return app_config.load_env()
+
 
 load_env()
 TOKEN = os.getenv("UANALYZE_TOKEN", "")

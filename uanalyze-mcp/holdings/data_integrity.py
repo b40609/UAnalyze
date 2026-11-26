@@ -44,6 +44,9 @@ DAILY_FRESHNESS_TABLES: tuple[str, ...] = (
     "market_stats",
 )
 
+# 美股 SEC 財報最新申報日超過這個天數沒動就警示（季報節奏約 90 天，留緩衝）
+SEC_FILED_MAX_AGE_DAYS = 100
+
 # 台股漲跌幅限制：2015-06-01 起 10%，之前 7%
 LIMIT_CHANGE_DATE = "2015-06-01"
 LIMIT_PCT_POST = 10.0
@@ -415,10 +418,42 @@ def check_table_freshness(
     except Exception:
         pass
 
+    # 慢更表：美股 SEC 財報不是日更，只看最新申報日有沒有超過一季還沒動（只警示、不擋發佈）
+    sec_latest = None
+    try:
+        r_sec = store.db.execute("SELECT MAX(filed) FROM us_sec_facts").fetchone()
+        sec_latest = r_sec[0] if r_sec else None
+    except Exception:
+        sec_latest = None
+    if sec_latest:
+        try:
+            age = (dt.date.fromisoformat(ref_date) - dt.date.fromisoformat(str(sec_latest)[:10])).days
+        except ValueError:
+            age = None
+        stale = age is not None and age > SEC_FILED_MAX_AGE_DAYS
+        entries.append({
+            "table": "us_sec_facts.filed", "latest_date": str(sec_latest)[:10], "lag_trading_days": None,
+            "status": "warn" if stale else "pass",
+            "detail": (f"最新申報日 {str(sec_latest)[:10]}，距基準日 {age} 天"
+                       + (f"（超過 {SEC_FILED_MAX_AGE_DAYS} 天沒有新申報，請查 SEC 同步是否被擋）" if stale else "")),
+        })
+        if stale:
+            warned.append("us_sec_facts.filed")
+
+    # 最小版新鮮度表：固定列出四張關鍵表的最新日期，每晚寫進 log 與狀態檔（A-04＋B-S3）
+    key_dates: dict[str, str | None] = {}
+    for tbl in ("prices", "margin", "sbl"):
+        try:
+            key_dates[tbl] = store.latest_date(tbl)
+        except Exception:
+            key_dates[tbl] = None
+    key_dates["us_sec_facts.filed"] = str(sec_latest)[:10] if sec_latest else None
+
     overall = _worst(*[e["status"] for e in entries]) if entries else "pass"
     return {
         "status": overall,
         "ref_date": ref_date,
+        "key_dates": key_dates,
         "max_lag_trading_days": eff_max_lag,
         "tables": entries,
         "blocked_tables": blocked,
@@ -483,6 +518,9 @@ def main(argv=None):
             print(f"\n## 日更表新鮮度守衛（基準日 {fr['ref_date']}，容許落後 {fr.get('max_lag_trading_days', 1)} 交易日）：{fr['status']}")
             print(f"- 斷檔告警（block）：{'、'.join(fr['blocked_tables']) or '無'}")
             print(f"- 延遲觀察（warn）：{'、'.join(fr['warned_tables']) or '無'}")
+            kd = fr.get("key_dates") or {}
+            if kd:
+                print("- 關鍵表最新日期：" + "、".join(f"{k} {v or '無資料'}" for k, v in kd.items()))
             for e in fr["tables"]:
                 if e["status"] != "pass":
                     print(f"  - [{e['status'].upper()}] {e['table']}：{e['detail']}")

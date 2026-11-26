@@ -656,6 +656,29 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
     return results
 
 
+EXIT_STALE_NO_PUBLISH = 4  # --publish-if-auto：新鮮度沒通過，沒有發佈
+
+
+def freshness_gate(store: Store | None = None) -> dict:
+    """自動發佈的前置條件：日更表新鮮度不得為 block（任一張日更表落後 >= 2 個交易日）。
+
+    落後 1 個交易日（18:30 時融資融券、借券還沒公布）屬 warn，照常發佈並在 reason 帶出各表日期。
+    檢查本身出錯也視為沒通過（寧可少發一次，不發一份查不出新鮮度的頁面）。
+    """
+    from .data_integrity import check_table_freshness
+
+    try:
+        fr = check_table_freshness(store or Store())
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "status": "error", "reason": f"新鮮度檢查失敗：{e}", "freshness": None}
+    kd = fr.get("key_dates") or {}
+    dates = "、".join(f"{k} {v or '無資料'}" for k, v in kd.items())
+    if fr.get("status") == "block":
+        bad = [f"{e['table']}（{e['detail']}）" for e in fr.get("tables", []) if e.get("status") == "block"]
+        return {"ok": False, "status": "block", "reason": "；".join(bad) or "日更表斷檔", "freshness": fr}
+    return {"ok": True, "status": fr.get("status"), "reason": f"基準日 {fr.get('ref_date')}；{dates}", "freshness": fr}
+
+
 def _run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8")
 
@@ -735,6 +758,12 @@ def main(argv=None):
         cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         if not cfg.get("auto_publish"):
             return 0
+        gate = freshness_gate()
+        if not gate["ok"]:
+            # 資料斷檔時不發佈：朋友看到的頁面不能看起來像今天的、數字卻停在好幾天前
+            print(f"[auto-publish] 新鮮度沒通過，這次不發佈：{gate['reason']}", file=sys.stderr)
+            return EXIT_STALE_NO_PUBLISH
+        print(f"[auto-publish] 新鮮度通過（{gate['reason']}）")
         res = publish_site(CONFIG_PATH, force_public_only=a.public_only, with_research=a.with_research)
         for r in res:
             print(f"[auto-publish] {r['name']} ({r['auth']}) -> slug={r['slug']} ({r['encrypted_kb']} KB)")
