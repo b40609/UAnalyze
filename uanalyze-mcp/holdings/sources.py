@@ -546,9 +546,10 @@ class MarketSource:
         """若命中『於目標資料當日寫入的空回應快取』（例如 18:30 融資融券／借券尚未公布），隔日自動重抓；
         若目標為當日且仍空，移除該空快取，避免晚間重跑被 12 小時快取卡死或隔日轉成永久快取毒化。
         """
-        iso = d.isoformat()
-        fetched_day = str(meta.get("fetched_at") or "")[:10]
-        if d < self.today and meta.get("from_cache") and fetched_day and fetched_day <= iso:
+        fetched_at = str(meta.get("fetched_at") or "")
+        # 「還沒公布」的判定界線：目標日隔天 08:00 之前抓到的空表都不可信（含跨午夜手動重跑，例如 00:30 抓前一日）。
+        publish_safe_after = (d + dt.timedelta(days=1)).isoformat() + "T08:00:00"
+        if d < self.today and meta.get("from_cache") and fetched_at and fetched_at < publish_safe_after:
             return self._get(url, d, force_refresh=True)
         if d >= self.today and hasattr(self.http, "invalidate"):
             self.http.invalidate(url)
