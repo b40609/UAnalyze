@@ -786,10 +786,25 @@ def _compute_single_fin_metrics(
     return out
 
 
-def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """一次讀取本機 market.db，毫秒級組裝全市場 4 碼上市櫃基本面＋月營收＋估值＋籌碼寬表。"""
+def compute_market_fundamentals(
+    store: Store | None = None,
+    *,
+    include_ua_tables: bool = False,
+    ua_tables_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """一次讀取本機 market.db，毫秒級組裝全市場 4 碼上市櫃基本面＋月營收＋估值＋籌碼寬表。
+    include_ua_tables=False（預設）：100% 純官方公開層，確保外部分享零外洩；
+    include_ua_tables=True：額外掛載本機 Phase 1a 優分析 2 張整表欄位（每筆標註 source_tier='ua_private_data'）。
+    """
     store = store or Store()
     names = store.names()
+    ua_mkt_stocks: dict[str, dict[str, Any]] = {}
+    ua_mkt_asof = None
+    if include_ua_tables:
+        from .ua_tables import MARKET_TABLES_DIR, load_market_tables
+        t_data = load_market_tables(ua_tables_dir if ua_tables_dir is not None else MARKET_TABLES_DIR)
+        ua_mkt_stocks = t_data.get("stocks") or {}
+        ua_mkt_asof = t_data.get("asof")
 
     # 1. 全市場 fin_market 分組（按季度舊→新）
     fm_by_code: dict[str, list[dict[str, Any]]] = {}
@@ -916,6 +931,15 @@ def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[s
         }
         rec.update(rv_m)
         rec.update(fn_m)
+        if include_ua_tables and c in ua_mkt_stocks:
+            um = ua_mkt_stocks[c]
+            ov = um.get("order_visibility") or {}
+            rec["ua_market"] = um
+            rec["ua_sub_industry"] = um.get("sub_industry")
+            rec["ua_eps_cagr_est"] = um.get("eps_growth_cagr_est")
+            rec["ua_inv_sales_trend"] = ov.get("inv_sales_trend")
+            rec["ua_rev_trend"] = ov.get("rev_trend")
+            rec["ua_cl_to_rev_pct"] = ov.get("cl_to_rev_pct")
         universe.append(rec)
 
     meta = {
@@ -930,6 +954,9 @@ def compute_market_fundamentals(store: Store | None = None) -> tuple[list[dict[s
         "per_date": per_date,
         "quote_date": q_dates[-1] if q_dates else None,
         "insti_days": len(insti_dates),
+        "ua_tables_enabled": bool(include_ua_tables),
+        "ua_tables_asof": ua_mkt_asof,
+        "ua_tables_matched": sum(1 for x in universe if "ua_market" in x) if include_ua_tables else 0,
     }
     return universe, meta
 
@@ -1084,11 +1111,18 @@ def screen_market_fundamentals(
     only_detailed_fin: bool = False,
     min_cl_qoq: float | None = None,
     require_inv_reversal: bool = False,
+    include_ua_tables: bool = False,
+    ua_tables_dir: Path | None = None,
+    min_ua_eps_cagr: float | None = None,
+    ua_inv_sales_trend: str | None = None,
     limit: int = 20,
 ) -> dict[str, Any]:
     """零外網、毫秒級全市場基本面多策略選股器（自動附 ±20% 梯度＋差一項遺珠 Near-Misses＋族群共振＋選股漏斗透明帳本）。"""
     store = store or Store()
-    universe, meta = compute_market_fundamentals(store)
+    eff_inc_ua = bool(include_ua_tables or min_ua_eps_cagr is not None or ua_inv_sales_trend)
+    universe, meta = compute_market_fundamentals(
+        store, include_ua_tables=eff_inc_ua, ua_tables_dir=ua_tables_dir
+    )
 
     pool = universe
     pre_steps: list[tuple[str, int]] = []
@@ -1121,10 +1155,14 @@ def screen_market_fundamentals(
     if exclude_non_op_trap:
         pool = [x for x in pool if not x.get("non_op_trap")]
         pre_steps.append(("排除本業虧損／業外灌水", len(pool)))
-    # 預設隔離循環／電子通路低 PE 高峰股（除非使用者明確傳 exclude_cyclical_peak=False 或直接查循環／通路產業）
-    _cyc_ind_kw = ("鋼鐵", "塑膠", "航運", "水泥", "造紙", "橡膠", "玻璃", "油電", "電子通路")
+    # 預設隔離循環／電子通路低 PE 高峰股（除非使用者明確傳 exclude_cyclical_peak=False 或直接查循環／通路產業或主題）
+    _cyc_ind_kw = ("鋼鐵", "塑膠", "塑化", "航運", "水泥", "造紙", "橡膠", "玻璃", "油電", "電子通路", "記憶體", "通路")
     if exclude_cyclical_peak is None:
-        eff_exc_cyc = not bool(industry and any(k in industry for k in _cyc_ind_kw))
+        targeted_cyc = bool(
+            (industry and any(k in industry for k in _cyc_ind_kw))
+            or (theme and any(k in theme for k in _cyc_ind_kw))
+        )
+        eff_exc_cyc = not targeted_cyc
     else:
         eff_exc_cyc = bool(exclude_cyclical_peak)
     if eff_exc_cyc:
@@ -1141,6 +1179,10 @@ def screen_market_fundamentals(
     if require_inv_reversal:
         pool = [x for x in pool if x.get("inv_peaked_reversing")]
         pre_steps.append(("存銷比見頂反轉確立", len(pool)))
+    if ua_inv_sales_trend:
+        kw_tr = ua_inv_sales_trend.strip()
+        pool = [x for x in pool if x.get("ua_inv_sales_trend") == kw_tr]
+        pre_steps.append((f"優分析存銷比趨勢為「{kw_tr}」", len(pool)))
 
     st_key = (strategy or "custom").strip().lower()
     st_def = STRATEGIES.get(st_key)
@@ -1165,6 +1207,7 @@ def screen_market_fundamentals(
         ("yield", "現金殖利率下限", ">=", min_yield, "%", False),
         ("foreign_20d", "外資近 20 日買超", ">=", min_foreign_20d, "張", False),
         ("cl_qoq", "合約負債季增率", ">=", min_cl_qoq, "%", False),
+        ("ua_eps_cagr_est", "優分析跨年EPS預估成長", ">=", min_ua_eps_cagr, "%", False),
     ]
     by_rule_key = {r["key"]: i for i, r in enumerate(rules)}
     for k, lbl, op, val, unit, pos_only in extra_specs:
@@ -1444,6 +1487,7 @@ def main(argv=None):
     ap.add_argument("--months", type=int, default=13, help="同步最近幾個月全市場月營收（預設 13，建議 36；設 0 跳過月營收歷史）")
     ap.add_argument("--screen", type=str, default=None, help=f"執行全市場策略選股：{', '.join(STRATEGIES.keys())}, custom")
     ap.add_argument("--industry", type=str, default=None, help="產業別關鍵字過濾")
+    ap.add_argument("--with-ua-tables", action="store_true", help="選股時掛載本機 Phase 1a 優分析 2 張整表（私人本機研究用）")
     ap.add_argument("--stock", type=str, default=None, help="查詢單股全市場基本面體質檔")
     ap.add_argument("--enrich", type=str, default=None, help="Stage B：逗號分隔代號補抓 MOPS 存貨、合約負債與自由現金流")
     ap.add_argument("--limit", type=int, default=20)
@@ -1463,7 +1507,10 @@ def main(argv=None):
         prof = compute_stock_fundamental_profile(store, a.stock)
         print(json.dumps(prof, ensure_ascii=False, indent=2) if a.format == "json" else format_stock_profile_markdown(prof))
     if a.screen:
-        res = screen_market_fundamentals(store, strategy=a.screen, industry=a.industry, limit=a.limit)
+        res = screen_market_fundamentals(
+            store, strategy=a.screen, industry=a.industry,
+            include_ua_tables=a.with_ua_tables, limit=a.limit,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_fundamental_screen_markdown(res))
 
 

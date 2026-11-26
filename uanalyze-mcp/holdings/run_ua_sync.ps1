@@ -1,0 +1,28 @@
+﻿# 優分析選項 A 獨立低頻同步排程（Phase 1a：27 檔共識＋隨頁免費 3 件套＋2 張全市場整表，約 30 動作／16 分鐘）。
+# 設計目的：自 18:30 build.py / run_daily.ps1 拆離，避開 19:00 紙上模擬與使用者看盤時段，降低單裝置登入互擠。
+# 建議 Windows 工作排程器時間：平日 02:30（或使用者非看盤離峰時段）。
+# 手動執行：
+#   pwsh -NoProfile -File uanalyze-mcp\holdings\run_ua_sync.ps1
+#   pwsh -NoProfile -File uanalyze-mcp\holdings\run_ua_sync.ps1 -TablesOnly
+param(
+    [switch]$TablesOnly
+)
+$ErrorActionPreference = 'Continue'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$log = Join-Path $repo 'private\data\ua_sync.log'
+New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
+Set-Location (Join-Path $repo 'uanalyze-mcp')
+"=== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [TablesOnly=$TablesOnly]" | Out-File -Append -Encoding utf8 $log
+if ($TablesOnly) {
+    python -X utf8 -m holdings.ua_sync --tables-only 2>&1 | Out-File -Append -Encoding utf8 $log
+} else {
+    python -X utf8 -m holdings.ua_sync --phase1a 2>&1 | Out-File -Append -Encoding utf8 $log
+}
+$uaCode = $LASTEXITCODE
+"ua_sync exit $uaCode" | Out-File -Append -Encoding utf8 $log
+exit $uaCode

@@ -1,0 +1,543 @@
+"""優分析選項 A Phase 1a：2 張全市場整表（快速選股表＋訂單能見度）與免費隨頁 3 件套解析／儲存層。
+
+設計鐵律：
+1. 全純函式解析、零瀏覽器依賴、100% 離線可測。
+2. 強制讀取回應內的 `column_title` 動態映射匿名欄位（`ua*_cp`），絕不寫死年度（如 2026）；
+   若核心欄位缺失或出現未知 `ua*_cp` 欄位，立即拋出 `UASchemaError`（防優分析改版靜默錯讀）。
+3. 每筆儲存資料一律標記 `source_tier`：
+   - 整表數值、新高名單、同業池 → `ua_private_data`
+   - `guides`（20 步結構摘要）、`stock-questions`（3 大爭議題）→ `ua_private_ai_summary`（強制附未核實警語）
+4. 優分析訂單能見度表僅定位為「全市場粗篩標籤」，絕不取代 MOPS Stage B 原始存貨與合約負債金額。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from .portfolio import PRIVATE
+from .source_tier import TIER_UA_AI, TIER_UA_DATA, UNVERIFIED_AI_NOTICE, tag_record
+
+UA_DIR = PRIVATE / "ua_data"
+MARKET_TABLES_DIR = UA_DIR / "market_tables"
+EXTRAS_DIR = UA_DIR / "extras"
+
+_EPS_GROWTH_TITLE_RE = re.compile(r"^(\d{4})EPS增長率\(估\)$")
+_ANON_COL_RE = re.compile(r"^ua[a-z0-9_]+$", re.I)
+
+EPS_GROWTH_KNOWN_TITLES = {
+    "名稱": "stock_title",
+    "細產業分類": "sub_industry",
+    "3日漲幅(%)": "chg_3d_pct",
+    "5日外資買賣超": "foreign_5d_ua",
+}
+
+ORDER_VISIBILITY_KNOWN_TITLES = {
+    "名稱": "stock_title",
+    "季報公佈日": "report_date",
+    "細產業分類": "sub_industry",
+    "月營收年增率": "rev_yoy_pct",
+    "短期月營收趨勢": "rev_trend",
+    "近12月營收合計年增率": "rev_12m_yoy_pct",
+    "存貨季增率": "inv_qoq_pct",
+    "短期存銷比趨勢": "inv_sales_trend",
+    "合約負債佔營收幾%": "cl_to_rev_pct",
+    "季合約負債季增率": "cl_qoq_pct",
+}
+
+HIGH_RANKING_KNOWN_TITLES = {
+    "名稱": "stock_title",
+    "最新股價(元)": "close",
+    "距離季線(%)": "vs_ma60_pct",
+    "法人是否由賣轉買": "insti_turn_buy",
+    "獲利提示": "profit_hint",
+    "股價淨值比(倍)": "pb",
+    "本益比(倍)": "pe",
+    "現金殖利率(%)": "yield_pct",
+}
+
+
+class UASchemaError(ValueError):
+    """優分析整表 column_title 缺失、核心欄位失蹤或出現未登記匿名代號時拋出。"""
+
+
+def _to_float(v: Any) -> float | None:
+    if v is None or v == "" or v == "--":
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return float(str(v).replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def _to_str(v: Any) -> str | None:
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s or None
+
+
+def _norm_slash_date(v: Any) -> str | None:
+    s = _to_str(v)
+    if not s:
+        return None
+    m = re.match(r"^(\d{4})[/-](\d{1,2})[/-](\d{1,2})", s)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    return s
+
+
+def _extract_column_map(body: dict[str, Any], table_name: str) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """從標準優分析 rankings_table 回應抽離 {col_key: cn_title} 與資料列。"""
+    if not isinstance(body, dict):
+        raise UASchemaError(f"{table_name}：回應非 JSON 物件")
+    data_box = body.get("data")
+    if not isinstance(data_box, dict):
+        raise UASchemaError(f"{table_name}：缺少 data 物件")
+    col_titles_raw = data_box.get("column_title")
+    if not isinstance(col_titles_raw, list) or not col_titles_raw:
+        raise UASchemaError(f"{table_name}：缺少 column_title 欄位定義表，拒絕盲猜匿名欄位")
+    col_map: dict[str, str] = {}
+    for entry in col_titles_raw:
+        if isinstance(entry, dict):
+            for k, v in entry.items():
+                col_map[str(k).strip()] = str(v).strip()
+    rows = data_box.get("data")
+    if not isinstance(rows, list):
+        raise UASchemaError(f"{table_name}：data.data 非清單")
+    return col_map, rows
+
+
+def _check_unknown_row_cols(
+    rows: list[dict[str, Any]],
+    col_map: dict[str, str],
+    table_name: str,
+    *,
+    strict: bool,
+) -> list[str]:
+    """檢查資料列是否出現 column_title 未宣告之未知匿名代號（ua*_cp）。"""
+    unknown: set[str] = set()
+    for r in rows[:20]:
+        if not isinstance(r, dict):
+            continue
+        for k in r.keys():
+            if k in ("stock_title", "stock_code", "stock_name"):
+                continue
+            if _ANON_COL_RE.match(k) and k not in col_map:
+                unknown.add(k)
+    unknown_list = sorted(unknown)
+    if unknown_list and strict:
+        raise UASchemaError(f"{table_name}：偵測到未在 column_title 宣告之未知匿名欄位 {unknown_list}")
+    return unknown_list
+
+
+def parse_eps_growth_rankings(body: dict[str, Any], *, strict: bool = True) -> dict[str, Any]:
+    """解析快速選股表 `EPSGrowthRankings`（依 column_title 動態解碼年度 EPS 成長率與細產業分類）。"""
+    col_map, rows = _extract_column_map(body, "EPSGrowthRankings")
+    unknown_row_cols = _check_unknown_row_cols(rows, col_map, "EPSGrowthRankings", strict=strict)
+
+    key_for_field: dict[str, str] = {}
+    growth_year_cols: dict[str, str] = {}  # year -> col_key
+    unknown_titles: list[str] = []
+
+    for col_k, title in col_map.items():
+        if title in EPS_GROWTH_KNOWN_TITLES:
+            key_for_field[EPS_GROWTH_KNOWN_TITLES[title]] = col_k
+            continue
+        m_yr = _EPS_GROWTH_TITLE_RE.match(title)
+        if m_yr:
+            growth_year_cols[m_yr.group(1)] = col_k
+            continue
+        unknown_titles.append(f"{col_k}:{title}")
+
+    if "sub_industry" not in key_for_field or not growth_year_cols:
+        raise UASchemaError(
+            f"EPSGrowthRankings：缺少核心欄位（需含『細產業分類』與至少一欄『YYYYEPS增長率(估)』），實得 {col_map}"
+        )
+    if unknown_titles and strict:
+        raise UASchemaError(f"EPSGrowthRankings：偵測到未預期欄位標題 {unknown_titles}，請先更新 schema 對應表")
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        code = _to_str(r.get("stock_code"))
+        if not code:
+            continue
+        g_map: dict[str, float] = {}
+        for yr in sorted(growth_year_cols.keys()):
+            val = _to_float(r.get(growth_year_cols[yr]))
+            if val is not None:
+                g_map[yr] = round(val, 2)
+        rec: dict[str, Any] = {
+            "code": code,
+            "name": _to_str(r.get("stock_name")) or "",
+            "sub_industry": _to_str(r.get(key_for_field["sub_industry"])),
+            "chg_3d_pct": _to_float(r.get(key_for_field.get("chg_3d_pct", ""))),
+            "foreign_5d_ua": _to_float(r.get(key_for_field.get("foreign_5d_ua", ""))),
+            "eps_growth_est": g_map,
+        }
+        parsed[code] = tag_record(rec, TIER_UA_DATA)
+
+    return {
+        "table": "EPSGrowthRankings",
+        "column_map": col_map,
+        "growth_years": sorted(growth_year_cols.keys()),
+        "count": len(parsed),
+        "unknown_columns": unknown_row_cols + unknown_titles,
+        "stocks": parsed,
+    }
+
+
+def parse_order_visibility_rankings(body: dict[str, Any], *, strict: bool = True) -> dict[str, Any]:
+    """解析訂單能見度全市場整表 `OrderVisibilitySingleRankings`（粗篩標籤，不取代 MOPS Stage B 原始金額）。"""
+    col_map, rows = _extract_column_map(body, "OrderVisibilitySingleRankings")
+    unknown_row_cols = _check_unknown_row_cols(rows, col_map, "OrderVisibilitySingleRankings", strict=strict)
+
+    key_for_field: dict[str, str] = {}
+    unknown_titles: list[str] = []
+    for col_k, title in col_map.items():
+        if title in ORDER_VISIBILITY_KNOWN_TITLES:
+            key_for_field[ORDER_VISIBILITY_KNOWN_TITLES[title]] = col_k
+        else:
+            unknown_titles.append(f"{col_k}:{title}")
+
+    required = ("sub_industry", "inv_qoq_pct", "inv_sales_trend", "cl_to_rev_pct", "cl_qoq_pct")
+    missing_req = [f for f in required if f not in key_for_field]
+    if missing_req:
+        raise UASchemaError(f"OrderVisibilitySingleRankings：缺少核心欄位 {missing_req}，實得 {col_map}")
+    if unknown_titles and strict:
+        raise UASchemaError(f"OrderVisibilitySingleRankings：偵測到未預期欄位標題 {unknown_titles}，請先更新 schema 對應表")
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        code = _to_str(r.get("stock_code"))
+        if not code:
+            continue
+        rec: dict[str, Any] = {
+            "code": code,
+            "name": _to_str(r.get("stock_name")) or "",
+            "report_date": _norm_slash_date(r.get(key_for_field.get("report_date", ""))),
+            "sub_industry": _to_str(r.get(key_for_field["sub_industry"])),
+            "rev_yoy_pct": _to_float(r.get(key_for_field.get("rev_yoy_pct", ""))),
+            "rev_trend": _to_str(r.get(key_for_field.get("rev_trend", ""))),
+            "rev_12m_yoy_pct": _to_float(r.get(key_for_field.get("rev_12m_yoy_pct", ""))),
+            "inv_qoq_pct": _to_float(r.get(key_for_field["inv_qoq_pct"])),
+            "inv_sales_trend": _to_str(r.get(key_for_field["inv_sales_trend"])),
+            "cl_to_rev_pct": _to_float(r.get(key_for_field["cl_to_rev_pct"])),
+            "cl_qoq_pct": _to_float(r.get(key_for_field["cl_qoq_pct"])),
+            "role_note": "全市場粗篩標籤（原始存貨與合約負債金額仍以 MOPS Stage B 為準）",
+        }
+        parsed[code] = tag_record(rec, TIER_UA_DATA)
+
+    return {
+        "table": "OrderVisibilitySingleRankings",
+        "column_map": col_map,
+        "count": len(parsed),
+        "unknown_columns": unknown_row_cols + unknown_titles,
+        "stocks": parsed,
+    }
+
+
+def parse_high_rankings(body: dict[str, Any], *, label: str = "120High", strict: bool = False) -> list[dict[str, Any]]:
+    """解析快速選股表同頁順收之 120／240 日創新高名單（零額外頁面動作）。"""
+    col_map, rows = _extract_column_map(body, label)
+    _check_unknown_row_cols(rows, col_map, label, strict=strict)
+    key_for_field: dict[str, str] = {}
+    for col_k, title in col_map.items():
+        if title in HIGH_RANKING_KNOWN_TITLES:
+            key_for_field[HIGH_RANKING_KNOWN_TITLES[title]] = col_k
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        code = _to_str(r.get("stock_code"))
+        if not code:
+            continue
+        item = {
+            "code": code,
+            "name": _to_str(r.get("stock_name")) or "",
+            "close": _to_float(r.get(key_for_field.get("close", ""))),
+            "vs_ma60_pct": _to_float(r.get(key_for_field.get("vs_ma60_pct", ""))),
+            "insti_turn_buy": _to_str(r.get(key_for_field.get("insti_turn_buy", ""))),
+            "profit_hint": _to_str(r.get(key_for_field.get("profit_hint", ""))),
+            "pb": _to_float(r.get(key_for_field.get("pb", ""))),
+            "pe": _to_float(r.get(key_for_field.get("pe", ""))),
+            "yield_pct": _to_float(r.get(key_for_field.get("yield_pct", ""))),
+        }
+        out.append(tag_record(item, TIER_UA_DATA))
+    return out
+
+
+# ── 免費隨頁附帶 3 件套解析（零額外動作） ──────────────────────────────────
+
+def parse_guides(body: dict[str, Any], code: str) -> dict[str, Any] | None:
+    """解析 `/api/guides/{code}`：萃取 3 階段 20 步結構標題與簡短重點（不轉載長篇原稿），標註第三方 AI 摘要。"""
+    if not isinstance(body, dict):
+        return None
+    stages_raw = (body.get("data") or {}).get("stages")
+    if not isinstance(stages_raw, list) or not stages_raw:
+        return None
+    stages_out = []
+    total_steps = 0
+    for st in stages_raw:
+        if not isinstance(st, dict):
+            continue
+        steps_out = []
+        for step in st.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            meta = step.get("metadata") or {}
+            refs = meta.get("ref") or []
+            # 僅留存標題、引導問句與極精簡重點前綴（<= 160 字），不搬運長篇專有文章
+            snippet = ""
+            if refs and isinstance(refs, list) and isinstance(refs[0], dict):
+                raw_c = str(refs[0].get("content") or "").strip().splitlines()
+                if raw_c:
+                    snippet = raw_c[0].strip()[:160]
+            steps_out.append({
+                "id": step.get("id"),
+                "name": _to_str(step.get("name")) or "",
+                "question": _to_str(meta.get("question")),
+                "snippet": snippet or None,
+            })
+            total_steps += 1
+        stages_out.append({
+            "id": st.get("id"),
+            "name": _to_str(st.get("name")) or "",
+            "steps": steps_out,
+        })
+    return tag_record({
+        "code": str(code),
+        "total_steps": total_steps,
+        "stages": stages_out,
+    }, TIER_UA_AI)
+
+
+def parse_stock_questions(body: dict[str, Any], code: str) -> dict[str, Any] | None:
+    """解析 `/api/stock-questions?stock_code={code}`：萃取 3 大核心爭議題，強制標註第三方 AI 摘要（未核實）。"""
+    if not isinstance(body, dict):
+        return None
+    d = body.get("data")
+    if not isinstance(d, dict):
+        return None
+    qs = [str(x).strip() for x in (d.get("questions") or []) if str(x).strip()]
+    if not qs:
+        return None
+    return tag_record({
+        "code": str(d.get("stock_code") or code),
+        "analyzed_at": _to_str(d.get("analyzed_at")),
+        "questions": qs,
+    }, TIER_UA_AI)
+
+
+def parse_stock_pool(body: dict[str, Any], code: str) -> dict[str, Any] | None:
+    """解析 `/StockComparisonStockPool/{code}`：萃取細分主產業、直接同業與子概念池（結構化資料）。"""
+    if not isinstance(body, dict):
+        return None
+    d = body.get("data")
+    if not isinstance(d, dict):
+        return None
+    peers = [str(x).strip() for x in (d.get("data") or []) if str(x).strip()]
+    main_peers = [str(x).strip() for x in (d.get("main_industry_peers") or []) if str(x).strip()]
+    sub_inds = []
+    for si in d.get("sub_industries") or []:
+        if isinstance(si, dict) and si.get("name"):
+            sub_inds.append({
+                "name": str(si["name"]).strip(),
+                "stocks": [str(x).strip() for x in (si.get("stocks") or []) if str(x).strip()],
+            })
+    if not peers and not main_peers and not sub_inds:
+        return None
+    return tag_record({
+        "code": str(d.get("stock_code") or code),
+        "name": _to_str(d.get("stock_name")) or "",
+        "main_industry": _to_str(d.get("main_industry")),
+        "peers": peers,
+        "main_industry_peers": main_peers,
+        "sub_industries": sub_inds,
+    }, TIER_UA_DATA)
+
+
+# ── 合併寫入與查詢 ─────────────────────────────────────────────────────────
+
+def compute_eps_growth_cagr(
+    eps_growth_est: dict[str, float] | None,
+    *,
+    asof_year: int | None = None,
+    max_years: int = 3,
+) -> tuple[float | None, list[str]]:
+    """從快速選股表的未來各年 EPS 增長率（%），計算真正前瞻年度（year > asof_year）之幾何平均年化增長率（%）。
+
+    數學口徑對齊 card.py：
+      EPS(Y0+3) / EPS(Y0) = (1 + g_{Y0+1}) * (1 + g_{Y0+2}) * (1 + g_{Y0+3})
+    因此必須嚴格排除 year <= asof_year（例如 2026 年底時 g_2026 屬 2025->2026 成長，不可與 TTM EPS 重複計算）。
+    """
+    if not eps_growth_est:
+        return None, []
+    ref_y = asof_year if asof_year is not None else dt.date.today().year
+    items = sorted(
+        (
+            (yr, float(v))
+            for yr, v in eps_growth_est.items()
+            if str(yr).isdigit() and int(yr) > ref_y and v is not None and float(v) > -95.0
+        ),
+        key=lambda x: int(x[0]),
+    )
+    if not items:
+        return None, []
+    picked = items[:max_years]
+    prod = 1.0
+    for _, g_pct in picked:
+        prod *= 1.0 + g_pct / 100.0
+    if prod <= 0:
+        return None, [yr for yr, _ in picked]
+    cagr_pct = round((prod ** (1.0 / len(picked)) - 1.0) * 100.0, 1)
+    return cagr_pct, [yr for yr, _ in picked]
+
+
+def merge_and_save_market_tables(
+    asof: str,
+    eps_parsed: dict[str, Any] | None,
+    ov_parsed: dict[str, Any] | None,
+    *,
+    high120: list[dict[str, Any]] | None = None,
+    high240: list[dict[str, Any]] | None = None,
+    tables_dir: Path = MARKET_TABLES_DIR,
+) -> dict[str, Any]:
+    """合併 2 張全市場整表與新高名單並落地 `latest.json` 與 `{asof}.json`（全部帶 source_tier）。"""
+    eps_stocks = (eps_parsed or {}).get("stocks") or {}
+    ov_stocks = (ov_parsed or {}).get("stocks") or {}
+    hi120_set = {x["code"] for x in (high120 or []) if x.get("code")}
+    hi240_set = {x["code"] for x in (high240 or []) if x.get("code")}
+
+    all_codes = sorted(set(eps_stocks.keys()) | set(ov_stocks.keys()))
+    asof_year = int(asof[:4]) if (asof and len(asof) >= 4 and asof[:4].isdigit()) else dt.date.today().year
+    merged_stocks: dict[str, dict[str, Any]] = {}
+    for code in all_codes:
+        er = eps_stocks.get(code) or {}
+        orr = ov_stocks.get(code) or {}
+        g_est = er.get("eps_growth_est") or {}
+        cagr_3y, cagr_yrs = compute_eps_growth_cagr(g_est, asof_year=asof_year, max_years=3)
+        rec: dict[str, Any] = {
+            "code": code,
+            "name": er.get("name") or orr.get("name") or "",
+            "asof": asof,
+            "sub_industry": er.get("sub_industry") or orr.get("sub_industry"),
+            "eps_growth_est": g_est,
+            "eps_growth_cagr_est": cagr_3y,
+            "eps_growth_cagr_years": cagr_yrs,
+            "chg_3d_pct": er.get("chg_3d_pct"),
+            "foreign_5d_ua": er.get("foreign_5d_ua"),
+            "is_120d_high": code in hi120_set,
+            "is_240d_high": code in hi240_set,
+            "order_visibility": {
+                "report_date": orr.get("report_date"),
+                "rev_yoy_pct": orr.get("rev_yoy_pct"),
+                "rev_trend": orr.get("rev_trend"),
+                "rev_12m_yoy_pct": orr.get("rev_12m_yoy_pct"),
+                "inv_qoq_pct": orr.get("inv_qoq_pct"),
+                "inv_sales_trend": orr.get("inv_sales_trend"),
+                "cl_to_rev_pct": orr.get("cl_to_rev_pct"),
+                "cl_qoq_pct": orr.get("cl_qoq_pct"),
+                "role_note": "全市場粗篩標籤（原始存貨與合約負債金額仍以 MOPS Stage B 為準）",
+                "source_tier": TIER_UA_DATA,
+            } if orr else None,
+        }
+        merged_stocks[code] = tag_record(rec, TIER_UA_DATA)
+
+    payload = tag_record({
+        "asof": asof,
+        "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "schema_version": "phase1a_v1",
+        "eps_growth_count": len(eps_stocks),
+        "eps_growth_years": (eps_parsed or {}).get("growth_years") or [],
+        "order_visibility_count": len(ov_stocks),
+        "high_120_codes": sorted(hi120_set),
+        "high_240_codes": sorted(hi240_set),
+        "total_codes": len(merged_stocks),
+        "stocks": merged_stocks,
+    }, TIER_UA_DATA)
+
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    (tables_dir / f"{asof}.json").write_text(blob, encoding="utf-8")
+    (tables_dir / "latest.json").write_text(blob, encoding="utf-8")
+    return payload
+
+
+def load_market_tables(tables_dir: Path = MARKET_TABLES_DIR) -> dict[str, Any]:
+    """讀取最新全市場優分析 2 張整表快取；不存在時回傳空字典。"""
+    f = Path(tables_dir) / "latest.json"
+    if not f.exists():
+        return {}
+    try:
+        j = json.loads(f.read_text(encoding="utf-8"))
+        return j if isinstance(j, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_ua_market_row(code: str, *, tables_dir: Path = MARKET_TABLES_DIR) -> dict[str, Any] | None:
+    """查單一代號之優分析全市場整表資料。"""
+    j = load_market_tables(tables_dir)
+    stocks = j.get("stocks") or {}
+    row = stocks.get(str(code).strip())
+    return dict(row) if isinstance(row, dict) else None
+
+
+def save_stock_extras(
+    code: str,
+    *,
+    guides: dict[str, Any] | None = None,
+    questions: dict[str, Any] | None = None,
+    pool: dict[str, Any] | None = None,
+    asof: str | None = None,
+    extras_dir: Path = EXTRAS_DIR,
+) -> dict[str, Any] | None:
+    """儲存單股免費隨頁附帶 3 件套（guides / stock-questions / StockComparisonStockPool）。"""
+    if not any((guides, questions, pool)):
+        return None
+    code = str(code).strip()
+    extras_dir = Path(extras_dir)
+    extras_dir.mkdir(parents=True, exist_ok=True)
+    p = extras_dir / f"{code}.json"
+    cur: dict[str, Any] = {}
+    if p.exists():
+        try:
+            cur = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cur = {}
+    cur["code"] = code
+    cur["asof"] = asof or dt.date.today().isoformat()
+    cur["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    cur["source_tier"] = TIER_UA_DATA
+    if guides:
+        cur["guides"] = guides
+    if questions:
+        cur["questions"] = questions
+    if pool:
+        cur["peer_pool"] = pool
+    # 若任一區塊屬第三方 AI 摘要，頂層加註未核實警語方便消費端一眼辨識
+    if cur.get("guides") or cur.get("questions"):
+        cur["ai_summary_notice"] = UNVERIFIED_AI_NOTICE
+    p.write_text(json.dumps(cur, ensure_ascii=False, indent=1), encoding="utf-8")
+    return cur
+
+
+def load_ua_extras(code: str, *, extras_dir: Path = EXTRAS_DIR) -> dict[str, Any] | None:
+    """讀取單股免費隨頁附帶 3 件套快取。"""
+    p = Path(extras_dir) / f"{str(code).strip()}.json"
+    if not p.exists():
+        return None
+    try:
+        j = json.loads(p.read_text(encoding="utf-8"))
+        return j if isinstance(j, dict) else None
+    except (OSError, ValueError):
+        return None

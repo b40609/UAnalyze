@@ -29,6 +29,19 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .portfolio import PRIVATE
+from .source_tier import TIER_UA_DATA
+from .ua_tables import (
+    EXTRAS_DIR,
+    MARKET_TABLES_DIR,
+    merge_and_save_market_tables,
+    parse_eps_growth_rankings,
+    parse_guides,
+    parse_high_rankings,
+    parse_order_visibility_rankings,
+    parse_stock_pool,
+    parse_stock_questions,
+    save_stock_extras,
+)
 
 UA_DIR = PRIVATE / "ua_data"
 
@@ -242,8 +255,21 @@ class UABrowser:
         self.dismiss_overlays()
         return self.got[n0:]
 
-    def pick_stock(self, code: str, want: tuple[str, ...], timeout_s: int = 25) -> dict[str, dict]:
-        """在頁面上方的股票搜尋框輸入代號並選取，等頁面自己要回 want 裡的資料。回傳 {名稱: body}。"""
+    def pick_stock(
+        self,
+        code: str,
+        want: tuple[str, ...],
+        timeout_s: int = 25,
+        *,
+        purpose: str | None = None,
+        capture_extras: bool = True,
+    ) -> dict[str, dict]:
+        """在頁面上方的股票搜尋框輸入代號並選取，等頁面自己要回 want 裡的資料。回傳 {名稱: body}。
+
+        - purpose：寫入 ua_access_log.csv 之動態用途說明（修補舊版寫死用途字串問題）。
+        - capture_extras=True：零額外頁面動作，同次掃描本頁自動載入之 guides／stock-questions／StockComparisonStockPool，
+          回傳於 found["_extras"]（不等待、不增請求）。
+        """
         self._pace()
         n0 = len(self.got)
         self.dismiss_overlays()
@@ -261,7 +287,7 @@ class UABrowser:
             opt.click()
         except Exception:  # noqa: BLE001  沒有下拉選單就按 Enter
             box.press("Enter")
-        found: dict[str, dict] = {}
+        found: dict[str, Any] = {}
 
         def scan(items):
             for g in items:
@@ -276,17 +302,55 @@ class UABrowser:
         if len(found) < len(want):
             # 頁面會記住上次看的股票：開頁時已經載入這檔，再選同一檔不會重新要資料，改用這次工作期間的最新一份
             scan(self.got[:n0] + self.got[n0:])
+
+        if capture_extras:
+            extras_raw: dict[str, Any] = {}
+
+            def _scan_extras(items):
+                for g in items:
+                    u = g.get("url") or ""
+                    b = g.get("body")
+                    if b is None:
+                        continue
+                    if f"/api/guides/{code}" in u:
+                        extras_raw["guides"] = b
+                    elif "/api/stock-questions" in u and f"stock_code={code}" in u:
+                        extras_raw["questions"] = b
+                    elif f"/StockComparisonStockPool/{code}" in u:
+                        extras_raw["pool"] = b
+
+            _scan_extras(self.got[n0:])
+            if len(extras_raw) < 3:
+                # 頁面預設已載入同一檔時不重發請求，改依精確代號 URL 由稍早回應補齊（不跨股票污染）
+                earlier: dict[str, Any] = {}
+                for g in self.got[:n0]:
+                    u = g.get("url") or ""
+                    b = g.get("body")
+                    if b is None:
+                        continue
+                    if "guides" not in extras_raw and f"/api/guides/{code}" in u:
+                        earlier["guides"] = b
+                    elif "questions" not in extras_raw and "/api/stock-questions" in u and f"stock_code={code}" in u:
+                        earlier["questions"] = b
+                    elif "pool" not in extras_raw and f"/StockComparisonStockPool/{code}" in u:
+                        earlier["pool"] = b
+                extras_raw.update(earlier)
+            if extras_raw:
+                found["_extras"] = extras_raw
+
         count_page(self.st)
-        log_access(self.page.url, f"切換股票 {code}（頁面自己載入法人共識）")
+        log_access(self.page.url, purpose or f"切換股票 {code}（頁面載入：{', '.join(want)}）")
         self._after(f"切換股票 {code}")
         return found
 
 
-# ── 法人共識解析（格式照 2026-11-21 實測） ─────────────────────────────
+# ── 法人共識與 Phase 1a 全市場整表（格式照 2026-11-21／11-27 實測） ────────
 
 ANNUAL = "EPSRevenueConsensusEstimate"
 QUARTER = "QEPSRevenueConsensusEstimateRoute"
 CONSENSUS_PAGE = HOME + "/32845"
+QUICK_SCREEN_PAGE = HOME + "/42769"
+ORDER_VISIBILITY_PAGE = HOME + "/41648"
 
 
 def _series(body: dict) -> dict[str, dict]:
@@ -326,7 +390,103 @@ def parse_consensus(annual: dict | None, quarterly: dict | None, src: str) -> di
     out["q_revenue_m"] = _keep(q.get("Revenue_5QuartersEstimated", {}), 1, _qk)
     if not out["est_date"] and not any(k.endswith("f") for k in out["eps"]):
         out["note"] = "沒有法人預估"
+    out["source_tier"] = TIER_UA_DATA
     return out
+
+
+def _persist_captured_extras(code: str, extras_raw: dict[str, Any] | None, asof: str, extras_dir: Path = EXTRAS_DIR) -> bool:
+    if not extras_raw:
+        return False
+    g = parse_guides(extras_raw.get("guides"), code) if extras_raw.get("guides") else None
+    q = parse_stock_questions(extras_raw.get("questions"), code) if extras_raw.get("questions") else None
+    p = parse_stock_pool(extras_raw.get("pool"), code) if extras_raw.get("pool") else None
+    saved = save_stock_extras(code, guides=g, questions=q, pool=p, asof=asof, extras_dir=extras_dir)
+    return saved is not None
+
+
+def sync_market_tables(
+    browser: UABrowser | None = None,
+    *,
+    log=print,
+    tables_dir: Path = MARKET_TABLES_DIR,
+) -> dict[str, Any]:
+    """Phase 1a 全市場 2 張整表同步（僅 2 個頁面動作）：
+    1. 開快速選股表（/42769）→ 收 EPSGrowthRankings ＋ 同頁 120/240 日新高名單；
+    2. 開訂單能見度（/41648）→ 收 OrderVisibilitySingleRankings。
+    """
+    today = dt.date.today().isoformat()
+    eps_body = ov_body = hi120_body = hi240_body = None
+    err = None
+
+    def _run_with(b: UABrowser):
+        nonlocal eps_body, ov_body, hi120_body, hi240_body
+        got_qs = b.open(QUICK_SCREEN_PAGE, "Phase1a整表同步：開快速選股表(42769)", wait_ms=5000)
+        for g in got_qs:
+            u, body = g.get("url") or "", g.get("body")
+            if body is None:
+                continue
+            if "/EPSGrowthRankings" in u:
+                eps_body = body
+            elif "/DynamicTable2_120HighRankings" in u:
+                hi120_body = body
+            elif "/DynamicTable2_240HighRankings" in u:
+                hi240_body = body
+        got_ov = b.open(ORDER_VISIBILITY_PAGE, "Phase1a整表同步：開訂單能見度(41648)", wait_ms=5000)
+        for g in got_ov:
+            u, body = g.get("url") or "", g.get("body")
+            if body is not None and "/OrderVisibilitySingleRankings" in u:
+                ov_body = body
+
+    try:
+        if browser is not None:
+            _run_with(browser)
+        else:
+            with UABrowser() as b:
+                _run_with(b)
+    except Blocked as e:
+        err = str(e)
+    except Exception as e:  # noqa: BLE001
+        err = f"{type(e).__name__}: {str(e).splitlines()[0][:180]}"
+
+    eps_parsed = ov_parsed = None
+    hi120 = hi240 = None
+    if not err:
+        try:
+            if eps_body is not None:
+                eps_parsed = parse_eps_growth_rankings(eps_body, strict=True)
+            if ov_body is not None:
+                ov_parsed = parse_order_visibility_rankings(ov_body, strict=True)
+            if hi120_body is not None:
+                hi120 = parse_high_rankings(hi120_body, label="DynamicTable2_120HighRankings", strict=False)
+            if hi240_body is not None:
+                hi240 = parse_high_rankings(hi240_body, label="DynamicTable2_240HighRankings", strict=False)
+        except Exception as e:  # noqa: BLE001  含 UASchemaError：改版時主動回報，不靜默寫壞檔
+            err = f"{type(e).__name__}: {str(e)[:220]}"
+
+    summary: dict[str, Any] = {
+        "at": dt.datetime.now().isoformat(timespec="seconds"),
+        "asof": today,
+        "eps_growth_count": (eps_parsed or {}).get("count", 0),
+        "order_visibility_count": (ov_parsed or {}).get("count", 0),
+        "total_codes": 0,
+        "error": err,
+    }
+    if not err and (eps_parsed or ov_parsed):
+        saved = merge_and_save_market_tables(
+            today, eps_parsed, ov_parsed, high120=hi120, high240=hi240, tables_dir=tables_dir
+        )
+        summary["total_codes"] = saved["total_codes"]
+    elif not err:
+        summary["error"] = "未擷取到 EPSGrowthRankings 或 OrderVisibilitySingleRankings 回應"
+
+    st = load_state()
+    st["last_tables_sync"] = summary
+    save_state(st)
+    log(
+        f"Phase1a 整表同步：成長率 {summary['eps_growth_count']} 檔、訂單能見度 {summary['order_visibility_count']} 檔、"
+        f"合併 {summary['total_codes']} 檔{('；錯誤：' + summary['error']) if summary['error'] else ''}"
+    )
+    return summary
 
 
 def merge_snapshot(path: Path, asof: str, stocks: dict[str, dict]) -> dict:
@@ -351,23 +511,43 @@ def holding_codes() -> list[str]:
     return sorted(h.code for h in universe(Store().names()) if h.market in ("sii", "otc"))
 
 
-def sync(codes: list[str] | None = None, log=print) -> dict:
-    """每日：開法人預估頁一次，搜尋框依序切換持股，收頁面載入的年度與季度共識。"""
+def sync(
+    codes: list[str] | None = None,
+    log=print,
+    *,
+    include_tables: bool = False,
+    extras_dir: Path = EXTRAS_DIR,
+    tables_dir: Path = MARKET_TABLES_DIR,
+) -> dict:
+    """每日同步：開法人預估頁一次，搜尋框依序切換持股收年度與季度共識，並零額外動作順收免費隨頁 3 件套。
+    include_tables=True 時為 Phase 1a 完整同步（同次瀏覽器工作加跑 2 張全市場整表，僅多 +2 動作）。
+    """
     codes = codes or holding_codes()
     today = dt.date.today().isoformat()
     src = f"優分析 法人共識（{today} ua_sync 在瀏覽器內收頁面載入的 {ANNUAL}、{QUARTER}）"
     res: dict[str, dict] = {}
     missing: list[str] = []
+    extras_saved = 0
+    tables_res: dict[str, Any] | None = None
     err = None
     try:
         with UABrowser() as b:
+            if include_tables:
+                tables_res = sync_market_tables(browser=b, log=log, tables_dir=tables_dir)
             b.open(CONSENSUS_PAGE, "每日同步：開法人預估頁")
             for c in codes:
-                found = b.pick_stock(c, (ANNUAL, QUARTER))
+                found = b.pick_stock(
+                    c,
+                    (ANNUAL, QUARTER),
+                    purpose=f"每日同步：切換股票 {c}（共識＋隨頁免費3件套）",
+                    capture_extras=True,
+                )
                 if ANNUAL in found:
                     res[c] = parse_consensus(found.get(ANNUAL), found.get(QUARTER), src)
                 else:
                     missing.append(c)
+                if _persist_captured_extras(c, found.get("_extras"), today, extras_dir=extras_dir):
+                    extras_saved += 1
                 log(f"  {c}：{'完成' if c in res else '沒拿到'}")
     except Blocked as e:
         err = str(e)
@@ -376,11 +556,19 @@ def sync(codes: list[str] | None = None, log=print) -> dict:
     if res:
         merge_snapshot(UA_DIR / f"{today}.json", today, res)
     st = load_state()
-    st["last_sync"] = {"at": dt.datetime.now().isoformat(timespec="seconds"), "ok": len(res), "missing": missing,
-                       "error": err}
+    st["last_sync"] = {
+        "at": dt.datetime.now().isoformat(timespec="seconds"),
+        "ok": len(res),
+        "missing": missing,
+        "extras_saved": extras_saved,
+        "tables": tables_res,
+        "error": err,
+    }
     save_state(st)
-    log(f"優分析同步：{len(res)} 檔完成，{len(missing)} 檔沒拿到{('：' + '、'.join(missing)) if missing else ''}"
-        f"{('；' + err) if err else ''}")
+    log(
+        f"優分析同步：{len(res)} 檔完成（順收隨頁3件套 {extras_saved} 檔），{len(missing)} 檔沒拿到"
+        f"{('：' + '、'.join(missing)) if missing else ''}{('；' + err) if err else ''}"
+    )
     return st["last_sync"]
 
 
@@ -468,13 +656,22 @@ def main(argv=None):
     g.add_argument("--login", action="store_true")
     g.add_argument("--check", action="store_true")
     g.add_argument("--explore", metavar="URL")
-    g.add_argument("--sync", nargs="*", metavar="CODE", help="每日同步；不給代號就跑全部持股")
+    g.add_argument("--sync", nargs="*", metavar="CODE", help="每日同步持股共識（零額外動作順收免費3件套）；不給代號就跑全部持股")
+    g.add_argument("--phase1a", nargs="*", metavar="CODE", help="Phase 1a 完整低頻同步：2 張全市場整表＋持股共識與免費3件套")
+    g.add_argument("--tables-only", action="store_true", help="僅同步 Phase 1a 之 2 張全市場整表（2 個頁面動作）")
     ap.add_argument("--purpose", default="探勘：記下頁面載入的 JSON")
     a = ap.parse_args(argv)
     if a.login:
         return 0 if login() else 1
     if a.check:
         return 0 if check() else 1
+    if a.tables_only:
+        r = sync_market_tables()
+        return 0 if not r.get("error") else 1
+    if a.phase1a is not None:
+        r = sync(a.phase1a or None, include_tables=True)
+        t_err = (r.get("tables") or {}).get("error")
+        return 0 if (not r["error"] and not t_err) else 1
     if a.sync is not None:
         r = sync(a.sync or None)
         return 0 if not r["error"] else 1

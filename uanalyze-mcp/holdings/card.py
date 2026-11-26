@@ -29,7 +29,9 @@ from .ontology import (
     dcf_fcf_calibrated_breakdown,
 )
 from .portfolio import PRIVATE
-from .store import Store
+from .source_tier import TIER_UA_DATA, UNVERIFIED_AI_NOTICE
+from .store import DEFAULT_DB, Store
+from .ua_tables import EXTRAS_DIR, MARKET_TABLES_DIR, load_ua_extras, load_ua_market_row
 
 R, GT = 0.10, 0.02            # 折現率、永續成長率（方法庫第 19 節）
 G2_HIGH, G2_LOW = 0.05, 0.02  # 第 6～10 年成長率
@@ -944,10 +946,101 @@ def _load_regime_context() -> dict | None:
         return None
 
 
-def build_card(code: str, store: Store | None = None, ua: dict | None = None, m: dict | None = None,
-               ind_cache: dict | None = None) -> dict:
+def evaluate_card_completeness(c: dict, m: dict | None) -> dict:
+    """必填欄位契約檢查：明確列出體檢卡缺失項（gaps[]）與 complete/incomplete 狀態，絕不偽裝完整。"""
+    code = c.get("code") or ""
+    d = c.get("dcf") or {}
+    p = c.get("pe_pos") or {}
+    rev = c.get("revenue") or {}
+    required_checks = [
+        ("close", "最新收盤價", c.get("close") is not None, "執行 holdings.update 同步行情"),
+        ("ma240", "240 日還原年線", _mv(m, "vs_ma240") is not None, f"執行 python -X utf8 -m holdings.card {code} --ensure-k 補齊 13 個月公開日 K"),
+        ("earnings", "近四季獲利（EPS／季報）", (c.get("ttm_eps") is not None) or bool(c.get("fin_market")), "執行 holdings.fundamentals --sync 同步全市場季報"),
+        ("revenue", "最新月營收與年增率", rev.get("cum_yoy") is not None, "執行 holdings.update 更新月營收"),
+        ("pe_pos", "本益比歷史河流圖位置", bool(p.get("zone")), f"執行 card {code} --fetch --no-ua 補 5 年本益比歷史"),
+        ("insti", "三大法人近 20 日籌碼", _mv(m, "foreign_20d") is not None, "執行 holdings.update 補齊法人籌碼"),
+        ("margin", "融資餘額 5 日變動", _mv(m, "margin_5d_pct") is not None, "執行 holdings.update 補齊融資融券"),
+        ("forward_growth", "法人前瞻成長基準", (d.get("consensus_cagr") is not None) or bool((c.get("ua_market") or {}).get("eps_growth_est")), "執行 ua_sync --tables-only 或 --phase1a 同步優分析全市場快速選股整表"),
+        ("football", "估值足球場區間", bool(c.get("football")), "需收盤價搭配本益比／DCF 基準"),
+        ("industry_bench", "同產業中位數對照", bool(c.get("industry_bench")), "需本機全市場月營收與產業分類"),
+    ]
+    gaps = [
+        {"field": fld, "label": lbl, "hint": hint}
+        for fld, lbl, ok, hint in required_checks
+        if not ok
+    ]
+    covered = len(required_checks) - len(gaps)
+    pct_val = round(covered / len(required_checks) * 100.0, 1)
+    # 覆蓋 >= 8/10（80%）且核心收盤＋獲利＋營收皆在即為 complete，否則誠實標示 incomplete
+    core_missing = {g["field"] for g in gaps} & {"close", "earnings", "revenue"}
+    status = "complete" if (covered >= 8 and not core_missing) else "incomplete"
+    return {
+        "status": status,
+        "covered": covered,
+        "total": len(required_checks),
+        "completeness_pct": pct_val,
+        "gaps": gaps,
+    }
+
+
+def ensure_stock_daily_k(
+    store: Store,
+    code: str,
+    *,
+    months: int = 13,
+    src=None,
+    log=print,
+) -> int:
+    """按需為非持股補抓近 N 個月官方日 K（補滿 240 日還原年線）與近兩年上市櫃除權息／分割係數。"""
+    from .sources import MarketSource, PublicDataError
+    from .update import month_starts
+
+    code = str(code).strip()
+    today_d = dt.date.today()
+    src = src or MarketSource(today=today_d)
+    nm = store.names().get(code) or {}
+    mkt = nm.get("market")
+    if mkt not in ("sii", "otc"):
+        return 0
+    have = {r["date"][:7] for r in store.series("prices", code, months * 24 + 40)}
+    cur_ym = today_d.strftime("%Y-%m")
+    added = 0
+    for m0 in month_starts(today_d, months):
+        ym = m0.strftime("%Y-%m")
+        if ym in have and ym != cur_ym:
+            continue
+        rows = src.stock_month(code, mkt, m0)
+        if rows:
+            added += store.upsert("prices", rows)
+    # 順帶補近兩年除權息／分割係數（防新補非持股日 K 缺還原係數）
+    y_start = dt.date(today_d.year - 1, 1, 1)
+    try:
+        ex_rows = [r for r in src.exright_range(mkt, y_start, today_d) if r["code"] == code]
+        sp_rows = [r for r in src.split_range(mkt, y_start, today_d) if r["code"] == code]
+        if ex_rows:
+            store.upsert("crash_adj", ex_rows)
+        if sp_rows:
+            store.upsert("crash_adj", sp_rows)
+    except PublicDataError:
+        pass
+    if added:
+        log(f"[ensure-k] {code} ({mkt}) 已補齊 {added} 筆官方日 K")
+    return added
+
+
+def build_card(
+    code: str,
+    store: Store | None = None,
+    ua: dict | None = None,
+    m: dict | None = None,
+    ind_cache: dict | None = None,
+    *,
+    allow_ua: bool = True,
+    ua_tables_dir: Path | None = None,
+    ua_extras_dir: Path | None = None,
+) -> dict:
     store = store or Store()
-    c = _card(code, store, ua)
+    c = _card(code, store, ua, allow_ua=allow_ua)
     ind = c.get("industry")
     if ind:
         if ind_cache is not None:
@@ -977,12 +1070,49 @@ def build_card(code: str, store: Store | None = None, ua: dict | None = None, m:
                 "flag": bool(fm.get("non_op_trap")),
                 "src": "MOPS 全市場彙總表（營業利益／稅前淨利口徑）",
             }
+    # Phase 1a：若允許優分析層（非公開分享模式），於正式資料庫或顯式指定目錄時自動接入全市場 2 張整表與免費隨頁 3 件套
+    # （隔離測試用的 :memory: 或暫存 tmp/*.db 預設不偷讀磁碟 private/ua_data/，確保離線測試 100% 確定性）
+    is_default_db = (str(store.path) != ":memory:") and (Path(store.path).resolve() == DEFAULT_DB.resolve())
+    if allow_ua and (ua_tables_dir is not None or is_default_db):
+        t_dir = ua_tables_dir if ua_tables_dir is not None else MARKET_TABLES_DIR
+        ua_mkt = load_ua_market_row(code, tables_dir=t_dir)
+        if ua_mkt:
+            c["ua_market"] = ua_mkt
+            # 僅當查無單股詳細共識（ua is None 且 c["ua"] is None）時，以快速選股整表跨年預估成長率補位；
+            # 若單股共識已存在但過期或明確無預估，尊重單股檢查不強行覆寫 consensus_cagr。
+            d_cur = c.get("dcf")
+            if (
+                ua is None
+                and c.get("ua") is None
+                and isinstance(d_cur, dict)
+                and d_cur.get("consensus_cagr") is None
+                and ua_mkt.get("eps_growth_cagr_est") is not None
+            ):
+                d_cur["consensus_cagr"] = ua_mkt["eps_growth_cagr_est"]
+                yrs_s = "～".join([ua_mkt["eps_growth_cagr_years"][0], ua_mkt["eps_growth_cagr_years"][-1]]) if ua_mkt.get("eps_growth_cagr_years") else ""
+                d_cur["consensus_source"] = f"優分析快速選股整表（{yrs_s} EPS 預估成長率幾何平均，粗篩參考）"
+                cls_now = (c.get("lynch") or {}).get("class")
+                c["verdict"] = judge(
+                    cls_now, d_cur.get("implied"), d_cur["consensus_cagr"],
+                    (c.get("lynch") or {}).get("past_cagr"), (c.get("revenue") or {}).get("cum_yoy"),
+                    True, c.get("pe_pos"), (c.get("forward") or {}).get("peg"),
+                )
+    if allow_ua and (ua_extras_dir is not None or is_default_db):
+        e_dir = ua_extras_dir if ua_extras_dir is not None else EXTRAS_DIR
+        ua_ext = load_ua_extras(code, extras_dir=e_dir)
+        if ua_ext:
+            c["ua_extras"] = ua_ext
     add_checks(c, m)
     c["uncertainty"] = uncertainty_rating(c, m)
     c["football"] = valuation_football_field(c, store, m)
     c["sensitivity"] = dcf_sensitivity(c)
     c["kill_switches"] = kill_switches(c, m)
     c["plain"] = plain_view(c, m)
+    comp = evaluate_card_completeness(c, m)
+    c["completeness"] = comp
+    c["completeness_status"] = comp["status"]
+    c["completeness_pct"] = comp["completeness_pct"]
+    c["gaps"] = comp["gaps"]
 
     # 4.0 因果認知升級：商業模式本體論適配 × DCF 參數定錨、終值比重、邊際彈性與 Base-Rate 檢驗
     cls = (c.get("lynch") or {}).get("class", "無法判斷")
@@ -1120,7 +1250,7 @@ def _derive_public_eps_and_lynch(
     return lyn, base_eps, base_how, ttm_eps
 
 
-def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict:
+def _card(code: str, store: Store | None = None, ua: dict | None = None, *, allow_ua: bool = True) -> dict:
     store = store or Store()
     nm = store.names().get(code, {})
     px = store.unified_prices(code, 1)
@@ -1130,7 +1260,10 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict
     pe_latest = per[-1]["pe"] if per else None
     rv = store.series("revenue", code, 1)
     rev = rv[-1] if rv else None
-    ua = ua if ua is not None else latest_ua(code)
+    if allow_ua:
+        ua = ua if ua is not None else latest_ua(code)
+    else:
+        ua = None
     card = {"code": code, "name": nm.get("name", "").rstrip("*"), "market": nm.get("market"),
             "close": close, "close_date": px[-1]["date"] if px else None, "close_src": px[-1]["src"] if px else None,
             "industry": rev["industry"] if rev else None, "generated": dt.date.today().isoformat(),
@@ -1183,7 +1316,7 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None) -> dict
         if age > 183:  # 超過半年沒更新的法人預估不拿來判定（跟提醒的 ua_stale 同一條線）
             stale, has_cons = age, False
     card["ua"] = {"asof": ua.get("_asof"), "est_date": ua.get("est_date"), "src": ua.get("src"), "eps": eps,
-                  "core_eps": ua.get("core_eps"), "nav_class": ua.get("nav_class")}
+                  "core_eps": ua.get("core_eps"), "nav_class": ua.get("nav_class"), "source_tier": TIER_UA_DATA}
     lyn = classify(eps, card["industry"], pb, code)
     if ua.get("nav_class"):
         lyn["tags"].insert(0, f"優分析導航員分類：{ua['nav_class']}")
@@ -1257,6 +1390,15 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
         return "\n".join(L)
 
     L = [f"## {c['code']} {c['name']} 體檢卡（{c['generated']}｜{'專業操盤版' if mode == 'pro' else '標準散戶版'}）", ""]
+    comp = c.get("completeness")
+    if comp and comp.get("status") == "incomplete":
+        miss_lbls = "、".join(g["label"] for g in comp.get("gaps") or [])
+        L.append(
+            f"- 【資料完整度警示：`incomplete`（{comp['covered']}/{comp['total']} 項，{comp['completeness_pct']}%）】"
+            f"缺項：{miss_lbls}"
+        )
+    elif comp:
+        L.append(f"- 資料完整度：`complete`（{comp['covered']}/{comp['total']} 項，{comp['completeness_pct']}%）")
     if c.get("close"):
         L.append(f"- 收盤 {c['close']}（{c['close_date']}，{c['close_src']}）")
     if c.get("industry"):
@@ -1306,6 +1448,39 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
     u = c.get("ua")
     if u:
         L.append(f"- 法人共識：{u['src']}；最近法人預估日 {u.get('est_date') or '無'}")
+    um = c.get("ua_market")
+    if um:
+        g_est = um.get("eps_growth_est") or {}
+        g_txt = "、".join(f"{yr}: {val:+.1f}%" for yr, val in sorted(g_est.items())) if g_est else "無"
+        ov = um.get("order_visibility") or {}
+        L += [
+            "",
+            f"**優分析全市場整表補充**（{um.get('asof') or '—'}｜私人訂閱資料，嚴禁外流）",
+            f"- 細產業分類：{um.get('sub_industry') or '—'}｜年度 EPS 增長率(估)：{g_txt}"
+            + (f"（幾何平均 {um['eps_growth_cagr_est']:+.1f}%）" if um.get("eps_growth_cagr_est") is not None else ""),
+        ]
+        if ov:
+            L.append(
+                f"- 訂單能見度粗篩標籤（季報日 {ov.get('report_date') or '—'}）："
+                f"月營收趨勢 {ov.get('rev_trend') or '—'}｜存貨季增 {na(ov.get('inv_qoq_pct'))}%｜"
+                f"存銷比趨勢 {ov.get('inv_sales_trend') or '—'}｜合約負債佔營收 {na(ov.get('cl_to_rev_pct'))}%（季增 {na(ov.get('cl_qoq_pct'))}%）"
+            )
+    ue = c.get("ua_extras")
+    if ue:
+        L += ["", f"**優分析隨頁免費附帶補充**（{ue.get('asof') or '—'}｜私人訂閱資料）"]
+        pp = ue.get("peer_pool") or {}
+        if pp.get("peers") or pp.get("main_industry_peers"):
+            L.append(f"- 細分同業池（{pp.get('main_industry') or '—'}）：直接同業 {', '.join(pp.get('peers') or [])}｜主產業同業 {', '.join(pp.get('main_industry_peers') or [])}")
+        qs = (ue.get("questions") or {}).get("questions") or []
+        gd = ue.get("guides") or {}
+        if qs or gd:
+            L.append(f"- ⚠️ {UNVERIFIED_AI_NOTICE}")
+        if qs:
+            L.append("- 關鍵查證提問（未核實）：" + "；".join(qs[:3]))
+        if gd and gd.get("stages"):
+            s1_names = [st.get("name") for st in (gd["stages"][0].get("steps") or [])[:5] if st.get("name")]
+            if s1_names:
+                L.append(f"- 結構研究步驟引導（共 {gd.get('total_steps', 0)} 步，前 5 步）：" + " → ".join(s1_names))
     fn = c.get("fin")
     if fn:
         L += ["", f"**季財報補充**（{fn['quarter']}，{fn['src']}；不進 10 項檢查）"]
@@ -1447,17 +1622,21 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("codes", nargs="+")
     ap.add_argument("--fetch", action="store_true", help="先補這幾檔的日 K、本益比歷史、季財報與優分析共識")
-    ap.add_argument("--no-ua", action="store_true", help="搭配 --fetch 時略過優分析瀏覽器同步，只抓公開資料")
+    ap.add_argument("--ensure-k", action="store_true", help="僅按需補齊這幾檔近 13 個月官方還原日 K（補滿 240 日年線，零優分析請求）")
+    ap.add_argument("--no-ua", action="store_true", help="搭配 --fetch 或單獨執行時略過／停用優分析資料層，只用公開資料")
     ap.add_argument("--mode", choices=["plain", "standard", "pro", "all"], default="standard",
                     help="輸出版本：plain（白話重點）、standard（標準散戶）、pro（專業操盤）、all（三版都存檔）")
     a = ap.parse_args(argv)
     store = Store()
     if a.fetch:
         fetch_for(a.codes, store, ua=not a.no_ua)
+    elif a.ensure_k:
+        for code in a.codes:
+            ensure_stock_daily_k(store, code)
     CARD_DIR.mkdir(parents=True, exist_ok=True)
     ind_cache: dict = {}
     for code in a.codes:
-        c = build_card(code, store, m=market_metrics(store, code), ind_cache=ind_cache)
+        c = build_card(code, store, m=market_metrics(store, code), ind_cache=ind_cache, allow_ua=not a.no_ua)
         (CARD_DIR / f"{code}.json").write_text(json.dumps(c, ensure_ascii=False, indent=1), encoding="utf-8")
         if a.mode == "all":
             for m_name in ("plain", "standard", "pro"):

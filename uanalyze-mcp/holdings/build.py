@@ -107,9 +107,10 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         card = None
         if h.code and with_cards:
             try:
-                # 找不到當日快照時傳 None，讓 card.py 自動往回查最新有效快照（避免漏抓一天就降級為無法判斷）
+                # 若呼叫方明確傳入空 ua_dir（例如 share.py --public-only），禁止 build_card 回頭讀本機 UA_DIR
+                allow_ua_card = (ua_dir == UA_DIR) or bool(ua_now)
                 ua_for_card = ua_now.get(h.code) if ua_now else None
-                card = build_card(h.code, store, ua_for_card, m=m, ind_cache=ind_cache)
+                card = build_card(h.code, store, ua_for_card, m=m, ind_cache=ind_cache, allow_ua=allow_ua_card)
             except Exception as e:  # 體檢卡算不出來不擋總表
                 card = {"error": str(e)}
         mv = h.weight if weights_only else h.market_value(close)
@@ -198,18 +199,20 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--update", action="store_true", help="先跑每日更新再組表")
+    ap.add_argument("--update", action="store_true", help="先跑每日更新再組表（公開資料與分點；優分析已拆為獨立排程 run_ua_sync.ps1）")
+    ap.add_argument("--with-ua", action="store_true", help="搭配 --update 時一併執行優分析瀏覽器同步（預設拆離避開看盤與紙上模擬時段）")
     ap.add_argument("--skip-research", action="store_true", help="搭配 --update 時略過 4.0/5.0 全市場季報、多月營收與五維體制增量同步")
     a = ap.parse_args(argv)
     if a.update:
         from .update import run
         run(include_research=not a.skip_research)
         if has_holdings_csv():
-            try:
-                from .ua_sync import sync as ua_sync  # 用專用瀏覽器設定檔、使用者手動登入，循序讀持股的法人共識
-                ua_sync()
-            except Exception as e:  # 優分析失敗不擋總表
-                print(f"優分析同步失敗：{e}")
+            if a.with_ua:
+                try:
+                    from .ua_sync import sync as ua_sync  # 選配：手動指定 --with-ua 才內嵌執行；平日改走獨立 run_ua_sync.ps1
+                    ua_sync()
+                except Exception as e:  # 優分析失敗不擋總表
+                    print(f"優分析同步失敗：{e}")
             try:
                 from .branch_update import run as branch_run
                 branch_run()

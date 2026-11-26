@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from .build import HERE, UA_DIR, build
 from .portfolio import PRIVATE, other_portfolios
+from .source_tier import PUBLIC_ONLY_TIERS, TIER_PUBLIC, TIER_UA_DATA, assert_no_private_leak, strip_non_public
 from .store import Store
 from .workbench import build_research_payload
 
@@ -94,6 +95,7 @@ def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
             it.pop("thesis", None)
 
     if public_only:
+        # 預設白名單防線：任何帶非 public_official source_tier 或私有鍵（含 card.ua / card.ua_market / card.ua_extras）一律遞迴剔除
         for r in d.get("rows", []):
             m = r.get("m") or {}
             for k in list(m.keys()):
@@ -102,6 +104,14 @@ def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
             r["alerts"] = [a for a in r.get("alerts", []) if not str(a.get("rule", "")).startswith("ua_")]
         d["changes"] = [a for a in d.get("changes", []) if not str(a.get("rule", "")).startswith("ua_")]
         d["watch"] = [a for a in d.get("watch", []) if not str(a.get("rule", "")).startswith("ua_")]
+        d = strip_non_public(d, allowed_tiers=PUBLIC_ONLY_TIERS, drop_private_keys=True)
+        d["ua_notice"] = None
+        d["ua_asof"] = None
+        assert_no_private_leak(d, allowed_tiers=PUBLIC_ONLY_TIERS, context="sanitize_for_share(public_only=True)")
+    else:
+        # 非 public_only 分享頁仍嚴禁輸出優分析第三方 AI 生成摘要（ua_private_ai_summary）
+        d = strip_non_public(d, allowed_tiers=(TIER_PUBLIC, TIER_UA_DATA), drop_private_keys=False)
+        assert_no_private_leak(d, allowed_tiers=(TIER_PUBLIC, TIER_UA_DATA), context="sanitize_for_share(ai_summary_guard)")
     return d
 
 
@@ -135,6 +145,9 @@ def sanitize_research_for_share(payload: dict, *, include_ledger: bool = False) 
             "entries": [],
             "disclaimer": d.get("disclaimer", ""),
         }
+    # 5.0 公開研究工作檯分享強制白名單僅放行 public_official，絕不外洩任何優分析整表或摘要
+    d = strip_non_public(d, allowed_tiers=PUBLIC_ONLY_TIERS, drop_private_keys=True)
+    assert_no_private_leak(d, allowed_tiers=PUBLIC_ONLY_TIERS, context="sanitize_research_for_share")
     return d
 
 
