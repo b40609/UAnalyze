@@ -47,18 +47,7 @@
 
 ```
 python -X utf8 uanalyze-mcp/test_system_invariants.py
-python -X utf8 uanalyze-mcp/test_remote_guard.py
-python -X utf8 uanalyze-mcp/test_request_throttle.py
-python -X utf8 uanalyze-mcp/test_public_data.py
-python -X utf8 uanalyze-mcp/test_public_client.py
-python -X utf8 uanalyze-mcp/test_crash.py
-python -X utf8 uanalyze-mcp/test_holdings.py
-python -X utf8 uanalyze-mcp/test_regime_4_0.py
-python -X utf8 uanalyze-mcp/test_fundamentals_stage1.py
-python -X utf8 uanalyze-mcp/test_stage2_peers_valuation.py
-python -X utf8 uanalyze-mcp/test_stage3_research_workbench.py
-python -X utf8 uanalyze-mcp/test_stage4_factor_lab.py
-python -X utf8 uanalyze-mcp/test_ops_5_0.py
-python -X utf8 uanalyze-mcp/test_stage5_5_b1_b2_c.py
-python -X utf8 uanalyze-mcp/test_stage5_6_redteam_guards.py
+python -X utf8 uanalyze-mcp/run_tests.py
 ```
+
+第二條是單一入口：清單只寫在 `uanalyze-mcp/run_tests.py`（`--list` 可列出），跑完會檢查測試有沒有改到 `private/` 的正式資料。

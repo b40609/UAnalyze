@@ -38,12 +38,14 @@
 | **1. 近期有什麼推薦（值得研究）的股票？大盤現在什麼位階、該用哪套劇本？** | `python -X utf8 -m holdings.regime`<br/>`python -X utf8 -m holdings.router --limit 20` | `uanalyze_market_regime` +<br/>`uanalyze_strategy_router` | `private/dashboard/regime.html` |
 | **2. 按指定基本面策略或題材選股**（三率雙升 `three_margins_up`、ROIC 護城河 `roic_moat`、費用飛輪 `opex_flywheel`、營收爆發 `revenue_breakout`、F-Score `forensic_turnaround`、題材如 `水冷`/`CoWoS`） | `python -X utf8 -m holdings.fundamentals --screen roic_moat --limit 20` | `uanalyze_market_screen` | `private/dashboard/research.html`（分頁 1） |
 | **3. 大跌／崩盤時誰歷史反彈最猛（含 2012 後新掛牌分齡雙軌）？** | `python -X utf8 -m holdings.crash --strict --limit 30` | `uanalyze_crash_screen` | `private/dashboard/crash.html` |
-| **4. 月營收／季報剛開獎，哪個細族群集體共振爆發？** | `python -X utf8 -m holdings.deep_events radar` | `uanalyze_earnings_radar` | 對話即時去季節性 Z-Score 排行＋16 條供應鏈共振 |
+| **4. 月營收／季報剛開獎，哪個細族群集體共振爆發？** | `python -X utf8 -m holdings.deep_events --radar` | `uanalyze_earnings_radar` | 對話即時去季節性 Z-Score 排行＋16 條供應鏈共振 |
 | **5. 同業與細分供應鏈並排 PK**（如 `水冷`、`CoWoS`、`CCL` 或多檔代號並排） | `python -X utf8 -m holdings.peers --query 水冷` | `uanalyze_peer_pk` +<br/>`uanalyze_us_customers` | `private/dashboard/research.html`（分頁 2） |
-| **6. 單一個股深度體檢、雙軌反推 DCF 沙盒、紅藍軍思辨或雙股二選一 PK** | `python -X utf8 -m holdings.card 6187 --mode pro`<br/>`python -X utf8 -m holdings.valuation --code 6187`<br/>`python -X utf8 -m holdings.deep_events deep --code 6187`<br/>`python -X utf8 -m holdings.research_lab debate --code 6187` | `uanalyze_stock_card` +<br/>`uanalyze_valuation_sandbox` +<br/>`uanalyze_deep_structure` +<br/>`uanalyze_stock_debate` / `uanalyze_head_to_head` | 體檢卡：`private/cards/<代號>.pro.md`<br/>網頁：`private/dashboard/research.html`（分頁 3～4） |
+| **6. 單一個股深度體檢、雙軌反推 DCF 沙盒、紅藍軍思辨或雙股二選一 PK** | `python -X utf8 -m holdings.card 6187 --mode pro`<br/>`python -X utf8 -m holdings.valuation --code 6187`<br/>`python -X utf8 -m holdings.deep_events --deep 6187`<br/>`python -X utf8 -m holdings.research_lab debate 6187` | `uanalyze_stock_card` +<br/>`uanalyze_valuation_sandbox` +<br/>`uanalyze_deep_structure` +<br/>`uanalyze_stock_debate` / `uanalyze_head_to_head` | 體檢卡：`private/cards/<代號>.pro.md`<br/>網頁：`private/dashboard/research.html`（分頁 3～4） |
 | **7. 驗證選股因子或崩盤策略真實歷史勝率（無前視偏差）** | `python -X utf8 -m holdings.factor_lab --run`<br/>`python -X utf8 -m holdings.backtest` | `uanalyze_factor_lab` +<br/>`uanalyze_regime_backtest` | `private/dashboard/research.html`（實證實驗室分頁） |
-| **8. 個人持股組合 6 構面診斷、共振 X 光與每日全量更新** | `pwsh -NoProfile -File uanalyze-mcp/holdings/run_daily.ps1` | `uanalyze_portfolio_review` +<br/>`uanalyze_key_branches` +<br/>`uanalyze_governance_events` | `private/dashboard/index.html`（個人持股主頁） |
+| **8. 個人持股組合 6 構面診斷、共振 X 光**（唯讀：讀已建好的總表） | `python -X utf8 -m holdings.build`（不加 `--update`：只用本機資料重建總表，不連網、不發佈） | `uanalyze_portfolio_review` +<br/>`uanalyze_key_branches` +<br/>`uanalyze_governance_events` | `private/dashboard/index.html`（個人持股主頁） |
 
+> **第 8 列只讀**：使用者只是問「幫我看組合」時，用 MCP `uanalyze_portfolio_review` 或上面那條不加 `--update` 的指令。`uanalyze-mcp/holdings/run_daily.ps1` 僅供平日 18:30 排程使用：它會連網同步全市場、對外發佈朋友持股頁並推播，**不要為了回答問題手動執行**；真的要手動補跑每日全量更新，先向使用者確認（對外發佈屬於先確認才做）。
+>
 > **新舊工具收斂規則**：早期 v1～v3 工具（如 `uanalyze_screener`、`uanalyze_peer_matrix`、`uanalyze_generate_decision_report`）已在 `bridge.py` 自動轉接至 5.0 全市場引擎以維持向下相容；新研究任務一律直接使用上表右側之 `5.0 / 5.5` 主力工具與模組。
 
 ---
@@ -56,19 +58,8 @@
 # 1. 四層自動化防呆與邏輯不變量稽核閘門（Schema 契約 + 數學不變量 + 防前視偏誤 + 20 題黃金題庫）
 python -X utf8 uanalyze-mcp/test_system_invariants.py
 
-# 2. 全套模組離線單元測試
-python -X utf8 uanalyze-mcp/test_remote_guard.py
-python -X utf8 uanalyze-mcp/test_request_throttle.py
-python -X utf8 uanalyze-mcp/test_public_data.py
-python -X utf8 uanalyze-mcp/test_public_client.py
-python -X utf8 uanalyze-mcp/test_crash.py
-python -X utf8 uanalyze-mcp/test_holdings.py
-python -X utf8 uanalyze-mcp/test_regime_4_0.py
-python -X utf8 uanalyze-mcp/test_fundamentals_stage1.py
-python -X utf8 uanalyze-mcp/test_stage2_peers_valuation.py
-python -X utf8 uanalyze-mcp/test_stage3_research_workbench.py
-python -X utf8 uanalyze-mcp/test_stage4_factor_lab.py
-python -X utf8 uanalyze-mcp/test_ops_5_0.py
-python -X utf8 uanalyze-mcp/test_stage5_5_b1_b2_c.py
-python -X utf8 uanalyze-mcp/test_stage5_6_redteam_guards.py
+# 2. 全套離線測試：單一入口（清單只寫在 run_tests.py；會一併檢查測試有沒有改到 private/ 正式資料）
+python -X utf8 uanalyze-mcp/run_tests.py
 ```
+
+測試清單只維護在 `uanalyze-mcp/run_tests.py` 的 `OFFLINE_TESTS`（`--list` 可列出）；新增測試檔要登記在那裡，或寫進 `EXCLUDED` 並註明原因，否則 `test_doc_commands.py` 會紅。

@@ -176,12 +176,12 @@ python -X utf8 -m holdings.build
 | 5.0 互動式反推 DCF 驅動因子沙盒與兩業務分段（SOTP）估值 | `python -X utf8 -m holdings.valuation --code 3324 --rev-cagr 20 --delta-gm 2.5` |
 | 5.0 全市場基本面多策略選股／單股體質檔／Stage B 補抓存貨合約負債 | `python -X utf8 -m holdings.fundamentals --screen three_margins_up` / `--stock 2330` / `--enrich 3324,6187` |
 | 4.0 五維全景體制同步與互動工作台（`regime.html`） | `python -X utf8 -m holdings.regime --update --html` |
-| 4.0 動態情境策略路由與全市場遺珠診斷（可覆寫 P1～P6） | `python -X utf8 -m holdings.router [--override P1]` |
+| 4.0 動態情境策略路由與全市場遺珠診斷（可覆寫 P1～P6） | `python -X utf8 -m holdings.router`（要覆寫劇本時改用 `python -X utf8 -m holdings.router --override P1`） |
 | 4.0 台股歷次崩盤 Walk-Forward 參數消融實證回測 | `python -X utf8 -m holdings.backtest` |
 | 查詢指定個股歷次崩盤還原明細（免重抓） | `python -X utf8 -m holdings.crash --code 2330,6187 --events all6` |
 | 檢視自己持股的歷史崩盤反彈彈性對照 | `python -X utf8 -m holdings.crash --holdings` |
 | 重抓一年逐日分點並重算量化關鍵分點（約 1 小時） | `python -X utf8 -m holdings.branch_update --rescan` |
-| 執行全套離線單元測試（零外網請求） | `python -X utf8 -m pytest` |
+| 執行全套離線單元測試（零外網請求） | `python -X utf8 uanalyze-mcp/run_tests.py` |
 
 ---
 

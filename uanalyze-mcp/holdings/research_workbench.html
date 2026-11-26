@@ -1451,7 +1451,7 @@ function render() {
     : state.tab === 'us_events' ? renderUsEventsTab()
     : renderRegimeTab();
 
-  document.getElementById('root').innerHTML = `
+  mountHtml(document.getElementById('root'), `
     <header class="topbar">
       <div class="brand">
         <h1>UAnalyze 5.5 全市場基本面選股與深度思辨工作檯${D.shared ? ' <span class="badge ok" style="vertical-align:middle">公開研究分享版</span>' : ''}</h1>
@@ -1465,7 +1465,48 @@ function render() {
     <nav class="nav-tabs" aria-label="主工作區">${tabs}</nav>
     <main>${body}</main>
     <footer>${esc(D.disclaimer)}</footer>
-  `;
+  `);
+}
+
+// ── 就地更新 DOM（B-01）────────────────────────────────────────────────────
+// 以前每次 render() 都把整個 #root 換掉，正在打字的搜尋框與拖到一半的滑桿會被銷毀：
+// 打一個字就失焦、中文輸入法組字中斷、滑桿拖不動。改成逐節點比對，節點相同就只同步屬性與文字，
+// 使用者正在操作的那個輸入元件原樣保留（焦點、游標位置、組字、拖曳都不會斷）。
+function syncAttrs(from, to) {
+  for (const a of Array.from(from.attributes)) if (!to.hasAttribute(a.name)) from.removeAttribute(a.name);
+  for (const a of Array.from(to.attributes)) if (from.getAttribute(a.name) !== a.value) from.setAttribute(a.name, a.value);
+}
+function morphChildren(from, to, active) {
+  const fc = Array.from(from.childNodes), tc = Array.from(to.childNodes);
+  for (let i = 0; i < tc.length; i++) {
+    const f = fc[i], t = tc[i];
+    if (!f) { from.appendChild(t); continue; }
+    if (f.nodeType !== t.nodeType || f.nodeName !== t.nodeName) { from.replaceChild(t, f); continue; }
+    if (f.nodeType !== 1) { if (f.nodeValue !== t.nodeValue) f.nodeValue = t.nodeValue; continue; }
+    syncAttrs(f, t);
+    const tag = f.nodeName;
+    if (tag === 'INPUT') {
+      // 屬性 value 只是預設值；使用者動過的欄位要改屬性值本身。正在操作的那一個不碰。
+      if (f !== active) {
+        if (f.type === 'checkbox' || f.type === 'radio') f.checked = t.hasAttribute('checked');
+        else { const v = t.getAttribute('value') || ''; if (f.value !== v) f.value = v; }
+      }
+      continue;
+    }
+    if (tag === 'TEXTAREA') {
+      if (f !== active && f.value !== t.textContent) f.value = t.textContent;
+      continue;
+    }
+    morphChildren(f, t, active);
+    if (tag === 'OPTION') f.selected = t.hasAttribute('selected');
+  }
+  for (let i = fc.length - 1; i >= tc.length; i--) from.removeChild(fc[i]);
+}
+function mountHtml(root, html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  if (!root.firstElementChild) { root.replaceChildren(tpl.content); return; }
+  morphChildren(root, tpl.content, document.activeElement);
 }
 
 // ── Event Handlers ────────────────────────────────────────────────────────

@@ -6,7 +6,7 @@
     python -X utf8 uanalyze-mcp/run_tests.py test_ops_visibility.py   # 只跑指定的
 
 AGENTS.md、CLAUDE.md、NOW.md、README 與 pyproject.toml 都指向這份清單；
-`test_ops_visibility.py` 會檢查「磁碟上的離線測試檔」與這份清單一致，新增測試檔忘了登記會直接紅。
+`test_doc_commands.py` 會檢查「磁碟上的 test_*.py」都登記在這份清單或 EXCLUDED，新增測試檔忘了登記會直接紅。
 
 另外在跑完後比對 `private/` 的檔案修改時間：離線測試不得改到正式資料（UA-X-01 的防呆）。
 """
@@ -42,6 +42,8 @@ OFFLINE_TESTS: tuple[str, ...] = (
     "test_phase0_fixes.py",
     "test_phase1a_ua_tables.py",
     "test_ops_visibility.py",
+    "test_doc_commands.py",
+    "test_workbench_focus.py",
 )
 
 # 不在必跑清單的 test_*.py，以及原因（會連外或是早期手動腳本）。新增檔案必須登記在上面或這裡。

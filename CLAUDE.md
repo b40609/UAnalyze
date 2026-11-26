@@ -16,4 +16,4 @@
    - 預設關閉對 `*.uanalyze.com.tw` 的遠端存取、不讀取或印出 `.env` 機密。
    - 嚴禁買賣推介禁語（見 `uanalyze-mcp/holdings/debate.py` 之 `BANNED_PHRASES`），文末必附免責聲明。
    - 嚴禁任何 LaTeX 數學語法，所有數值與公式一律用純文字。
-4. **必跑驗證**：修改程式碼後必跑 `python -X utf8 uanalyze-mcp/test_system_invariants.py` 與 `NOW.md` 所列離線測試套件。
+4. **必跑驗證**：修改程式碼後必跑 `python -X utf8 uanalyze-mcp/test_system_invariants.py` 與全套離線測試 `python -X utf8 uanalyze-mcp/run_tests.py`（單一入口，清單只寫在這支裡）。
