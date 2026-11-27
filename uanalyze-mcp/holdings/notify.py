@@ -356,10 +356,22 @@ def format_message(
     sync_state: dict[str, Any] | None = None,
     freshness_state: dict[str, Any] | None = None,
     include_traffic_lights: bool = False,
+    public_only: bool = True,
 ) -> str | None:
-    """從持股 data.json 與／或 5.0 research_data.json 組裝例外通知文字；沒有任何變化與異常時回傳 None。"""
+    """從持股 data.json 與／或 5.0 research_data.json 組裝例外通知文字；沒有任何變化與異常時回傳 None。
+    預設 `public_only=True`：濾除 `ua_` 開頭規則（如 `ua_revision` 優分析法人預估數值變動），避免群組推播外流私有資料。
+    """
     data = data or {}
-    changes = data.get("changes") or []
+    raw_changes = data.get("changes") or []
+    if public_only:
+        changes = [
+            a for a in raw_changes
+            if isinstance(a, dict)
+            and not str(a.get("rule", "")).startswith("ua_")
+            and (a.get("source_tier") in (None, "public_official"))
+        ]
+    else:
+        changes = list(raw_changes)
     notice = data.get("ua_notice")
     research_lines, _ = extract_research_signals(
         research, prev_state, sync_state=sync_state, freshness_state=freshness_state
@@ -443,6 +455,7 @@ def main(argv=None) -> int:
     ap.add_argument("--state", default=str(STATE_PATH), help="上次推播基準狀態檔路徑")
     ap.add_argument("--dry-run", action="store_true", help="只印出推播內容，不對外發送且不修改狀態檔")
     ap.add_argument("--with-summary", action="store_true", help="即使無例外變動，仍附上持股／論點名單一句話燈號摘要")
+    ap.add_argument("--include-ua-changes", action="store_true", help="顯式包含 ua_* 私有預估變化（僅限確認為個人私訊時使用；預設濾除防群組外流）")
     ap.add_argument("--quiet-hours", default=None, help="靜音時段 HH:MM-HH:MM（如 23:00-07:30；緊急 --ops-alert 不受靜音限制）")
     ap.add_argument("--cooldown-hours", type=float, default=DEFAULT_COOLDOWN_HOURS, help="相同內容冷卻時數（預設 24 小時防洗版）")
     ap.add_argument("--ops-alert", action="append", default=[], metavar="TEXT",
@@ -475,6 +488,7 @@ def main(argv=None) -> int:
             sync_state=sync_state,
             freshness_state=freshness_state,
             include_traffic_lights=a.with_summary,
+            public_only=not a.include_ua_changes,
         )
     except ValueError as e:
         # 合規斷言命中時不讓排程靜默崩潰，改發固定安全告警文字並回傳非 0（讓失敗看得見）

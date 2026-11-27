@@ -83,6 +83,34 @@ class TestPhase3NotifyAndMcp(unittest.TestCase):
         self.assertNotIn("SECRET_UA", msg)
         assert_clean_debate(msg)
 
+    def test_ua_changes_filtered_by_default_for_group_safety(self):
+        # P2-3d：預設 public_only=True 必濾除 ua_revision 等優分析私有預估變動，避免群組推播外流
+        only_ua = {
+            "last_trading_day": "2026-11-27",
+            "changes": [
+                {"code": "3017", "name": "奇鋐", "rule": "ua_revision", "text": "2027 法人預估 EPS 上修至 58.2 元"},
+                {"code": "2330", "name": "台積電", "rule": "ua_stale", "text": "法人預估超過半年未更新"},
+            ],
+        }
+        self.assertIsNone(format_message(only_ua))
+
+        mixed = {
+            "last_trading_day": "2026-11-27",
+            "changes": [
+                {"code": "3017", "name": "奇鋐", "rule": "ua_revision", "text": "PRIVATE_CONSENSUS_58_2"},
+                {"code": "2330", "name": "台積電", "rule": "ma240_break", "text": "收盤跌破年線"},
+            ],
+        }
+        pub_msg = format_message(mixed)
+        self.assertIsNotNone(pub_msg)
+        self.assertNotIn("PRIVATE_CONSENSUS_58_2", pub_msg)
+        self.assertIn("收盤跌破年線", pub_msg)
+
+        # 僅在個人顯式傳 public_only=False 時才包含
+        priv_msg = format_message(mixed, public_only=False)
+        self.assertIsNotNone(priv_msg)
+        self.assertIn("PRIVATE_CONSENSUS_58_2", priv_msg)
+
     def test_quiet_hours_and_cooldown_guard(self):
         # 跨午夜靜音 23:00-07:30
         self.assertTrue(is_in_quiet_hours(dt.datetime(2026, 11, 27, 23, 30), "23:00-07:30"))
