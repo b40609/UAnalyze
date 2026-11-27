@@ -189,14 +189,36 @@ def test_transient_retry_policy():
     except TimeoutError:
         pass
     assert len(calls) == 3
-    # 3. HTTP 429 不重試（不對限流硬撞）
-    http, calls = make([urllib.error.HTTPError(twse, 429, "Too Many Requests", {}, io.BytesIO(b"")), b"[1]"])
+    # 3. HTTP 429 與 403 不重試（不對限流或拒絕存取硬撞）
+    for code, msg in ((429, "Too Many Requests"), (403, "Forbidden")):
+        http, calls = make([urllib.error.HTTPError(twse, code, msg, {}, io.BytesIO(b"")), b"[1]"])
+        try:
+            http.fetch(twse)
+            raise AssertionError(f"{code} 應該直接丟出")
+        except urllib.error.HTTPError:
+            pass
+        assert len(calls) == 1
+    # 3b. 暫時性 HTTP 5xx（含 Cloudflare 525 SSL 握手失敗、502/503/504）有限次退避重試，連 3 次才丟出
+    tpex = "https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock?code=6187&date=2026/11/01&response=json"
+    p.HOST_MIN_INTERVAL["www.tpex.org.tw"] = 0.0
+    http, calls = make([
+        urllib.error.HTTPError(tpex, 525, "SSL Handshake Failed", {}, io.BytesIO(b"")),
+        urllib.error.HTTPError(tpex, 503, "Service Unavailable", {}, io.BytesIO(b"")),
+        b'{"tables":[]}',
+    ])
+    raw, _ = http.fetch(tpex)
+    assert raw == b'{"tables":[]}' and len(calls) == 3
+    http, calls = make([
+        urllib.error.HTTPError(tpex, 525, "SSL Handshake Failed", {}, io.BytesIO(b"")),
+        urllib.error.HTTPError(tpex, 525, "SSL Handshake Failed", {}, io.BytesIO(b"")),
+        urllib.error.HTTPError(tpex, 525, "SSL Handshake Failed", {}, io.BytesIO(b"")),
+    ])
     try:
-        http.fetch(twse)
-        raise AssertionError("429 應該直接丟出")
-    except urllib.error.HTTPError:
-        pass
-    assert len(calls) == 1
+        http.fetch(tpex)
+        raise AssertionError("連 3 次 525 用完重試應該丟出")
+    except urllib.error.HTTPError as e:
+        assert e.code == 525
+    assert len(calls) == 3
     # 4. MOPS 連線被重設（WinError 10054）視為限流，不重試；但 MOPS 讀取逾時仍可重試
     http, calls = make([ConnectionResetError(10054, "reset"), b"x"])
     try:
@@ -208,7 +230,7 @@ def test_transient_retry_policy():
     http, calls = make([urllib.error.URLError(TimeoutError("timed out")), b"<html>ok</html>"])
     raw, _ = http.fetch(mops)
     assert raw == b"<html>ok</html>" and len(calls) == 2
-    print("PASS 7: 暫時性逾時有限次重試（最多 2 次）、429 與 MOPS 連線重設不重試")
+    print("PASS 7: 暫時性逾時與 5xx（含 525）有限次重試（最多 2 次）、403/429 與 MOPS 連線重設不重試")
 
 
 if __name__ == "__main__":
