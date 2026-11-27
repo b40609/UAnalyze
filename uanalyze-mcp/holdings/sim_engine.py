@@ -56,8 +56,12 @@ def _quarter_end_date(q_str: str) -> str:
     return "0000-01-01"
 
 
-def _quarter_statutory_deadline(q_str: str) -> str:
-    """台股季財報法定公告截止日：Q1->05-15, Q2->08-14, Q3->11-14, Q4->隔年03-31。"""
+def _quarter_statutory_deadline(q_str: str, *, late_q2: bool = False) -> str:
+    """台股季財報法定公告截止日：Q1->05-15, Q2->08-14, Q3->11-14, Q4->隔年03-31。
+
+    late_q2=True（金融保險業與 KY 第一上市公司）Q2 為 08-31；依證交所 2025 年第 2 季財報申報期限公告。
+    截止日遇假日順延由交易日曆 bisect 自然處理。
+    """
     s = str(q_str or "").strip()
     if len(s) >= 6 and s[:4].isdigit() and s[4] in ("Q", "q") and s[5] in "1234":
         yr = int(s[:4])
@@ -65,11 +69,30 @@ def _quarter_statutory_deadline(q_str: str) -> str:
         if q == "1":
             return f"{yr:04d}-05-15"
         if q == "2":
-            return f"{yr:04d}-08-14"
+            return f"{yr:04d}-08-31" if late_q2 else f"{yr:04d}-08-14"
         if q == "3":
             return f"{yr:04d}-11-14"
         return f"{yr + 1:04d}-03-31"
     return "9999-12-31"
+
+
+_LATE_Q2_INDUSTRIES = frozenset({"金融保險業", "金融業"})
+# 櫃買中心官方除權息表（exDailyQ）實測自 2007-12 起才有資料；更早的上櫃報價無法還原除權息
+OTC_ADJ_AVAILABLE_FROM = "2007-12-01"
+
+
+def _ym_shift(ym: str, k: int) -> str:
+    """'YYYY-MM' 往前（k<0）或往後位移 k 個月。"""
+    y, m = int(ym[:4]), int(ym[5:7])
+    tot = y * 12 + (m - 1) + int(k)
+    return f"{tot // 12:04d}-{tot % 12 + 1:02d}"
+
+
+def _q_shift(ql: str, k: int) -> str:
+    """'YYYYQn' 往前（k<0）或往後位移 k 季。"""
+    y, q = int(ql[:4]), int(ql[5])
+    tot = y * 4 + (q - 1) + int(k)
+    return f"{tot // 4:04d}Q{tot % 4 + 1}"
 
 
 def _revenue_statutory_deadline(ym: str) -> str:
@@ -224,7 +247,9 @@ class MarketPanel:
         opm_up: np.ndarray,
         roic_q: np.ndarray,
         f_score_q: np.ndarray,
+        data_quality: dict[str, Any] | None = None,
     ):
+        self.data_quality: dict[str, Any] = dict(data_quality or {})
         self.dates = dates
         self.codes = codes
         self.code_to_idx = {c: i for i, c in enumerate(codes)}
@@ -308,6 +333,7 @@ class MarketPanel:
             opm_up=self.opm_up[sl].copy(),
             roic_q=self.roic_q[sl].copy(),
             f_score_q=self.f_score_q[sl].copy(),
+            data_quality=dict(self.data_quality),
         )
 
 
@@ -418,9 +444,16 @@ def load_market_panel(
 
     names_map = {r[0]: (r[1] or r[0]) for r in cur.execute("SELECT code, name FROM names")}
     ind_map: dict[str, str] = {}
-    if not only_codes:
-        for c, ind in cur.execute("SELECT code, industry FROM revenue WHERE industry IS NOT NULL AND industry != '' GROUP BY code"):
-            ind_map[c] = ind
+    ind_iter = (
+        cur.execute(
+            f"SELECT code, industry FROM revenue WHERE code IN ({ph}) AND industry IS NOT NULL AND industry != '' GROUP BY code",
+            q_codes,
+        )
+        if only_codes
+        else cur.execute("SELECT code, industry FROM revenue WHERE industry IS NOT NULL AND industry != '' GROUP BY code")
+    )
+    for c, ind in ind_iter:
+        ind_map[c] = ind
 
     close = np.full((T, N), np.nan, dtype=np.float64)
     vol = np.zeros((T, N), dtype=np.float64)
@@ -460,6 +493,26 @@ def load_market_panel(
             if ti is not None and np.isnan(bm_0050_close[ti]):
                 bm_0050_close[ti] = float(cl)
 
+    dq_notes: list[str] = []
+    otc_masked = 0
+    if d_first < OTC_ADJ_AVAILABLE_FROM and N:
+        otc_codes = {r[0] for r in cur.execute("SELECT code FROM names WHERE market='otc'")}
+        cut_t = bisect.bisect_left(dates, OTC_ADJ_AVAILABLE_FROM)
+        for code_o in otc_codes:
+            cj = c_idx.get(code_o)
+            if cj is not None and cut_t > 0:
+                if np.isfinite(close[:cut_t, cj]).any():
+                    otc_masked += 1
+                close[:cut_t, cj] = np.nan
+                vol[:cut_t, cj] = 0.0
+        if otc_masked:
+            dq_notes.append(
+                f"櫃買中心官方除權息表自 2007-12 起才有資料，{OTC_ADJ_AVAILABLE_FROM} 前的 {otc_masked} 檔上櫃股票報價不納入（無法還原除權息）。"
+            )
+    dq_notes.append("產業分類以目前分類回套整段歷史（非當時分類），產業上限與產業統計以此為準。")
+    if d_first < "2011-01-01":
+        dq_notes.append("2011 年前的減資事件沒有官方結構化還原表，該段若有減資，還原報酬可能失真（極端跳價已另行計數揭露）。")
+
     # 建構除權息／減資／分割還原總報酬指數 TRI 與真實含息日報酬矩陣
     adj_by_code: dict[str, list[tuple[str, float]]] = {}
     adj_iter = (
@@ -479,6 +532,8 @@ def load_market_panel(
 
     tri = np.full((T, N), np.nan, dtype=np.float64)
     daily_ret = np.zeros((T, N), dtype=np.float64)
+    jump_up = 0
+    jump_down = 0
 
     for j, code in enumerate(stock_codes):
         col = close[:, j]
@@ -492,9 +547,12 @@ def load_market_panel(
             for k in range(1, len(valid_t)):
                  tp, tc = int(valid_t[k - 1]), int(valid_t[k])
                  r = col[tc] / col[tp] - 1.0
-                 # 未登記極端異常跳價（> 300% 或 < -85%）保守截斷防髒點毀損全市場回測
-                 if r > 3.0 or r < -0.85:
+                 # 未登記極端上漲跳價（> 300%）多為缺漏的公司事件，截斷為 0 防灌水；暴跌（< -85%）視為真實損失保留，僅計數揭露
+                 if r > 3.0:
+                     jump_up += 1
                      r = 0.0
+                 elif r < -0.85:
+                     jump_down += 1
                  daily_ret[tc, j] = r
                  tri[tc, j] = tri[tp, j] * (1.0 + r)
                  if tc - tp > 1 and tc - tp <= 15:
@@ -511,8 +569,11 @@ def load_market_panel(
                 for fi in range(lo_i, hi_i):
                     mult *= ev_facs[fi]
                 r = (col[tc] * mult) / col[tp] - 1.0
-                if r > 3.0 or r < -0.85:
+                if r > 3.0:
+                    jump_up += 1
                     r = 0.0
+                elif r < -0.85:
+                    jump_down += 1
                 daily_ret[tc, j] = r
                 tri[tc, j] = tri[tp, j] * (1.0 + r)
                 if tc - tp > 1 and tc - tp <= 15:
@@ -577,8 +638,8 @@ def load_market_panel(
     for ci, seq in rev_by_code.items():
         n_m = len(seq)
         vis_indices: list[tuple[int, float | None, float | None, float | None, bool, bool]] = []
-        revs_only = [x[1] for x in seq]
-        for idx_m, (ym, rv, yoy, mom, cyoy) in enumerate(seq):
+        rev_by_ym = {x[0]: x[1] for x in seq}
+        for ym, rv, yoy, mom, cyoy in seq:
             dl = _revenue_statutory_deadline(ym)
             if dl > end_iso:
                 continue
@@ -587,11 +648,12 @@ def load_market_panel(
                 continue
             acc = False
             rec12 = False
-            if idx_m >= 11:
-                ma3 = sum(revs_only[idx_m - 2 : idx_m + 1]) / 3.0
-                ma12 = sum(revs_only[idx_m - 11 : idx_m + 1]) / 12.0
+            win12 = [rev_by_ym.get(_ym_shift(ym, -k)) for k in range(12)]  # 當月、前 1 月 … 前 11 月，缺月不計算
+            if all(v is not None for v in win12):
+                ma3 = sum(win12[:3]) / 3.0
+                ma12 = sum(win12) / 12.0
                 acc = ma3 > ma12 > 0
-                prev_max = max(revs_only[idx_m - 11 : idx_m])
+                prev_max = max(win12[1:])
                 rec12 = rv > prev_max and prev_max > 0
             vis_indices.append((
                 ti_vis,
@@ -646,10 +708,16 @@ def load_market_panel(
         if ci is not None:
             fm_by_code.setdefault(ci, []).append((code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v))
 
+    n_q_filed = 0
+    n_q_deadline = 0
     for ci, qseq in fm_by_code.items():
+        op_by_q = {x[1]: x[4] for x in qseq}
+        eq_by_q = {x[1]: x[8] for x in qseq}
+        code_ci = stock_codes[ci]
+        late_q2 = (ind_map.get(code_ci) in _LATE_Q2_INDUSTRIES) or ("KY" in (names_map.get(code_ci) or "").upper())
         q_metrics: dict[str, tuple[float | None, float | None, float | None, float | None]] = {}
         q_vis: list[tuple[int, float, float, bool, bool, float, float]] = []
-        for idx_q, (code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v) in enumerate(qseq):
+        for code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v in qseq:
             gm = (float(gross_v) / float(rev_v) * 100.0) if (rev_v and rev_v > 0 and gross_v is not None) else None
             opm = (float(op_v) / float(rev_v) * 100.0) if (rev_v and rev_v > 0 and op_v is not None) else None
             roa = (float(net_v) / float(ta_v)) if (ta_v and ta_v > 0 and net_v is not None) else None
@@ -658,8 +726,8 @@ def load_market_panel(
 
             # 近四季營業利益 TTM / 投入資本 (total_assets - current_liab) 估算 ROIC
             roic_val = np.nan
-            if idx_q >= 3 and ta_v and ta_v > 0:
-                op_4 = [qseq[k][4] for k in range(idx_q - 3, idx_q + 1)]
+            if ta_v and ta_v > 0:
+                op_4 = [op_by_q.get(_q_shift(ql, -k)) for k in range(4)]  # 連續四季，缺季不計算
                 if all(x is not None for x in op_4):
                     inv_cap = float(ta_v) - float(cl_v or 0.0)
                     if inv_cap > 0:
@@ -688,12 +756,18 @@ def load_market_panel(
                 f_pts += 1
             if eq_v and ta_v and float(ta_v) > 0 and (float(eq_v) / float(ta_v)) >= 0.45:
                 f_pts += 1
-            if idx_q >= 1 and qseq[idx_q - 1][8] and eq_v and float(eq_v) >= float(qseq[idx_q - 1][8]):
+            prev_eq = eq_by_q.get(_q_shift(ql, -1))
+            if prev_eq and eq_v and float(eq_v) >= float(prev_eq):
                 f_pts += 1
 
             filed_raw = filing_map.get((code, ql))
             q_end = _quarter_end_date(ql)
-            eff_d = filed_raw if (filed_raw and filed_raw >= q_end) else _quarter_statutory_deadline(ql)
+            if filed_raw and filed_raw >= q_end:
+                eff_d = filed_raw
+                n_q_filed += 1
+            else:
+                eff_d = _quarter_statutory_deadline(ql, late_q2=late_q2)
+                n_q_deadline += 1
             if eff_d > end_iso:
                 continue
             ti_vis = bisect.bisect_left(dates, eff_d)
@@ -744,6 +818,27 @@ def load_market_panel(
         opm_up=opm_up,
         roic_q=roic_q,
         f_score_q=f_score_q,
+        data_quality={
+            "extreme_up_jumps_zeroed": int(jump_up),
+            "extreme_down_moves_kept": int(jump_down),
+            "quarters_with_actual_filing_date": int(n_q_filed),
+            "quarters_using_statutory_deadline": int(n_q_deadline),
+            "otc_codes_masked_before_adj": int(otc_masked),
+            "notes": dq_notes
+            + (
+                [
+                    f"季財報可見日：{n_q_filed} 季採實際上傳日、{n_q_deadline} 季以法定截止日代替"
+                    "（逾期申報公司在截止日即被視為可見，有輕微前視風險；實際上傳日每晚排程持續回補）。"
+                ]
+                if n_q_deadline
+                else []
+            )
+            + (
+                [f"{jump_up} 筆單日上漲逾 300% 的未登記跳價已截為 0；{jump_down} 筆單日下跌逾 85% 視為真實損失保留。"]
+                if (jump_up or jump_down)
+                else []
+            ),
+        },
     )
     if cache_key is not None:
         with _PANEL_LOCK:
@@ -798,7 +893,7 @@ def _build_rebalance_schedule(dates: list[str], start_idx: int, end_idx: int, mo
     return sched
 
 
-def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec) -> dict[int, float]:
+def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec, *, nav_mult: float = 1.0) -> dict[int, float]:
     """在訊號日 `t_sig` 嚴格僅使用 `<= t_sig` 資料選出標的並計算目標權重。"""
     N = len(panel.codes)
     elig = np.isfinite(panel.close[t_sig]) & (panel.close[t_sig] > 0) & np.isfinite(panel.tri[t_sig])
@@ -900,18 +995,20 @@ def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec) 
 
     # 產業權重上限裁切（單一產業不超過 max_industry_weight；超出部分保留為現金或重分配至未滿產業）
     if 0.05 < spec.max_industry_weight < 0.999:
+        # 沒有產業分類的個股各自獨立，不合併成同一個「未分類」產業吃上限
         ind_sum: dict[str, float] = {}
         for idx_p, ci in enumerate(picked):
-            ind = panel.industries.get(panel.codes[ci]) or "未分類"
-            ind_sum[ind] = ind_sum.get(ind, 0.0) + float(w_arr[idx_p])
+            ind = panel.industries.get(panel.codes[ci]) or ""
+            if ind:
+                ind_sum[ind] = ind_sum.get(ind, 0.0) + float(w_arr[idx_p])
         for idx_p, ci in enumerate(picked):
-            ind = panel.industries.get(panel.codes[ci]) or "未分類"
-            if ind_sum[ind] > spec.max_industry_weight:
+            ind = panel.industries.get(panel.codes[ci]) or ""
+            if ind and ind_sum[ind] > spec.max_industry_weight:
                 w_arr[idx_p] *= spec.max_industry_weight / ind_sum[ind]
 
-    # 成交量參與率裁切（單檔配置金額 <= 近 20 日均成交值 * max_vol_participation）
+    # 成交量參與率裁切（單檔配置金額 <= 近 20 日均成交值 * max_vol_participation；配置金額以訊號日當期淨值計）
     if spec.capital_twd > 0 and spec.max_vol_participation > 0:
-        cap_m = float(spec.capital_twd) / 1e6
+        cap_m = float(spec.capital_twd) * max(0.0, float(nav_mult)) / 1e6
         for idx_p, ci in enumerate(picked):
             max_alloc_m = float(panel.avg_turnover_20d_m[t_sig, ci]) * float(spec.max_vol_participation)
             max_w = max_alloc_m / cap_m if cap_m > 0 else 1.0
@@ -946,6 +1043,7 @@ def _simulate_core(panel: MarketPanel, spec: SimSpec, *, cost_mult: float = 1.0)
 
     trades: list[dict[str, Any]] = []
     turnover_events: list[float] = []
+    total_one_way_turn = 0.0
     limit_blocked_buys = 0
     limit_delayed_sells = 0
 
@@ -1123,8 +1221,9 @@ def _simulate_core(panel: MarketPanel, spec: SimSpec, *, cost_mult: float = 1.0)
                     cash_w /= norm
                     for p in holdings.values():
                         p["weight"] /= norm
+            # 單邊換手 = 0.5 * (賣出權重 + 買進權重)；全期合計含停損、移動停利與順延成交
+            total_one_way_turn += two_way_turn * 0.5
             if is_rebal_exec:
-                # 單邊換手 = 0.5 * (賣出權重 + 買進權重)
                 turnover_events.append(two_way_turn * 0.5)
 
         # 3. 收盤後檢查部位停損／停利／移動停利（訊號產生於今日收盤，排入次一交易日執行！）
@@ -1159,7 +1258,7 @@ def _simulate_core(panel: MarketPanel, spec: SimSpec, *, cost_mult: float = 1.0)
 
         # 4. 收盤後檢查是否為定期換倉訊號日（強制延遲至少 1 個交易日收盤執行）
         if t in sig_days:
-            tw = _select_and_weight_at_signal(panel, t, spec)
+            tw = _select_and_weight_at_signal(panel, t, spec, nav_mult=equity)
             pending_target = (t + max(1, spec.exec_delay_days), tw)
 
         eq_curve[step] = equity
@@ -1190,6 +1289,8 @@ def _simulate_core(panel: MarketPanel, spec: SimSpec, *, cost_mult: float = 1.0)
         "current_holdings": cur_holdings_out,
         "cash_weight_pct": round(cash_w * 100.0, 2),
         "avg_one_way_turnover_pct": round(float(np.mean(turnover_events)) * 100.0, 2) if turnover_events else 0.0,
+        "total_one_way_turnover_pct": round(total_one_way_turn * 100.0, 2),
+        "annualized_one_way_turnover_pct": round(total_one_way_turn * 100.0 / max(len(sim_dates) / 252.0, 1e-9), 2),
         "rebalance_count": len(turnover_events),
         "limit_blocked_buys": limit_blocked_buys,
         "limit_delayed_sells": limit_delayed_sells,
@@ -1337,6 +1438,8 @@ def run_backtest(
             "avg_win_pct": avg_win,
             "avg_loss_pct": avg_loss,
             "avg_one_way_turnover_pct": sim["avg_one_way_turnover_pct"],
+            "total_one_way_turnover_pct": sim["total_one_way_turnover_pct"],
+            "annualized_one_way_turnover_pct": sim["annualized_one_way_turnover_pct"],
             "rebalance_count": sim["rebalance_count"],
             "limit_blocked_buys": sim["limit_blocked_buys"],
             "limit_delayed_sells": sim["limit_delayed_sells"],
@@ -1344,6 +1447,7 @@ def run_backtest(
         },
         "current_holdings": sim["current_holdings"],
         "recent_trades": list(reversed(trades[-500:])),
+        "data_quality": dict(panel.data_quality),
         "disclaimer": "※ 客觀歷史回測模擬（含台股費稅與除權息還原），過去績效不代表未來表現，不構成任何買賣建議。",
     }
 
@@ -1366,7 +1470,13 @@ def verify_no_lookahead(
     full_sim = _simulate_core(panel, spec, cost_mult=1.0)
     dates = full_sim["dates"]
     if len(dates) < 20:
-        return {"passed": True, "checked_days": len(dates), "max_abs_diff": 0.0}
+        return {
+            "passed": None,
+            "status": "inconclusive",
+            "checked_days": len(dates),
+            "max_abs_diff": None,
+            "reason": "回測交易日不足 20 天，無法做截斷比對（不代表通過）",
+        }
 
     cut_d = cutoff_date or dates[int(len(dates) * 0.65)]
     trunc_panel = load_market_panel(
@@ -1383,6 +1493,7 @@ def verify_no_lookahead(
     if list(full_sim["dates"][:k]) != list(trunc_sim["dates"]):
         return {
             "passed": False,
+            "status": "fail",
             "cutoff_date": cut_d,
             "checked_days": k,
             "max_abs_diff": 999.0,
@@ -1391,6 +1502,7 @@ def verify_no_lookahead(
     max_diff = float(np.max(np.abs(full_sim["eq_curve"][:k] - trunc_sim["eq_curve"])))
     return {
         "passed": bool(max_diff < 1e-11),
+        "status": "pass" if max_diff < 1e-11 else "fail",
         "cutoff_date": cut_d,
         "checked_days": k,
         "max_abs_diff": max_diff,
@@ -1668,7 +1780,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify_pit:
         chk = verify_no_lookahead(st, overrides, panel=panel)
         print(json.dumps(chk, ensure_ascii=False, indent=2))
-        return 0 if chk["passed"] else 1
+        if chk.get("status") == "inconclusive":
+            return 3
+        return 0 if chk["passed"] is True else 1
 
     res = run_backtest(st, overrides, panel=panel)
     if args.html_out:

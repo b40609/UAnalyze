@@ -105,10 +105,15 @@ def _parse_num(s: Any) -> float | None:
 
 
 def _normalize_side(s: str) -> str | None:
+    """回傳 BUY／SELL（現股與融資）或 SHORT_SELL／SHORT_COVER（融券、借券放空與回補，不納入現股 FIFO）。"""
     t = str(s or "").strip().upper()
     if not t:
         return None
-    if any(k in t for k in ("賣", "售", "SELL", "SHORT_COVER")) or t in ("S", "-1"):
+    if any(k in t for k in ("融券", "借券", "券賣", "券買", "SHORT", "COVER")):
+        if "賣" in t or ("SHORT" in t and "COVER" not in t):
+            return "SHORT_SELL"
+        return "SHORT_COVER"
+    if any(k in t for k in ("賣", "售", "SELL")) or t in ("S", "-1"):
         return "SELL"
     if any(k in t for k in ("買", "購", "BUY")) or t in ("B", "1", "+1"):
         return "BUY"
@@ -236,8 +241,11 @@ def parse_broker_csv_text(csv_text: str) -> list[dict[str, Any]]:
             "estimated_cost": est_cost,
         })
 
-    # 依日期與原始成交序號穩定升冪排序
-    out.sort(key=lambda x: (x["date"], x["seq"]))
+    # 依日期與原始成交序號穩定排序；券商若由新到舊匯出（首列日期晚於末列），同日內也反轉原始順序，還原實際成交先後
+    desc = len(out) >= 2 and out[0]["date"] > out[-1]["date"]
+    out.sort(key=lambda x: (x["date"], -x["seq"] if desc else x["seq"]))
+    for i, r in enumerate(out):
+        r["ord"] = i
     return out
 
 
@@ -329,7 +337,11 @@ def analyze_trade_records(
             if ev_k in ("ex", "capred") and d_from < ev_d <= (d_to or "9999-12-31")
         )
 
+    short_excluded: list[dict[str, Any]] = []
     for rec in records:
+        if rec["side"] not in ("BUY", "SELL"):
+            short_excluded.append({"code": rec["code"], "date": rec["date"], "side": rec["side"], "shares": rec["shares"]})
+            continue
         code = rec["code"]
         d_iso = rec["date"]
         sh = float(rec["shares"])
@@ -549,7 +561,13 @@ def analyze_trade_records(
         "open_positions": open_positions,
         "closed_lots": list(reversed(closed_lots[-300:])),
         "unmatched_prior_sells": unmatched_sells,
+        "excluded_short_trades": short_excluded,
         "limitations": [
+            *(
+                [f"有 {len(short_excluded)} 筆融券或借券（放空、回補）成交不納入現股 FIFO 損益，請另行核對。"]
+                if short_excluded
+                else []
+            ),
             "帳面交割損益（net_pnl_twd）依 CSV 成交紀錄採 FIFO 核算（不含另匯銀行之現金股利與無償配股撥入）；若持有期間有除權息或減資，已於單筆標註 corp_actions_count 並附含權息還原報酬 est_total_ret_pct，基準亦並陳含息與不含息 0050。",
             "若原始 CSV 未提供手續費或證交稅欄位，系統以公定費率 6 折與 0.3%（ETF 為 0.1%）證交稅保守估算並標註 estimated_cost。",
         ],
@@ -560,9 +578,11 @@ def analyze_trade_records(
 def review_csv_files(paths: list[Path], store: Store | None = None, *, ledger_path: Path | None = DEFAULT_LEDGER_PATH) -> dict[str, Any]:
     all_recs: list[dict[str, Any]] = []
     seen_keys: set[tuple] = set()
-    for p in paths:
+    for f_idx, p in enumerate(paths):
         raw = Path(p).read_bytes()
         recs = parse_broker_csv_text(_decode_csv_bytes(raw))
+        for r in recs:
+            r["file_idx"] = f_idx
         per_file_occ: dict[tuple, int] = {}
         for r in recs:
             base_k = (r["date"], r["code"], r["side"], r["shares"], r["price"])
@@ -572,7 +592,7 @@ def review_csv_files(paths: list[Path], store: Store | None = None, *, ledger_pa
             if dedup_k not in seen_keys:
                 seen_keys.add(dedup_k)
                 all_recs.append(r)
-    all_recs.sort(key=lambda x: (x["date"], 0 if x["side"] == "BUY" else 1, x["seq"]))
+    all_recs.sort(key=lambda x: (x["date"], x.get("file_idx", 0), x.get("ord", x["seq"])))
     return analyze_trade_records(all_recs, store=store, ledger_path=ledger_path)
 
 

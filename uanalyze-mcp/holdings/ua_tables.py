@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import sys
 import re
 from pathlib import Path
 from typing import Any
@@ -558,8 +559,9 @@ def merge_and_save_market_tables(
                     append_market_table_to_consensus_history(st_hist, payload)
                 finally:
                     st_hist.db.close()
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        # 共識軌跡只是附帶累積，失敗不影響主流程，但要留下紀錄（排程日誌看得到）
+        print(f"[ua_hist] 整表共識軌跡寫入 ua_consensus_history 失敗：{type(e).__name__}: {e}", file=sys.stderr)
     return payload
 
 

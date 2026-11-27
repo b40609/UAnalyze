@@ -513,8 +513,9 @@ def merge_snapshot(path: Path, asof: str, stocks: dict[str, dict]) -> dict:
                     append_single_snapshot_to_consensus_history(st_hist, fresh_only)
                 finally:
                     st_hist.db.close()
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        # 共識軌跡只是附帶累積，失敗不影響主流程，但要留下紀錄（排程日誌看得到）
+        print(f"[ua_hist] 單股共識軌跡寫入 ua_consensus_history 失敗：{type(e).__name__}: {e}", file=sys.stderr)
     return j
 
 

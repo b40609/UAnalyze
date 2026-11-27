@@ -39,6 +39,28 @@ _SAFE_CODE_RE = re.compile(r"^[0-9A-Za-z]{4,6}$")
 _SAFE_HTML_PAGES = {"research.html", "index.html", "regime.html", "crash.html"}
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 MAX_POST_BYTES = 8 * 1024 * 1024  # 8 MB 上限（足夠數萬筆對帳單 CSV，防記憶體耗盡）
+REQUEST_TIMEOUT_S = 30  # 單一連線讀取逾時，防慢速連線卡住執行緒
+# 頁面為單檔離線 HTML（ECharts／LWC 內嵌），需允許行內腳本；其餘一律限本機同源，禁止外連、表單送出與被嵌入
+HTML_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+
+
+def _host_port(host_hdr: str | None) -> int | None:
+    """Host 標頭的埠號；未帶埠號時視為 80。格式錯誤回傳 None。"""
+    if not host_hdr:
+        return None
+    h = host_hdr.strip()
+    if h.startswith("["):
+        return None
+    if ":" not in h:
+        return 80
+    try:
+        return int(h.rsplit(":", 1)[1])
+    except ValueError:
+        return None
 
 
 def _is_trusted_host(host_hdr: str | None) -> bool:
@@ -49,19 +71,20 @@ def _is_trusted_host(host_hdr: str | None) -> bool:
 
 
 def _is_trusted_origin(origin_hdr: str | None, host_hdr: str | None = None) -> bool:
-    """POST 請求若帶 Origin，必須來自本機 127.0.0.1 或 localhost（若有端口號亦須與 Host 一致）。"""
+    """POST 請求若帶 Origin，必須來自本機 127.0.0.1 或 localhost，且埠號（未寫時依 scheme 取 80／443）與 Host 一致。"""
     if not origin_hdr:
         return True
-    parsed = urllib.parse.urlsplit(origin_hdr.strip())
+    try:
+        parsed = urllib.parse.urlsplit(origin_hdr.strip())
+        origin_port = parsed.port
+    except ValueError:
+        return False
     if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in _ALLOWED_HOSTS:
         return False
-    if host_hdr and ":" in host_hdr and parsed.port is not None:
-        try:
-            expected_port = int(host_hdr.strip().rsplit(":", 1)[1])
-            if parsed.port != expected_port:
-                return False
-        except ValueError:
-            return False
+    if origin_port is None:
+        origin_port = 443 if parsed.scheme == "https" else 80
+    if host_hdr is not None and origin_port != _host_port(host_hdr):
+        return False
     return True
 
 
@@ -168,6 +191,8 @@ def dispatch_api_request(
 
 def make_handler(db_path: Path = DEFAULT_DB, dash_dir: Path = OUT_DIR, ledger_path: Path = DEFAULT_LEDGER_PATH):
     class WorkbenchHandler(http.server.BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT_S
+
         def log_message(self, fmt: str, *args: Any) -> None:
             # 保持終端安靜清晰，僅輸出錯誤或啟動資訊
             return
@@ -216,6 +241,8 @@ def make_handler(db_path: Path = DEFAULT_DB, dash_dir: Path = OUT_DIR, ledger_pa
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("X-Frame-Options", "DENY")
+                    self.send_header("Content-Security-Policy", HTML_CSP)
+                    self.send_header("Referrer-Policy", "no-referrer")
                     self.end_headers()
                     self.wfile.write(raw)
                     return

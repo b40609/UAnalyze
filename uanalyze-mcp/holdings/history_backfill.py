@@ -38,13 +38,19 @@ from public_data import PublicData, PublicDataError  # noqa: E402
 from .portfolio import PRIVATE
 from .source_tier import TIER_UA_DATA, tag_record
 from .sources import MarketSource
-from .store import Store
+from .store import Store, plausible_adj_factor
 from .update import _is_stock_or_etf_code
 
 RESEARCH_DIR = PRIVATE / "research"
 UA_DIR = PRIVATE / "ua_data"
 TWSE_EARLIEST_DATE = dt.date(2004, 2, 11)
+RADAR_STALE_DAYS = 45
 TPEX_EARLIEST_DATE = dt.date(2007, 4, 23)
+# 官方除權息表實測可回溯範圍（2026-11-28 實抓驗證）：TWSE TWT49U 至少到 2004 年；TPEx exDailyQ 2007 年只有 12 月資料。
+# 上櫃 2007-04-23～2007-12 的日 K 沒有官方除權息係數可還原，回測涵蓋說明須揭露此段。
+ADJ_HIST_FIRST_YEAR = 2004
+ADJ_COVERED_FROM_YEAR = 2007  # crash.py 既有除權息同步已涵蓋 2007 年起
+OTC_ADJ_AVAILABLE_FROM = dt.date(2007, 12, 1)
 
 
 def _to_float_or_none(v: Any) -> float | None:
@@ -312,7 +318,7 @@ def hydrate_local_archives(
         store.db.commit()
         log(f"[hydrate] 補齊歷史／下市代號名稱：{len(new_names)} 檔")
 
-    # 2. 融合 15 年全市場月營收（保留既有 industry 不覆蓋）
+    # 2. 融合 15 年全市場月營收（保留既有 industry 不覆蓋；歷史列的 industry 是以「目前分類」回填，不是當時分類，回測端會揭露）
     ind_map: dict[str, str] = {}
     for code, ind in store.db.execute("SELECT code, industry FROM revenue WHERE industry IS NOT NULL AND industry != '' GROUP BY code"):
         ind_map[code] = ind
@@ -475,6 +481,43 @@ def backfill_quotes_online(
     }
 
 
+def backfill_corp_adj_online(
+    store: Store | None = None,
+    *,
+    first_year: int = ADJ_HIST_FIRST_YEAR,
+    today: dt.date | None = None,
+    src: MarketSource | None = None,
+    log=print,
+) -> dict[str, Any]:
+    """補齊 crash.py 尚未涵蓋年份（2004～2006）的上市官方除權息係數，讓回補到 2004 年的日 K 能正確還原。
+
+    減資恢復買賣表 TWSE 自 2011 年起才有結構化資料，更早的減資事件無法自動還原（由 data_integrity 極端跳價掃描揭露）。
+    每年一個請求，完成後記入 fetch_log，可重複執行。
+    """
+    store = store or Store()
+    today = today or dt.date.today()
+    src = src or MarketSource(today=today)
+    written = 0
+    fetched_years: list[str] = []
+    errors: list[str] = []
+    for year in range(int(first_year), ADJ_COVERED_FROM_YEAR):
+        key = str(year)
+        if store.fetched("adj_hist", "sii", key):
+            continue
+        try:
+            rows = src.exright_range("sii", dt.date(year, 1, 1), dt.date(year, 12, 31))
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"sii exright {year}: {e}")
+            break
+        clean = [r for r in rows if _is_stock_or_etf_code(r.get("code")) and plausible_adj_factor(r.get("factor"))]
+        n = store.upsert("crash_adj", clean) if clean else 0
+        store.mark("adj_hist", "sii", key, n)
+        written += n
+        fetched_years.append(key)
+        log(f"[adj_backfill] 上市 {year} 年官方除權息：寫入 {n} 筆")
+    return {"fetched_years": fetched_years, "rows_written": written, "errors": errors}
+
+
 def backfill_revenue_online(
     store: Store | None = None,
     *,
@@ -563,6 +606,11 @@ def compute_consensus_revision_radar(
         return tag_record({"ready": False, "snapshot_dates": [], "revisions": [], "industry_breadth": []}, TIER_UA_DATA)
 
     snap_dates = sorted({str(r["asof"]) for r in rows if r.get("asof")})
+    # 過期過濾：最新一筆快照距全體最新快照超過 RADAR_STALE_DAYS 天的個股，修正訊號與產業廣度都不納入（舊消息不當新訊號）
+    try:
+        stale_cut = (dt.date.fromisoformat(snap_dates[-1][:10]) - dt.timedelta(days=RADAR_STALE_DAYS)).isoformat()
+    except (IndexError, ValueError):
+        stale_cut = "0000-00-00"
     by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
     latest_by_code: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -592,7 +640,7 @@ def compute_consensus_revision_radar(
         if len(seq) < 2:
             continue
         first_r, prev_r, cur_r = seq[0], seq[-2], seq[-1]
-        if prev_r["asof"] == cur_r["asof"]:
+        if prev_r["asof"] == cur_r["asof"] or str(cur_r["asof"]) < stale_cut:
             continue
         prev_ymap = _eps_by_target_year(prev_r)
         cur_ymap = _eps_by_target_year(cur_r)
@@ -612,7 +660,9 @@ def compute_consensus_revision_radar(
                 break
 
         cagr_delta_pp = None
-        if cur_r.get("cagr_3y_pct") is not None and prev_r.get("cagr_3y_pct") is not None:
+        # 3 年 CAGR 的起訖年會隨快照年度移動，只比較同一年度內的兩期快照，避免跨距不同的數字相減
+        same_cagr_base = str(cur_r["asof"])[:4] == str(prev_r["asof"])[:4]
+        if same_cagr_base and cur_r.get("cagr_3y_pct") is not None and prev_r.get("cagr_3y_pct") is not None:
             cagr_delta_pp = round(float(cur_r["cagr_3y_pct"]) - float(prev_r["cagr_3y_pct"]), 2)
         g_next_delta_pp = None
         same_next_yr = (
@@ -676,7 +726,7 @@ def compute_consensus_revision_radar(
     ind_agg: dict[str, list[dict[str, Any]]] = {}
     for code, rec in latest_by_code.items():
         sub = rec.get("sub_industry")
-        if not sub:
+        if not sub or str(rec.get("asof") or "") < stale_cut:
             continue
         ind_agg.setdefault(str(sub), []).append(rec)
 
@@ -711,7 +761,8 @@ def compute_consensus_revision_radar(
         "upgrades": up_list,
         "downgrades": down_list,
         "industry_breadth": ind_rows[:top_n],
-        "note": "本機限定優分析共識修正軌跡與導航員細產業景氣排行（每次 02:30 排程與單股同步自動累積時序，對外分享自動剝除）。",
+        "stale_cutoff_asof": stale_cut,
+        "note": f"只納入 {stale_cut} 之後仍有更新的個股。本機限定優分析共識修正軌跡與導航員細產業景氣排行（每次 02:30 排程與單股同步自動累積時序，對外分享自動剝除）。",
     }, TIER_UA_DATA)
 
 
@@ -745,6 +796,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="UAnalyze 6.0 全歷史無限期回補與共識軌跡引擎")
     ap.add_argument("--status", action="store_true", help="查看目前歷史資料海覆蓋深度")
     ap.add_argument("--hydrate-local", action="store_true", help="從本機官方歷史分片庫高速融合 13+ 年日 K 與 15 年月營收")
+    ap.add_argument("--backfill-adj", action="store_true", help="補齊 2004～2006 上市官方除權息還原係數（每年 1 次請求）")
     ap.add_argument("--backfill-quotes", action="store_true", help="向更早年份（2004/2007）線上斷點續傳全市場日 OHLCV")
     ap.add_argument("--earliest-date", default="2004-02-11", help="日行情最早回溯目標日（預設 2004-02-11）")
     ap.add_argument("--max-days", type=int, default=15, help="單次線上日行情最多回補幾個交易日")
@@ -757,22 +809,24 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     st = Store()
+
+    def _emit(res: dict[str, Any]) -> int:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        # 有抓取錯誤時回傳 2，讓排程日誌與工作排程器看得出這一批有失敗（用完單次請求額度的 stopped_early 屬正常分批，不算失敗）
+        return 2 if res.get("errors") else 0
+
+    if args.backfill_adj:
+        return _emit(backfill_corp_adj_online(st))
     if args.hydrate_local:
         res = hydrate_local_archives(st)
         print(json.dumps(res["status"], ensure_ascii=False, indent=2))
         return 0
     if args.backfill_quotes:
-        res = backfill_quotes_online(st, earliest_date=args.earliest_date, max_days=args.max_days)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
+        return _emit(backfill_quotes_online(st, earliest_date=args.earliest_date, max_days=args.max_days))
     if args.backfill_revenue:
-        res = backfill_revenue_online(st, earliest_ym=args.earliest_ym, max_requests=args.max_requests)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
+        return _emit(backfill_revenue_online(st, earliest_ym=args.earliest_ym, max_requests=args.max_requests))
     if args.backfill_filing_dates:
-        res = backfill_filing_dates_online(st, max_requests=args.max_requests, all_market=args.all_market)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
+        return _emit(backfill_filing_dates_online(st, max_requests=args.max_requests, all_market=args.all_market))
     if args.revision_radar:
         res = compute_consensus_revision_radar(st)
         print(json.dumps(res, ensure_ascii=False, indent=2))

@@ -1396,7 +1396,7 @@ function renderSimLabPanel() {
         <div class="kpi"><div class="k-l">策略年化報酬（CAGR）</div><div class="k-v ${clsNum(m.cagr_pct)}">${fmt(m.cagr_pct, '%', true)}</div><div class="k-s">${esc(bm)} ${fmt(m.bm_cagr_pct, '%', true)}</div></div>
         <div class="kpi"><div class="k-l">夏普 / 索提諾比率</div><div class="k-v">${fmt(m.sharpe)} / ${fmt(m.sortino)}</div><div class="k-s">年化波動 ${fmt(m.ann_vol_pct, '%')}</div></div>
         <div class="kpi"><div class="k-l">逐日最大回撤（MDD）</div><div class="k-v bad">${fmt(m.max_drawdown_pct, '%')}</div><div class="k-s">${esc(bm)} ${fmt(m.bm_max_drawdown_pct, '%')}</div></div>
-        <div class="kpi"><div class="k-l">2 倍費稅壓力年化</div><div class="k-v ${clsNum(g.stress_2x_cagr_pct)}">${fmt(g.stress_2x_cagr_pct, '%', true)}</div><div class="k-s">單邊均換手 ${fmt(ts.avg_one_way_turnover_pct, '%')}</div></div>
+        <div class="kpi"><div class="k-l">2 倍費稅壓力年化</div><div class="k-v ${clsNum(g.stress_2x_cagr_pct)}">${fmt(g.stress_2x_cagr_pct, '%', true)}</div><div class="k-s">換倉單邊均換手 ${fmt(ts.avg_one_way_turnover_pct, '%')}${ts.annualized_one_way_turnover_pct != null ? `｜全年化 ${fmt(ts.annualized_one_way_turnover_pct, '%')}` : ''}</div></div>
         <div class="kpi"><div class="k-l">交易勝率 / 已平倉數</div><div class="k-v">${fmt(ts.win_rate_pct, '%')}</div><div class="k-s">${ts.closed_trades || 0} 筆（均賺 ${fmt(ts.avg_win_pct, '%', true)} / 均賠 ${fmt(ts.avg_loss_pct, '%')}）</div></div>
       </div>
       ${svgHtml}
@@ -1406,6 +1406,7 @@ function renderSimLabPanel() {
           <table><thead><tr><th class="left nosort">年度</th>${mCols.map(c => `<th class="nosort">${c}</th>`).join('')}</tr></thead><tbody>${hmRows}</tbody></table>
         </div>
       </details>
+      ${((curRes.data_quality || {}).notes || []).length ? `<details class="prov"><summary>資料品質與限制（${(curRes.data_quality.notes || []).length} 項）</summary><div class="muted" style="font-size:12px;margin-top:6px">${curRes.data_quality.notes.map(n => `<div>・${esc(n)}</div>`).join('')}</div></details>` : ''}
     </div>`;
 }
 
@@ -2655,9 +2656,11 @@ function parseTradeCsvOfflineFallback(txt) {
   const iT = hdr.findIndex(h => h.includes('稅') || h.toLowerCase().includes('tax'));
   if (iD < 0 || iC < 0 || iS < 0 || (iQ < 0 && iL < 0) || iP < 0) throw new Error('找不到日期／代號／買賣別／股數／單價欄位');
   const parsedRows = [];
+  let shortSkipped = 0;
   for (let i = hIdx + 1; i < lines.length; i++) {
     const c = _splitCsvRow(lines[i]);
     const d = _normCsvDate(c[iD]);
+    if (/融券|借券|券賣|券買|SHORT|COVER/i.test(String(c[iS] || ''))) { if (d) shortSkipped++; continue; }
     const cm = String(c[iC] || '').match(/(?<!\d)(00\d{2,4}[A-Za-z]?|[1-9]\d{3})(?!\d)/);
     const code = cm ? cm[1] : String(c[iC] || '').trim();
     const nm = iN >= 0 ? (c[iN] || '') : '';
@@ -2674,8 +2677,10 @@ function parseTradeCsvOfflineFallback(txt) {
     const tax = rawTax != null ? Math.abs(rawTax) : (isSell ? Math.round(sh * px * taxRate) : 0);
     parsedRows.push({ seq: i, d, code, nm, isSell, sh, px, fee, tax });
   }
-  parsedRows.sort((a, b) => a.d < b.d ? -1 : (a.d > b.d ? 1 : a.seq - b.seq));
-  const fifo = {}, closed = [];
+  // 券商由新到舊匯出時（首列日期晚於末列），同日內也反轉原始順序
+  const desc = parsedRows.length >= 2 && parsedRows[0].d > parsedRows[parsedRows.length - 1].d;
+  parsedRows.sort((a, b) => a.d < b.d ? -1 : (a.d > b.d ? 1 : (desc ? b.seq - a.seq : a.seq - b.seq)));
+  const fifo = {}, closed = [], unmatched = [];
   let totFee = 0, totTax = 0, turn = 0;
   for (const r of parsedRows) {
     totFee += r.fee; totTax += r.tax; turn += r.sh * r.px;
@@ -2690,6 +2695,7 @@ function parseTradeCsvOfflineFallback(txt) {
         closed.push({ code: r.code, name: r.nm || lot.nm, entry_date: lot.d, exit_date: r.d, holding_days: hd, net_pnl_twd: pnl, ret_pct: +((pnl / (m * lot.uc)) * 100).toFixed(2), has_thesis: state.localLedger.some(x => x.code === r.code && (!x.created_at || x.created_at <= lot.d)) });
         lot.sh -= m; rem -= m; if (lot.sh <= 1e-6) q.shift();
       }
+      if (rem > 1e-6) unmatched.push({ code: r.code, name: r.nm, sell_date: r.d, unmatched_shares: rem, note: '匯入區間前的舊庫存，或期間配股、減資造成的股數差異（離線模式無法分辨）' });
     }
   }
   const wins = closed.filter(x => x.net_pnl_twd > 0), losses = closed.filter(x => x.net_pnl_twd <= 0);
@@ -2709,6 +2715,11 @@ function parseTradeCsvOfflineFallback(txt) {
     },
     discipline_audit: { with_thesis_count: closed.filter(x => x.has_thesis).length, without_thesis_count: closed.filter(x => !x.has_thesis).length, with_thesis_win_rate_pct: null, without_thesis_win_rate_pct: null },
     closed_lots: closed.reverse(),
+    unmatched_prior_sells: unmatched,
+    limitations: [
+      '離線模式為瀏覽器內簡化估算：不讀除權息、配股與減資，也不比對論點建立時間；完整覆盤請雙擊專案根目錄 start-workbench.cmd 開啟本機即時模式。',
+      ...(shortSkipped ? [`有 ${shortSkipped} 筆融券或借券（放空、回補）成交不納入現股 FIFO 損益。`] : []),
+    ],
   };
 }
 

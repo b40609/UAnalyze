@@ -263,9 +263,9 @@ def test_4_local_server_and_share_isolation() -> None:
             denied_hits: list[str] = []
 
             def _deny_private_tables(action, arg1, arg2, dbname, source):
+                # 只記錄不攔截：攔截會丟例外，若被程式內 try/except 吞掉，後續路徑就看不到；全程放行才能記到每一次讀取
                 if arg1 in ("prices", "ua_consensus_history"):
                     denied_hits.append(str(arg1))
-                    return sqlite3.SQLITE_DENY
                 return sqlite3.SQLITE_OK
 
             st.db.set_authorizer(_deny_private_tables)
@@ -281,7 +281,7 @@ def test_4_local_server_and_share_isolation() -> None:
                 assert pub_payload["sim_lab"]["ready"] is True
             finally:
                 st.db.set_authorizer(None)
-            assert not denied_hits, f"public_only=True 嘗試讀取私有表被攔截：{denied_hits}"
+            assert not denied_hits, f"public_only=True 讀到私有表：{denied_hits}"
 
             local_payload = wb_mod.build_research_payload(
                 st,
@@ -482,10 +482,97 @@ def test_5_redteam_p1_regressions() -> None:
     print("PASS test_5_redteam_p1_regressions")
 
 
+def test_6_review_p2_regressions() -> None:
+    """第二輪複審 P2 主控修補回歸：verify 不足天數、Origin 埠號、融券排除、由新到舊匯出、金融業截止日、未分類產業、參與率、換手率與資料品質揭露。"""
+    import numpy as np
+
+    # verify 交易日不足 20 天：回 inconclusive，不得回通過
+    st = _build_synthetic_market_store()
+    try:
+        chk = sim_mod.verify_no_lookahead(st, {"preset": "monthly_rev_quality", "start_date": "2025-11-01", "end_date": "2025-11-10"})
+        assert chk["passed"] is None and chk["status"] == "inconclusive", chk
+    finally:
+        st.db.close()
+
+    # Origin 沒寫埠號（預設 80）不得通過 8765 的 Host；埠號不符也不得通過
+    assert ls_mod._is_trusted_origin("http://127.0.0.1:8765", "127.0.0.1:8765") is True
+    assert ls_mod._is_trusted_origin("http://127.0.0.1", "127.0.0.1:8765") is False
+    assert ls_mod._is_trusted_origin("http://localhost:9000", "127.0.0.1:8765") is False
+
+    # 融券／借券不進現股 FIFO；券商由新到舊匯出時，同日內順序要反轉回真實先後
+    csv_desc = (
+        "日期,代號,買賣別,股數,單價\n"
+        "2025/03/03,2330,融券買進,1000,95\n"
+        "2025/03/02,2330,現股賣出,1000,110\n"
+        "2025/03/02,2330,現股買進,1000,100\n"
+        "2025/03/01,2330,融券賣出,1000,99\n"
+    )
+    recs = tr_mod.parse_broker_csv_text(csv_desc)
+    assert [r["side"] for r in recs] == ["SHORT_SELL", "BUY", "SELL", "SHORT_COVER"], recs
+    st_m = Store(":memory:")
+    try:
+        rv = tr_mod.analyze_trade_records(recs, store=st_m, ledger_path=None)
+        assert len(rv["closed_lots"]) == 1 and rv["closed_lots"][0]["entry_price"] == 100.0
+        assert not rv["unmatched_prior_sells"] and not rv["open_positions"]
+        assert len(rv["excluded_short_trades"]) == 2 and any("融券" in x for x in rv["limitations"])
+    finally:
+        st_m.db.close()
+
+    # 金融保險業與 KY 公司 Q2 截止日 08-31，一般公司 08-14
+    assert sim_mod._quarter_statutory_deadline("2025Q2") == "2025-08-14"
+    assert sim_mod._quarter_statutory_deadline("2025Q2", late_q2=True) == "2025-08-31"
+    assert sim_mod._ym_shift("2025-01", -1) == "2024-12" and sim_mod._q_shift("2025Q1", -1) == "2024Q4"
+
+    # 未分類產業各自獨立，不合併吃單一產業上限；參與率以當期淨值計算
+    T, N = 30, 4
+    dates = [f"2025-01-{d:02d}" for d in range(1, T + 1)]
+    close = np.full((T, N), 100.0)
+    mp = sim_mod.MarketPanel(
+        dates=dates, codes=["1101", "1102", "1103", "1104"], names={}, industries={},
+        close=close, volume_lots=np.full((T, N), 5000.0), tri=close / 100.0, daily_ret=np.zeros((T, N)),
+        bm_0050_tri=np.ones(T), bm_name="flat",
+        rev_yoy=np.tile(np.array([50.0, 40.0, 30.0, 20.0]), (T, 1)), rev_mom=np.full((T, N), np.nan),
+        rev_cum_yoy=np.full((T, N), np.nan), rev_accel=np.zeros((T, N), dtype=bool), rev_rec12=np.zeros((T, N), dtype=bool),
+        gm_q=np.full((T, N), np.nan), opm_q=np.full((T, N), np.nan), gm_up=np.zeros((T, N), dtype=bool),
+        opm_up=np.zeros((T, N), dtype=bool), roic_q=np.full((T, N), np.nan), f_score_q=np.full((T, N), np.nan),
+    )
+    spec = sim_mod.resolve_spec({
+        "preset": "custom", "rebalance": "monthly", "weight_scheme": "equal", "max_industry_weight": 0.4,
+        "exclude_construction": False, "min_avg_turnover_m": 0.0, "max_vol_participation": 1.0,
+        "rank_by": "rev_yoy", "max_positions": 4, "start_date": dates[1],
+    })
+    tw = sim_mod._select_and_weight_at_signal(mp, 25, spec)
+    assert len(tw) == 4 and abs(sum(tw.values()) - 1.0) < 1e-9, f"未分類產業不應被合併裁到 40%：{tw}"
+    # 每檔 20 日均成交 = 100 元 × 5000 張 × 1000 股 = 5 億；參與率 1% 時上限 500 萬元
+    spec_p = sim_mod.resolve_spec({**dataclasses_asdict(spec), "max_vol_participation": 0.01, "capital_twd": 10_000_000.0})
+    w_nav1 = sim_mod._select_and_weight_at_signal(mp, 25, spec_p, nav_mult=1.0)
+    w_nav4 = sim_mod._select_and_weight_at_signal(mp, 25, spec_p, nav_mult=4.0)
+    assert abs(sum(w_nav1.values()) - 1.0) < 1e-9, w_nav1
+    assert abs(max(w_nav4.values()) - 0.125) < 1e-9, f"淨值成長 4 倍後參與率上限應以當期淨值計：{w_nav4}"
+
+    # 回測輸出帶資料品質揭露與全期換手率
+    st2 = _build_synthetic_market_store()
+    try:
+        res = sim_mod.run_backtest(st2, {"preset": "monthly_rev_quality", "start_date": "2025-03-01"}, include_stress_gates=False)
+        dq = res.get("data_quality") or {}
+        assert "quarters_using_statutory_deadline" in dq and isinstance(dq.get("notes"), list)
+        ts = res["trade_summary"]
+        assert ts["total_one_way_turnover_pct"] >= 0 and ts["annualized_one_way_turnover_pct"] >= 0
+    finally:
+        st2.db.close()
+    print("PASS test_6_review_p2_regressions")
+
+
+def dataclasses_asdict(obj):
+    import dataclasses
+    return dataclasses.asdict(obj)
+
+
 if __name__ == "__main__":
     test_1_schema_migration_and_consensus_radar()
     test_2_sim_engine_pit_and_event_study()
     test_3_trade_review_fifo_and_discipline()
     test_4_local_server_and_share_isolation()
     test_5_redteam_p1_regressions()
-    print("\nALL 5/5 UANALYZE 6.0 FULL SUITE TESTS PASSED!")
+    test_6_review_p2_regressions()
+    print("\nALL 6/6 UANALYZE 6.0 FULL SUITE TESTS PASSED!")

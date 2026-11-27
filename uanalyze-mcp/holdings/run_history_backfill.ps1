@@ -1,0 +1,32 @@
+﻿# 每晚 22:30 分批回補全歷史公開資料（日 K 回溯到上市 2004-02-11／上櫃 2007-04-23、月營收到 2005-01、財報實際上傳日、2004～2006 除權息係數）。
+# 全部遇錯即停、下次從斷點續跑；補完後每晚只做幾次檢查就結束。只連 TWSE／TPEx／MOPS 官方公開資料，不碰優分析。
+# 手動執行：pwsh -NoProfile -File uanalyze-mcp\holdings\run_history_backfill.ps1
+# 結束碼：0 全部成功；2 至少一段有抓取錯誤（詳見 private\data\history_backfill.log，下次會自動續跑）
+$ErrorActionPreference = 'Continue'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$log = Join-Path $repo 'private\data\history_backfill.log'
+New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
+Set-Location (Join-Path $repo 'uanalyze-mcp')
+"=== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-File -Append -Encoding utf8 $log
+
+$steps = @(
+    @{ name = 'adj';            args = @('--backfill-adj') },
+    @{ name = 'quotes';         args = @('--backfill-quotes', '--max-days', '250') },
+    @{ name = 'revenue';        args = @('--backfill-revenue', '--max-requests', '40') },
+    @{ name = 'filing_core';    args = @('--backfill-filing-dates', '--max-requests', '200') },
+    @{ name = 'filing_all';     args = @('--backfill-filing-dates', '--all-market', '--max-requests', '200') }
+)
+$final = 0
+foreach ($s in $steps) {
+    python -X utf8 -m holdings.history_backfill @($s.args) 2>&1 | Out-File -Append -Encoding utf8 $log
+    $code = $LASTEXITCODE
+    "$($s.name) exit $code" | Out-File -Append -Encoding utf8 $log
+    if ($code -ne 0) { $final = 2 }
+}
+"history_backfill exit $final" | Out-File -Append -Encoding utf8 $log
+exit $final
