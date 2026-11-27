@@ -547,6 +547,19 @@ def merge_and_save_market_tables(
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     (tables_dir / f"{asof}.json").write_text(blob, encoding="utf-8")
     (tables_dir / "latest.json").write_text(blob, encoding="utf-8")
+    # 僅在正式 MARKET_TABLES_DIR 且正式 market.db 已存在時，自動追加至 ua_consensus_history（絕不汙染測試環境）
+    try:
+        if Path(tables_dir).resolve() == MARKET_TABLES_DIR.resolve():
+            from .store import DEFAULT_DB, Store
+            if DEFAULT_DB.exists():
+                from .history_backfill import append_market_table_to_consensus_history
+                st_hist = Store(DEFAULT_DB)
+                try:
+                    append_market_table_to_consensus_history(st_hist, payload)
+                finally:
+                    st_hist.db.close()
+    except Exception:
+        pass
     return payload
 
 

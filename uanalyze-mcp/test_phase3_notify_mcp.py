@@ -204,11 +204,18 @@ class TestPhase3NotifyAndMcp(unittest.TestCase):
         resps = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip().startswith("{")]
         list_resp = next(r for r in resps if r.get("id") == 2)
         names = [t["name"] for t in list_resp["result"]["tools"]]
-        # 確認主力清單收斂（原 35 支 → 移除 10 支舊 v1-v3 工具、加入 charts，收斂為 26 支以內且不含舊冗餘工具）
-        self.assertLessEqual(len(names), 26)
-        self.assertIn("uanalyze_stock_charts", names)
-        self.assertIn("uanalyze_market_screen", names)
-        self.assertIn("uanalyze_stock_card", names)
+        # 確認主力清單收斂（移除 10 支舊 v1-v3 冗餘工具，5.5 版 26 支 ＋ 6.0 版新增 4 支實證／覆盤工具，合計 <= 30 支）
+        self.assertLessEqual(len(names), 30)
+        for tool_name in (
+            "uanalyze_stock_charts",
+            "uanalyze_market_screen",
+            "uanalyze_stock_card",
+            "uanalyze_sim_backtest",
+            "uanalyze_event_study",
+            "uanalyze_consensus_radar",
+            "uanalyze_trade_review",
+        ):
+            self.assertIn(tool_name, names)
         for legacy in ("uanalyze_get_valuation_metrics", "uanalyze_screener", "uanalyze_peer_matrix", "uanalyze_generate_decision_report"):
             self.assertNotIn(legacy, names, f"舊冗餘工具 {legacy} 應自 tools/list 下架")
 

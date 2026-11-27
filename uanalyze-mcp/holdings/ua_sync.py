@@ -501,6 +501,20 @@ def merge_snapshot(path: Path, asof: str, stocks: dict[str, dict]) -> dict:
         j["stocks"][code] = {**v, **keep}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(j, ensure_ascii=False, indent=1), encoding="utf-8")
+    # 僅在正式 UA_DIR 且正式 market.db 已存在時，自動追加「本次實際抓取」之單股共識時序快照至 ua_consensus_history
+    try:
+        if Path(path).resolve().parent == UA_DIR.resolve() and stocks:
+            from .store import DEFAULT_DB, Store
+            if DEFAULT_DB.exists():
+                from .history_backfill import append_single_snapshot_to_consensus_history
+                fresh_only = {"asof": j.get("asof"), "stocks": {c: j["stocks"][c] for c in stocks if c in j["stocks"]}}
+                st_hist = Store(DEFAULT_DB)
+                try:
+                    append_single_snapshot_to_consensus_history(st_hist, fresh_only)
+                finally:
+                    st_hist.db.close()
+    except Exception:
+        pass
     return j
 
 

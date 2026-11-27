@@ -662,7 +662,10 @@ def compute_breadth_dimension(
             "SELECT code, date, close FROM market_quotes WHERE date>=? AND close IS NOT NULL ORDER BY date",
             (start_d,),
         ):
-            series_by_code.setdefault(r["code"], []).append((r["date"], float(r["close"])))
+            c_str = str(r["code"] or "")
+            if not (len(c_str) == 4 and c_str.isdigit() and not c_str.startswith("0")):
+                continue
+            series_by_code.setdefault(c_str, []).append((r["date"], float(r["close"])))
 
         adv, dec, flat = 0, 0, 0
         above_20, cnt_20 = 0, 0
@@ -1151,18 +1154,24 @@ def compute_trend_hysteresis(
     }
 
 
-def compute_trend_dimension(store: Store) -> dict[str, Any]:
+def compute_trend_dimension(store: Store, *, public_only: bool = False) -> dict[str, Any]:
     """維度 6：長期均線遲滯趨勢體制。
 
-    優先用本機 prices 表的 0050 還原收盤（先經 data_integrity 掃描，有未還原跳空即不採用）；
+    優先用本機 market_quotes（或非 public_only 時之 prices 表）的 0050 還原收盤（先經 data_integrity 掃描，有未還原跳空即不採用）；
     0050 不足或未通過完整性檢查時，改用加權指數收盤作代理（價格指數，未含息），並在 source 註明。
     """
     from .data_integrity import load_ev_factors, scan_price_series
 
     fallback_reason = None
     raw = [dict(r) for r in store.db.execute(
-        "SELECT date, close, volume FROM prices WHERE code=? ORDER BY date", (TREND_SOURCE_CODE,)
+        "SELECT date, close, volume FROM market_quotes WHERE code=? AND close>0 ORDER BY date", (TREND_SOURCE_CODE,)
     )]
+    if not public_only and len(raw) < TREND_MA_DAYS + 1:
+        raw_px = [dict(r) for r in store.db.execute(
+            "SELECT date, close, volume FROM prices WHERE code=? ORDER BY date", (TREND_SOURCE_CODE,)
+        )]
+        if len(raw_px) > len(raw):
+            raw = raw_px
     if len(raw) >= TREND_MA_DAYS + 1:
         ev = load_ev_factors(store, TREND_SOURCE_CODE)
         scan = scan_price_series(raw, code=TREND_SOURCE_CODE, ev_factor=ev)
@@ -1194,6 +1203,7 @@ def compute_regime_snapshot(
     today: dt.date | None = None,
     save: bool = False,
     snapshot_path: Path | None = None,
+    public_only: bool = False,
 ) -> dict[str, Any]:
     """從本機 market.db 毫秒級計算完整五維全景體制快照。
 
@@ -1213,7 +1223,7 @@ def compute_regime_snapshot(
     )
     dim3_sent = compute_leverage_sentiment(store)
     dim5_sector = compute_sector_rotation(store, taiex_rows)
-    dim6_trend = compute_trend_dimension(store)
+    dim6_trend = compute_trend_dimension(store, public_only=public_only)
 
     # ── 綜合體制合成（確定性規則） ──
     ndc = dim1_macro["ndc"]

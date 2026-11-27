@@ -748,6 +748,79 @@ def handle_request():
                 else:
                     print(json.dumps(pack, ensure_ascii=False))
 
+        elif tool_name == "uanalyze_sim_backtest":
+            from pathlib import Path
+            from holdings.portfolio import PRIVATE
+            from holdings.sim_engine import render_backtest_html, run_backtest, verify_no_lookahead
+            from holdings.store import Store
+
+            out_p = None
+            if args.get("html_out"):
+                dash_root = (PRIVATE / "dashboard").resolve()
+                raw_out = Path(str(args["html_out"]))
+                out_p = (raw_out if raw_out.is_absolute() else (dash_root / raw_out.name)).resolve()
+                if out_p.suffix.lower() != ".html" or not out_p.is_relative_to(dash_root):
+                    raise ValueError("html_out 僅允許輸出至 private/dashboard/ 目錄下之 .html 檔案")
+
+            st = Store(readonly=True)
+            try:
+                if _parse_bool(args.get("verify_pit"), False):
+                    res = verify_no_lookahead(st, args)
+                else:
+                    res = run_backtest(st, args)
+                    if out_p is not None:
+                        out_p.parent.mkdir(parents=True, exist_ok=True)
+                        out_p.write_text(render_backtest_html(res), encoding="utf-8")
+                        res["html_saved_to"] = str(out_p)
+            finally:
+                st.db.close()
+            print(json.dumps(res, ensure_ascii=False))
+
+        elif tool_name == "uanalyze_event_study":
+            from holdings.sim_engine import run_stock_event_study
+            from holdings.store import Store
+            code = str(args.get("stock_code") or "2330").strip()
+            st = Store(readonly=True)
+            try:
+                res = run_stock_event_study(st, code)
+            finally:
+                st.db.close()
+            print(json.dumps(res, ensure_ascii=False))
+
+        elif tool_name == "uanalyze_consensus_radar":
+            from holdings.history_backfill import compute_consensus_revision_radar
+            from holdings.store import Store
+            top_n = _parse_int(args.get("limit"), 25, 5, 100)
+            st = Store(readonly=True)
+            try:
+                res = compute_consensus_revision_radar(st, top_n=top_n)
+            finally:
+                st.db.close()
+            print(json.dumps(res, ensure_ascii=False))
+
+        elif tool_name == "uanalyze_trade_review":
+            from pathlib import Path
+            from holdings.store import Store
+            from holdings.trade_review import SAMPLE_DEMO_CSV, analyze_trade_records, parse_broker_csv_text, review_csv_files
+            csv_path = str(args.get("csv_path") or "").strip()
+            csv_text = str(args.get("csv_text") or "").strip()
+            p_csv = None
+            if csv_path:
+                p_csv = Path(csv_path)
+                if p_csv.suffix.lower() != ".csv" or ".env" in p_csv.name.lower() or not p_csv.is_file():
+                    raise ValueError("csv_path 僅允許讀取既有之 .csv 對帳單檔案")
+            st = Store(readonly=True)
+            try:
+                if p_csv is not None:
+                    res = review_csv_files([p_csv], store=st)
+                elif csv_text:
+                    res = analyze_trade_records(parse_broker_csv_text(csv_text), store=st)
+                else:
+                    res = analyze_trade_records(parse_broker_csv_text(SAMPLE_DEMO_CSV), store=st)
+            finally:
+                st.db.close()
+            print(json.dumps(res, ensure_ascii=False))
+
         else:
             print(json.dumps({"error": f"Tool not implemented in bridge: {tool_name}"}))
 

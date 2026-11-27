@@ -429,6 +429,61 @@ const TOOLS = [
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
     }
+  },
+  {
+    name: "uanalyze_sim_backtest",
+    description: "（6.0 通用跨頻向量化回測引擎）執行全市場 13+ 年日／週／月／季頻多因子策略回測（含台股費稅、除權息分割還原、漲跌停鎖死防呆、移動停利、三關檢驗、含息 0050 基準與防前視截斷自檢）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        preset: { type: "string", enum: ["monthly_rev_quality", "three_margins_up", "roic_moat", "revenue_breakout", "forensic_turnaround", "custom"], description: "策略模板，預設 monthly_rev_quality" },
+        start_date: { type: "string", description: "起始日 YYYY-MM-DD，預設 2015-01-01" },
+        end_date: { type: "string", description: "結束日 YYYY-MM-DD，預設最新日" },
+        rebalance: { type: "string", enum: ["monthly", "quarterly", "biweekly", "weekly"], description: "換倉頻率" },
+        max_positions: { type: "number", description: "最大持股檔數（1～100），預設 15" },
+        weight_scheme: { type: "string", enum: ["equal", "inv_vol", "hrp_cvar"], description: "權重配置模式" },
+        min_rev_yoy: { type: "number", description: "選填：單月營收年增率下限 (%)" },
+        min_op_margin: { type: "number", description: "選填：單季營益率下限 (%)" },
+        min_roic: { type: "number", description: "選填：ROIC 下限 (%)" },
+        stop_loss_pct: { type: "number", description: "選填：單檔固定停損 (%)" },
+        trail_stop_activation_pct: { type: "number", description: "選填：移動停利啟動門檻 (%)" },
+        trail_stop_drawdown_pct: { type: "number", description: "選填：移動停利自峰值回吐 (%)" },
+        verify_pit: { type: "boolean", description: "設為 true 時執行截斷防前視偏誤自檢" },
+        html_out: { type: "string", description: "選填：輸出單檔離線互動 HTML 報表之路徑" }
+      }
+    }
+  },
+  {
+    name: "uanalyze_event_study",
+    description: "（6.0 個股歷史事件勝率研究）計算單一台股 13 年歷次觸發月營收爆發、創 12 月新高、三率雙升與站上年線後 5/20/60/120 日真實勝率、對含息 0050 超額報酬與動能×獲利四宮格",
+    inputSchema: {
+      type: "object",
+      properties: {
+        stock_code: { type: "string", description: "台股代號（如 3017、2330）" }
+      },
+      required: ["stock_code"]
+    }
+  },
+  {
+    name: "uanalyze_consensus_radar",
+    description: "（6.0 本機私有）查詢優分析法人共識 EPS／預估成長率上修與下修軌跡雷達及導航員細產業景氣廣度排行",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "最多顯示筆數（5～100），預設 25" }
+      }
+    }
+  },
+  {
+    name: "uanalyze_trade_review",
+    description: "（6.0 個人對帳單唯讀覆盤）解析台灣券商匯出之歷史交割 CSV，執行 FIFO 損益、摩擦成本、處置效應診斷、同期 0050 對照與 Thesis Ledger 論點紀律對帳",
+    inputSchema: {
+      type: "object",
+      properties: {
+        csv_path: { type: "string", description: "選填：本機券商對帳單 CSV 檔案路徑（未提供則執行範例展示）" },
+        csv_text: { type: "string", description: "選填：直接傳入 CSV 純文字" }
+      }
+    }
   }
 ];
 
@@ -480,7 +535,7 @@ rl.on('line', async (line) => {
           protocolVersion: "2024-11-05",
           serverInfo: {
             name: "uanalyze-mcp",
-            version: "5.5.0"
+            version: "6.0.0"
           },
           capabilities: {
             tools: {}

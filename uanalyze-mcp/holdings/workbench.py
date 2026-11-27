@@ -229,6 +229,7 @@ def _build_freshness_summary(
     fr = check_table_freshness(
         store,
         ua_dir=(ua_dir if (not public_only and ua_dir.exists()) else None),
+        include_prices=not public_only,
     )
     by_tbl = {e["table"]: e for e in (fr.get("tables") or [])}
     eval_day = today or dt.date.today()
@@ -341,15 +342,15 @@ def build_research_payload(
     regime_snap = None
     routing = None
     try:
-        regime_snap = compute_regime_snapshot(store, today=today, save=False)
+        regime_snap = compute_regime_snapshot(store, today=today, save=False, public_only=public_only)
         routing = route_playbooks(regime_snap)
     except Exception:
         regime_snap = None
         routing = None
 
-    # 偵測本機是否有選用個人持股外掛與獨立工具頁
+    # 偵測本機是否有選用個人持股外掛與獨立工具頁（公開分享模式不暴露個人持股連結與論點帳本）
     dash_dir = private_dir / "dashboard"
-    has_holdings = has_holdings_csv(private_dir) and (dash_dir / "index.html").exists()
+    has_holdings = (not public_only) and has_holdings_csv(private_dir) and (dash_dir / "index.html").exists()
     optional_links = {
         "has_holdings": has_holdings,
         "holdings_href": "index.html" if has_holdings else None,
@@ -359,7 +360,11 @@ def build_research_payload(
         "crash_href": "crash.html" if (dash_dir / "crash.html").exists() else None,
     }
 
-    ledger_audit = audit_thesis_ledger(store, path=ledger_path)
+    ledger_audit = (
+        {"ok": True, "total": 0, "falsified_count": 0, "strengthened_count": 0, "entries": []}
+        if public_only
+        else audit_thesis_ledger(store, path=ledger_path)
+    )
     factor_lab = None
     try:
         factor_lab = run_factor_lab(store, min_market_coverage=factor_lab_min_coverage)
@@ -479,8 +484,38 @@ def build_research_payload(
         public_only=public_only,
     )
 
+    # 6.0 新增：通用跨頻策略回測預跑快照（供靜態離線秒看，本機連線時更可任意改參數即時重跑）
+    sim_lab: dict[str, Any] = {"ready": False, "presets": {}}
+    event_studies: dict[str, Any] = {}
+    try:
+        mq_days = int(store.db.execute("SELECT COUNT(DISTINCT date) FROM market_quotes").fetchone()[0])
+        if mq_days >= 40:
+            from .sim_engine import load_market_panel, run_backtest, run_stock_event_study
+            panel_sim = load_market_panel(store, start_date="2015-01-01", public_only=public_only)
+            for p_key in ("monthly_rev_quality", "three_margins_up", "roic_moat"):
+                bt_r = run_backtest(store, {"preset": p_key, "start_date": "2015-01-01"}, panel=panel_sim, public_only=public_only)
+                # 靜態預載保留最近 80 筆交易明細以控管 research.html 體積
+                bt_r["recent_trades"] = (bt_r.get("recent_trades") or [])[:80]
+                sim_lab["presets"][p_key] = bt_r
+            sim_lab["ready"] = True
+            for ev_code in ("2330", "3017", "3324", "6187", "2308", "2454"):
+                ev_r = run_stock_event_study(store, ev_code, panel=panel_sim, public_only=public_only)
+                if ev_r.get("ready"):
+                    event_studies[ev_code] = ev_r
+    except Exception as e:
+        sim_lab = {"ready": False, "presets": {}, "note": f"回測預跑略過：{e}"}
+
+    # 6.0 本機限定：優分析法人共識修正軌跡與導航員細產業景氣廣度雷達（public_only=True 嚴格為 None）
+    consensus_radar = None
+    if not public_only:
+        try:
+            from .history_backfill import compute_consensus_revision_radar
+            consensus_radar = compute_consensus_revision_radar(store)
+        except Exception:
+            consensus_radar = None
+
     return {
-        "version": "5.7.0",
+        "version": "6.0.0",
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "meta": meta,
         "freshness": freshness,
@@ -498,10 +533,13 @@ def build_research_payload(
         "us_customers": us_customers,
         "earnings_radar": earnings_radar,
         "governance": governance_events,
+        "consensus_radar": consensus_radar,
         "q_revs": _collect_share_map(store),
         "ind_growth": ind_growth,
         "ledger": ledger_audit,
         "factor_lab": factor_lab,
+        "sim_lab": sim_lab,
+        "event_studies": event_studies,
         "ic_scorecard": ic_scorecard,
         "chart_packs": chart_packs,
         "stocks": slim_stocks,

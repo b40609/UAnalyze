@@ -69,6 +69,7 @@ MOPS_INCOME_SUMMARY = "https://mopsov.twse.com.tw/mops/web/ajax_t163sb04"
 MOPS_BALANCE_SUMMARY = "https://mopsov.twse.com.tw/mops/web/ajax_t163sb05"
 MOPS_CONFERENCE_CALENDAR = "https://mopsov.twse.com.tw/mops/web/ajax_t100sb02_1"
 MOPS_MONTHLY_REVENUE = "https://mopsov.twse.com.tw/nas/t21/{mkt}/t21sc03_{roc_year}_{month}_{kind}.html"
+MOPS_MONTHLY_REVENUE_PRE_IFRS = "https://mopsov.twse.com.tw/nas/t21/{mkt}/t21sc03_{roc_year}_{month}.html"
 TWSE_EBOOK_FILING_URL = "https://doc.twse.com.tw/server-java/t57sb01"
 
 
@@ -615,13 +616,17 @@ class PublicData:
         return parse_mops_balance_summary(decode_html(raw)), meta
 
     def market_monthly_revenue(self, market: str, roc_year: int, month: int) -> tuple[dict[str, dict], list[dict]]:
-        """全市場單月營收（合併國內 kind=0 與國外 KY kind=1）。"""
+        """全市場單月營收（民國 102 年起合併國內 kind=0 與國外 KY kind=1；民國 101 年以前自動切換 ROC GAAP 單檔網址）。"""
         today = _dt.date.today()
         closed = (roc_year + 1911, month) < (today.year, today.month)
         merged: dict[str, dict] = {}
         metas: list[dict] = []
-        for kind in (0, 1):
-            url = MOPS_MONTHLY_REVENUE.format(mkt=market, roc_year=roc_year, month=month, kind=kind)
+        urls = (
+            [MOPS_MONTHLY_REVENUE_PRE_IFRS.format(mkt=market, roc_year=roc_year, month=month)]
+            if int(roc_year) <= 101
+            else [MOPS_MONTHLY_REVENUE.format(mkt=market, roc_year=roc_year, month=month, kind=kind) for kind in (0, 1)]
+        )
+        for url in urls:
             try:
                 raw, meta = self.http.fetch(url, ttl=None if closed else SNAPSHOT_TTL)
             except Exception:

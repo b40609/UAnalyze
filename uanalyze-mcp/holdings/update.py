@@ -28,8 +28,18 @@ def month_starts(today: dt.date, n: int) -> list[dt.date]:
     return out[::-1]
 
 
+def _is_stock_or_etf_code(code: str | None) -> bool:
+    """保留 4 碼純數字普通股（1101~9999）與 00 開頭 ETF（如 0050、0056、00631L），排除 6 碼權證。"""
+    s = (code or "").strip()
+    if len(s) == 4 and s.isdigit() and not s.startswith("0"):
+        return True
+    if s.startswith("00") and 4 <= len(s) <= 6 and s[:4].isdigit() and s.isalnum():
+        return True
+    return False
+
+
 def refresh_names(src: MarketSource, store: Store, today: dt.date, log) -> dt.date | None:
-    """找最近一個有行情的交易日（往回最多 10 天），順便更新代號名稱表與當日行情。"""
+    """找最近一個有行情的交易日（往回最多 10 天），順便更新代號名稱表與當日完整 OHLCV 行情。"""
     for back in range(0, 10):
         d = today - dt.timedelta(days=back)
         if d.weekday() >= 5:
@@ -41,10 +51,11 @@ def refresh_names(src: MarketSource, store: Store, today: dt.date, log) -> dt.da
         if got["sii"] and got["otc"]:
             for mkt, rows in got.items():
                 store.upsert("names", [{"code": r["code"], "market": mkt, "name": r["name"]} for r in rows])
-                # 零額外請求：同步保留當日全市場 4 碼普通股收盤與成交量供市場寬度與產業輪動計算
+                # 零額外請求：同步保留當日全市場 4 碼普通股與 00 開頭 ETF 之完整 OHLCV，供回測與非持股日 K 使用
                 mq = [{"code": r["code"], "date": d.isoformat(), "market": mkt,
+                       "open": r.get("open"), "high": r.get("high"), "low": r.get("low"),
                        "close": r.get("close"), "volume": r.get("volume"), "src": r.get("src")}
-                      for r in rows if len(r.get("code") or "") == 4 and (r.get("code") or "").isdigit() and r.get("close") is not None]
+                      for r in rows if _is_stock_or_etf_code(r.get("code")) and r.get("close") is not None]
                 if mq:
                     store.upsert("market_quotes", mq)
                     store.mark("mquotes", mkt, d.isoformat(), len(mq))

@@ -289,7 +289,8 @@ def sanitize_research_for_share(
             if pub_sts:
                 fr["status"] = max(pub_sts, key=lambda s: st_order.get(s, 0))
 
-    # 5.0 公開研究工作檯分享強制白名單僅放行 public_official，絕不外洩任何優分析整表或摘要
+    # 5.0/6.0 公開研究工作檯分享強制白名單僅放行 public_official，絕不外洩任何優分析整表、共識軌跡或個人覆盤
+    d.pop("consensus_radar", None)
     d = strip_non_public(d, allowed_tiers=PUBLIC_ONLY_TIERS, drop_private_keys=True)
     # 剔除私有表後重算 data_health 彙總計數，避免數字透露曾移除優分析表
     dh = d.get("data_health")

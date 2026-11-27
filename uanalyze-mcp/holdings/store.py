@@ -1,6 +1,7 @@
 """本機 SQLite：公開行情與籌碼的每日資料。預設放在 repo 的 private/data/market.db（gitignore）。"""
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -12,7 +13,7 @@ ADJ_FACTOR_MAX = 50.0
 def plausible_adj_factor(f) -> bool:
     return f is not None and ADJ_FACTOR_MIN <= float(f) <= ADJ_FACTOR_MAX
 
-DEFAULT_DB = Path(__file__).resolve().parents[2] / "private" / "data" / "market.db"
+DEFAULT_DB = Path(os.environ["UANALYZE_DB_PATH"]) if os.environ.get("UANALYZE_DB_PATH") else (Path(__file__).resolve().parents[2] / "private" / "data" / "market.db")
 
 SCHEMA = {
     "prices": "code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL, src TEXT",
@@ -45,8 +46,8 @@ SCHEMA = {
     "taiex": "date TEXT, open REAL, high REAL, low REAL, close REAL, src TEXT",
     # 5.0 Stage 4：Point-in-Time 因子實驗室專用表（法定財報公告日後首個交易日之全市場歷史收盤價）
     "factor_prices": "code TEXT, date TEXT, close REAL, src TEXT",
-    # 4.0 全景體制與全市場寬度底座表（全市場每日收盤、櫃買指數、大盤信用與衍生品／利率／匯率／VIX、國發會景氣燈號）
-    "market_quotes": "code TEXT, date TEXT, market TEXT, close REAL, volume REAL, src TEXT",
+    # 4.0/6.0 全景體制與全市場 13+ 年日 K 底座表（全市場每日完整 OHLCV、櫃買指數、大盤信用與衍生品／利率／匯率／VIX、國發會景氣燈號）
+    "market_quotes": "code TEXT, date TEXT, market TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL, src TEXT",
     "tpex_index": "date TEXT, open REAL, high REAL, low REAL, close REAL, src TEXT",
     "market_stats": "date TEXT, taiex_turnover REAL, taiex_vol REAL, sii_margin_amt REAL, sii_margin_shares REAL, "
                     "sii_short_shares REAL, otc_margin_amt REAL, otc_margin_shares REAL, "
@@ -73,6 +74,12 @@ SCHEMA = {
     "corporate_events": "code TEXT, event_date TEXT, event_type TEXT, name TEXT, title TEXT, detail TEXT, extra TEXT, src TEXT",
     # 5.6 選項 C：MOPS 個股逐季實際財報公告日（供 PIT 精準對齊，缺漏時自動退回法定截止日）
     "fin_filing_dates": "code TEXT, date TEXT, filed_date TEXT, src TEXT",
+    # 6.0 本機私有：優分析法人共識 EPS 與導航員細產業時序快照表（只增不減，嚴格標記 ua_private_data 絕不外流分享版）
+    "ua_consensus_history": "code TEXT, asof TEXT, source_kind TEXT, name TEXT, sub_industry TEXT, "
+                            "curr_year TEXT, next_year TEXT, "
+                            "eps_curr_y REAL, eps_next_y REAL, g_curr_pct REAL, g_next_pct REAL, cagr_3y_pct REAL, "
+                            "est_date TEXT, rev_12m_yoy_pct REAL, inv_qoq_pct REAL, cl_qoq_pct REAL, "
+                            "source_tier TEXT, src TEXT",
 }
 KEYS = {"names": "code", "fetch_log": "kind, market, date", "br_top": "code, date, period, side, rank",
         "br_sum": "code, date, period", "br_daily": "code, branch_id, date",
@@ -80,7 +87,7 @@ KEYS = {"names": "code", "fetch_log": "kind, market, date", "br_top": "code, dat
         "tpex_index": "date", "market_stats": "date", "macro_ndc": "ym",
         "us_sec_facts": "ticker, end_date", "us_sec_segments": "ticker, end_date, segment", "fin_detail": "code, date",
         "insider_pledge": "code, ym", "corporate_events": "code, event_date, event_type, title",
-        "fin_filing_dates": "code, date"}
+        "fin_filing_dates": "code, date", "ua_consensus_history": "code, asof, source_kind"}
 
 # sources 的欄位名 → 資料表欄位名
 RENAME = {"foreign": "foreign_net"}
@@ -94,6 +101,7 @@ class Store:
             uri = f"file:{self.path.resolve().as_posix()}?mode=ro"
             self.db = sqlite3.connect(uri, uri=True)
             self.db.row_factory = sqlite3.Row
+            self._mq_has_ohl = self._detect_mq_ohl()
             return
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,8 +116,33 @@ class Store:
                 key = KEYS.get(t, "code, date")
                 self.db.execute(f"CREATE TABLE IF NOT EXISTS {t} ({cols}, PRIMARY KEY ({key}))")
                 created_any = True
+        # 向後相容升級：舊版 market_quotes 僅含 close/volume，自動補齊 open/high/low 與日期索引
+        mq_cols = {r[1] for r in self.db.execute("PRAGMA table_info(market_quotes)")}
+        for col_name in ("open", "high", "low"):
+            if col_name not in mq_cols:
+                self.db.execute(f"ALTER TABLE market_quotes ADD COLUMN {col_name} REAL")
+                created_any = True
+        uah_cols = {r[1] for r in self.db.execute("PRAGMA table_info(ua_consensus_history)")}
+        for col_name in ("curr_year", "next_year"):
+            if col_name not in uah_cols:
+                self.db.execute(f"ALTER TABLE ua_consensus_history ADD COLUMN {col_name} TEXT")
+                created_any = True
+        existing_idx = {
+            r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+        if "idx_market_quotes_date" not in existing_idx:
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_market_quotes_date ON market_quotes(date)")
+            created_any = True
         if created_any:
             self.db.commit()
+        self._mq_has_ohl = True
+
+    def _detect_mq_ohl(self) -> bool:
+        try:
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(market_quotes)")}
+            return {"open", "high", "low"}.issubset(cols)
+        except sqlite3.Error:
+            return False
 
     def upsert(self, table: str, rows: list[dict], codes: set[str] | None = None) -> int:
         cols = [c.split()[0] for c in SCHEMA[table].split(",")]
@@ -161,17 +194,21 @@ class Store:
         if len(px) >= min(limit, 240):
             # 個股日 K 夠長時不必合併歷史，但仍要補上 market_quotes 比它新的收盤（F-02）：
             # prices 因單月抓取失敗停在幾天前時，總表與分享頁不能拿舊價當今天的價。
+            mq_sel = "date, open, high, low, close, volume, src" if self._mq_has_ohl else "date, close, volume, src"
             newer = [dict(r) for r in self.db.execute(
-                "SELECT date, close, volume, src FROM market_quotes WHERE code=? AND close>0 AND date>? ORDER BY date",
+                f"SELECT {mq_sel} FROM market_quotes WHERE code=? AND close>0 AND date>? ORDER BY date",
                 (code, px[-1]["date"]),
             )]
             if not newer:
                 return px
             for r in newer:
                 c = float(r["close"])
+                o = float(r["open"]) if (r.get("open") is not None and float(r["open"]) > 0) else c
+                h = float(r["high"]) if (r.get("high") is not None and float(r["high"]) > 0) else c
+                lo = float(r["low"]) if (r.get("low") is not None and float(r["low"]) > 0) else c
                 px.append({
                     "code": code, "date": r["date"],
-                    "open": c, "high": c, "low": c, "close": c, "volume": r["volume"],
+                    "open": o, "high": max(h, o, c), "low": min(lo, o, c), "close": c, "volume": r["volume"],
                     "src": r["src"] or "market_quotes",
                 })
             return px[-limit:] if limit > 0 else px
@@ -194,22 +231,27 @@ class Store:
                     "open": c, "high": c, "low": c, "close": c, "volume": None,
                     "src": r["src"] or "crash_prices",
                 }
+        mq_sel = "date, open, high, low, close, volume, src" if self._mq_has_ohl else "date, close, volume, src"
         if since_date:
             cur_mq = self.db.execute(
-                "SELECT date, close, volume, src FROM market_quotes WHERE code=? AND close>0 AND date>=? ORDER BY date DESC LIMIT ?",
+                f"SELECT {mq_sel} FROM market_quotes WHERE code=? AND close>0 AND date>=? ORDER BY date DESC LIMIT ?",
                 (code, since_date, limit),
             )
         else:
             cur_mq = self.db.execute(
-                "SELECT date, close, volume, src FROM market_quotes WHERE code=? AND close>0 ORDER BY date DESC LIMIT ?",
+                f"SELECT {mq_sel} FROM market_quotes WHERE code=? AND close>0 ORDER BY date DESC LIMIT ?",
                 (code, limit),
             )
         for r in cur_mq:
-            c = float(r["close"])
-            by_date[r["date"]] = {
-                "code": code, "date": r["date"],
-                "open": c, "high": c, "low": c, "close": c, "volume": r["volume"],
-                "src": r["src"] or "market_quotes",
+            rd = dict(r)
+            c = float(rd["close"])
+            o = float(rd["open"]) if (not public_quotes_only and rd.get("open") is not None and float(rd["open"]) > 0) else c
+            h = float(rd["high"]) if (not public_quotes_only and rd.get("high") is not None and float(rd["high"]) > 0) else c
+            lo = float(rd["low"]) if (not public_quotes_only and rd.get("low") is not None and float(rd["low"]) > 0) else c
+            by_date[rd["date"]] = {
+                "code": code, "date": rd["date"],
+                "open": o, "high": max(h, o, c), "low": min(lo, o, c), "close": c, "volume": rd["volume"],
+                "src": rd["src"] or "market_quotes",
             }
         for p in px:
             if p.get("close") is not None:

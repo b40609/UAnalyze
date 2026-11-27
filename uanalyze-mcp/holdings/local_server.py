@@ -1,0 +1,293 @@
+"""UAnalyze 6.0 零終端機本機即時研究工作檯伺服器（`local_server.py`）。
+
+設計鐵律：
+1. 嚴格僅綁定本機迴路 `127.0.0.1`（絕不綁 `0.0.0.0`），並強制檢核 `Host` 與 POST `Origin` 標頭，
+   徹底防範區網探測、DNS Rebinding 與跨站請求偽造（CSRF）。
+2. 全程以唯讀連線開啟 `market.db`（`Store(readonly=True)`），零外部網路請求、零交易執行能力。
+3. 解鎖純靜態 HTML 無法做到的三大即時互動能力：
+   - `GET /api/stock/<CODE>`：全市場 2,000+ 檔任一冷門股即時計算 7 張互動圖、體檢卡與 13 年歷史事件勝率（Event Study）。
+   - `POST /api/backtest`：瀏覽器視覺化調整多因子條件、換倉週期、停損與移動停利，即時執行 13 年全市場向量化回測並匯出單檔報表。
+   - `POST /api/trade_review`：本機記憶體唯讀解析券商對帳單 CSV，執行 FIFO 損益、處置效應診斷與 `Thesis Ledger` 論點紀律對帳。
+
+用法（於 uanalyze-mcp/ 執行，或直接雙擊根目錄 start-workbench.cmd）：
+  python -X utf8 -m holdings.local_server [--port 8765] [--no-browser]
+"""
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import re
+import socket
+import sys
+import threading
+import urllib.parse
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+from .card import build_card, market_metrics
+from .charts import build_stock_chart_pack
+from .history_backfill import compute_consensus_revision_radar, get_history_coverage_status
+from .portfolio import PRIVATE
+from .sim_engine import render_backtest_html, run_backtest, run_stock_event_study
+from .store import DEFAULT_DB, Store
+from .trade_review import DEFAULT_LEDGER_PATH, analyze_trade_records, parse_broker_csv_text
+from .workbench import OUT_DIR, build_research_workbench
+
+_SAFE_CODE_RE = re.compile(r"^[0-9A-Za-z]{4,6}$")
+_SAFE_HTML_PAGES = {"research.html", "index.html", "regime.html", "crash.html"}
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+MAX_POST_BYTES = 8 * 1024 * 1024  # 8 MB 上限（足夠數萬筆對帳單 CSV，防記憶體耗盡）
+
+
+def _is_trusted_host(host_hdr: str | None) -> bool:
+    if not host_hdr:
+        return False
+    h = host_hdr.strip().lower().split(":")[0]
+    return h in _ALLOWED_HOSTS
+
+
+def _is_trusted_origin(origin_hdr: str | None, host_hdr: str | None = None) -> bool:
+    """POST 請求若帶 Origin，必須來自本機 127.0.0.1 或 localhost（若有端口號亦須與 Host 一致）。"""
+    if not origin_hdr:
+        return True
+    parsed = urllib.parse.urlsplit(origin_hdr.strip())
+    if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in _ALLOWED_HOSTS:
+        return False
+    if host_hdr and ":" in host_hdr and parsed.port is not None:
+        try:
+            expected_port = int(host_hdr.strip().rsplit(":", 1)[1])
+            if parsed.port != expected_port:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _is_json_content_type(ct_hdr: str | None) -> bool:
+    """強制 POST 請求須為 application/json，阻斷無 Origin 之跨站 HTML <form> Simple Request CSRF。"""
+    if not ct_hdr:
+        return False
+    return ct_hdr.split(";", 1)[0].strip().lower() == "application/json"
+
+
+def dispatch_api_request(
+    method: str,
+    path: str,
+    body_bytes: bytes = b"",
+    *,
+    db_path: Path | str = DEFAULT_DB,
+    ledger_path: Path | None = DEFAULT_LEDGER_PATH,
+) -> tuple[int, dict[str, Any]]:
+    """純函式風格之 API 路由核心（可直接於離線單元測試無網路呼叫驗證）。"""
+    parsed = urllib.parse.urlsplit(path)
+    route = parsed.path.rstrip("/") or "/"
+
+    if method == "GET" and route == "/api/ping":
+        st = Store(db_path, readonly=True)
+        try:
+            cov = get_history_coverage_status(st)
+        finally:
+            st.db.close()
+        return 200, {"ok": True, "mode": "local_live", "version": "6.0.0", "coverage": cov}
+
+    if method == "GET" and route.startswith("/api/stock/"):
+        code = route.split("/api/stock/", 1)[1].strip()
+        if not _SAFE_CODE_RE.fullmatch(code):
+            return 400, {"ok": False, "error": f"無效股票代號格式：{code!r}"}
+        st = Store(db_path, readonly=True)
+        try:
+            chart_pack = build_stock_chart_pack(st, code, kline_days=260, include_ua=True, public_only=False)
+            ev_study = run_stock_event_study(st, code)
+            try:
+                card_data = build_card(code, st, m=market_metrics(st, code))
+            except Exception:
+                card_data = None
+        except Exception as e:
+            return 400, {"ok": False, "error": f"個股計算失敗：{e}"}
+        finally:
+            st.db.close()
+        return 200, {
+            "ok": True,
+            "code": code,
+            "chart_pack": chart_pack,
+            "event_study": ev_study,
+            "card": card_data,
+        }
+
+    if method == "GET" and route == "/api/consensus_radar":
+        st = Store(db_path, readonly=True)
+        try:
+            radar = compute_consensus_revision_radar(st)
+        finally:
+            st.db.close()
+        return 200, {"ok": True, "radar": radar}
+
+    if method == "POST" and route == "/api/backtest":
+        try:
+            req = json.loads(body_bytes.decode("utf-8") or "{}") if body_bytes else {}
+        except ValueError as e:
+            return 400, {"ok": False, "error": f"JSON 格式錯誤：{e}"}
+        if not isinstance(req, dict):
+            return 400, {"ok": False, "error": "請求內容須為 JSON 物件"}
+        want_html = bool(req.pop("include_html", False))
+        st = Store(db_path, readonly=True)
+        try:
+            res = run_backtest(st, req)
+            if want_html:
+                res["standalone_html"] = render_backtest_html(res)
+        except Exception as e:
+            return 400, {"ok": False, "error": str(e)}
+        finally:
+            st.db.close()
+        return 200, {"ok": True, "result": res}
+
+    if method == "POST" and route == "/api/trade_review":
+        try:
+            req = json.loads(body_bytes.decode("utf-8") or "{}") if body_bytes else {}
+        except ValueError as e:
+            return 400, {"ok": False, "error": f"JSON 格式錯誤：{e}"}
+        if not isinstance(req, dict):
+            return 400, {"ok": False, "error": "請求內容須為 JSON 物件"}
+        csv_text = str(req.get("csv_text") or "")
+        if not csv_text.strip():
+            return 400, {"ok": False, "error": "csv_text 不可為空"}
+        st = Store(db_path, readonly=True)
+        try:
+            recs = parse_broker_csv_text(csv_text)
+            review = analyze_trade_records(recs, store=st, ledger_path=ledger_path)
+        except Exception as e:
+            return 400, {"ok": False, "error": str(e)}
+        finally:
+            st.db.close()
+        return 200, {"ok": True, "review": review}
+
+    return 404, {"ok": False, "error": f"未知 API 路徑：{route}"}
+
+
+def make_handler(db_path: Path = DEFAULT_DB, dash_dir: Path = OUT_DIR, ledger_path: Path = DEFAULT_LEDGER_PATH):
+    class WorkbenchHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # 保持終端安靜清晰，僅輸出錯誤或啟動資訊
+            return
+
+        def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_security(self, is_post: bool = False) -> bool:
+            if not _is_trusted_host(self.headers.get("Host")):
+                self._send_json(403, {"ok": False, "error": "Forbidden Host header"})
+                return False
+            if is_post:
+                if not _is_trusted_origin(self.headers.get("Origin"), self.headers.get("Host")):
+                    self._send_json(403, {"ok": False, "error": "Forbidden Origin header"})
+                    return False
+                if not _is_json_content_type(self.headers.get("Content-Type")):
+                    self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                    return False
+            return True
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._check_security(is_post=False):
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            p = parsed.path
+            if p.startswith("/api/"):
+                status, payload = dispatch_api_request("GET", self.path, db_path=db_path, ledger_path=ledger_path)
+                self._send_json(status, payload)
+                return
+
+            page_name = "research.html" if p in ("/", "", "/research.html") else p.lstrip("/")
+            if page_name in _SAFE_HTML_PAGES or re.fullmatch(r"chart_[0-9A-Za-z]{4,6}\.html", page_name):
+                target = Path(dash_dir) / page_name
+                if target.exists() and target.is_file():
+                    raw = target.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-Frame-Options", "DENY")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+            self._send_json(404, {"ok": False, "error": "Page not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._check_security(is_post=True):
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            if length < 0 or length > MAX_POST_BYTES:
+                self._send_json(413, {"ok": False, "error": "Payload too large"})
+                return
+            body = self.rfile.read(length) if length > 0 else b""
+            status, payload = dispatch_api_request("POST", self.path, body, db_path=db_path, ledger_path=ledger_path)
+            self._send_json(status, payload)
+
+    return WorkbenchHandler
+
+
+def _find_free_port(preferred: int = 8765) -> int:
+    for p in range(preferred, preferred + 25):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", p)) != 0:
+                return p
+    return preferred
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="啟動 UAnalyze 6.0 本機零終端機互動工作檯伺服器（僅綁 127.0.0.1）")
+    ap.add_argument("--port", type=int, default=8765, help="本機監聽埠號（預設 8765）")
+    ap.add_argument("--no-browser", action="store_true", help="啟動後不自動開啟瀏覽器")
+    ap.add_argument("--rebuild", action="store_true", help="啟動前先以最新資料庫離線重建 research.html")
+    args = ap.parse_args(argv)
+
+    target_html = OUT_DIR / "research.html"
+    needs_rebuild = args.rebuild or not target_html.exists()
+    if not needs_rebuild:
+        try:
+            head_chk = target_html.read_text(encoding="utf-8", errors="ignore")
+            if '"version":"6.0.0"' not in head_chk and '"version": "6.0.0"' not in head_chk:
+                needs_rebuild = True
+        except OSError:
+            needs_rebuild = True
+    if needs_rebuild:
+        st = Store(DEFAULT_DB, readonly=True)
+        try:
+            build_research_workbench(st, out_dir=OUT_DIR)
+        finally:
+            st.db.close()
+
+    port = _find_free_port(args.port)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_handler())
+    url = f"http://127.0.0.1:{port}/research.html"
+    print(f"============================================================")
+    print(f" UAnalyze 6.0 本機即時工作檯已啟動（純本機迴路 127.0.0.1）")
+    print(f" 網址：{url}")
+    print(f" 支援：全市場 2,000+ 檔即時 7 圖隨查、13 年自訂回測、對帳單 CSV 覆盤")
+    print(f" 按 Ctrl+C 或直接關閉此視窗即可停止服務。")
+    print(f"============================================================")
+    if not args.no_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止本機工作檯服務。")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

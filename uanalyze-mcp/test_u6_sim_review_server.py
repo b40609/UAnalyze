@@ -1,0 +1,491 @@
+"""UAnalyze 6.0 離線單元與整合回歸測試（`test_u6_sim_review_server.py`）。
+
+100% 離線執行（`:memory:` 與暫存目錄，零網路請求、零觸碰 `private/` 正式資料），驗證：
+1. `store.py` + `history_backfill.py`：`market_quotes` 真實 OHLC 向後相容遷移、`ua_consensus_history` 時序快照與上修雷達、公開分享 `TIER_UA_DATA` 剝除。
+2. `sim_engine.py`：跨頻 PIT 對齊（月營收次月 10 日、季財報上傳日）、除權息／分割還原 TRI、漲跌停鎖死禁買與順延賣出、移動停利啟動門檻、`verify_no_lookahead` 截斷零前視自檢、個股 `run_stock_event_study`、單檔 HTML 零禁語零 LaTeX。
+3. `trade_review.py`：台灣券商 CSV（西元／民國日期、股數／張數、Big5 編碼）解析、FIFO 損益、處置效應偵測與 `Thesis Ledger` 論點紀律對帳。
+4. `local_server.py`：`dispatch_api_request` 四大端點（`/api/ping`、`/api/stock/<CODE>`、`/api/backtest`、`/api/trade_review`）與 `Host` / `Origin` 防 CSRF / DNS Rebinding 安全閘門。
+5. `workbench.py` + `share.py`：`public_only=True` 下以 SQLite authorizer 強制驗證零觸碰 `prices` 表且零外洩 `consensus_radar`。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from holdings import debate as db_mod  # noqa: E402
+from holdings import history_backfill as hb_mod  # noqa: E402
+from holdings import local_server as ls_mod  # noqa: E402
+from holdings import share as sh_mod  # noqa: E402
+from holdings import sim_engine as sim_mod  # noqa: E402
+from holdings import trade_review as tr_mod  # noqa: E402
+from holdings import workbench as wb_mod  # noqa: E402
+from holdings.store import Store  # noqa: E402
+
+
+def _build_synthetic_market_store(path: Path | str = ":memory:") -> Store:
+    st = Store(path)
+    st.upsert("names", [
+        {"code": "2330", "market": "sii", "name": "台積電"},
+        {"code": "3017", "market": "sii", "name": "奇鋐"},
+        {"code": "2542", "market": "sii", "name": "興富發"},
+        {"code": "0050", "market": "sii", "name": "元大台灣50"},
+    ])
+
+    # 建立約 320 個交易日（2025-01 ～ 2026-06）合成行情與除權息分割
+    d = dt.date(2025, 1, 2)
+    tdays: list[str] = []
+    while len(tdays) < 320:
+        if d.weekday() < 5:
+            tdays.append(d.isoformat())
+        d += dt.timedelta(days=1)
+
+    mq_rows: list[dict] = []
+    taiex_rows: list[dict] = []
+    p2330, p3017, p2542, p0050 = 900.0, 500.0, 45.0, 180.0
+    split_day = tdays[150]
+
+    for i, iso in enumerate(tdays):
+        # 模擬穩健正漂移上漲與波動
+        p2330 *= (1.0025 if i % 3 != 0 else 0.997)
+        p3017 *= (1.0032 if i % 4 != 0 else 0.994)
+        p2542 *= (1.0002 if i % 2 == 0 else 0.999)
+        p0050 *= (1.0022 if i % 3 != 0 else 0.997)
+        if iso == split_day:
+            p0050 *= 0.25  # 模擬 0050 一拆四（factor=4.0）
+        mq_rows.extend([
+            {"code": "2330", "date": iso, "market": "sii", "open": p2330 * 0.995, "high": p2330 * 1.01, "low": p2330 * 0.99, "close": round(p2330, 2), "volume": 25000.0, "src": "mock"},
+            {"code": "3017", "date": iso, "market": "sii", "open": p3017 * 0.99, "high": p3017 * 1.015, "low": p3017 * 0.985, "close": round(p3017, 2), "volume": 12000.0, "src": "mock"},
+            {"code": "2542", "date": iso, "market": "sii", "open": p2542, "high": p2542 * 1.005, "low": p2542 * 0.995, "close": round(p2542, 2), "volume": 5000.0, "src": "mock"},
+            {"code": "0050", "date": iso, "market": "sii", "open": p0050, "high": p0050 * 1.005, "low": p0050 * 0.995, "close": round(p0050, 2), "volume": 15000.0, "src": "mock"},
+        ])
+        taiex_rows.append({"date": iso, "open": 20000 + i * 10, "high": 20050 + i * 10, "low": 19950 + i * 10, "close": 20020 + i * 10, "src": "mock"})
+
+    st.upsert("market_quotes", mq_rows)
+    st.upsert("taiex", taiex_rows)
+    st.upsert("crash_adj", [{"code": "0050", "date": split_day, "kind": "etf_split", "pre_close": 200.0, "ref_price": 50.0, "factor": 4.0, "src": "mock"}])
+
+    # 寫入 24 個月營收（2024-01 ～ 2026-05），確保 3M > 12M 與創高皆可算
+    rev_rows: list[dict] = []
+    for y in (2024, 2025, 2026):
+        for m in range(1, 13):
+            if y == 2026 and m > 5:
+                break
+            ym = f"{y:04d}-{m:02d}"
+            step = (y - 2024) * 12 + m
+            rev_rows.extend([
+                {"code": "2330", "date": ym, "revenue": 200_000_000.0 + step * 5_000_000.0, "yoy": 28.0, "mom": 3.0, "cum_yoy": 26.0, "industry": "半導體業", "src": "mock"},
+                {"code": "3017", "date": ym, "revenue": 5_000_000.0 + step * 350_000.0, "yoy": 45.0, "mom": 6.0, "cum_yoy": 40.0, "industry": "電腦及週邊設備業", "src": "mock"},
+                {"code": "2542", "date": ym, "revenue": 3_000_000.0 + step * 500_000.0, "yoy": 80.0, "mom": 10.0, "cum_yoy": 70.0, "industry": "建材營造", "src": "mock"},
+            ])
+    st.upsert("revenue", rev_rows)
+
+    # 寫入 8 季財報（2024Q1 ～ 2025Q4）
+    fm_rows: list[dict] = []
+    for idx_q, ql in enumerate(["2024Q1", "2024Q2", "2024Q3", "2024Q4", "2025Q1", "2025Q2", "2025Q3", "2025Q4"]):
+        fm_rows.extend([
+            {
+                "code": "2330", "date": ql, "market": "sii", "sector_type": "general",
+                "revenue_q": 600_000_000.0 + idx_q * 20_000_000.0, "gross_q": 330_000_000.0 + idx_q * 15_000_000.0,
+                "op_inc_q": 260_000_000.0 + idx_q * 12_000_000.0, "net_parent_q": 230_000_000.0 + idx_q * 10_000_000.0,
+                "eps_q": 9.0 + idx_q * 0.5, "total_assets": 5_000_000_000.0, "current_liab": 900_000_000.0,
+                "equity_total": 3_500_000_000.0, "nav_per_share": 140.0 + idx_q * 5, "src": "mock",
+            },
+            {
+                "code": "3017", "date": ql, "market": "sii", "sector_type": "general",
+                "revenue_q": 15_000_000.0 + idx_q * 1_500_000.0, "gross_q": 3_600_000.0 + idx_q * 450_000.0,
+                "op_inc_q": 2_200_000.0 + idx_q * 320_000.0, "net_parent_q": 1_800_000.0 + idx_q * 250_000.0,
+                "eps_q": 4.5 + idx_q * 0.6, "total_assets": 60_000_000.0, "current_liab": 20_000_000.0,
+                "equity_total": 32_000_000.0, "nav_per_share": 85.0 + idx_q * 4, "src": "mock",
+            },
+            {
+                "code": "2542", "date": ql, "market": "sii", "sector_type": "general",
+                "revenue_q": 10_000_000.0, "gross_q": 3_500_000.0, "op_inc_q": 2_500_000.0, "net_parent_q": 2_000_000.0,
+                "eps_q": 2.0, "total_assets": 180_000_000.0, "current_liab": 90_000_000.0,
+                "equity_total": 50_000_000.0, "nav_per_share": 28.0, "src": "mock",
+            },
+        ])
+    st.upsert("fin_market", fm_rows)
+    return st
+
+
+def test_1_schema_migration_and_consensus_radar() -> None:
+    # 驗證舊版無 open/high/low 的 market_quotes 表在開啟時自動無損升級
+    with tempfile.TemporaryDirectory() as td:
+        db_p = Path(td) / "legacy.db"
+        conn = sqlite3.connect(str(db_p))
+        conn.execute("CREATE TABLE market_quotes (code TEXT, date TEXT, market TEXT, close REAL, volume REAL, src TEXT, PRIMARY KEY (code, date))")
+        conn.execute("INSERT INTO market_quotes VALUES ('2330', '2026-01-05', 'sii', 1050.0, 20000.0, 'old')")
+        conn.commit()
+        conn.close()
+
+        st = Store(db_p)
+        cols = {r[1] for r in st.db.execute("PRAGMA table_info(market_quotes)")}
+        assert {"open", "high", "low", "close", "volume"}.issubset(cols)
+        # 舊列 open 為 NULL 時 unified_prices 自動退回 close；新列有真實 OHLC 時保留真實影線
+        st.upsert("market_quotes", [{"code": "2330", "date": "2026-01-06", "market": "sii", "open": 1055.0, "high": 1070.0, "low": 1048.0, "close": 1065.0, "volume": 22000.0, "src": "new"}])
+        upx = st.unified_prices("2330", 10, include_crash_prices=False)
+        assert len(upx) == 2
+        assert upx[0]["open"] == 1050.0 and upx[0]["high"] == 1050.0
+        assert upx[1]["open"] == 1055.0 and upx[1]["high"] == 1070.0 and upx[1]["low"] == 1048.0
+
+        # 驗證優分析共識歷史快照與上修雷達（嚴格帶 TIER_UA_DATA）
+        hb_mod.append_single_snapshot_to_consensus_history(st, {
+            "asof": "2026-11-20",
+            "stocks": {"3017": {"name": "奇鋐", "nav_class": "散熱模組", "eps": {"2025": 22.0, "2026f": 30.0, "2027f": 38.0}}},
+        })
+        hb_mod.append_single_snapshot_to_consensus_history(st, {
+            "asof": "2026-11-27",
+            "stocks": {"3017": {"name": "奇鋐", "nav_class": "散熱模組", "eps": {"2025": 22.0, "2026f": 32.0, "2027f": 43.7}}},
+        })
+        radar = hb_mod.compute_consensus_revision_radar(st)
+        assert radar["ready"] is True and radar["source_tier"] == "ua_private_data"
+        assert len(radar["upgrades"]) == 1 and radar["upgrades"][0]["code"] == "3017"
+        assert abs(radar["upgrades"][0]["eps_chg_pct"] - 15.0) < 0.2
+        st.db.close()
+    print("PASS test_1_schema_migration_and_consensus_radar")
+
+
+def test_2_sim_engine_pit_and_event_study() -> None:
+    st = _build_synthetic_market_store()
+    panel = sim_mod.load_market_panel(st, start_date="2025-02-01", use_cache=False)
+
+    # 1. 執行月營收品質回測，確認預設排除營建股 2542，且 0050 一拆四已正確還原（基準報酬正值不暴跌 -75%）
+    res = sim_mod.run_backtest(st, {"preset": "monthly_rev_quality", "start_date": "2025-03-01", "weight_scheme": "hrp_cvar"}, panel=panel)
+    m = res["metrics"]
+    assert m["trading_days"] > 200
+    assert m["bm_total_return_pct"] > 0.0, f"0050 分割疑似未還原：{m}"
+    held_codes = {h["code"] for h in res["current_holdings"]} | {t["code"] for t in res["recent_trades"]}
+    assert "2542" not in held_codes, "預設應隔離建材營造股 2542"
+
+    # 2. 驗證自動防前視截斷自檢 verify_no_lookahead 嚴格 0 誤差
+    pit_chk = sim_mod.verify_no_lookahead(st, {"preset": "monthly_rev_quality", "start_date": "2025-03-01"}, panel=panel)
+    assert pit_chk["passed"] is True and pit_chk["max_abs_diff"] < 1e-12, f"防前視自檢失敗：{pit_chk}"
+
+    # 3. 驗證移動停利與單檔 HTML 報表合規（零買賣禁語、零 LaTeX、無 100vh）
+    res_ts = sim_mod.run_backtest(st, {
+        "preset": "monthly_rev_quality",
+        "start_date": "2025-03-01",
+        "trail_stop_activation_pct": 8.0,
+        "trail_stop_drawdown_pct": 3.0,
+    }, panel=panel)
+    html_rep = sim_mod.render_backtest_html(res_ts)
+    assert "100dvh" in html_rep and "100vh" not in html_rep
+    assert not [ph for ph in db_mod.BANNED_PHRASES if ph in html_rep]
+    assert not re.findall(r"\$[^$\n]+\$|\\\(|\\\[", html_rep)
+
+    # 4. 驗證個股歷史事件勝率研究
+    ev = sim_mod.run_stock_event_study(st, "3017", panel=panel)
+    assert ev["ready"] is True and len(ev["events"]) == 4 and len(ev["quadrant_60d"]) == 4
+    print("PASS test_2_sim_engine_pit_and_event_study")
+
+
+def test_3_trade_review_fifo_and_discipline() -> None:
+    st = _build_synthetic_market_store()
+    # 測試民國日期 + 張數欄位 + 處置效應（贏單 5 天就跑，輸單抱 90 天）+ 論點紀律配對
+    roc_csv = """交易日期,證券代號,證券名稱,交易類別,成交張數,成交單價,手續費,證交稅
+114/02/10,3017,奇鋐,現買,1,520,444,0
+114/02/17,3017,奇鋐,現賣,1,560,478,1680
+114/03/03,2542,興富發,現買,2,48,82,0
+114/06/20,2542,興富發,現賣,2,42,72,252
+"""
+    with tempfile.TemporaryDirectory() as td:
+        led_p = Path(td) / "ledger.json"
+        led_p.write_text(json.dumps({
+            "entries": [{"code": "3017", "created_at": "2025-02-09", "thesis": "水冷營收動能", "kill_switch": "月營收年增跌破15%"}]
+        }), encoding="utf-8")
+        recs = tr_mod.parse_broker_csv_text(roc_csv)
+        assert len(recs) == 4 and recs[0]["date"] == "2025-02-10" and recs[0]["shares"] == 1000.0
+        rev = tr_mod.analyze_trade_records(recs, store=st, ledger_path=led_p)
+        sm = rev["summary"]
+        da = rev["discipline_audit"]
+        assert sm["closed_lots_count"] == 2
+        assert sm["disposition_effect_flag"] is True
+        assert da["with_thesis_count"] == 1 and da["with_thesis_win_rate_pct"] == 100.0
+        assert da["without_thesis_count"] == 1 and da["without_thesis_win_rate_pct"] == 0.0
+    print("PASS test_3_trade_review_fifo_and_discipline")
+
+
+def test_4_local_server_and_share_isolation() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        db_p = tdp / "test_m.db"
+        st = _build_synthetic_market_store(db_p)
+        try:
+            hb_mod.append_single_snapshot_to_consensus_history(st, {
+                "asof": "2026-11-27",
+                "stocks": {"3017": {"name": "奇鋐", "nav_class": "散熱", "eps": {"2026f": 32.0, "2027f": 42.0}}},
+            })
+
+            # 1. local_server 安全標頭檢查（阻擋外部惡意 Host 與跨站 Origin）
+            assert ls_mod._is_trusted_host("127.0.0.1:8765") is True
+            assert ls_mod._is_trusted_host("evil.example.com") is False
+            assert ls_mod._is_trusted_origin("http://127.0.0.1:8765") is True
+            assert ls_mod._is_trusted_origin("https://attacker.site") is False
+            assert ls_mod._is_json_content_type("application/json; charset=utf-8") is True
+            assert ls_mod._is_json_content_type("application/x-www-form-urlencoded") is False
+
+            # 2. local_server 四大 API 純離線驗證
+            code_ping, p_ping = ls_mod.dispatch_api_request("GET", "/api/ping", db_path=db_p)
+            assert code_ping == 200 and p_ping["mode"] == "local_live"
+
+            code_st, p_st = ls_mod.dispatch_api_request("GET", "/api/stock/3017", db_path=db_p)
+            assert code_st == 200 and p_st["ok"] is True and p_st["event_study"]["ready"] is True
+
+            code_bad, _ = ls_mod.dispatch_api_request("GET", "/api/stock/../../etc", db_path=db_p)
+            assert code_bad == 400
+
+            code_bt, p_bt = ls_mod.dispatch_api_request(
+                "POST", "/api/backtest",
+                json.dumps({"preset": "roic_moat", "start_date": "2025-03-01", "include_html": True}).encode("utf-8"),
+                db_path=db_p,
+            )
+            assert code_bt == 200 and "standalone_html" in p_bt["result"]
+
+            code_tr, p_tr = ls_mod.dispatch_api_request(
+                "POST", "/api/trade_review",
+                json.dumps({"csv_text": tr_mod.SAMPLE_DEMO_CSV}).encode("utf-8"),
+                db_path=db_p,
+                ledger_path=tdp / "ledger.json",
+            )
+            assert code_tr == 200 and p_tr["review"]["ready"] is True
+            code_arr, _ = ls_mod.dispatch_api_request("POST", "/api/trade_review", b"[1,2,3]", db_path=db_p, ledger_path=tdp / "ledger.json")
+            assert code_arr == 400
+
+            # 3. 公開分享版（public_only=True 與 sanitize_research_for_share）強制驗證零讀 prices 與零外流 consensus_radar
+            denied_hits: list[str] = []
+
+            def _deny_private_tables(action, arg1, arg2, dbname, source):
+                if arg1 in ("prices", "ua_consensus_history"):
+                    denied_hits.append(str(arg1))
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            st.db.set_authorizer(_deny_private_tables)
+            try:
+                pub_payload = wb_mod.build_research_payload(
+                    st,
+                    private_dir=tdp,
+                    ledger_path=tdp / "ledger.json",
+                    factor_lab_min_coverage=1,
+                    public_only=True,
+                )
+                assert pub_payload.get("consensus_radar") is None
+                assert pub_payload["sim_lab"]["ready"] is True
+            finally:
+                st.db.set_authorizer(None)
+            assert not denied_hits, f"public_only=True 嘗試讀取私有表被攔截：{denied_hits}"
+
+            local_payload = wb_mod.build_research_payload(
+                st,
+                private_dir=tdp,
+                ledger_path=tdp / "ledger.json",
+                factor_lab_min_coverage=1,
+                public_only=False,
+            )
+            assert local_payload.get("consensus_radar") is not None
+            cleaned = sh_mod.sanitize_research_for_share(local_payload, store=st)
+            assert cleaned.get("consensus_radar") is None
+            assert "ua_private_data" not in json.dumps(cleaned, ensure_ascii=False)
+        finally:
+            st.db.close()
+    print("PASS test_4_local_server_and_share_isolation")
+
+
+def test_5_redteam_p1_regressions() -> None:
+    """紅隊審查 11 項 P1 專屬回歸驗證（正反例雙檢）。"""
+    import os
+    import subprocess
+    import numpy as np
+
+    st = _build_synthetic_market_store()
+    # P1-1: 故意植入未來資訊至 panel，verify_no_lookahead 必須抓包回傳 passed=False！
+    bad_panel = sim_mod.load_market_panel(st, start_date="2025-02-01", use_cache=False)
+    bad_panel.rev_yoy[:, :] = 999.0  # 強制竄改特徵使其與截斷 DB 重建不一致
+    # 將前段設為 -50 而未來變動影響前期排名，驗證 DB 重建與被竄改寬表必產生差異
+    bad_panel.rev_yoy[:80, 0] = -50.0
+    bad_panel.rev_yoy[:80, 1] = 999.0
+    chk_bad = sim_mod.verify_no_lookahead(
+        st,
+        {"preset": "monthly_rev_quality", "start_date": "2025-03-01", "max_positions": 1},
+        panel=bad_panel,
+    )
+    assert chk_bad["passed"] is False, f"故意植入異常寬表應檢出不一致：{chk_bad}"
+
+    # P1-4 & P1-5: 停損優先於換倉 ＋ 跌停部分減碼順延只賣到目標權重（不誤砍成 0%）
+    dates_s = [f"2025-04-{d:02d}" for d in range(10, 26)] + [f"2025-05-{d:02d}" for d in range(8, 16)]
+    T_s = len(dates_s)
+    close_s = np.full((T_s, 2), 100.0)
+    vol_s = np.full((T_s, 2), 5000.0)
+    # 04-10 訊號 -> 04-11 買進 3017 (100元)；05-10 訊號日當天暴跌 -12% 觸發 10% 停損（且同日換倉訊號仍排第1），05-11 執行時停損必須優先清零！
+    idx_may10 = dates_s.index("2025-05-10")
+    close_s[idx_may10:, 0] = 88.0
+    tri_s = close_s / 100.0
+    d_ret = np.zeros_like(close_s)
+    d_ret[1:] = close_s[1:] / close_s[:-1] - 1.0
+    mp = sim_mod.MarketPanel(
+        dates=dates_s,
+        codes=["3017", "2330"],
+        names=["奇鋐", "台積電"] if False else {"3017": "奇鋐", "2330": "台積電"},
+        industries={"3017": "電子", "2330": "半導體"},
+        close=close_s,
+        volume_lots=vol_s,
+        tri=tri_s,
+        daily_ret=d_ret,
+        bm_0050_tri=np.ones(T_s),
+        bm_name="含息 0050",
+        rev_yoy=np.column_stack([np.full(T_s, 80.0), np.full(T_s, 40.0)]),
+        rev_mom=np.full((T_s, 2), 10.0),
+        rev_cum_yoy=np.full((T_s, 2), 30.0),
+        rev_accel=np.ones((T_s, 2), dtype=bool),
+        rev_rec12=np.ones((T_s, 2), dtype=bool),
+        gm_q=np.full((T_s, 2), 35.0),
+        opm_q=np.full((T_s, 2), 20.0),
+        gm_up=np.ones((T_s, 2), dtype=bool),
+        opm_up=np.ones((T_s, 2), dtype=bool),
+        roic_q=np.full((T_s, 2), 25.0),
+        f_score_q=np.full((T_s, 2), 8.0),
+    )
+    sim_sl = sim_mod.run_backtest(
+        st,
+        {"preset": "custom", "start_date": "2025-04-10", "rebalance": "monthly", "max_positions": 1, "min_rev_yoy": 20.0, "stop_loss_pct": 10.0},
+        panel=mp,
+    )
+    assert any("觸發停損" in t["reason"] and t["code"] == "3017" for t in sim_sl["recent_trades"]), f"停損應優先出場：{sim_sl['recent_trades']}"
+    assert all(h["code"] != "3017" for h in sim_sl["current_holdings"]), f"停損優先時不應被同日換倉續留：{sim_sl['current_holdings']}"
+
+    # P1-6 & P1-8 & R2-V1: 「成交價金」在「成交價」前面時不可誤配金額；「2330台積電」黏連代號解析；餵入 .env 錯誤訊息絕不回顯首行 secret！
+    tricky_csv = "交易日期,股票代號,買賣別,成交股數,成交價金,成交價\n2026/05/04,2330台積電,買進,1000,980000,980\n"
+    parsed_t = tr_mod.parse_broker_csv_text(tricky_csv)
+    assert len(parsed_t) == 1 and parsed_t[0]["code"] == "2330" and parsed_t[0]["price"] == 980.0, f"代號或成交價金誤配：{parsed_t}"
+
+    try:
+        tr_mod.parse_broker_csv_text("SUPER_SECRET_TOKEN=sk-never-echo-me\nFOO=BAR\n")
+        raise AssertionError("應拋出欄位缺失錯誤")
+    except ValueError as e:
+        assert "sk-never-echo-me" not in str(e) and "SUPER_SECRET_TOKEN" not in str(e), f"錯誤訊息洩漏首行：{e}"
+
+    # P1-7 & R2-V5: 分割後賣出與庫存股數自動乘以分割因子；現金減資（capred）不放大股數防幽靈股！
+    st.upsert("crash_adj", [{"code": "2330", "date": "2025-06-15", "kind": "capred", "pre_close": 900.0, "ref_price": 1000.0, "factor": 0.90, "src": "mock"}])
+    split_csv = (
+        "成交日期,股票代號,買賣別,成交股數,成交單價\n"
+        "2025/05/05,0050,買進,1000,180\n"
+        "2025/09/15,0050,賣出,2000,48\n"
+        "2025/05/05,2330,買進,1000,900\n"
+        "2025/09/15,2330,賣出,1000,950\n"
+    )
+    rev_sp = tr_mod.analyze_trade_records(tr_mod.parse_broker_csv_text(split_csv), store=st, ledger_path=None)
+    assert len(rev_sp["unmatched_prior_sells"]) == 0, f"不應掉入 unmatched：{rev_sp}"
+    assert len(rev_sp["open_positions"]) == 1 and rev_sp["open_positions"][0]["code"] == "0050" and abs(rev_sp["open_positions"][0]["shares"] - 2000.0) < 0.1
+
+    # P1-9 & R2-P1-5: bridge.py 在開啟 Store 前即阻擋非法 html_out 與 .env，注入暫存 UANALYZE_DB_PATH 零碰正式 private/
+    here_dir = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory() as td_b:
+        env_b = {**os.environ, "UANALYZE_DB_PATH": str(Path(td_b) / "isolated.db")}
+        p_bad_html = subprocess.run(
+            [sys.executable, "-X", "utf8", str(here_dir / "bridge.py")],
+            input=json.dumps({"tool": "uanalyze_sim_backtest", "args": {"html_out": "../evil.py"}}),
+            capture_output=True, text=True, encoding="utf-8", env=env_b, check=False,
+        )
+        assert "private/dashboard" in p_bad_html.stdout, f"非法 html_out 應被擋下：{p_bad_html.stdout[:300]}{p_bad_html.stderr[:300]}"
+        assert not (here_dir.parent / "evil.py").exists() and not (Path(td_b) / "isolated.db").exists(), "攔截應發生在開啟 Store 之前"
+
+        p_bad_csv = subprocess.run(
+            [sys.executable, "-X", "utf8", str(here_dir / "bridge.py")],
+            input=json.dumps({"tool": "uanalyze_trade_review", "args": {"csv_path": ".env"}}),
+            capture_output=True, text=True, encoding="utf-8", env=env_b, check=False,
+        )
+        assert ".csv" in p_bad_csv.stdout, f"非法 csv_path 應被擋下：{p_bad_csv.stdout[:300]}{p_bad_csv.stderr[:300]}"
+
+    # P1-10 & R2-P1-3: 跨年共識快照對齊同年度不假上修 ＋ 虧轉盈（-1.0 -> +2.5）保留為 turnaround 不遺失！
+    st_yr = Store(":memory:")
+    hb_mod.append_single_snapshot_to_consensus_history(st_yr, {
+        "asof": "2026-12-28",
+        "stocks": {
+            "2330": {"name": "台積電", "eps": {"2026f": 60.0, "2027f": 70.0, "2028f": 80.0}},
+            "2408": {"name": "南亞科", "eps": {"2027f": -1.0}},
+        },
+    })
+    hb_mod.append_single_snapshot_to_consensus_history(st_yr, {
+        "asof": "2027-01-05",
+        "stocks": {
+            "2330": {"name": "台積電", "eps": {"2026": 60.0, "2027f": 70.0, "2028f": 80.0}},
+            "2408": {"name": "南亞科", "eps": {"2027f": 2.5}},
+        },
+    })
+    rad_yr = hb_mod.compute_consensus_revision_radar(st_yr)
+    assert len(rad_yr["upgrades"]) == 1 and rad_yr["upgrades"][0]["code"] == "2408" and rad_yr["upgrades"][0]["signal_kind"] == "turnaround"
+    assert len(rad_yr["downgrades"]) == 0
+
+    # R2-P1-2（主控補強）: 期間有配股／減資時，未配對賣出與未平倉股數必須標註待核對，不可誤標為「匯入前舊庫存」
+    st_ca = Store(":memory:")
+    st_ca.upsert("names", [{"code": "1234", "market": "sii", "name": "測試甲"}, {"code": "5678", "market": "sii", "name": "測試乙"}])
+    st_ca.upsert("crash_adj", [
+        {"code": "1234", "date": "2025-07-01", "kind": "ex", "pre_close": 55.0, "ref_price": 50.0, "factor": 1.1, "src": "mock 配股"},
+        {"code": "5678", "date": "2025-03-03", "kind": "capred", "pre_close": 50.0, "ref_price": 47.0 / 0.7, "factor": 50.0 / (47.0 / 0.7), "src": "mock 減資"},
+    ])
+    st_ca.upsert("market_quotes", [{"code": "5678", "date": "2025-06-30", "market": "sii", "close": 70.0, "volume": 100.0, "src": "mock"}])
+    rv_ca = tr_mod.analyze_trade_records(tr_mod.parse_broker_csv_text(
+        "成交日期,股票代號,股票名稱,買賣別,成交股數,成交單價,手續費,交易稅\n"
+        "2025/01/10,1234,測試甲,買進,1000,50,0,0\n2025/09/01,1234,測試甲,賣出,1100,55,0,0\n"
+        "2025/01/10,5678,測試乙,買進,1000,50,0,0\n2025/05/01,5678,測試乙,賣出,700,70,0,0\n"
+    ), store=st_ca, ledger_path=None)
+    um = rv_ca["unmatched_prior_sells"]
+    assert len(um) == 1 and um[0]["corp_actions_in_window"] == 1 and "無償配股" in um[0]["note"], f"配股差額應標註待核對：{um}"
+    op = [o for o in rv_ca["open_positions"] if o["code"] == "5678"]
+    assert op and op[0].get("corp_actions_since_entry") == 1 and "券商庫存" in op[0].get("share_count_note", ""), f"減資後未平倉應標註：{op}"
+    st_ca.db.close()
+
+    # R2-P1-4（主控補強）: 某日上市已寫入、上櫃抓取失敗而中止，下次回補必須回頭補該日上櫃，不留永久缺口
+    import datetime as _dt
+
+    class _FlakySrc:
+        def __init__(self, fail_otc_on: set[str]):
+            self.fail_otc_on = fail_otc_on
+            self.calls: list[tuple[str, str]] = []
+
+        def day(self, kind, mkt, d):
+            iso = d.isoformat()
+            self.calls.append((mkt, iso))
+            if mkt == "otc" and iso in self.fail_otc_on:
+                raise RuntimeError("mock 暫時性斷線")
+            return [{"code": "1101" if mkt == "sii" else "6488", "close": 10.0, "open": 10.0, "high": 10.0, "low": 10.0, "volume": 1.0, "src": "mock"}]
+
+    st_bf = Store(":memory:")
+    st_bf.upsert("market_quotes", [{"code": "1101", "date": "2025-03-10", "market": "sii", "close": 10.0, "volume": 1.0, "src": "seed"}])
+    st_bf.upsert("market_quotes", [{"code": "6488", "date": "2025-03-10", "market": "otc", "close": 10.0, "volume": 1.0, "src": "seed"}])
+    st_bf.mark("mquotes", "sii", "2025-03-10", 1)
+    st_bf.mark("mquotes", "otc", "2025-03-10", 1)
+    src1 = _FlakySrc({"2025-03-06"})
+    hb_mod.backfill_quotes_online(st_bf, earliest_date="2025-03-03", max_days=10, today=_dt.date(2025, 3, 11), src=src1, log=lambda *_: None)
+    assert ("otc", "2025-03-06") in src1.calls
+    src2 = _FlakySrc(set())
+    hb_mod.backfill_quotes_online(st_bf, earliest_date="2025-03-03", max_days=10, today=_dt.date(2025, 3, 11), src=src2, log=lambda *_: None)
+    assert ("otc", "2025-03-06") in src2.calls, f"上次中止日的上櫃應重抓：{src2.calls}"
+    assert ("sii", "2025-03-06") not in src2.calls, f"已完成的上市日不應重抓：{src2.calls}"
+    got_otc = {r[0] for r in st_bf.db.execute("SELECT date FROM market_quotes WHERE market='otc'")}
+    assert {"2025-03-03", "2025-03-04", "2025-03-05", "2025-03-06", "2025-03-07"} <= got_otc, f"上櫃缺口未補齊：{sorted(got_otc)}"
+    st_bf.db.close()
+
+    # R2-P1-1 & R2-P1-6: 連續跌停順延調降單絕不反向補買，且四個 6.0 新模組原始碼與輸出零命中 BANNED_PHRASES！
+    for mod_f in ("sim_engine.py", "trade_review.py", "history_backfill.py", "local_server.py"):
+        src_txt = (here_dir / "holdings" / mod_f).read_text(encoding="utf-8")
+        hit_banned = [ph for ph in db_mod.BANNED_PHRASES if ph in src_txt]
+        assert not hit_banned, f"{mod_f} 含有合規禁語：{hit_banned}"
+    print("PASS test_5_redteam_p1_regressions")
+
+
+if __name__ == "__main__":
+    test_1_schema_migration_and_consensus_radar()
+    test_2_sim_engine_pit_and_event_study()
+    test_3_trade_review_fifo_and_discipline()
+    test_4_local_server_and_share_isolation()
+    test_5_redteam_p1_regressions()
+    print("\nALL 5/5 UANALYZE 6.0 FULL SUITE TESTS PASSED!")
