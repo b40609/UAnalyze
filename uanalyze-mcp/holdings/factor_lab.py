@@ -48,15 +48,25 @@ from .fundamentals import (
 )
 from .ontology import classify_business_model
 from .sources import MarketSource, PublicDataError
+from .stat_guard import (
+    build_negative_expectancy_alert,
+    evaluate_return_series,
+    multiple_testing_risk,
+)
 from .store import Store
 
 DISCLAIMER = (
     "免責聲明：本歷史因子與策略勝率實驗室完全依公開資訊觀測站歷史季報、證交所／櫃買中心歷史收盤價與官方除權息／減資還原係數計算，"
-    "未計入交易手續費、證交稅與流動性滑價，且歷史統計不代表未來表現，僅供客觀研究與方法論檢驗，不構成任何投資推介。"
+    "同時揭露毛報酬與計入台股手續費（0.1425%×2）、賣出證交稅（0.30%）及雙邊滑價（0.10%）之扣費淨報酬與 2 倍成本壓力測試，"
+    "歷史統計不代表未來表現，僅供客觀研究與方法論檢驗，不構成任何投資推介。"
 )
 
 MIN_ENTRY_PRICE = 15.0
 BLOWUP_THRESHOLD_PCT = -20.0
+# 台股預設保守完整進出成本（%）：買進手續費 0.1425% + 賣出手續費 0.1425% + 賣出證交稅 0.30% + 雙邊滑價 0.10% = 0.685%
+DEFAULT_ROUNDTRIP_COST_PCT = 0.685
+DEFAULT_STRESS2X_COST_PCT = round(DEFAULT_ROUNDTRIP_COST_PCT * 2.0, 4)
+BENCHMARK_ETF_CODE = "0050"
 
 STRATEGY_ORDER = (
     "B0_market_eq",
@@ -384,17 +394,51 @@ def sync_factor_lab_data(
 
 # ── 三、Point-in-Time 橫斷面快照建構與 7 組策略篩選（純本機、無前視偏差） ────
 
+def resolve_effective_filing_date(
+    code: str,
+    q_label: str,
+    filed_map: dict[tuple[str, str], str] | None = None,
+) -> tuple[dt.date | None, str]:
+    """回傳單檔單季之有效公告截止／揭露日：(日期, 來源模式 'actual' | 'statutory')。
+
+    若 fin_filing_dates 已同步該股該季實際 MOPS 公告日且格式合法則採用之；
+    若缺漏則退回《證交法》第 36 條一般業法定截止日（未涵蓋之逾期申報或金融保險業寬限期仍須參考研究限制揭露）。
+    """
+    if filed_map:
+        raw = filed_map.get((str(code).strip(), str(q_label).strip()))
+        if raw:
+            try:
+                return dt.date.fromisoformat(str(raw).strip()[:10]), "actual"
+            except ValueError:
+                pass
+    return quarter_statutory_deadline(q_label), "statutory"
+
+
+def load_filing_dates_map(store: Store) -> dict[tuple[str, str], str]:
+    """從 fin_filing_dates 讀取 (code, quarter) -> filed_date（YYYY-MM-DD）；若表尚未建立安全回空字典。"""
+    try:
+        rows = store.db.execute("SELECT code, date, filed_date FROM fin_filing_dates WHERE filed_date IS NOT NULL AND filed_date != ''")
+        return {(str(r["code"]).strip(), str(r["date"]).strip()): str(r["filed_date"]).strip()[:10] for r in rows}
+    except Exception:
+        return {}
+
+
 def build_pit_snapshot(
     q_sig: str,
     entry_date: str,
     fm_by_code: dict[str, list[dict[str, Any]]],
     entry_prices: dict[str, float],
     ind_by_code: dict[str, str],
+    *,
+    filed_map: dict[tuple[str, str], str] | None = None,
+    use_actual_filing_dates: bool = False,
 ) -> list[dict[str, Any]]:
     """建構單一財報再平衡日之嚴格 Point-in-Time 全市場基本面寬表。
 
     硬性隔離保證：
     - 嚴格截斷 fm_rows：僅保留 r["date"] <= q_sig 的歷史季報，且要求最新一筆即為 q_sig（已申報當季財報）。
+    - 若 use_actual_filing_dates=True 且 filed_map 記錄了該股該季實際 MOPS 公告日，強制要求 filed_date < entry_date，
+      杜絕逾期補申報或尚未公告卻提前被選入的前視偏誤。
     - 絕不傳入 fin 精細表或最新 per 表，PE／PB 完全由 entry_date 收盤價與當下截止 q_sig 之 TTM EPS／淨值即時計算。
     """
     snapshot: list[dict[str, Any]] = []
@@ -402,6 +446,10 @@ def build_pit_snapshot(
         px = entry_prices.get(code)
         if px is None or px < MIN_ENTRY_PRICE:
             continue
+        if use_actual_filing_dates and filed_map:
+            eff_d, _mode = resolve_effective_filing_date(code, q_sig, filed_map)
+            if eff_d is not None and eff_d.isoformat() >= entry_date:
+                continue
         # Point-in-Time 硬截斷：嚴禁存取任何大於 q_sig 的未來季報
         hist_rows = [r for r in all_rows if r["date"] <= q_sig]
         if not hist_rows or hist_rows[-1]["date"] != q_sig:
@@ -445,8 +493,19 @@ def build_pit_snapshot(
     return snapshot
 
 
-def classify_pit_strategies(rec: dict[str, Any]) -> dict[str, bool]:
-    """對單一標的於進場日 T_0 之 PIT 快照判定各對照／消融策略是否命中。"""
+def classify_pit_strategies(
+    rec: dict[str, Any],
+    *,
+    param_scale: float = 1.0,
+) -> dict[str, bool]:
+    """對單一標的於進場日 T_0 之 PIT 快照判定各對照／消融策略是否命中。
+
+    param_scale 供 ±20% 對稱參數擾動穩健度檢驗使用（預設 1.0 與原規則完全等價）：
+    - 0.8（放寬 20%）：下限門檻 ×0.8、估值與負債上限門檻 ×1.2（對稱 2 - sc）
+    - 1.2（收緊 20%）：下限門檻 ×1.2、估值與負債上限門檻 ×0.8（對稱 2 - sc）
+    """
+    sc = max(0.5, min(1.5, float(param_scale)))
+    upper_sc = max(0.5, 2.0 - sc)
     pe = rec.get("pe_pit")
     pb = rec.get("pb_pit")
     roe = rec.get("roe_ttm_pct")
@@ -463,39 +522,41 @@ def classify_pit_strategies(rec: dict[str, Any]) -> dict[str, bool]:
     cr = rec.get("current_ratio")
     dr = rec.get("debt_ratio_pct")
 
-    pe_ok_25 = pe is not None and 0 < pe <= 25.0
-    pe_ok_28 = pe is not None and 0 < pe <= 28.0
-    pe_ok_35 = pe is not None and 0 < pe <= 35.0
-    pb_ok_20 = pb is not None and 0 < pb <= 2.0
-    pure_ok = (purity is not None and purity >= 80.0) and (not non_op_trap)
+    pe_ok_25 = pe is not None and 0 < pe <= (25.0 * upper_sc)
+    pe_ok_28 = pe is not None and 0 < pe <= (28.0 * upper_sc)
+    pe_ok_35 = pe is not None and 0 < pe <= (35.0 * upper_sc)
+    pb_ok_20 = pb is not None and 0 < pb <= (2.0 * upper_sc)
+    pure_thr = min(95.0, 80.0 * sc) if sc > 1.0 else (80.0 * sc)
+    pure_ok = (purity is not None and purity >= pure_thr) and (not non_op_trap)
 
-    s1_naive = (roe is not None and roe >= 15.0) and pe_ok_25
+    s1_naive = (roe is not None and roe >= (15.0 * sc)) and pe_ok_25
     s2_pure_moat = (
-        (roic is not None and roic >= 12.0)
-        and (roe is not None and roe >= 15.0)
-        and (gm is not None and gm >= 25.0)
+        (roic is not None and roic >= (12.0 * sc))
+        and (roe is not None and roe >= (15.0 * sc))
+        and (gm is not None and gm >= (25.0 * sc))
         and pure_ok
         and (not cyc_warn)
         and pe_ok_25
     )
     s3_margins = (
-        (gm_yoy is not None and gm_yoy >= 1.0)
-        and (om_yoy is not None and om_yoy >= 1.0)
-        and (rev_yoy is not None and rev_yoy >= 10.0)
+        (gm_yoy is not None and gm_yoy >= (1.0 * sc))
+        and (om_yoy is not None and om_yoy >= (1.0 * sc))
+        and (rev_yoy is not None and rev_yoy >= (10.0 * sc))
         and pure_ok
         and pe_ok_28
     )
     s4_flywheel = (
-        (rev_yoy is not None and rev_yoy >= 15.0)
-        and (opex_dil is not None and opex_dil >= 1.0)
-        and (om_yoy is not None and om_yoy >= 1.0)
+        (rev_yoy is not None and rev_yoy >= (15.0 * sc))
+        and (opex_dil is not None and opex_dil >= (1.0 * sc))
+        and (om_yoy is not None and om_yoy >= (1.0 * sc))
         and pure_ok
         and pe_ok_35
     )
+    f_thr = 5 if abs(sc - 1.0) < 1e-9 else (4 if sc < 1.0 else 6)
     s5_fscore = (
-        (f_score is not None and f_score >= 5)
-        and (cr is not None and cr >= 1.5)
-        and (dr is not None and dr <= 55.0)
+        (f_score is not None and f_score >= f_thr)
+        and (cr is not None and cr >= (1.5 * sc))
+        and (dr is not None and dr <= (55.0 * upper_sc))
         and pb_ok_20
         and (rev_yoy is not None and rev_yoy >= 0.0)
     )
@@ -608,21 +669,151 @@ def detect_survivorship_universe(
     }
 
 
+def _compound_returns_pct(returns_pct: list[float]) -> float | None:
+    """對非重疊期報酬序列（百分比）連乘計算累積複利報酬（%）。"""
+    if not returns_pct:
+        return None
+    eq = 1.0
+    for r in returns_pct:
+        eq *= max(0.0, 1.0 + float(r) / 100.0)
+    return round((eq - 1.0) * 100.0, 2)
+
+
+def _evaluate_param_perturbation_gate(
+    loose_net: float | None,
+    base_net: float | None,
+    tight_net: float | None,
+    n_non_ov: int,
+    *,
+    is_baseline: bool = False,
+) -> dict[str, Any]:
+    """三關穩健度之 Gate 1：參數 ±20% 對稱擾動檢驗（防止單點調參過度擬合）。"""
+    if is_baseline:
+        return {
+            "status": "not_applicable",
+            "passed": False,
+            "loose_0_8_net_pct": loose_net,
+            "base_1_0_net_pct": base_net,
+            "tight_1_2_net_pct": tight_net,
+            "summary": "全市場基準組無策略篩選門檻，不適用參數擾動檢驗。",
+        }
+    if n_non_ov < 2 or base_net is None:
+        return {
+            "status": "insufficient_data",
+            "passed": False,
+            "loose_0_8_net_pct": loose_net,
+            "base_1_0_net_pct": base_net,
+            "tight_1_2_net_pct": tight_net,
+            "summary": "非重疊期數不足，暫不判定參數穩健度。",
+        }
+    if base_net <= 0:
+        return {
+            "status": "fail",
+            "passed": False,
+            "loose_0_8_net_pct": loose_net,
+            "base_1_0_net_pct": base_net,
+            "tight_1_2_net_pct": tight_net,
+            "summary": f"標準門檻扣費淨報酬 {base_net:+.2f}% <= 0%，無正優勢可驗。",
+        }
+    # 必須寬鬆與收緊兩側皆有有效選股樣本，不可單側有樣本即過關
+    if loose_net is None or tight_net is None:
+        return {
+            "status": "insufficient_data",
+            "passed": False,
+            "loose_0_8_net_pct": loose_net,
+            "base_1_0_net_pct": base_net,
+            "tight_1_2_net_pct": tight_net,
+            "summary": f"±20% 擾動有單側無有效選股（寬鬆 {loose_net if loose_net is not None else '無'}% / 收緊 {tight_net if tight_net is not None else '無'}%），暫不判定通過。",
+        }
+    neighbors = [loose_net, tight_net]
+    if all(v > 0 for v in neighbors) and min(neighbors) >= base_net * 0.5:
+        return {
+            "status": "pass",
+            "passed": True,
+            "loose_0_8_net_pct": loose_net,
+            "base_1_0_net_pct": base_net,
+            "tight_1_2_net_pct": tight_net,
+            "summary": f"±20% 對稱門檻皆維持正向（寬鬆 {loose_net:+.2f}% / 標準 {base_net:+.2f}% / 收緊 {tight_net:+.2f}%）。",
+        }
+    if all(v > 0 for v in neighbors):
+        return {
+            "status": "warn",
+            "passed": False,
+            "loose_0_8_net_pct": loose_net,
+            "base_1_0_net_pct": base_net,
+            "tight_1_2_net_pct": tight_net,
+            "summary": f"±20% 仍為正但落差逾半（寬鬆 {loose_net:+.2f}% / 標準 {base_net:+.2f}% / 收緊 {tight_net:+.2f}%），對門檻敏感。",
+        }
+    return {
+        "status": "fail",
+        "passed": False,
+        "loose_0_8_net_pct": loose_net,
+        "base_1_0_net_pct": base_net,
+        "tight_1_2_net_pct": tight_net,
+        "summary": f"調整門檻 ±20% 後轉負（寬鬆 {loose_net:+.2f}% / 標準 {base_net:+.2f}% / 收緊 {tight_net:+.2f}%），具單點過擬合風險。",
+    }
+
+
+def _evaluate_cost_and_benchmark_gate(
+    non_ov_net_mean: float | None,
+    non_ov_stress2x_mean: float | None,
+    non_ov_alpha_0050_net: float | None,
+    n_non_ov: int,
+) -> dict[str, Any]:
+    """三關穩健度之 Gate 3：台股費稅＋2× 成本壓力＋對照含息 0050 淨報酬檢驗。"""
+    if n_non_ov < 2 or non_ov_net_mean is None:
+        return {
+            "status": "insufficient_data",
+            "passed": False,
+            "summary": "非重疊期數不足，暫不判定成本與基準門檻。",
+        }
+    s2_txt = f"{non_ov_stress2x_mean:+.2f}%" if non_ov_stress2x_mean is not None else "—"
+    if non_ov_net_mean <= 0 or (non_ov_stress2x_mean is not None and non_ov_stress2x_mean <= 0):
+        return {
+            "status": "fail",
+            "passed": False,
+            "summary": f"扣費後淨報酬 {non_ov_net_mean:+.2f}%（2× 壓力 {s2_txt}）未能維持正值，易遭交易成本吞噬。",
+        }
+    if non_ov_alpha_0050_net is not None and non_ov_alpha_0050_net <= 0:
+        return {
+            "status": "warn",
+            "passed": False,
+            "summary": (
+                f"2× 成本壓力後仍正（{s2_txt}），但 1× 扣費相對含息 0050 超額為 "
+                f"{non_ov_alpha_0050_net:+.2f} 點（跑輸大盤權值基準）。"
+            ),
+        }
+    ex_txt = f"，且相對含息 0050 淨超額 {non_ov_alpha_0050_net:+.2f} 點" if non_ov_alpha_0050_net is not None else "（本樣本無 0050 價格對照）"
+    return {
+        "status": "pass",
+        "passed": True,
+        "summary": f"通過 1×/2× 台股費稅壓力測試（2× 淨均報酬 {s2_txt}）{ex_txt}。",
+    }
+
+
 def _summarize_horizon(
     period_records: list[dict[str, Any]],
     horizon_q: int = 1,
+    *,
+    strat_label: str = "",
+    is_baseline: bool = False,
+    param_perturbation_means: tuple[float | None, float | None] = (None, None),
+    k_strategies: int = len(STRATEGY_ORDER),
 ) -> dict[str, Any]:
-    """彙總某一策略於指定持有期（1Q / 2Q / 4Q）之跨期統計指標（含缺出場保守敏感度與非重疊子樣本）。"""
+    """彙總某一策略於指定持有期（1Q / 2Q / 4Q）之跨期統計指標（含費稅、含息 0050、非重疊防自欺檢定與三關穩健度）。"""
     all_rets: list[float] = []
     beat_hits = 0
     blowups = 0
     missing_exit = 0
     total_selected = 0
     port_means: list[float] = []
+    net_means: list[float] = []
+    stress2x_means: list[float] = []
     cons50_means: list[float] = []
     worst100_means: list[float] = []
     port_alphas: list[float] = []
     med_alphas: list[float] = []
+    alpha_0050_nets: list[float] = []
     period_wins_vs_mkt = 0
     valid_periods = 0
     empty_periods = 0
@@ -638,6 +829,10 @@ def _summarize_horizon(
         beat_hits += pr["_beat_hits"]
         blowups += pr["_blowups"]
         port_means.append(pr["portfolio_mean_pct"])
+        if pr.get("net_portfolio_mean_pct") is not None:
+            net_means.append(pr["net_portfolio_mean_pct"])
+        if pr.get("stress2x_net_mean_pct") is not None:
+            stress2x_means.append(pr["stress2x_net_mean_pct"])
         if pr.get("conservative_mean_minus50_pct") is not None:
             cons50_means.append(pr["conservative_mean_minus50_pct"])
         if pr.get("worst_case_mean_minus100_pct") is not None:
@@ -648,13 +843,60 @@ def _summarize_horizon(
                 period_wins_vs_mkt += 1
         if pr["alpha_median_pp"] is not None:
             med_alphas.append(pr["alpha_median_pp"])
+        if pr.get("alpha_vs_0050_net_pp") is not None:
+            alpha_0050_nets.append(pr["alpha_vs_0050_net_pp"])
 
-    # 非重疊子樣本（每隔 horizon_q 期取 1 期，避免 2Q/4Q 重疊誇大顯著性）
+    # 非重疊子樣本（每隔 horizon_q 期取 1 期，作為防橫斷面相關假陽性之唯一合法統計檢定序列）
     non_ov_vals: list[float] = []
+    non_ov_net: list[float] = []
+    non_ov_stress2x: list[float] = []
+    non_ov_0050: list[float] = []
+    non_ov_excess_0050: list[float] = []
     for idx in range(0, len(period_records), max(1, horizon_q)):
         pr = period_records[idx]
         if pr["valid_picks"] > 0 and pr["portfolio_mean_pct"] is not None:
             non_ov_vals.append(pr["portfolio_mean_pct"])
+            if pr.get("net_portfolio_mean_pct") is not None:
+                non_ov_net.append(pr["net_portfolio_mean_pct"])
+            if pr.get("stress2x_net_mean_pct") is not None:
+                non_ov_stress2x.append(pr["stress2x_net_mean_pct"])
+            if pr.get("bench_0050_adj_pct") is not None:
+                non_ov_0050.append(pr["bench_0050_adj_pct"])
+            if pr.get("alpha_vs_0050_net_pp") is not None:
+                non_ov_excess_0050.append(pr["alpha_vs_0050_net_pp"])
+
+    non_ov_net_mean = round(sum(non_ov_net) / len(non_ov_net), 2) if non_ov_net else None
+    non_ov_s2_mean = round(sum(non_ov_stress2x) / len(non_ov_stress2x), 2) if non_ov_stress2x else None
+    non_ov_0050_mean = round(sum(non_ov_0050) / len(non_ov_0050), 2) if non_ov_0050 else None
+    non_ov_ex0050_mean = round(sum(non_ov_excess_0050) / len(non_ov_excess_0050), 2) if non_ov_excess_0050 else None
+
+    ann_per_yr = 4.0 / max(1, horizon_q)
+    sg_net = evaluate_return_series(non_ov_net, annualize_per_year=ann_per_yr, k_strategies=k_strategies)
+    sg_ex0050 = evaluate_return_series(non_ov_excess_0050, annualize_per_year=ann_per_yr, k_strategies=k_strategies)
+
+    # 三項穩健度檢驗卡（對標 FinLab Minimum Bar）
+    gate1 = _evaluate_param_perturbation_gate(
+        param_perturbation_means[0], non_ov_net_mean, param_perturbation_means[1], len(non_ov_net),
+        is_baseline=is_baseline,
+    )
+    gate2 = sg_net["holdout"]
+    gate3 = _evaluate_cost_and_benchmark_gate(
+        non_ov_net_mean, non_ov_s2_mean, non_ov_ex0050_mean, len(non_ov_net)
+    )
+    gates_passed = int(bool(gate1["passed"])) + int(bool(gate2["passed"])) + int(bool(gate3["passed"]))
+    if gates_passed == 3:
+        gate_badge = "3/3 通過"
+    elif any(g["status"] == "fail" for g in (gate1, gate2, gate3)):
+        gate_badge = f"{gates_passed}/3 警示"
+    else:
+        gate_badge = f"{gates_passed}/3 觀察"
+
+    neg_alert = build_negative_expectancy_alert(
+        non_ov_net,
+        excess_vs_0050_pct=non_ov_excess_0050 if non_ov_excess_0050 else None,
+        label=strat_label or "本策略",
+        min_periods=4,
+    )
 
     n = len(all_rets)
     sorted_r = sorted(all_rets)
@@ -674,10 +916,18 @@ def _summarize_horizon(
         "median_return_pct": round(statistics.median(sorted_r), 2) if n else None,
         "mean_return_pct": round(sum(sorted_r) / n, 2) if n else None,
         "portfolio_mean_pct": round(sum(port_means) / len(port_means), 2) if port_means else None,
+        "net_portfolio_mean_pct": round(sum(net_means) / len(net_means), 2) if net_means else None,
+        "stress2x_net_mean_pct": round(sum(stress2x_means) / len(stress2x_means), 2) if stress2x_means else None,
         "conservative_mean_minus50_pct": round(sum(cons50_means) / len(cons50_means), 2) if cons50_means else None,
         "worst_case_mean_minus100_pct": round(sum(worst100_means) / len(worst100_means), 2) if worst100_means else None,
         "non_overlap_periods": len(non_ov_vals),
         "non_overlap_portfolio_mean_pct": round(sum(non_ov_vals) / len(non_ov_vals), 2) if non_ov_vals else None,
+        "non_overlap_net_mean_pct": non_ov_net_mean,
+        "non_overlap_stress2x_mean_pct": non_ov_s2_mean,
+        "non_overlap_0050_mean_pct": non_ov_0050_mean,
+        "non_overlap_alpha_vs_0050_net_pp": non_ov_ex0050_mean,
+        "cumulative_net_return_pct": _compound_returns_pct(non_ov_net),
+        "cumulative_0050_return_pct": _compound_returns_pct(non_ov_0050),
         "p25_return_pct": _percentile(sorted_r, 0.25),
         "p75_return_pct": _percentile(sorted_r, 0.75),
         "win_rate_pct": round(sum(1 for x in sorted_r if x > 0) / n * 100.0, 1) if n else None,
@@ -685,7 +935,22 @@ def _summarize_horizon(
         "period_beat_market_rate_pct": round(period_wins_vs_mkt / len(port_alphas) * 100.0, 1) if port_alphas else None,
         "alpha_median_pp": round(sum(med_alphas) / len(med_alphas), 2) if med_alphas else None,
         "alpha_portfolio_pp": round(sum(port_alphas) / len(port_alphas), 2) if port_alphas else None,
+        "alpha_vs_0050_net_pp": round(sum(alpha_0050_nets) / len(alpha_0050_nets), 2) if alpha_0050_nets else None,
         "blowup_rate_pct": round(blowups / n * 100.0, 1) if n else None,
+        "stat_guard": {
+            "unit": "non_overlapping_period_portfolios",
+            "net": sg_net,
+            "excess_vs_0050": sg_ex0050,
+        },
+        "robustness_gates": {
+            "passed_count": gates_passed,
+            "total_gates": 3,
+            "badge": gate_badge,
+            "param_perturbation": gate1,
+            "temporal_holdout": gate2,
+            "cost_and_0050_benchmark": gate3,
+        },
+        "negative_expectancy_alert": neg_alert,
         "periods": clean_periods,
     }
 
@@ -695,12 +960,19 @@ def run_factor_lab(
     *,
     horizons: tuple[int, ...] = (1, 2, 4),
     min_market_coverage: int = 1400,
+    roundtrip_cost_pct: float = DEFAULT_ROUNDTRIP_COST_PCT,
+    use_actual_filing_dates: bool = False,
 ) -> dict[str, Any]:
     """純本機執行全市場 Point-in-Time 因子與策略歷史勝率實證（零外網、無前視偏差）。
 
-    min_market_coverage：單一再平衡日至少需涵蓋多少檔收盤價才納入統計（預設 1400，避免零星收盤扭曲母體；離線小樣本測試可顯式覆寫）。
+    - min_market_coverage：單一再平衡日至少需涵蓋多少檔收盤價才納入統計（預設 1400；離線小樣本測試可顯式覆寫）。
+    - roundtrip_cost_pct：完整進出雙邊台股交易成本（%，預設 0.685% = 雙邊手續費 0.285% + 賣出證交稅 0.30% + 滑價 0.10%）。
+    - use_actual_filing_dates：若為 True 且 fin_filing_dates 有實際 MOPS 公告日，強制過濾 filed_date >= entry_date 之逾期／未公告標的。
     """
     store = store or Store()
+    cost_1x = max(0.0, float(roundtrip_cost_pct))
+    cost_2x = round(cost_1x * 2.0, 4)
+    filed_map = load_filing_dates_map(store) if use_actual_filing_dates else {}
 
     # 1. 載入全市場 fin_market（按 code, date 升冪排序）
     fm_by_code: dict[str, list[dict[str, Any]]] = {}
@@ -770,18 +1042,31 @@ def run_factor_lab(
         if all(rq in all_quarters_set for rq in req4):
             valid_signal_quarters.append(ql)
 
-    # 預先計算每一個訊號季的嚴格 PIT 快照與策略歸屬
+    # 預先計算每一個訊號季的嚴格 PIT 快照與策略歸屬（含 ±20% 參數擾動快取）
     pit_cache: dict[str, tuple[list[dict[str, Any]], dict[str, list[str]]]] = {}
+    pit_perturb_cache: dict[str, dict[float, dict[str, list[str]]]] = {}
     for ql in valid_signal_quarters:
         d0 = q_to_date[ql]
-        snap = build_pit_snapshot(ql, d0, fm_by_code, px_by_date[d0], ind_by_code)
+        snap = build_pit_snapshot(
+            ql, d0, fm_by_code, px_by_date[d0], ind_by_code,
+            filed_map=filed_map,
+            use_actual_filing_dates=use_actual_filing_dates,
+        )
         picks_by_strat: dict[str, list[str]] = {s: [] for s in STRATEGY_ORDER}
+        p_08: dict[str, list[str]] = {s: [] for s in STRATEGY_ORDER}
+        p_12: dict[str, list[str]] = {s: [] for s in STRATEGY_ORDER}
         for rec in snap:
-            flags = classify_pit_strategies(rec)
-            for s, hit in flags.items():
+            for s, hit in classify_pit_strategies(rec, param_scale=1.0).items():
                 if hit:
                     picks_by_strat[s].append(rec["code"])
+            for s, hit in classify_pit_strategies(rec, param_scale=0.8).items():
+                if hit:
+                    p_08[s].append(rec["code"])
+            for s, hit in classify_pit_strategies(rec, param_scale=1.2).items():
+                if hit:
+                    p_12[s].append(rec["code"])
         pit_cache[ql] = (snap, picks_by_strat)
+        pit_perturb_cache[ql] = {0.8: p_08, 1.2: p_12}
 
     # 3b. 每季再平衡換手率（單邊／雙邊分開列示；只計相鄰兩個訊號季都有選股的期數）
     turnover_by_strat: dict[str, dict[str, Any]] = {}
@@ -803,13 +1088,17 @@ def run_factor_lab(
             "annual_two_way_pct": None if avg_one is None else round(avg_one * 8.0, 1),
         }
 
-    # 4. 針對每個持有期（1Q, 2Q, 4Q）計算所有策略之除權息還原報酬與消融統計
+    # 4. 針對每個持有期（1Q, 2Q, 4Q）計算所有策略之除權息還原報酬、費稅淨報酬、含息 0050 對照與消融統計
     horizon_results: dict[str, Any] = {}
     any_period = False
     for h_q in horizons:
         h_key = f"{h_q}Q"
         per_strat_periods: dict[str, list[dict[str, Any]]] = {s: [] for s in STRATEGY_ORDER}
+        perturb_non_ov_net: dict[str, dict[float, list[float]]] = {
+            s: {0.8: [], 1.2: []} for s in STRATEGY_ORDER
+        }
         pairs_used: list[dict[str, str]] = []
+        pair_idx = 0
 
         for ql in valid_signal_quarters:
             parsed = parse_quarter_label(ql)
@@ -823,6 +1112,8 @@ def run_factor_lab(
             if d1 <= d0:
                 continue
             any_period = True
+            is_non_ov_slot = (pair_idx % max(1, h_q) == 0)
+            pair_idx += 1
             pairs_used.append({"signal_quarter": ql, "entry_date": d0, "exit_quarter": exit_q, "exit_date": d1})
 
             snap, picks_by_strat = pit_cache[ql]
@@ -834,6 +1125,15 @@ def run_factor_lab(
                     raise RuntimeError(
                         f"factor_lab 防前視斷言失敗：{rec['code']} 訊號價日 {rec['entry_date']} 與成交日 {d0} 或價格不一致"
                     )
+
+            # 同步計算含息還原 0050 大盤權值基準（FinLab 最低門檻公平對照）
+            bench_0050_pct: float | None = None
+            p0_0050 = px0_map.get(BENCHMARK_ETF_CODE)
+            p1_0050 = px1_map.get(BENCHMARK_ETF_CODE)
+            if p0_0050 is not None and p1_0050 is not None:
+                bench_0050_pct, _ = adjusted_return(
+                    p0_0050, p1_0050, adj_by_code.get(BENCHMARK_ETF_CODE) or [], d0, d1
+                )
 
             # 先計算當期全市場基準報酬，供同期間 Alpha 與擊敗率計算
             code_ret: dict[str, float | None] = {}
@@ -852,6 +1152,15 @@ def run_factor_lab(
             b0_med = round(statistics.median(b0_rets), 2) if b0_rets else None
             b0_mean = round(sum(b0_rets) / len(b0_rets), 2) if b0_rets else None
 
+            # 計算 ±20% 參數擾動於非重疊期之扣費淨報酬
+            if is_non_ov_slot:
+                for p_sc in (0.8, 1.2):
+                    p_map = pit_perturb_cache[ql][p_sc]
+                    for s in STRATEGY_ORDER:
+                        r_p = [code_ret[c] for c in p_map[s] if code_ret.get(c) is not None]
+                        if r_p:
+                            perturb_non_ov_net[s][p_sc].append(round(sum(r_p) / len(r_p) - cost_1x, 2))
+
             for s in STRATEGY_ORDER:
                 sel_codes = picks_by_strat[s]
                 valid_rets: list[float] = []
@@ -866,6 +1175,8 @@ def run_factor_lab(
                 if valid_rets:
                     p_med = round(statistics.median(valid_rets), 2)
                     p_mean = round(sum(valid_rets) / len(valid_rets), 2)
+                    p_net = round(p_mean - cost_1x, 2)
+                    p_s2 = round(p_mean - cost_2x, 2)
                     tot_cnt = len(valid_rets) + miss
                     c50_mean = round((sum(valid_rets) + miss * -50.0) / tot_cnt, 2)
                     w100_mean = round((sum(valid_rets) + miss * -100.0) / tot_cnt, 2)
@@ -873,15 +1184,21 @@ def run_factor_lab(
                     bl_hits = sum(1 for x in valid_rets if x <= BLOWUP_THRESHOLD_PCT)
                     a_med = round(p_med - b0_med, 2) if b0_med is not None else None
                     a_port = round(p_mean - b0_mean, 2) if b0_mean is not None else None
+                    a_0050_gross = round(p_mean - bench_0050_pct, 2) if bench_0050_pct is not None else None
+                    a_0050_net = round(p_net - bench_0050_pct, 2) if bench_0050_pct is not None else None
                 else:
                     p_med = None
                     p_mean = None
+                    p_net = None
+                    p_s2 = None
                     c50_mean = None
                     w100_mean = None
                     b_hits = 0
                     bl_hits = 0
                     a_med = None
                     a_port = None
+                    a_0050_gross = None
+                    a_0050_net = None
 
                 per_strat_periods[s].append({
                     "signal_quarter": ql,
@@ -893,12 +1210,18 @@ def run_factor_lab(
                     "missing_exit": miss,
                     "median_return_pct": p_med,
                     "portfolio_mean_pct": p_mean,
+                    "cost_1x_pct": cost_1x,
+                    "net_portfolio_mean_pct": p_net,
+                    "stress2x_net_mean_pct": p_s2,
                     "conservative_mean_minus50_pct": c50_mean,
                     "worst_case_mean_minus100_pct": w100_mean,
                     "benchmark_median_pct": b0_med,
                     "benchmark_mean_pct": b0_mean,
+                    "bench_0050_adj_pct": bench_0050_pct,
                     "alpha_median_pp": a_med,
                     "alpha_portfolio_pp": a_port,
+                    "alpha_vs_0050_gross_pp": a_0050_gross,
+                    "alpha_vs_0050_net_pp": a_0050_net,
                     "blowup_rate_pct": round(bl_hits / len(valid_rets) * 100.0, 1) if valid_rets else None,
                     "_rets": valid_rets,
                     "_beat_hits": b_hits,
@@ -906,9 +1229,23 @@ def run_factor_lab(
                 })
 
         strat_table = []
+        horizon_alerts: list[dict[str, Any]] = []
         for s in STRATEGY_ORDER:
             meta_s = STRATEGY_META[s]
-            stats_s = _summarize_horizon(per_strat_periods[s], horizon_q=h_q)
+            p08_vals = perturb_non_ov_net[s][0.8]
+            p12_vals = perturb_non_ov_net[s][1.2]
+            p08_mean = round(sum(p08_vals) / len(p08_vals), 2) if p08_vals else None
+            p12_mean = round(sum(p12_vals) / len(p12_vals), 2) if p12_vals else None
+            stats_s = _summarize_horizon(
+                per_strat_periods[s],
+                horizon_q=h_q,
+                strat_label=meta_s["short"],
+                is_baseline=(meta_s["group"] == "baseline"),
+                param_perturbation_means=(p08_mean, p12_mean),
+                k_strategies=len(STRATEGY_ORDER),
+            )
+            if stats_s.get("negative_expectancy_alert") and meta_s["group"] == "core":
+                horizon_alerts.append({"strategy_id": s, **stats_s["negative_expectancy_alert"]})
             strat_table.append({
                 "id": s,
                 "name": meta_s["name"],
@@ -932,6 +1269,8 @@ def run_factor_lab(
             "date_pairs": pairs_used,
             "strategies": strat_table,
             "ablation": ablation,
+            "multiple_testing": multiple_testing_risk(len(STRATEGY_ORDER)),
+            "negative_expectancy_alerts": horizon_alerts,
         }
 
     if not any_period:
@@ -963,13 +1302,19 @@ def run_factor_lab(
             "execution_assumption": "訊號與成交同為進場日收盤（T 日收盤計算 PE／PB 與股價門檻，T 日收盤成交）；不使用 T 日之後任何價格決定選股，也不以收盤後才知道的資訊在同日開盤成交。",
             "turnover_definition": "單邊換手 = 0.5 × Σ|新權重 - 舊權重|（等權每季再平衡）；雙邊換手 = 單邊 × 2。年化以每年 4 次再平衡計。",
             "survivorship": survivorship.get("warning") or "財報母體含期間內停止申報（下市／併購）之公司，倖存者偏差相對有限（仍未含從未進入本機資料庫者）。",
+            "cost_model": f"單次完整進出扣費 {cost_1x:.3f}%（手續費 0.1425%×2 + 證交稅 0.30% + 滑價 0.10%），並加計 2× 壓力（{cost_2x:.3f}%）與同期含息還原 0050 對照。",
+            "stat_guard": "所有顯著性檢定（Lentz Student-t、置中 Bootstrap 95% CI、單一時序 Holdout、R7 蒙地卡羅路徑與 DP 連虧）嚴格以「非重疊期間投組報酬序列」計算，避免同季多股橫斷面相關製造假陽性。",
             "limitations": [
                 *([survivorship["warning"]] if survivorship.get("survivor_only") else []),
                 *([f"跨來源收盤價矛盾（相差 > 1.5%）之 {len(price_conflicts)} 個槽位已剔除，不參與進場與出場報酬計算。"] if price_conflicts else []),
-                "未扣除手續費、證交稅與成交量流動性滑價（實際執行小市值標的具較高衝擊成本）。",
+                f"扣費淨報酬（net_portfolio_mean_pct）採保守全進出 {cost_1x:.3f}% 估算，實際小市值標的成交量衝擊仍可能高於固定滑價假設。",
                 "進場後若因下市、併購或暫停交易致到期日無收盤價，於 missing_exit_count／missing_exit_pct 揭露並另算「缺出場一律以 -100% 歸零」之最嚴保守下界（worst_case_mean_minus100_pct）。",
-                "未逐家抓取 MOPS 實際申報時間戳記：極少數逾期未於法定期限申報公司及適用較寬裕期限之金融保險業具微幅時間差風險（核心基本面策略 S2/S3/S4 聚焦一般業已自然隔絕金融業）。",
-                "2Q 與 4Q 持有期屬滾動重疊樣本，請一併參照約當獨立期數與非重疊子樣本平均報酬（non_overlap_portfolio_mean_pct）。",
+                (
+                    f"已啟用實際財報公告日表（fin_filing_dates 共 {len(filed_map)} 筆）防逾期前視，未登錄個股退回一般業法定截止日（金融保險業公告期限較寬裕與未登錄逾期申報仍具微幅時間差風險）。"
+                    if use_actual_filing_dates and filed_map
+                    else "預設採《證交法》第 36 條一般業法定截止日（未逐家同步 MOPS 實際申報時間戳，fin_filing_dates 目前為選配架構接口）：極少數逾期未於法定期限申報公司及適用較寬裕期限之金融保險業具微幅時間差風險（核心基本面策略 S2/S3/S4 聚焦一般業已自然隔絕金融業）。"
+                ),
+                "2Q 與 4Q 持有期屬滾動重疊樣本，所有統計檢定、複利累積與三關穩健度一律以非重疊子樣本計算。",
                 "產業別標籤以最新彙總檔對照回溯，少數曾變更產業分類之個股可能略有差異。",
             ],
         },
@@ -1087,22 +1432,39 @@ def format_factor_lab_markdown(res: dict[str, Any], horizon: str = "all") -> str
 
         pairs_txt = "、".join(f"{p['signal_quarter']}({p['entry_date']}→{p['exit_date']})" for p in h["date_pairs"])
         L.append(f"- **實測區間對照**：{pairs_txt}")
+        for al in h.get("negative_expectancy_alerts") or []:
+            L.append(f"> **{al['title']}**：{al['detail']}")
+        mt_info = h.get("multiple_testing") or {}
+        if mt_info.get("note"):
+            L.append(f"- **多重比較防自欺提醒**：{mt_info['note']}")
         for note in h.get("ablation") or []:
             L.append(f"- **消融觀察**：{note}")
         L += [
             "",
-            "| 策略實驗組 | 有效期數 | 期均檔數 | 總樣本(缺出場%) | 組合均報酬 | 歸零下界(-100%) | 非重疊均報酬 | 個股中位數 | 勝率(>0%) | 擊敗大盤率 | 超額Alpha | 踩雷率(<=-20%) | P25 ～ P75 |",
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+            "| 策略實驗組 | 有效期數 | 期均檔數 | 總樣本(缺出場%) | 毛均報酬 | 扣費淨報酬 | 2×壓力淨報酬 | 同期0050(非重疊) | 對0050淨超額 | 三關穩健度 | 絕對報酬(對0%) p值 | 對0050超額 p值 | 歸零下界(-100%) | 踩雷率(<=-20%) |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | ---: |",
         ]
         for s in h["strategies"]:
             miss_s = f"{s['total_picks']}({s['missing_exit_count']}/{s['missing_exit_pct']}%)"
-            iqr = f"{na(s['p25_return_pct'], '%')} ～ {na(s['p75_return_pct'], '%')}"
+            rg = s.get("robustness_gates") or {}
+            sg_n = ((s.get("stat_guard") or {}).get("net")) or {}
+            sg_ex = ((s.get("stat_guard") or {}).get("excess_vs_0050")) or {}
+            p_abs = (
+                f"{sg_n.get('p_t_one_sided'):.3f}/{sg_n.get('p_boot_one_sided'):.3f}"
+                if sg_n.get("p_t_one_sided") is not None and sg_n.get("p_boot_one_sided") is not None
+                else "期數不足"
+            )
+            p_ex = (
+                f"{sg_ex.get('p_t_one_sided'):.3f}/{sg_ex.get('p_boot_one_sided'):.3f}"
+                if sg_ex.get("p_t_one_sided") is not None and sg_ex.get("p_boot_one_sided") is not None
+                else "—"
+            )
             L.append(
                 f"| **{s['name']}** | {s['periods_tested']} | {s['avg_picks_per_period']} | {miss_s} | "
-                f"{na(s['portfolio_mean_pct'], '%', True)} | {na(s['worst_case_mean_minus100_pct'], '%', True)} | "
-                f"{na(s['non_overlap_portfolio_mean_pct'], '%', True)} | {na(s['median_return_pct'], '%', True)} | "
-                f"{na(s['win_rate_pct'], '%')} | {na(s['beat_market_rate_pct'], '%')} | "
-                f"{na(s['alpha_portfolio_pp'], ' 點', True)} | {na(s['blowup_rate_pct'], '%')} | {iqr} |"
+                f"{na(s['portfolio_mean_pct'], '%', True)} | {na(s.get('net_portfolio_mean_pct'), '%', True)} | "
+                f"{na(s.get('stress2x_net_mean_pct'), '%', True)} | {na(s.get('non_overlap_0050_mean_pct'), '%', True)} | "
+                f"{na(s.get('non_overlap_alpha_vs_0050_net_pp'), ' 點', True)} | {rg.get('badge', '—')} | "
+                f"{p_abs} | {p_ex} | {na(s['worst_case_mean_minus100_pct'], '%', True)} | {na(s['blowup_rate_pct'], '%')} |"
             )
         L.append("")
 

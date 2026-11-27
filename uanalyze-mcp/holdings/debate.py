@@ -97,17 +97,55 @@ def _iter_strings(obj: Any):
             yield from _iter_strings(v)
 
 
+# 嚴格緊鄰合規否定剝除（借鏡 mars-tw/anti-gambling-trader-tw 否定視窗概念，經跨家紅隊 P0 加固）：
+# 僅允許「左側緊鄰（0 間隔字元）合規免責前綴＋禁語」或「禁語＋右側緊鄰禁語標示後綴」的明確合規說明句放行；
+# 剝除合法合規片段後，剩餘字串仍須完整通過原文與 normalize_for_compliance() 雙重掃描，
+# 徹底杜絕「非常」「不可錯過」、逗號串接、或「合規誘餌＋拆詞／簡體繞過」。
+_STRICT_NEGATION_PREFIXES = (
+    "絕不提供任何", "絕不提供", "不提供任何", "不提供",
+    "不含任何", "不包含任何", "不含", "不包含",
+    "不構成任何", "不構成", "禁止任何", "禁止", "嚴禁任何", "嚴禁",
+)
+_STRICT_NEGATION_SUFFIXES = (
+    "列為禁語", "屬禁語", "為禁語", "一律禁用", "已被禁用",
+)
+_EXEMPT_PHRASE_PATTERNS = tuple(
+    re.compile(
+        r"(?:"
+        + "|".join(re.escape(p) for p in _STRICT_NEGATION_PREFIXES)
+        + r")"
+        + re.escape(w)
+        + r"|"
+        + re.escape(w)
+        + r"(?:"
+        + "|".join(re.escape(s) for s in _STRICT_NEGATION_SUFFIXES)
+        + r")"
+    )
+    for w in BANNED_PHRASES
+)
+
+
+def _strip_strict_compliance_exemptions(raw_text: str) -> str:
+    """僅移除嚴格緊鄰錨定之合規說明片語（例如「絕不提供買進訊號」「建議買進屬禁語」），其餘文字原樣保留待檢。"""
+    s = unicodedata.normalize("NFKC", str(raw_text or ""))
+    for pat in _EXEMPT_PHRASE_PATTERNS:
+        s = pat.sub(" ", s)
+    return s
+
+
 def assert_clean_debate(obj: Any) -> None:
-    """執行期合規與反討好守門：逐字串正規化比對，寫入或匯入前即刻阻擋禁語（含 NFKC／簡轉繁／拆詞防繞過）。"""
+    """執行期合規與反討好守門：逐字串剝除嚴格緊鄰合規免責片語後，對剩餘文本做原文與正規化（NFKC／簡轉繁／拆詞）雙重阻擋。"""
     hit_ban: list[str] = []
     hit_syc: list[str] = []
     for raw_s in _iter_strings(obj):
-        norm_s = normalize_for_compliance(raw_s)
+        residual = _strip_strict_compliance_exemptions(raw_s)
+        norm_res = normalize_for_compliance(residual)
         for w in BANNED_PHRASES:
-            if (w in raw_s or w in norm_s) and w not in hit_ban:
+            if (w in residual or w in norm_res) and w not in hit_ban:
                 hit_ban.append(w)
+        norm_raw = normalize_for_compliance(raw_s)
         for w in SYCOPHANCY_PHRASES:
-            if (w in raw_s or w in norm_s) and w not in hit_syc:
+            if (w in raw_s or w in norm_raw) and w not in hit_syc:
                 hit_syc.append(w)
     if hit_ban:
         raise ValueError(f"內容觸及合規禁語（{', '.join(hit_ban)}），拒絕寫入")

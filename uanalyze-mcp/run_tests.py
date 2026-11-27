@@ -49,6 +49,7 @@ OFFLINE_TESTS: tuple[str, ...] = (
     "test_review_fixes_1127.py",
     "test_doc_commands.py",
     "test_workbench_focus.py",
+    "test_option_c_guards.py",
 )
 
 # 不在必跑清單的 test_*.py，以及原因（會連外或是早期手動腳本）。新增檔案必須登記在上面或這裡。
@@ -102,6 +103,9 @@ def main(argv=None) -> int:
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    # P1-6 測試隔離加固：避免先 import holdings 再 import unittest 的測試讀入本機真實 .env 或 Windows 憑證庫
+    env["UANALYZE_DOTENV"] = "0"
+    env["UANALYZE_WINCRED"] = "0"
     before = {} if a.no_private_check else _private_snapshot()
     failed: list[str] = []
     for name in targets:

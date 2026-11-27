@@ -68,13 +68,16 @@ SCHEMA = {
                       "high_pledge_count INTEGER, insider_count INTEGER, src TEXT",
     # 5.5 B2：全市場公司重要事件行事曆（法說會 conference / 內部人事前轉讓申報 insider_transfer / 除權息預告 ex_dividend）
     "corporate_events": "code TEXT, event_date TEXT, event_type TEXT, name TEXT, title TEXT, detail TEXT, extra TEXT, src TEXT",
+    # 5.6 選項 C：MOPS 個股逐季實際財報公告日（供 PIT 精準對齊，缺漏時自動退回法定截止日）
+    "fin_filing_dates": "code TEXT, date TEXT, filed_date TEXT, src TEXT",
 }
 KEYS = {"names": "code", "fetch_log": "kind, market, date", "br_top": "code, date, period, side, rank",
         "br_sum": "code, date, period", "br_daily": "code, branch_id, date",
         "crash_adj": "code, date, kind", "taiex": "date",
         "tpex_index": "date", "market_stats": "date", "macro_ndc": "ym",
         "us_sec_facts": "ticker, end_date", "fin_detail": "code, date",
-        "insider_pledge": "code, ym", "corporate_events": "code, event_date, event_type, title"}
+        "insider_pledge": "code, ym", "corporate_events": "code, event_date, event_type, title",
+        "fin_filing_dates": "code, date"}
 
 # sources 的欄位名 → 資料表欄位名
 RENAME = {"foreign": "foreign_net"}
@@ -93,10 +96,17 @@ class Store:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path))
         self.db.row_factory = sqlite3.Row
+        existing_tables = {
+            r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        created_any = False
         for t, cols in SCHEMA.items():
-            key = KEYS.get(t, "code, date")
-            self.db.execute(f"CREATE TABLE IF NOT EXISTS {t} ({cols}, PRIMARY KEY ({key}))")
-        self.db.commit()
+            if t not in existing_tables:
+                key = KEYS.get(t, "code, date")
+                self.db.execute(f"CREATE TABLE IF NOT EXISTS {t} ({cols}, PRIMARY KEY ({key}))")
+                created_any = True
+        if created_any:
+            self.db.commit()
 
     def upsert(self, table: str, rows: list[dict], codes: set[str] | None = None) -> int:
         cols = [c.split()[0] for c in SCHEMA[table].split(",")]

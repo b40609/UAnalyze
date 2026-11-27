@@ -1292,6 +1292,21 @@ function renderFactorLabTab() {
     `<button class="chip ${hk === k ? 'active' : ''}" data-act="flHorizon" data-arg="${esc(k)}">${esc(hs[k].label)}（${hs[k].periods_available} 期）</button>`
   ).join('');
 
+  const rawAlerts = h.negative_expectancy_alerts || [];
+  const hasDangerAlert = rawAlerts.some(al => al.severity === 'danger');
+  const alertsHtml = rawAlerts.length
+    ? `<div class="crux-box" style="border-color:${hasDangerAlert ? 'var(--bad)' : 'var(--warn)'};background:${hasDangerAlert ? 'var(--bad-weak, rgba(220,38,38,.08))' : 'var(--warn-weak, rgba(217,119,6,.08))'};margin-bottom:10px">
+        <b style="color:${hasDangerAlert ? 'var(--bad)' : 'var(--warn)'}">${hasDangerAlert ? '【實測負期望警示】' : '【實測基準對照警示】'}共 ${rawAlerts.length} 組核心策略於非重疊期扣費後未達標</b>
+        <ul style="margin:6px 0 0;padding-left:18px;font-size:12.5px;line-height:1.5">${rawAlerts.map(al =>
+          `<li><b>${esc(al.title)}</b>（${al.periods} 期扣費均 ${fmt(al.net_mean_pct, '%', true)}${al.excess_0050_mean_pct != null ? `｜對 0050 超額 ${fmt(al.excess_0050_mean_pct, ' 點', true)}` : ''}）</li>`
+        ).join('')}</ul>
+      </div>`
+    : '';
+
+  const mtHtml = (h.multiple_testing && h.multiple_testing.note)
+    ? `<div class="muted" style="font-size:12px;margin-bottom:8px">防自欺提醒：${esc(h.multiple_testing.note)}</div>`
+    : '';
+
   const ablHtml = (h.ablation || []).length
     ? `<div class="crux-box"><b>核心排雷消融實證摘要（${esc(h.label)}）</b><ul style="margin:6px 0 0;padding-left:18px;font-size:13px">${h.ablation.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>`
     : '';
@@ -1302,22 +1317,71 @@ function renderFactorLabTab() {
       : (s.group === 'baseline' ? '<span class="badge">基準</span>'
       : (s.group === 'control' ? '<span class="badge warn">對照</span>' : '<span class="badge accent">核心</span>'));
     const blCls = (s.blowup_rate_pct !== null && s.blowup_rate_pct >= 20) ? 'bad' : ((s.blowup_rate_pct !== null && s.blowup_rate_pct <= 10) ? 'good' : '');
+    const rg = s.robustness_gates || {};
+    const rgCls = rg.passed_count === 3 ? 'ok' : ((rg.badge || '').includes('警示') ? 'bad' : 'warn');
+    const sgn = (s.stat_guard && s.stat_guard.net) || {};
+    const pTxt = (sgn.p_t_one_sided != null && sgn.p_boot_one_sided != null)
+      ? `${Number(sgn.p_t_one_sided).toFixed(3)} / ${Number(sgn.p_boot_one_sided).toFixed(3)}`
+      : '期數不足';
     return `<tr class="${isSel ? 'hl' : ''}" style="cursor:pointer" data-act="flStrat" data-arg="${esc(s.id)}">
-      <td class="left">${grpBadge} <b>${esc(s.short)}</b><div class="muted" style="font-size:11px;white-space:normal;max-width:260px">${esc(s.desc)}</div></td>
+      <td class="left">${grpBadge} <b>${esc(s.short)}</b><div class="muted" style="font-size:11px;white-space:normal;max-width:240px">${esc(s.desc)}</div></td>
       <td class="num">${s.periods_tested}</td>
       <td class="num">${s.avg_picks_per_period}</td>
       <td class="num">${s.total_picks}${s.missing_exit_count ? ` <span class="muted">(-${s.missing_exit_count}/${s.missing_exit_pct}%)</span>` : ''}</td>
-      <td class="num ${clsNum(s.portfolio_mean_pct)}"><b>${fmt(s.portfolio_mean_pct, '%', true)}</b></td>
+      <td class="num ${clsNum(s.portfolio_mean_pct)}">${fmt(s.portfolio_mean_pct, '%', true)}</td>
+      <td class="num ${clsNum(s.net_portfolio_mean_pct)}"><b>${fmt(s.net_portfolio_mean_pct, '%', true)}</b></td>
+      <td class="num ${clsNum(s.non_overlap_0050_mean_pct)}">${fmt(s.non_overlap_0050_mean_pct, '%', true)}</td>
+      <td class="num ${clsNum(s.non_overlap_alpha_vs_0050_net_pp)}"><b>${fmt(s.non_overlap_alpha_vs_0050_net_pp, ' 點', true)}</b></td>
+      <td class="num"><span class="badge ${rgCls}">${esc(rg.badge || '—')}</span></td>
+      <td class="num">${esc(pTxt)}</td>
       <td class="num ${clsNum(s.worst_case_mean_minus100_pct)}">${fmt(s.worst_case_mean_minus100_pct, '%', true)}</td>
-      <td class="num ${clsNum(s.non_overlap_portfolio_mean_pct)}">${fmt(s.non_overlap_portfolio_mean_pct, '%', true)}</td>
-      <td class="num ${clsNum(s.median_return_pct)}">${fmt(s.median_return_pct, '%', true)}</td>
-      <td class="num">${fmt(s.win_rate_pct, '%')}</td>
-      <td class="num">${fmt(s.beat_market_rate_pct, '%')}</td>
-      <td class="num ${clsNum(s.alpha_portfolio_pp)}"><b>${fmt(s.alpha_portfolio_pp, ' 點', true)}</b></td>
       <td class="num ${blCls}"><b>${fmt(s.blowup_rate_pct, '%')}</b></td>
-      <td class="num">${fmt(s.p25_return_pct, '%')} ～ ${fmt(s.p75_return_pct, '%')}</td>
     </tr>`;
   }).join('');
+
+  // 所選策略之「三項穩健度檢驗卡 ＋ 非重疊統計防自欺摘要」（FinLab 門檻 + mars-tw MIT 防自欺）
+  let robustHtml = '';
+  if (activeStrat && activeStrat.robustness_gates) {
+    const rg = activeStrat.robustness_gates;
+    const g1 = rg.param_perturbation || {};
+    const g2 = rg.temporal_holdout || {};
+    const g3 = rg.cost_and_0050_benchmark || {};
+    const sg = (activeStrat.stat_guard && activeStrat.stat_guard.net) || {};
+    const sgEx = (activeStrat.stat_guard && activeStrat.stat_guard.excess_vs_0050) || {};
+    const mc = sg.monte_carlo || {};
+    const gBadge = st => st === 'pass' ? '<span class="badge ok">通過</span>'
+      : (st === 'fail' ? '<span class="badge bad">未過</span>'
+      : (st === 'warn' ? '<span class="badge warn">警戒</span>'
+      : (st === 'not_applicable' ? '<span class="badge">基準不適用</span>' : '<span class="badge">樣本不足</span>')));
+    const exPTxt = (sgEx.p_t_one_sided != null && sgEx.p_boot_one_sided != null)
+      ? `t檢定 p=${Number(sgEx.p_t_one_sided).toFixed(3)} / Boot p=${Number(sgEx.p_boot_one_sided).toFixed(3)}（${esc(sgEx.verdict_note || '')}）`
+      : '尚無 0050 同期基準或期數不足';
+    const stratAlert = activeStrat.negative_expectancy_alert
+      ? `<div class="muted" style="color:var(--bad);font-weight:600;margin-bottom:8px">${esc(activeStrat.negative_expectancy_alert.title)}：${esc(activeStrat.negative_expectancy_alert.detail)}</div>`
+      : '';
+    robustHtml = `
+      <div class="kpi" style="margin-bottom:14px">
+        <div class="panel-head" style="margin-bottom:6px">
+          <div class="k-l">三項穩健度檢驗卡與統計防自欺（${esc(activeStrat.short)}｜非重疊獨立期數 ${sg.n_periods ?? 0} 期）</div>
+          <span class="badge ${rg.passed_count === 3 ? 'ok' : ((rg.badge || '').includes('警示') ? 'bad' : 'warn')}">${esc(rg.badge || '—')}</span>
+        </div>
+        ${stratAlert}
+        <div class="kpi-row" style="margin-bottom:8px">
+          <div class="kpi"><div class="k-l">Gate 1｜參數 ±20% 擾動 ${gBadge(g1.status)}</div><div class="k-s">${esc(g1.summary || '—')}</div></div>
+          <div class="kpi"><div class="k-l">Gate 2｜前後時序 Holdout ${gBadge(g2.status)}</div><div class="k-s">${esc(g2.summary || '—')}</div></div>
+          <div class="kpi"><div class="k-l">Gate 3｜2×費稅與 0050 對照 ${gBadge(g3.status)}</div><div class="k-s">${esc(g3.summary || '—')}</div></div>
+        </div>
+        <div style="font-size:12px;color:var(--text2);line-height:1.6">
+          <b>非重疊扣費複利累積</b>：策略 <b>${fmt(activeStrat.cumulative_net_return_pct, '%', true)}</b> vs 含息 0050 <b>${fmt(activeStrat.cumulative_0050_return_pct, '%', true)}</b> ｜
+          <b>絕對報酬 95% Bootstrap CI</b>：${fmt(sg.ci95_low_pct, '%', true)} ～ ${fmt(sg.ci95_high_pct, '%', true)} ｜
+          <b>年化 Sharpe</b>：${sg.sharpe_annualized != null ? sg.sharpe_annualized : '—'} ｜
+          <b>Monte Carlo P95 最差回撤</b>：${mc.ready ? fmt(mc.max_dd_p95_pct, '%') : '期數不足'} ｜
+          <b>連虧 3 期機率（DP）</b>：${mc.ready ? fmt(mc.prob_3_loss_streak_pct, '%') : '—'}<br>
+          <b>對 0% 絕對報酬檢定</b>：<span>${esc(sg.verdict_note || '')}</span><br>
+          <b>對含息 0050 超額檢定</b>：<span>${exPTxt}</span>
+        </div>
+      </div>`;
+  }
 
   const pRows = ((activeStrat && activeStrat.periods) || []).map(pr => `
     <tr>
@@ -1325,9 +1389,10 @@ function renderFactorLabTab() {
       <td class="num">${esc(pr.entry_date)}</td>
       <td class="num">${esc(pr.exit_date)}</td>
       <td class="num">${pr.valid_picks}${pr.missing_exit ? ` <span class="muted">(-${pr.missing_exit})</span>` : ''}</td>
-      <td class="num ${clsNum(pr.portfolio_mean_pct)}"><b>${fmt(pr.portfolio_mean_pct, '%', true)}</b></td>
-      <td class="num ${clsNum(pr.benchmark_mean_pct)}">${fmt(pr.benchmark_mean_pct, '%', true)}</td>
-      <td class="num ${clsNum(pr.alpha_portfolio_pp)}"><b>${fmt(pr.alpha_portfolio_pp, ' 點', true)}</b></td>
+      <td class="num ${clsNum(pr.portfolio_mean_pct)}">${fmt(pr.portfolio_mean_pct, '%', true)}</td>
+      <td class="num ${clsNum(pr.net_portfolio_mean_pct)}"><b>${fmt(pr.net_portfolio_mean_pct, '%', true)}</b></td>
+      <td class="num ${clsNum(pr.bench_0050_adj_pct)}">${fmt(pr.bench_0050_adj_pct, '%', true)}</td>
+      <td class="num ${clsNum(pr.alpha_vs_0050_net_pp)}"><b>${fmt(pr.alpha_vs_0050_net_pp, ' 點', true)}</b></td>
       <td class="num">${fmt(pr.blowup_rate_pct, '%')}</td>
     </tr>`).join('');
 
@@ -1335,45 +1400,48 @@ function renderFactorLabTab() {
     <div class="panel">
       <div class="panel-head">
         <h2>Point-in-Time 全市場基本面因子與策略勝率實驗室</h2>
-        <span class="badge accent">覆蓋 ${esc(qSpan)} ｜ 零前視偏差</span>
+        <span class="badge accent">覆蓋 ${esc(qSpan)} ｜ 零前視偏差 ｜ 含費稅與 0050 對照</span>
       </div>
       <div class="chips">${hChips}</div>
+      ${alertsHtml}
+      ${mtHtml}
       ${ablHtml}
       <div class="table-scroll" style="margin-bottom:14px">
         <table>
           <thead><tr>
-            <th class="left nosort">策略實驗組（點擊列查看逐季明細）</th>
+            <th class="left nosort">策略實驗組（點擊列查看三關檢驗與逐季明細）</th>
             <th class="nosort">有效期數</th>
             <th class="nosort">期均檔數</th>
             <th class="nosort">樣本(缺出場%)</th>
-            <th class="nosort">組合均報酬</th>
+            <th class="nosort">毛均報酬</th>
+            <th class="nosort">扣費淨報酬</th>
+            <th class="nosort">同期0050(非重疊)</th>
+            <th class="nosort">對0050淨超額</th>
+            <th class="nosort">三關穩健度</th>
+            <th class="nosort">絕對(對0%)p值</th>
             <th class="nosort">歸零下界(-100%)</th>
-            <th class="nosort">非重疊均報酬</th>
-            <th class="nosort">個股中位數</th>
-            <th class="nosort">勝率(&gt;0%)</th>
-            <th class="nosort">擊敗大盤率</th>
-            <th class="nosort">超額Alpha</th>
             <th class="nosort">踩雷率(&lt;=-20%)</th>
-            <th class="nosort">P25 ～ P75</th>
           </tr></thead>
           <tbody>${rowsHtml}</tbody>
         </table>
       </div>
+      ${robustHtml}
       <h3>逐期 Out-of-Sample 明細｜${esc(activeStrat ? activeStrat.name : '')}（${esc(h.label)}）</h3>
       <div class="table-scroll" style="margin-bottom:12px">
         <table>
           <thead><tr>
             <th class="left nosort">訊號季</th><th class="nosort">法定生效進場日</th><th class="nosort">到期出場日</th>
-            <th class="nosort">有效檔數</th><th class="nosort">策略組合均報酬</th><th class="nosort">全市場等權基準</th>
-            <th class="nosort">超額 Alpha</th><th class="nosort">當期踩雷率</th>
+            <th class="nosort">有效檔數</th><th class="nosort">毛報酬</th><th class="nosort">扣費淨報酬</th><th class="nosort">含息0050</th>
+            <th class="nosort">對0050淨超額</th><th class="nosort">當期踩雷率</th>
           </tr></thead>
-          <tbody>${pRows || '<tr><td colspan="8" class="left muted">此組尚無有效期間樣本</td></tr>'}</tbody>
+          <tbody>${pRows || '<tr><td colspan="9" class="left muted">此組尚無有效期間樣本</td></tr>'}</tbody>
         </table>
       </div>
       <div class="kpi">
         <div class="k-l">嚴格防前視方法論與研究限制揭露</div>
         <ul style="margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--text2)">
           <li>${esc(fl.methodology.point_in_time)}</li>
+          <li>${esc(fl.methodology.cost_model || '')} ${esc(fl.methodology.stat_guard || '')}</li>
           <li>${esc(fl.methodology.return_basis)} ${esc(fl.methodology.universe_filter)}</li>
           ${(fl.methodology.limitations || []).map(x => `<li>${esc(x)}</li>`).join('')}
         </ul>

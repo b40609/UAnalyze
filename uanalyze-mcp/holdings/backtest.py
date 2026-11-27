@@ -28,6 +28,7 @@ from .crash import (
     adjusted_return,
     detect_single_spike_skew,
 )
+from .stat_guard import build_negative_expectancy_alert, evaluate_return_series
 from .store import Store
 
 DISCLAIMER = (
@@ -217,9 +218,32 @@ def run_crash_parameter_backtest(
                 **_summarize_trades(selected),
             })
 
+        event_means = [pe["avg_1y"] for pe in per_event if pe.get("avg_1y") is not None]
+        event_excess = [
+            round(pe["avg_1y"] - pe["taiex_1y"], 2)
+            for pe in per_event
+            if pe.get("avg_1y") is not None and pe.get("taiex_1y") is not None
+        ]
+        # 關鍵防自欺原則：必須以「非重疊崩盤事件組合均值」為獨立樣本，絕不拿同次崩盤多檔個股當獨立樣本！
+        sg_ret = evaluate_return_series(event_means, annualize_per_year=1.0, k_strategies=4)
+        sg_ex = evaluate_return_series(event_excess, annualize_per_year=1.0, k_strategies=4)
+        alert = build_negative_expectancy_alert(
+            event_means,
+            excess_vs_0050_pct=event_excess,
+            label="崩盤策略",
+            min_periods=3,
+            is_net=False,
+            benchmark_label="加權指數（價格指數不含息）",
+        )
         return {
             "overall": _summarize_trades(all_trades),
             "by_event": per_event,
+            "stat_guard": {
+                "unit": "non_overlapping_crash_events",
+                "event_returns": sg_ret,
+                "event_excess_vs_taiex": sg_ex,
+                "negative_expectancy_alert": alert,
+            },
         }
 
     # 1. 四組核心消融策略（Walk-Forward 2015 / 2018 / 2020 / 2022，嚴格零前視偏差）

@@ -37,7 +37,43 @@ from .debate import build_data_draft
 from .portfolio import PRIVATE, other_portfolios
 from .source_tier import PUBLIC_ONLY_TIERS, TIER_PUBLIC, TIER_UA_DATA, assert_no_private_leak, strip_non_public
 from .store import Store
+from .win_security import find_secret_leaks, set_protected_owner_dacl
 from .workbench import build_research_payload
+
+
+def _collect_local_secrets_for_leak_check(cfg: dict | None = None) -> dict[str, str]:
+    """收集本機行程與分享設定檔中之機密值，僅供發佈前記憶體內子字串防洩比對（絕不寫檔、絕不印出）。"""
+    out: dict[str, str] = {}
+    for k in ("TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "UANALYZE_TOKEN", "UANALYZE_GIDP_TOKEN"):
+        v = os.environ.get(k, "").strip()
+        if len(v) >= 8:
+            out[f"env:{k}"] = v
+    if isinstance(cfg, dict):
+        for name, info in (cfg.get("portfolios") or {}).items():
+            if isinstance(info, dict):
+                for fk in ("password", "link_key"):
+                    v = str(info.get(fk) or "").strip()
+                    if len(v) >= 8:
+                        out[f"share:{name}.{fk}"] = v
+        r = cfg.get("research")
+        if isinstance(r, dict):
+            for fk in ("password", "link_key"):
+                v = str(r.get(fk) or "").strip()
+                if len(v) >= 8:
+                    out[f"share:research.{fk}"] = v
+    return out
+
+
+def assert_no_secret_leak(html_text: str, *, cfg: dict | None = None, context: str = "share") -> None:
+    """發佈前強制檢查輸出 HTML 是否夾帶任何本機金鑰或分享密鑰（僅報鍵名，絕不印值）。"""
+    leaked = find_secret_leaks(html_text, _collect_local_secrets_for_leak_check(cfg))
+    if leaked:
+        raise RuntimeError(f"[{context}] 安全阻擋：輸出內容疑似夾帶本機機密鍵（{', '.join(leaked)}），拒絕發佈")
+
+
+def lock_share_config_acl(config_path: Path | None = None) -> dict:
+    """以 Win32 SE_DACL_PROTECTED（非 Windows 為 0600）鎖定 share_config.json 並立即讀回驗證。"""
+    return set_protected_owner_dacl(config_path or CONFIG_PATH)
 
 SHARE_DIR = PRIVATE / "share"
 SITE_DIR = SHARE_DIR / "site"
@@ -643,6 +679,10 @@ def load_or_init_config(config_path: Path = CONFIG_PATH, portfolio_names: list[s
     if changed:
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            lock_share_config_acl(config_path)
+        except Exception as e:
+            print(f"[share] 警告：設定 share_config.json 受保護權限失敗（{e}）", file=sys.stderr)
     return cfg
 
 
@@ -701,6 +741,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
             pub_only = bool(force_public_only or info.get("public_only"))
             data = build_share_data(name, others[name], store, public_only=pub_only)
             plain_html = render_html(data)
+            assert_no_secret_leak(plain_html, cfg=cfg, context=f"portfolio:{name}:plain")
 
             # 乾淨單檔（供偶爾私下直接傳檔）
             plain_path = files_dir / f"{name}-{today_str}.html"
@@ -712,6 +753,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
                 enc_html = encrypt_link_html(plain_html, info["link_key"])
             else:
                 enc_html = encrypt_html(plain_html, info["password"])
+            assert_no_secret_leak(enc_html, cfg=cfg, context=f"portfolio:{name}:encrypted")
             slug_dir = site_dir / info["slug"]
             slug_dir.mkdir(parents=True, exist_ok=True)
             enc_path = slug_dir / "index.html"
@@ -740,6 +782,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
                 raw_res, include_ledger=bool(r_info.get("include_ledger", False)), store=store
             )
             r_plain_html = render_research_html(clean_res)
+            assert_no_secret_leak(r_plain_html, cfg=cfg, context="research:plain")
             r_plain_path = files_dir / f"research-{today_str}.html"
             r_plain_path.write_text(r_plain_html, encoding="utf-8")
 
@@ -748,6 +791,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
                 r_enc_html = encrypt_link_html(r_plain_html, r_info["link_key"])
             else:
                 r_enc_html = encrypt_html(r_plain_html, r_info["password"], page_title="UAnalyze 5.0 研究工作檯驗證")
+            assert_no_secret_leak(r_enc_html, cfg=cfg, context="research:encrypted")
             r_slug_dir = site_dir / r_info["slug"]
             r_slug_dir.mkdir(parents=True, exist_ok=True)
             r_enc_path = r_slug_dir / "index.html"

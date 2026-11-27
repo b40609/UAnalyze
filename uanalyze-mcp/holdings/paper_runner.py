@@ -31,6 +31,7 @@ from typing import Any
 from .data_integrity import leveraged_pair_check, load_ev_factors, scan_price_series
 from .portfolio import PRIVATE
 from .sources import MarketSource, PublicDataError
+from .stat_guard import build_negative_expectancy_alert, evaluate_return_series
 from .store import Store
 
 LEDGER_DIR = PRIVATE / "data" / "paper_ledgers"
@@ -578,6 +579,73 @@ def run_daily(
     return {"sync": sync_info, "route_a": route_a_result, "route_b1": b1_result, "disclaimer": DISCLAIMER}
 
 
+def _safe_finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def evaluate_paper_expectancy(
+    route_a_ledger: dict[str, Any] | None,
+    route_b1_ledger: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """零粉飾紙上模擬實測期望值檢核（借鏡 mars-tw/jev-trading-command-center 反討好原則，唯讀不寫帳本）。"""
+    out: dict[str, Any] = {"route_a": None, "route_b1": None, "alerts": []}
+
+    if isinstance(route_b1_ledger, dict):
+        hist = route_b1_ledger.get("history") or []
+        net_rets: list[float] = []
+        ex_rets: list[float] = []
+        for h in hist:
+            if not isinstance(h, dict):
+                continue
+            # 對齊 paper_tracker.py:741-742 真實帳本欄位（period_ret_pct / bm_0050_ret_pct）
+            rp = _safe_finite_float(h.get("period_ret_pct"))
+            if rp is None:
+                continue
+            net_rets.append(rp)
+            rb = _safe_finite_float(h.get("bm_0050_ret_pct"))
+            if rb is not None:
+                ex_rets.append(round(rp - rb, 2))
+        sg = evaluate_return_series(net_rets, annualize_per_year=12.0, k_strategies=1)
+        alert = build_negative_expectancy_alert(
+            net_rets,
+            excess_vs_0050_pct=ex_rets if ex_rets else None,
+            label="路線 B1（紙上實測）",
+            min_periods=4,
+            is_net=True,
+            benchmark_label="含息 0050",
+        )
+        out["route_b1"] = {"periods": len(net_rets), "stat_guard": sg, "alert": alert}
+        if alert:
+            out["alerts"].append(alert)
+
+    if isinstance(route_a_ledger, dict):
+        hist_a = route_a_ledger.get("history") or []
+        navs: list[float] = []
+        for h in hist_a:
+            if not isinstance(h, dict):
+                continue
+            nv = _safe_finite_float(h.get("nav_ntd"))
+            if nv is not None and nv > 0:
+                navs.append(nv)
+        # 以每 20 交易日（約月頻）近似非重疊報酬避免日頻自相關誇大
+        m_rets = [round((navs[i] / navs[i - 20] - 1.0) * 100.0, 2) for i in range(20, len(navs), 20)]
+        sg_a = evaluate_return_series(m_rets, annualize_per_year=12.0, k_strategies=1)
+        alert_a = build_negative_expectancy_alert(
+            m_rets, label="路線 A（紙上實測）", min_periods=4, is_net=True
+        )
+        out["route_a"] = {"monthly_periods": len(m_rets), "stat_guard": sg_a, "alert": alert_a}
+        if alert_a:
+            out["alerts"].append(alert_a)
+
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="路線 A（每日）＋ 路線 B1（每月 10～11 日）本地紙上模擬追蹤調度器（純 Mock）")
     ap.add_argument("--status", action="store_true", help="零網路顯示路線 A 與 B1 最新紙上追蹤帳本狀態")
@@ -588,15 +656,19 @@ def main(argv=None) -> int:
     if a.status:
         ra = json.loads(ROUTE_A_LEDGER.read_text(encoding="utf-8")) if ROUTE_A_LEDGER.exists() else None
         rb = json.loads(ROUTE_B1_LEDGER.read_text(encoding="utf-8")) if ROUTE_B1_LEDGER.exists() else None
+        expectancy = evaluate_paper_expectancy(ra, rb)
         out = {
             "route_a": {"last_date": ra.get("last_date"), "nav_ntd": ra.get("nav_ntd"), "last_target": ra.get("last_target"), "pending_order": ra.get("pending_order")} if ra else None,
             "route_b1": {"spec_id": rb.get("spec_id"), "last_nav_ntd": rb.get("last_nav_ntd"), "positions": sorted((rb.get("positions") or {}).keys()), "history_count": len(rb.get("history") or [])} if rb else None,
+            "expectancy_audit": expectancy,
             "disclaimer": DISCLAIMER,
         }
         if a.format == "json":
             print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
             print("=== 本地紙上模擬追蹤狀態總覽（PAPER_MOCK_ONLY）===")
+            for al in expectancy.get("alerts") or []:
+                print(f"!!! {al['title']}：{al['detail']}")
             print("路線 A：", out["route_a"] or "尚未初始化")
             print("路線 B1：", out["route_b1"] or "尚未初始化")
             print(DISCLAIMER)

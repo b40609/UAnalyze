@@ -44,6 +44,46 @@ _SOURCE_USERS_KEY = "TELEGRAM_ALLOWED_USER_IDS"
 _loaded_from: Path | None = None
 _loaded_keys: list[str] = []
 _borrowed_keys: list[str] = []
+_wincred_keys: list[str] = []
+
+# 允許從 Windows Credential Manager（UAnalyze/secret/<key>）補讀之高敏金鑰
+WINCRED_SECRET_KEYS: tuple[str, ...] = (
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+    "GEMINI_API_KEY",
+    "UANALYZE_TOKEN",
+)
+
+
+def _load_from_wincred(applied: list[str]) -> list[str]:
+    """從 Windows Credential Manager（UAnalyze/secret/<key>）補讀 `.env` 與環境變數皆未設定之高敏鍵。
+
+    - 嚴格遵守第 8 行規則：行程原本就存在的環境變數（含刻意設成的空字串）一律絕不覆寫。
+    - 載入順序：行程環境變數 > `.env` > Windows Credential Manager > 借用來源，確保改 `.env` 立即生效。
+    - 僅當 UANALYZE_WINCRED != '0' 且非測試行程（或顯式設為 '1'）時啟用；失敗安全略過、絕不印值。
+    """
+    flag = os.getenv("UANALYZE_WINCRED", "").strip()
+    if flag == "0":
+        return []
+    if _under_test() and flag != "1":
+        return []
+    try:
+        from holdings.win_security import is_windows, win_cred_read
+    except Exception:
+        return []
+    if not is_windows():
+        return []
+    loaded: list[str] = []
+    for k in WINCRED_SECRET_KEYS:
+        if k in os.environ:
+            # 只有本次從 .env 剛讀入的空白佔位列才允許補位；行程原本就有的環境變數（含空字串）絕不動
+            if not (k in applied and not os.environ[k].strip()):
+                continue
+        val = win_cred_read(k)
+        if val is not None and val.strip():
+            os.environ[k] = val.strip()
+            loaded.append(k)
+    return loaded
 
 
 def _under_test() -> bool:
@@ -104,8 +144,8 @@ def _borrow_telegram_credentials(applied: list[str]) -> list[str]:
 
 
 def load_env(path: Path | None = None, *, force: bool = False) -> list[str]:
-    """把 `.env` 的鍵灌進 os.environ（不覆寫既有值），回傳這次實際設定的鍵名。可重複呼叫。"""
-    global _loaded_from, _loaded_keys, _borrowed_keys
+    """把 `.env` 與 Windows Credential Manager（選用補位）的鍵灌進 os.environ（不覆寫既有值），回傳這次實際設定的鍵名。"""
+    global _loaded_from, _loaded_keys, _borrowed_keys, _wincred_keys
     flag = os.getenv("UANALYZE_DOTENV", "").strip()
     if flag == "0":
         return []
@@ -114,17 +154,19 @@ def load_env(path: Path | None = None, *, force: bool = False) -> list[str]:
     p = Path(path) if path else ENV_PATH
     if _loaded_from == p and not force:
         return list(_loaded_keys)
-    if not p.exists():
-        _loaded_from, _loaded_keys, _borrowed_keys = p, [], []
-        return []
-    try:
-        pairs = parse_env_text(p.read_text(encoding="utf-8-sig"))
-    except OSError:
-        return []
     applied: list[str] = []
-    for k, v in pairs.items():
-        if k not in os.environ:
-            os.environ[k] = v
+    if p.exists():
+        try:
+            pairs = parse_env_text(p.read_text(encoding="utf-8-sig"))
+        except OSError:
+            pairs = {}
+        for k, v in pairs.items():
+            if k not in os.environ:
+                os.environ[k] = v
+                applied.append(k)
+    _wincred_keys = _load_from_wincred(applied)
+    for k in _wincred_keys:
+        if k not in applied:
             applied.append(k)
     _borrowed_keys = _borrow_telegram_credentials(applied)
     _loaded_from, _loaded_keys = p, applied
@@ -149,6 +191,7 @@ def main(argv=None) -> int:
             src_ok = False
         print(f"{CREDENTIAL_SOURCE_KEY} 指到的檔案：{'存在' if src_ok else '不存在'}；"
               f"這次從它補上的鍵：{'、'.join(_borrowed_keys) if _borrowed_keys else '無'}")
+    print(f"Windows Credential Manager 這次補上的鍵：{'、'.join(_wincred_keys) if _wincred_keys else '無'}")
     return 0
 
 
