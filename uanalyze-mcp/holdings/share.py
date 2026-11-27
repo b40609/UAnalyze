@@ -221,6 +221,12 @@ def sanitize_research_for_share(
             "entries": [],
             "disclaimer": d.get("disclaimer", ""),
         }
+        if isinstance(d.get("ic_scorecard"), dict):
+            d["ic_scorecard"]["ledger_scorecard"] = {
+                "total_entries": 0, "scored_entries": 0, "direction_hit_rate_pct": None,
+                "mean_signed_excess_pct": None, "falsified_count": 0,
+                "status": "公開分享模式不顯示個人論點帳本統計",
+            }
 
     # F-01 持股側通道根除防線：將 chart_packs 全面切換為純 market_quotes＋crash_adj 公開序列，絕不殘留 prices 痕跡
     cp = d.get("chart_packs")
@@ -285,6 +291,16 @@ def sanitize_research_for_share(
 
     # 5.0 公開研究工作檯分享強制白名單僅放行 public_official，絕不外洩任何優分析整表或摘要
     d = strip_non_public(d, allowed_tiers=PUBLIC_ONLY_TIERS, drop_private_keys=True)
+    # 剔除私有表後重算 data_health 彙總計數，避免數字透露曾移除優分析表
+    dh = d.get("data_health")
+    if isinstance(dh, dict) and isinstance(dh.get("tables"), list):
+        tbls = dh["tables"]
+        fcks = [x for x in (dh.get("failed_checks") or []) if isinstance(x, dict)]
+        dh["total_tables"] = len(tbls)
+        dh["passed_tables"] = sum(1 for t in tbls if isinstance(t, dict) and t.get("status") == "pass")
+        dh["failed_count"] = len(fcks)
+        st_order = {"pass": 0, "warn": 1, "block": 2}
+        dh["status"] = max((t.get("status", "pass") for t in tbls if isinstance(t, dict)), key=lambda s: st_order.get(s, 0), default="pass")
     assert_no_private_leak(d, allowed_tiers=PUBLIC_ONLY_TIERS, context="sanitize_research_for_share")
     for code_k, pack in (d.get("chart_packs") or {}).items():
         kc = (pack or {}).get("kline_chip") or {}

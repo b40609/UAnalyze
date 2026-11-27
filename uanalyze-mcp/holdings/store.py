@@ -55,10 +55,13 @@ SCHEMA = {
     "macro_ndc": "ym TEXT, score INTEGER, light TEXT, lead_idx REAL, lead_notrend REAL, "
                  "coinc_idx REAL, coinc_notrend REAL, lag_idx REAL, lag_notrend REAL, "
                  "export_order_idx REAL, semi_equip_import REAL, mfg_inventory REAL, exports_bn REAL, src TEXT",
-    # 5.5 B1：美股關鍵客戶 SEC EDGAR XBRL 單季還原庫（四大 CSP CAPEX 斜率 × 晶片龍頭存銷比；金額單位百萬美元）
+    # 5.5 B1：美股關鍵客戶 SEC EDGAR XBRL 單季還原庫（四大 CSP CAPEX 斜率 × 晶片／AI 基建龍頭；金額單位百萬美元）
     "us_sec_facts": "ticker TEXT, end_date TEXT, fiscal_label TEXT, form TEXT, "
                     "rev_q REAL, capex_q REAL, cogs_q REAL, inv_end REAL, inv_fg REAL, "
                     "capex_intensity_pct REAL, inv_to_sales_ratio REAL, filed TEXT, src TEXT",
+    # 5.7 候選 1：美股 SEC Presentation Linkbase 部門級營收拆解（如 Data Center / Networking / Cloud；金額單位百萬美元）
+    "us_sec_segments": "ticker TEXT, end_date TEXT, segment TEXT, axis TEXT, "
+                       "rev_q REAL, rev_yoy_pct REAL, rev_share_pct REAL, form TEXT, filed TEXT, src TEXT",
     # 5.5 B2：個股財報結構深剖（應收帳款、不動產廠房設備、折舊攤銷 TTM、CAPEX 與可選附註存貨三細項；單位仟元）
     "fin_detail": "code TEXT, date TEXT, receivables REAL, ppe REAL, depreciation_ytd REAL, amortization_ytd REAL, "
                   "dep_amort_ttm REAL, capex_ttm_abs REAL, inv_raw REAL, inv_wip REAL, inv_fg REAL, inv_note TEXT, src TEXT",
@@ -75,7 +78,7 @@ KEYS = {"names": "code", "fetch_log": "kind, market, date", "br_top": "code, dat
         "br_sum": "code, date, period", "br_daily": "code, branch_id, date",
         "crash_adj": "code, date, kind", "taiex": "date",
         "tpex_index": "date", "market_stats": "date", "macro_ndc": "ym",
-        "us_sec_facts": "ticker, end_date", "fin_detail": "code, date",
+        "us_sec_facts": "ticker, end_date", "us_sec_segments": "ticker, end_date, segment", "fin_detail": "code, date",
         "insider_pledge": "code, ym", "corporate_events": "code, event_date, event_type, title",
         "fin_filing_dates": "code, date"}
 

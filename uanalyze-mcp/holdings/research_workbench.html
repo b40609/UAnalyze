@@ -1446,6 +1446,40 @@ function renderFactorLabTab() {
           ${(fl.methodology.limitations || []).map(x => `<li>${esc(x)}</li>`).join('')}
         </ul>
       </div>
+      ${(() => {
+        const sc = D.ic_scorecard;
+        if (!sc || !sc.ok || !(sc.factors || []).length) return '';
+        const lc = sc.ledger_scorecard || {};
+        const icRows = sc.factors.map(r => `
+          <tr>
+            <td class="left"><b>${esc(r.label)}</b></td>
+            <td class="num">${r.periods}</td>
+            <td class="num ${clsNum(r.mean_ic)}"><b>${r.mean_ic != null ? r.mean_ic.toFixed(4) : '—'}</b></td>
+            <td class="num">${r.icir != null ? r.icir.toFixed(3) : '—'}</td>
+            <td class="num">${r.t_stat != null ? r.t_stat.toFixed(2) : '—'}</td>
+            <td class="num">${r.p_value != null ? r.p_value.toFixed(4) : '—'}</td>
+            <td class="num">${fmt(r.pos_ic_rate_pct, '%')}</td>
+            <td class="num"><span class="badge ${r.weight_multiplier > 1.05 ? 'good' : (r.weight_multiplier < 0.95 ? 'bad' : 'neu')}">${Number(r.weight_multiplier || 1).toFixed(2)}x</span></td>
+            <td class="left">${esc(r.verdict)}</td>
+          </tr>`).join('');
+        return `
+          <div style="margin-top:14px">
+            <div class="panel-head">
+              <h3>基本面因子 Spearman Rank IC 與 ICIR 計分卡</h3>
+              <span class="badge neu">論點時光機：${esc(lc.status || '樣本累積中')}</span>
+            </div>
+            <div class="table-scroll">
+              <table>
+                <thead><tr>
+                  <th class="left nosort">因子（分析師派別）</th><th class="nosort">有效期數</th><th class="nosort">平均 Rank IC</th>
+                  <th class="nosort">ICIR</th><th class="nosort">t 值</th><th class="nosort">p 值</th>
+                  <th class="nosort">正 IC 占比</th><th class="nosort">保守權重乘數</th><th class="left nosort">客觀判讀</th>
+                </tr></thead>
+                <tbody>${icRows}</tbody>
+              </table>
+            </div>
+          </div>`;
+      })()}
     </div>
   `;
 }
@@ -1454,9 +1488,10 @@ function renderUsEventsTab() {
   const us = D.us_customers;
   const rd = D.earnings_radar;
   const gv = D.governance;
+  const dh = D.data_health;
 
-  // 1. 美股 7 大關鍵客戶（SEC EDGAR）
-  let usHtml = `<div class="panel"><h2>美股關鍵客戶 SEC EDGAR 領先指標（四大 CSP CAPEX × 晶片龍頭存銷比）</h2><div class="muted">本機尚未同步美股 SEC EDGAR 資料，請執行 <code>python -X utf8 -m holdings.us_supply_chain --sync</code>。</div></div>`;
+  // 1. 美股關鍵客戶（SEC EDGAR + edgartools Presentation Linkbase 部門成長）
+  let usHtml = `<div class="panel"><h2>美股關鍵客戶 SEC EDGAR 領先指標（四大 CSP CAPEX × 晶片／AI 基建龍頭）</h2><div class="muted">本機尚未同步美股 SEC EDGAR 資料，請執行 <code>python -X utf8 -m holdings.us_supply_chain --sync</code>。</div></div>`;
   if (us && us.ready) {
     const cs = us.csp_summary || {};
     const cspRows = (us.csp_companies || []).map(c => `
@@ -1481,6 +1516,47 @@ function renderUsEventsTab() {
         <td class="num"><b>${c.inv_to_sales_ratio != null ? c.inv_to_sales_ratio.toFixed(3) : '—'}</b></td>
         <td class="left">${esc(c.inv_signal || '—')}</td>
       </tr>`).join('');
+    const infraRows = (us.infra_companies || []).map(c => `
+      <tr>
+        <td class="left"><b>${esc(c.ticker)}</b> <span class="muted">${esc(c.name)}</span></td>
+        <td class="left">${esc(c.latest_fiscal_label)}</td>
+        <td class="num">${c.rev_q_usd_m != null ? (c.rev_q_usd_m / 1000).toFixed(2) : '—'}</td>
+        <td class="num ${clsNum(c.rev_yoy_pct)}">${fmt(c.rev_yoy_pct, '%', true)}</td>
+        <td class="num">${fmt(c.gross_margin_pct, '%')}</td>
+        <td class="num">${c.inv_end_usd_m != null ? (c.inv_end_usd_m / 1000).toFixed(2) : '—'}</td>
+        <td class="num">${c.inv_to_sales_ratio != null ? c.inv_to_sales_ratio.toFixed(3) : '—'}</td>
+        <td class="left">${esc((c.top_segment && c.top_segment.summary) || c.inv_signal || '—')}</td>
+      </tr>`).join('');
+    const segRows = [];
+    Object.values(us.companies || {}).forEach(c => {
+      (c.segments || []).slice(0, 3).forEach(s => {
+        segRows.push(`
+          <tr>
+            <td class="left"><b>${esc(c.ticker)}</b></td>
+            <td class="left">${esc(s.end_date)}</td>
+            <td class="left">${esc(s.segment)}</td>
+            <td class="num">${s.rev_q_usd_m != null ? (s.rev_q_usd_m / 1000).toFixed(2) : '—'}</td>
+            <td class="num">${fmt(s.rev_share_pct, '%')}</td>
+            <td class="num ${clsNum(s.rev_yoy_pct)}"><b>${fmt(s.rev_yoy_pct, '%', true)}</b></td>
+          </tr>`);
+      });
+    });
+    const infraHtml = infraRows ? `
+        <h3 style="margin-top:14px">AI 水冷電力、高速網通與 HBM 記憶體領先節點（VRT / ANET / MU）</h3>
+        <div class="table-scroll" style="margin-bottom:14px">
+          <table>
+            <thead><tr><th class="left nosort">美股</th><th class="left nosort">期別</th><th class="nosort">營收(USD B)</th><th class="nosort">營收YoY</th><th class="nosort">毛利率</th><th class="nosort">存貨(USD B)</th><th class="nosort">存銷比</th><th class="left nosort">主力部門／判讀</th></tr></thead>
+            <tbody>${infraRows}</tbody>
+          </table>
+        </div>` : '';
+    const segHtml = segRows.length ? `
+        <h3 style="margin-top:14px">SEC Presentation Linkbase 核心部門級營收成長（edgartools MIT）</h3>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th class="left nosort">美股</th><th class="left nosort">季末</th><th class="left nosort">業務／產品部門</th><th class="nosort">單季營收(USD B)</th><th class="nosort">佔比</th><th class="nosort">部門 YoY</th></tr></thead>
+            <tbody>${segRows.join('')}</tbody>
+          </table>
+        </div>` : '';
     usHtml = `
       <div class="panel">
         <div class="panel-head">
@@ -1488,24 +1564,26 @@ function renderUsEventsTab() {
           <span class="badge ok">${esc(cs.regime || '—')}</span>
         </div>
         <div class="kpi-row" style="margin-bottom:12px">
-          <div class="kpi"><div class="k-l">四大 CSP 單季 CAPEX 合計</div><div class="k-v">$${cs.latest_capex_sum_usd_bn ?? '—'}B</div><div class="k-s">MSFT + GOOGL + AMZN + META</div></div>
+          <div class="kpi"><div class="k-l">四大 CSP 單季 CAPEX 合計</div><div class="k-v">USD ${cs.latest_capex_sum_usd_bn ?? '—'}B</div><div class="k-s">MSFT + GOOGL + AMZN + META</div></div>
           <div class="kpi"><div class="k-l">四大 CSP CAPEX 年增率</div><div class="k-v ${clsNum(cs.yoy_pct)}">${fmt(cs.yoy_pct, '%', true)}</div><div class="k-s">季增 ${fmt(cs.qoq_pct, '%', true)}</div></div>
-          <div class="kpi"><div class="k-l">已同步領先美股</div><div class="k-v">${Object.keys(us.companies || {}).length} 家</div><div class="k-s">官方 10-Q/10-K XBRL 單季還原</div></div>
+          <div class="kpi"><div class="k-l">已同步領先美股</div><div class="k-v">${Object.keys(us.companies || {}).length} 家</div><div class="k-s">${esc(us.has_segments ? 'SEC XBRL ＋ Linkbase 部門拆解' : '官方 10-Q/10-K XBRL 單季還原')}</div></div>
         </div>
         <h3>四大雲端巨頭（CSP 資本支出斜率）</h3>
         <div class="table-scroll" style="margin-bottom:14px">
           <table>
-            <thead><tr><th class="left nosort">美股</th><th class="left nosort">期別</th><th class="nosort">營收($B)</th><th class="nosort">營收YoY</th><th class="nosort">CAPEX($B)</th><th class="nosort">CAPEX YoY</th><th class="nosort">CAPEX QoQ</th><th class="nosort">CAPEX/營收</th></tr></thead>
+            <thead><tr><th class="left nosort">美股</th><th class="left nosort">期別</th><th class="nosort">營收(USD B)</th><th class="nosort">營收YoY</th><th class="nosort">CAPEX(USD B)</th><th class="nosort">CAPEX YoY</th><th class="nosort">CAPEX QoQ</th><th class="nosort">CAPEX/營收</th></tr></thead>
             <tbody>${cspRows}</tbody>
           </table>
         </div>
         <h3>AI 與先進封裝晶片龍頭（存貨與存銷比）</h3>
         <div class="table-scroll">
           <table>
-            <thead><tr><th class="left nosort">美股</th><th class="left nosort">期別</th><th class="nosort">營收($B)</th><th class="nosort">營收YoY</th><th class="nosort">毛利率</th><th class="nosort">存貨($B)</th><th class="nosort">存銷比</th><th class="left nosort">客觀判讀</th></tr></thead>
+            <thead><tr><th class="left nosort">美股</th><th class="left nosort">期別</th><th class="nosort">營收(USD B)</th><th class="nosort">營收YoY</th><th class="nosort">毛利率</th><th class="nosort">存貨(USD B)</th><th class="nosort">存銷比</th><th class="left nosort">客觀判讀</th></tr></thead>
             <tbody>${chipRows}</tbody>
           </table>
         </div>
+        ${infraHtml}
+        ${segHtml}
       </div>`;
   }
 
@@ -1591,7 +1669,52 @@ function renderUsEventsTab() {
       </div>`;
   }
 
-  return usHtml + radarHtml + govHtml;
+  // 4. FinLab 風格本機資料庫健康監控卡片（主動揭露未通過檢核項目與表覆蓋度）
+  let healthHtml = '';
+  if (dh && Array.isArray(dh.tables) && dh.tables.length) {
+    const failed = dh.failed_checks || [];
+    const failBlock = failed.length
+      ? `<div style="margin-bottom:10px;padding:9px 11px;border-radius:8px;border:1px solid var(--warn);background:var(--warn-bg, rgba(245,158,11,0.08));font-size:12px">
+          <b>待補齊／未通過檢核項目（${failed.length} 項）</b>：
+          <ul style="margin:5px 0 0;padding-left:18px">${failed.map(f => `<li><b>${esc(f.label)}</b>（<code>${esc(f.table)}</code>）：${esc(f.detail)}</li>`).join('')}</ul>
+        </div>`
+      : `<div style="margin-bottom:10px;font-size:12px;color:var(--good)">全部 ${dh.total_tables} 張核心資料表檢核通過。</div>`;
+    const dhRows = dh.tables.map(t => {
+      const bCls = t.status === 'pass' ? 'good' : (t.status === 'block' ? 'bad' : 'warn');
+      const span = (t.date_min && t.date_max) ? `${t.date_min} ～ ${t.date_max}` : (t.date_max || '—');
+      return `
+        <tr>
+          <td class="left"><b>${esc(t.label)}</b> <span class="muted">(${esc(t.table)})</span></td>
+          <td class="num"><span class="badge ${bCls}">${esc(String(t.status || '').toUpperCase())}</span></td>
+          <td class="num">${t.rows != null ? Number(t.rows).toLocaleString() : '—'}</td>
+          <td class="num">${t.distinct_codes != null ? Number(t.distinct_codes).toLocaleString() : '—'}</td>
+          <td class="num">${t.distinct_periods != null ? Number(t.distinct_periods).toLocaleString() : '—'}</td>
+          <td class="left">${esc(span)}</td>
+          <td class="num">${t.null_rate_pct != null ? fmt(t.null_rate_pct, '%') : '—'}</td>
+          <td class="left">${esc(t.note || '—')}</td>
+        </tr>`;
+    }).join('');
+    healthHtml = `
+      <div class="panel">
+        <div class="panel-head">
+          <h2>本機資料庫健康監控卡片（market.db 透明稽核）</h2>
+          <span class="badge ${dh.status === 'pass' ? 'good' : (dh.status === 'block' ? 'bad' : 'warn')}">通過 ${dh.passed_tables}/${dh.total_tables} 表 ｜ 共 ${Number(dh.total_rows || 0).toLocaleString()} 列</span>
+        </div>
+        ${failBlock}
+        <div class="table-scroll">
+          <table>
+            <thead><tr>
+              <th class="left nosort">資料表</th><th class="nosort">狀態</th><th class="nosort">總列數</th>
+              <th class="nosort">檔數</th><th class="nosort">期數</th><th class="left nosort">涵蓋區間</th>
+              <th class="nosort">關鍵欄空值率</th><th class="left nosort">檢核說明</th>
+            </tr></thead>
+            <tbody>${dhRows}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  return usHtml + radarHtml + govHtml + healthHtml;
 }
 
 // ── Tab: 7 大離線互動圖表（Chart Studio：LWC v5 日 K 均線籌碼聯動 ＋ 6 大基本面） ──

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from .portfolio import PRIVATE
+from .source_tier import TIER_PUBLIC, TIER_UA_DATA, tag_record
 
 FRESHNESS_STATE = PRIVATE / "data" / "freshness_state.json"
 
@@ -335,10 +336,11 @@ def check_table_freshness(
     max_lag_trading_days: int = 1,
     strict: bool = False,
     ua_dir: Path | None = None,
+    include_prices: bool = True,
 ) -> dict[str, Any]:
     """日更表新鮮度守衛（零網路、純查 SQLite）：比對各日更表最新日期與本機最近交易日，防靜默斷檔。
 
-    - `prices`（個股日 K）有資料時一併檢核（F-02）；沒有持股日 K 的全市場研究模式不檢核。
+    - `prices`（個股日 K）僅在 `include_prices=True` 且有資料時檢核（F-02）；公開分享模式傳 `include_prices=False` 絕不掃描 `prices`。
     - 給了 `ua_dir` 就多看優分析個股共識最新檔的日期（F-03）：落後超過 `UA_MAX_LAG_TRADING_DAYS`
       列進 `alert_tables`（盤後推播會提醒），不列進 `blocked_tables`、不擋發佈。
 
@@ -346,8 +348,9 @@ def check_table_freshness(
       代表落後 1 個交易日為 `warn`，連續落後 >= 2 個交易日直接升級 `block`（`strict=True` 時落後 >= 1 日即 `block`）。
     - 額外檢核 `market_stats` 之 `sii_margin_amt` 非空最新日，避免大盤成交更新了但大盤融資餘額靜默斷檔。
     """
+    ref_tables = ("prices", "market_quotes", "taiex") if include_prices else ("market_quotes", "taiex")
     ref_candidates: list[str] = []
-    for rt in ("prices", "market_quotes", "taiex"):
+    for rt in ref_tables:
         try:
             d = store.latest_date(rt)
             if d:
@@ -367,8 +370,9 @@ def check_table_freshness(
     ref_date = max(ref_candidates)
 
     # 建置本機交易日曆（降冪）以精準計算落後幾個交易日（不受週末／連假干擾）
+    cal_tables = ("taiex", "prices", "market_quotes") if include_prices else ("taiex", "market_quotes")
     cal_dates: set[str] = set()
-    for cal_tbl in ("taiex", "prices", "market_quotes"):
+    for cal_tbl in cal_tables:
         try:
             for (d,) in store.db.execute(f"SELECT DISTINCT date FROM {cal_tbl} WHERE date <= ? ORDER BY date DESC LIMIT 40", (ref_date,)):
                 if d:
@@ -419,8 +423,8 @@ def check_table_freshness(
             latest = None
         _eval_one(tbl, latest)
 
-    # 個股日 K（持股用）：有資料才檢核。它不在 daily_tables 裡是因為全市場研究模式（沒有持股檔）這張表是空的。
-    if "prices" not in tuple(daily_tables):
+    # 個股日 K（持股用）：僅在 include_prices=True 且有資料時檢核。公開分享模式不碰 prices 表。
+    if include_prices and "prices" not in tuple(daily_tables):
         try:
             px_latest = store.latest_date("prices")
         except Exception:
@@ -461,7 +465,8 @@ def check_table_freshness(
 
     # 最小版新鮮度表：固定列出四張關鍵表的最新日期，每晚寫進 log 與狀態檔（A-04＋B-S3）
     key_dates: dict[str, str | None] = {}
-    for tbl in ("prices", "margin", "sbl"):
+    kd_tables = ("prices", "margin", "sbl") if include_prices else ("margin", "sbl")
+    for tbl in kd_tables:
         try:
             key_dates[tbl] = store.latest_date(tbl)
         except Exception:  # noqa: BLE001 — 表不存在或傳進來的是測試替身，都當沒資料
@@ -507,6 +512,161 @@ def check_table_freshness(
         "warned_tables": warned,
         "alert_tables": alert_tables,
         "checked_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+# 核心公開表健康度監控規格：(表名, 顯示名稱, 日期欄, 代號欄, 關鍵非空檢核欄, 最低建議期數)
+_HEALTH_TABLE_SPECS: tuple[tuple[str, str, str, str | None, str | None, int], ...] = (
+    ("market_quotes", "全市場日收盤", "date", "code", "close", 20),
+    ("revenue", "全市場月營收", "date", "code", "revenue", 36),
+    ("fin_market", "全市場季財報彙總", "date", "code", "revenue_q", 12),
+    ("factor_prices", "PIT 公告日股價", "date", "code", "close", 12),
+    ("crash_adj", "官方除權息減資係數", "date", "code", "factor", 10),
+    ("fin_filing_dates", "MOPS 實際財報公告日", "date", "code", "filed_date", 1),
+    ("us_sec_facts", "美股 SEC 季報", "end_date", "ticker", "rev_q", 4),
+    ("us_sec_segments", "美股部門級營收", "end_date", "ticker", "rev_q", 1),
+    ("insider_pledge", "董監持股質押", "ym", "code", "avg_pledge_pct", 1),
+    ("corporate_events", "法說與公司行事曆", "event_date", "code", "title", 1),
+    ("taiex", "加權指數日 K", "date", None, "close", 200),
+    ("market_stats", "大盤融資與總經指標", "date", None, "sii_margin_amt", 20),
+    ("macro_ndc", "國發會景氣燈號", "ym", None, "score", 12),
+)
+
+
+def build_data_health_card(
+    store: Any,
+    *,
+    ua_dir: Path | None = None,
+    public_only: bool = False,
+) -> dict[str, Any]:
+    """FinLab 風格本機 market.db 資料健康監控卡片（100% 離線零網路、誠實揭露未通過檢核項目）。
+
+    嚴格遵守 source_tier：public_only=True 時絕不掃描亦不揭露個人持股表（prices）與優分析私有目錄（ua_data）。
+    """
+    existing = {
+        r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    fr = check_table_freshness(
+        store,
+        ua_dir=(ua_dir if (not public_only and ua_dir is not None and Path(ua_dir).exists()) else None),
+        include_prices=not public_only,
+    )
+    fr_map = {e["table"]: e for e in (fr.get("tables") or [])}
+
+    table_cards: list[dict[str, Any]] = []
+    failed_checks: list[dict[str, Any]] = []
+    total_rows = 0
+
+    for tbl, label, dcol, ccol, key_col, min_periods in _HEALTH_TABLE_SPECS:
+        if tbl not in existing:
+            rec = tag_record({
+                "table": tbl,
+                "label": label,
+                "rows": 0,
+                "distinct_codes": 0,
+                "distinct_periods": 0,
+                "date_min": None,
+                "date_max": None,
+                "null_rate_pct": None,
+                "status": "warn",
+                "note": "資料表尚未建立",
+            }, TIER_PUBLIC)
+            table_cards.append(rec)
+            failed_checks.append(tag_record({"table": tbl, "label": label, "status": "warn", "detail": "資料表尚未建立"}, TIER_PUBLIC))
+            continue
+
+        row_cnt = int(store.db.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+        total_rows += row_cnt
+        d_min, d_max, p_cnt = store.db.execute(
+            f"SELECT MIN({dcol}), MAX({dcol}), COUNT(DISTINCT {dcol}) FROM {tbl}"
+        ).fetchone()
+        c_cnt = (
+            int(store.db.execute(f"SELECT COUNT(DISTINCT {ccol}) FROM {tbl}").fetchone()[0])
+            if ccol
+            else 1 if row_cnt > 0 else 0
+        )
+        null_rate: float | None = None
+        if key_col and row_cnt > 0:
+            n_null = int(store.db.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {key_col} IS NULL").fetchone()[0])
+            null_rate = round(n_null / row_cnt * 100.0, 2)
+
+        st = "pass"
+        notes: list[str] = []
+        if row_cnt == 0:
+            st = "warn"
+            notes.append("目前查無資料列（待補抓或尚未同步）")
+        elif int(p_cnt or 0) < min_periods:
+            st = "warn"
+            notes.append(f"期數僅 {p_cnt} 期（低於建議基準 {min_periods} 期）")
+        if null_rate is not None and null_rate >= 15.0:
+            st = _worst(st, "warn")
+            notes.append(f"關鍵欄 {key_col} 空值率 {null_rate}%")
+
+        # 結合既有新鮮度守衛結果（例如 market_quotes / taiex / market_stats / us_sec_facts）
+        fr_key = "us_sec_facts.filed" if tbl == "us_sec_facts" else tbl
+        fr_entry = fr_map.get(fr_key)
+        if fr_entry and fr_entry.get("status") != "pass":
+            st = _worst(st, str(fr_entry["status"]))
+            notes.append(str(fr_entry.get("detail") or ""))
+
+        note_txt = "；".join(x for x in notes if x) if notes else f"覆蓋 {d_min} ～ {d_max}，檢核通過"
+        rec = tag_record({
+            "table": tbl,
+            "label": label,
+            "rows": row_cnt,
+            "distinct_codes": c_cnt,
+            "distinct_periods": int(p_cnt or 0),
+            "date_min": d_min,
+            "date_max": d_max,
+            "null_rate_pct": null_rate,
+            "status": st,
+            "note": note_txt,
+        }, TIER_PUBLIC)
+        table_cards.append(rec)
+        if st != "pass":
+            failed_checks.append(tag_record({
+                "table": tbl,
+                "label": label,
+                "status": st,
+                "detail": note_txt,
+            }, TIER_PUBLIC))
+
+    # 本機限定（非分享版）才顯示優分析私有目錄狀態，並打 TIER_UA_DATA 供分享版自動剝除
+    if (not public_only) and "ua_data" in fr_map:
+        ue = fr_map["ua_data"]
+        st_u = str(ue.get("status") or "pass")
+        table_cards.append(tag_record({
+            "table": "ua_data",
+            "label": "優分析共識（本機）",
+            "rows": None,
+            "distinct_codes": None,
+            "distinct_periods": None,
+            "date_min": None,
+            "date_max": ue.get("latest_date"),
+            "null_rate_pct": None,
+            "status": st_u,
+            "note": str(ue.get("detail") or ""),
+        }, TIER_UA_DATA))
+        if st_u != "pass":
+            failed_checks.append(tag_record({
+                "table": "ua_data",
+                "label": "優分析共識（本機）",
+                "status": st_u,
+                "detail": str(ue.get("detail") or ""),
+            }, TIER_UA_DATA))
+
+    overall = _worst(*[t["status"] for t in table_cards]) if table_cards else "pass"
+    pass_cnt = sum(1 for t in table_cards if t["status"] == "pass")
+    return {
+        "status": overall,
+        "checked_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "ref_date": fr.get("ref_date"),
+        "total_tables": len(table_cards),
+        "passed_tables": pass_cnt,
+        "failed_count": len(failed_checks),
+        "total_rows": total_rows,
+        "failed_checks": failed_checks,
+        "tables": table_cards,
     }
 
 

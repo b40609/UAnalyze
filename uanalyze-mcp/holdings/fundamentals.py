@@ -275,9 +275,10 @@ def sync_market_revenue_history(
     today: dt.date | None = None,
     pd: PublicData | None = None,
     force: bool = False,
+    max_requests: int | None = None,
     log=print,
 ) -> dict[str, Any]:
-    """回補全市場近 N 個月月營收（MOPS t21sc03），保留既有產業分類欄位不覆寫遺失。"""
+    """回補全市場近 N 個月月營收（MOPS t21sc03，支援 120 個月／10 年分段續傳），保留既有產業分類欄位不覆寫遺失。"""
     store = store or Store()
     pd = pd or PublicData()
 
@@ -287,19 +288,28 @@ def sync_market_revenue_history(
         ind_map[r["code"]] = r["industry"]
 
     mlist = recent_revenue_months(today, n=months)
+    # 由新到舊分段補抓（中斷續傳時優先確保近幾年完整，再逐段往 10 年前推進）
+    mlist_desc = list(reversed(mlist))
+    requests_sent = 0
     fetched = 0
     skipped = 0
     total_rows = 0
     errors: list[str] = []
+    stop_early = False
 
-    for year, month in mlist:
+    for year, month in mlist_desc:
+        if stop_early:
+            break
         ym = f"{year:04d}-{month:02d}"
         roc_year = year - 1911
         for mkt in markets:
+            if max_requests is not None and requests_sent >= int(max_requests):
+                stop_early = True
+                break
             if not force and store.fetched("rev_hist", mkt, ym):
                 skipped += 1
                 continue
-            # 若該月已有 OpenAPI 全市場完整資料（>= 800 檔含產業別），標記並跳過，保留 OpenAPI 產業別
+            # 若該月已有 OpenAPI 全市場完整資料（>= 700 檔含產業別），標記並跳過，保留 OpenAPI 產業別
             existing_cnt = store.db.execute(
                 "SELECT COUNT(*) FROM revenue r JOIN names n ON r.code=n.code WHERE r.date=? AND n.market=? AND r.industry != ''",
                 (ym, mkt),
@@ -309,11 +319,17 @@ def sync_market_revenue_history(
                 skipped += 1
                 continue
 
+            requests_sent += 1
             try:
                 table, _ = pd.market_monthly_revenue(mkt, roc_year, month)
             except (PublicDataError, Exception) as e:
-                errors.append(f"{ym} {mkt}: {e}")
-                log(f"[rev_hist] {ym} {mkt} 抓取失敗：{e}")
+                err_s = str(e)
+                errors.append(f"{ym} {mkt}: {err_s}")
+                log(f"[rev_hist] {ym} {mkt} 抓取失敗：{err_s}")
+                if "過於頻繁" in err_s or "10054" in err_s or "429" in err_s:
+                    log("[rev_hist] 偵測到 MOPS 限流／斷線訊號，安全保留進度並中止本輪")
+                    stop_early = True
+                    break
                 continue
 
             if not table:
@@ -346,6 +362,83 @@ def sync_market_revenue_history(
         "fetched_pairs": fetched,
         "skipped_pairs": skipped,
         "total_rows_written": total_rows,
+        "stopped_early": stop_early,
+        "errors": errors,
+    }
+
+
+def sync_fin_filing_dates(
+    store: Store | None = None,
+    *,
+    codes: list[str] | None = None,
+    years: int = 3,
+    today: dt.date | None = None,
+    pd: PublicData | None = None,
+    force: bool = False,
+    max_requests: int | None = None,
+    log=print,
+) -> dict[str, Any]:
+    """從證交所公開電子書系統（doc.twse.com.tw/server-java/t57sb01）批次同步各股實際財報上傳日期至 fin_filing_dates。
+
+    - 若未指定 codes，預設優先同步 16 條細分供應鏈成員（可改傳完整代號清單分批補齊全市場）。
+    - 已結束超過 1 年之歷史民國年以 fetch_log('filing_y', code, roc_year) 永久快取跳過，支援斷點續跑。
+    """
+    store = store or Store()
+    pd = pd or PublicData()
+    today = today or dt.date.today()
+    if codes is None:
+        from .peers import load_supply_chains
+        chains = load_supply_chains()
+        codes = sorted({str(m.get("code") or "").strip() for ch in chains.values() for m in ch.get("members", []) if m.get("code")})
+    else:
+        codes = [str(c).strip() for c in codes if str(c).strip()]
+
+    cur_roc = today.year - 1911
+    roc_years = [cur_roc - k for k in range(max(1, int(years)))]
+    fetched = 0
+    skipped = 0
+    total_rows = 0
+    errors: list[str] = []
+    stop_early = False
+
+    for code in codes:
+        if stop_early:
+            break
+        for ry in roc_years:
+            if max_requests is not None and fetched >= int(max_requests):
+                stop_early = True
+                break
+            ry_key = str(ry)
+            is_settled_year = ry <= cur_roc - 2
+            if (not force) and is_settled_year and store.fetched("filing_y", code, ry_key):
+                skipped += 1
+                continue
+            fetched += 1
+            try:
+                rows, _ = pd.stock_ebook_filing_dates(code, ry)
+            except (PublicDataError, Exception) as e:
+                err_s = str(e)
+                errors.append(f"{code} {ry}: {err_s}")
+                log(f"[filing_dates] {code} 民國 {ry} 抓取失敗：{err_s}")
+                if "過於頻繁" in err_s or "429" in err_s or "10054" in err_s:
+                    stop_early = True
+                    break
+                continue
+            if rows:
+                n = store.upsert("fin_filing_dates", rows)
+                total_rows += n
+                if is_settled_year:
+                    store.mark("filing_y", code, ry_key, n)
+                log(f"[filing_dates] {code} 民國 {ry}：寫入 {n} 季實際上傳日（最新 {rows[-1]['date']} -> {rows[-1]['filed_date']}）")
+
+    log(f"[filing_dates] 完成：實抓 {fetched} 次（略過 {skipped} 次），寫入 {total_rows} 筆實際財報公告日")
+    return {
+        "codes_count": len(codes),
+        "roc_years": roc_years,
+        "fetched_requests": fetched,
+        "skipped_requests": skipped,
+        "total_rows_written": total_rows,
+        "stopped_early": stop_early,
         "errors": errors,
     }
 
@@ -1491,8 +1584,12 @@ def format_stock_profile_markdown(prof: dict[str, Any]) -> str:
 def main(argv=None):
     ap = argparse.ArgumentParser(description="UAnalyze 5.0 全市場基本面資料湖與策略選股引擎")
     ap.add_argument("--sync", action="store_true", help="同步全市場季報彙總表（fin_market）與多月月營收（revenue）")
-    ap.add_argument("--quarters", type=int, default=6, help="同步最近幾季全市場季報（預設 6，最大建議 12）")
-    ap.add_argument("--months", type=int, default=13, help="同步最近幾個月全市場月營收（預設 13，建議 36；設 0 跳過月營收歷史）")
+    ap.add_argument("--quarters", type=int, default=6, help="同步最近幾季全市場季報（預設 6，最大建議 12；設 0 跳過）")
+    ap.add_argument("--months", type=int, default=13, help="同步最近幾個月全市場月營收（預設 13，支援 120 個月／10 年分段回補；設 0 跳過）")
+    ap.add_argument("--max-requests", type=int, default=None, help="單次分段回補最多發送幾次網路請求（安全低頻斷點續傳）")
+    ap.add_argument("--sync-filing-dates", action="store_true", help="從證交所公開電子書系統同步實際財報公告上傳日（fin_filing_dates）")
+    ap.add_argument("--filing-codes", type=str, default=None, help="指定同步實際公告日的逗號分隔代號（預設 16 條供應鏈核心成員）")
+    ap.add_argument("--filing-years", type=int, default=3, help="同步最近幾個民國年之實際財報上傳日（預設 3 年）")
     ap.add_argument("--screen", type=str, default=None, help=f"執行全市場策略選股：{', '.join(STRATEGIES.keys())}, custom")
     ap.add_argument("--industry", type=str, default=None, help="產業別關鍵字過濾")
     ap.add_argument("--with-ua-tables", action="store_true", help="選股時掛載本機 Phase 1a 優分析 2 張整表（私人本機研究用）")
@@ -1507,7 +1604,10 @@ def main(argv=None):
         if a.quarters > 0:
             sync_market_financials(store, quarters=a.quarters)
         if a.months > 0:
-            sync_market_revenue_history(store, months=a.months)
+            sync_market_revenue_history(store, months=a.months, max_requests=a.max_requests)
+    if a.sync_filing_dates:
+        fcodes = [c.strip() for c in a.filing_codes.replace("，", ",").split(",") if c.strip()] if a.filing_codes else None
+        sync_fin_filing_dates(store, codes=fcodes, years=a.filing_years, max_requests=a.max_requests)
     if a.enrich:
         codes = [c.strip() for c in a.enrich.replace("，", ",").split(",") if c.strip()]
         print(json.dumps(enrich_candidates(codes, store), ensure_ascii=False, indent=2))

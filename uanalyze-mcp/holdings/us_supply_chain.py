@@ -22,13 +22,25 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
+import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from public_data import PublicHttp  # noqa: E402
 from .store import Store
+
+
+def _load_edgar():
+    """延遲匯入選配 MIT 套件 edgartools（避免 import 模組或離線測試時觸碰 ~/.edgar）。"""
+    try:
+        import edgar as _mod
+        return _mod
+    except Exception:
+        return None
 
 DISCLAIMER = (
     "免責聲明：本美股關鍵客戶財報與供應鏈連動分析完全由美國 SEC EDGAR 官方 XBRL 公開申報資料確定性還原，"
@@ -94,6 +106,28 @@ US_CUSTOMERS: dict[str, dict[str, Any]] = {
         "tw_chains": [
             "ic_design_ip", "foundry_osat", "cpo_optical", "abf_substrate",
             "cowos_equip", "ccl_pcb", "connector_cable",
+        ],
+    },
+    # 5.7 候選 1 擴充：AI 水冷電力、高速交換器與 HBM 記憶體美股領先節點（CIK 皆經 2026-11-27 edgartools 一手驗證）
+    "VRT": {
+        "ticker": "VRT", "cik": "0001674101", "name": "Vertiv（維諦水冷電力）", "group": "infra",
+        "fy_end_month": 12, "fiscal_note": "曆年制 1/1～12/31",
+        "tw_chains": [
+            "liquid_cooling", "ai_server_mech", "heavy_power", "connector_cable",
+        ],
+    },
+    "ANET": {
+        "ticker": "ANET", "cik": "0001596532", "name": "Arista Networks（AI 交換器）", "group": "infra",
+        "fy_end_month": 12, "fiscal_note": "曆年制 1/1～12/31",
+        "tw_chains": [
+            "cpo_optical", "ccl_pcb", "connector_cable", "ai_server_mech",
+        ],
+    },
+    "MU": {
+        "ticker": "MU", "cik": "0000723125", "name": "Micron（美光 HBM/DRAM）", "group": "infra",
+        "fy_end_month": 8, "fiscal_note": "會計年度約 8 月底結算",
+        "tw_chains": [
+            "memory_cycle", "cowos_equip", "abf_substrate", "spec_chem_semi",
         ],
     },
 }
@@ -359,6 +393,234 @@ def parse_sec_companyfacts(raw: bytes, ticker: str, src: str, *, keep_quarters: 
     return rows
 
 
+_SEG_ALLOWED_AXES = (
+    "ProductOrServiceAxis",
+    "StatementBusinessSegmentsAxis",
+    "ConsolidationItemsAxis",
+)
+_SEG_SKIP_LABELS = frozenset({
+    "operating segments", "total", "total revenue", "total net sales", "revenue",
+    "net sales", "unallocated", "eliminations", "intersegment eliminations",
+    "corporate and other", "corporate, non-segment", "reconciling items", "all other",
+})
+_PERIOD_COL_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s*\(([^)]+)\))?$")
+
+
+def _safe_float(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        fv = float(v)
+        return fv if fv == fv else None  # NaN 守門
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_edgartools_income_segments(
+    records: list[dict[str, Any]],
+    period_cols: list[str],
+    ticker: str,
+    *,
+    form: str = "10-Q",
+    filed: str = "",
+    src: str = "edgartools:linkbase",
+    max_segments: int = 6,
+) -> list[dict[str, Any]]:
+    """純函式（100% 離線可測）：從 edgartools Presentation Linkbase 損益表 DataFrame 紀錄抽取部門級單季營收與年增率。
+
+    只截取「營收主列」與「營業成本／毛利主列」之間的業務／產品維度列，避免誤抓營業利益部門列或地區分佈列。
+    """
+    if not records or not period_cols:
+        return []
+
+    # 挑選最新單季欄（優先含 Q1/Q2/Q3/Q4，其次 FY；排除 YTD 累計欄）與去年同季比較欄
+    parsed_cols: list[tuple[str, str, str]] = []  # (col_name, iso_date, tag)
+    for col in period_cols:
+        m = _PERIOD_COL_RE.match(str(col).strip())
+        if not m:
+            continue
+        iso_d, tag = m.group(1), (m.group(2) or "").upper()
+        if "YTD" in tag:
+            continue
+        parsed_cols.append((col, iso_d, tag))
+    if not parsed_cols:
+        return []
+    q_cols = [c for c in parsed_cols if re.match(r"^Q[1-4]$", c[2])]
+    use_cols = q_cols if q_cols else parsed_cols
+    use_cols.sort(key=lambda x: x[1], reverse=True)
+    cur_col, cur_end, _ = use_cols[0]
+    d_cur = _parse_iso(cur_end)
+
+    yoy_col: str | None = None
+    if d_cur:
+        best_err = 35
+        for col, iso_d, _ in use_cols[1:]:
+            d_cand = _parse_iso(iso_d)
+            if not d_cand or d_cand >= d_cur:
+                continue
+            err = abs((d_cur - d_cand).days - 365)
+            if err < best_err:
+                best_err = err
+                yoy_col = col
+
+    # 找出總營收主列位置與營業成本／毛利截斷位置（杜絕誤讀下方 Operating Income 部門列）
+    rev_idx: int | None = None
+    total_rev_usd: float | None = None
+    stop_idx = len(records)
+    for idx, rec in enumerate(records):
+        is_dim = bool(rec.get("dimension"))
+        sc = str(rec.get("standard_concept") or "").strip()
+        lbl = str(rec.get("label") or "").strip().lower()
+        concept = str(rec.get("concept") or "").strip().lower()
+        if not is_dim:
+            if rev_idx is None and (sc == "Revenue" or "revenue" in lbl or "net sales" in lbl):
+                val_c = _safe_float(rec.get(cur_col))
+                if val_c and val_c > 0:
+                    rev_idx = idx
+                    total_rev_usd = val_c
+                    continue
+            if rev_idx is not None and (
+                sc in ("CostOfGoodsAndServicesSold", "GrossProfit", "OperatingIncome")
+                or lbl.startswith("cost of")
+                or "gross profit" in lbl
+                or "operating income" in lbl
+                or "costofrevenue" in concept
+                or "costofgoodsandservicessold" in concept
+            ):
+                stop_idx = idx
+                break
+
+    if rev_idx is None:
+        return []
+
+    # 收集營收區塊內之合法業務／產品維度列，依軸優先級挑選主要拆解維度
+    candidates_by_axis: dict[str, list[dict[str, Any]]] = {}
+    for rec in records[rev_idx + 1 : stop_idx]:
+        if not rec.get("dimension"):
+            continue
+        axis_raw = str(rec.get("dimension_axis") or "")
+        axis_short = axis_raw.split(":")[-1] if ":" in axis_raw else axis_raw
+        if axis_short not in _SEG_ALLOWED_AXES:
+            continue
+        raw_lbl = str(rec.get("label") or rec.get("dimension_member_label") or "").strip()
+        seg_name = re.sub(r"^Operating [Ss]egments\s*[-–—:]\s*", "", raw_lbl).strip()
+        if not seg_name or seg_name.lower() in _SEG_SKIP_LABELS:
+            continue
+        v_cur = _safe_float(rec.get(cur_col))
+        if v_cur is None or v_cur <= 0:
+            continue
+        if total_rev_usd and v_cur > total_rev_usd * 1.05:
+            continue
+        v_yoy = _safe_float(rec.get(yoy_col)) if yoy_col else None
+        yoy_pct = round((v_cur - v_yoy) / v_yoy * 100.0, 1) if (v_yoy and v_yoy > 0) else None
+        share_pct = round(v_cur / total_rev_usd * 100.0, 1) if (total_rev_usd and total_rev_usd > 0) else None
+        candidates_by_axis.setdefault(axis_short, []).append({
+            "ticker": ticker.upper(),
+            "end_date": cur_end,
+            "segment": seg_name[:80],
+            "axis": axis_short,
+            "rev_q": round(v_cur / 1e6, 2),
+            "rev_yoy_pct": yoy_pct,
+            "rev_share_pct": share_pct,
+            "form": form,
+            "filed": filed,
+            "src": src,
+        })
+
+    # 若有多個軸（如 NVDA 同時有 ProductOrServiceAxis 與 ConsolidationItemsAxis），優先採最有意義的產品線／業務軸
+    chosen: list[dict[str, Any]] = []
+    for ax in _SEG_ALLOWED_AXES:
+        rows_ax = candidates_by_axis.get(ax) or []
+        if rows_ax:
+            chosen = rows_ax
+            break
+
+    # 依部門名去重（保留較高營收值），降冪取前 max_segments 筆
+    dedup: dict[str, dict[str, Any]] = {}
+    for row in chosen:
+        k = row["segment"].lower()
+        if k not in dedup or row["rev_q"] > dedup[k]["rev_q"]:
+            dedup[k] = row
+    out = sorted(dedup.values(), key=lambda x: -(x["rev_q"] or 0.0))
+    return out[:max_segments]
+
+
+def _set_edgar_identity(edgar_mod: Any) -> str | None:
+    """設定 SEC Fair Access 識別：優先 UANALYZE_SEC_CONTACT，否則沿用既有 EDGAR_IDENTITY；絕不自編假信箱覆寫環境變數。"""
+    contact = os.getenv("UANALYZE_SEC_CONTACT", "").strip()
+    if contact:
+        ident = f"UAnalyzeResearch/5.7 ({contact})"
+        edgar_mod.set_identity(ident)
+        return ident
+    existing = os.getenv("EDGAR_IDENTITY", "").strip()
+    if existing:
+        edgar_mod.set_identity(existing)
+        return existing
+    return None
+
+
+def sync_us_segments_edgartools(
+    store: Store,
+    tickers: list[str],
+    *,
+    log=print,
+) -> dict[str, Any]:
+    """以選配 MIT 套件 edgartools 解析 SEC Presentation Linkbase，同步最新單季部門級營收拆解至 us_sec_segments。
+
+    註：實際單次 HTTP 請求速率由 edgartools 內建 EDGAR_RATE_LIMIT_PER_SEC（預設 <= 9 req/s）控管，
+    本函式另於各檔間保守間隔 0.25s；此流程會直連 www.sec.gov，預設不於每日排程自動啟用，須由使用者顯式呼叫。
+    """
+    edgar_mod = _load_edgar()
+    if edgar_mod is None:
+        return {"enabled": False, "synced": {}, "total_rows": 0, "errors": ["edgartools 未安裝，略過部門級拆解"]}
+    ident = _set_edgar_identity(edgar_mod)
+    if not ident:
+        msg = "未設定 UANALYZE_SEC_CONTACT 或 EDGAR_IDENTITY，依 SEC Fair Access 規範略過 edgartools 請求"
+        log(f"[edgartools Linkbase] {msg}")
+        return {"enabled": False, "synced": {}, "total_rows": 0, "errors": [msg]}
+    synced: dict[str, int] = {}
+    errors: list[str] = []
+
+    for tk in tickers:
+        tk_u = tk.upper()
+        try:
+            time.sleep(0.25)  # 各檔間額外保守間隔（實際請求速率由 edgartools EDGAR_RATE_LIMIT_PER_SEC 控管）
+            comp = edgar_mod.Company(tk_u)
+            qf = comp.get_quarterly_financials()
+            if qf is None:
+                continue
+            inc = qf.income_statement()
+            if inc is None:
+                continue
+            df = inc.to_dataframe()
+            if df is None or len(df) == 0:
+                continue
+            pcols = [str(c) for c in df.columns if _PERIOD_COL_RE.match(str(c).strip())]
+            records = df.to_dict(orient="records")
+            latest_q = ""
+            try:
+                f_q = comp.get_filings(form="10-Q").latest(1)
+                latest_q = str(getattr(f_q, "filing_date", "") or "")
+            except Exception:
+                latest_q = ""
+            seg_rows = parse_edgartools_income_segments(
+                records, pcols, tk_u, form="10-Q", filed=latest_q, src="edgartools:linkbase",
+            )
+            if seg_rows:
+                n = store.upsert("us_sec_segments", seg_rows)
+                synced[tk_u] = n
+                top = seg_rows[0]
+                yoy_s = f"YoY {top['rev_yoy_pct']:+.1f}%" if top.get("rev_yoy_pct") is not None else "YoY —"
+                log(f"[edgartools Linkbase] {tk_u}: 同步 {n} 個部門｜主力 {top['segment']} USD {top['rev_q']:,.0f}M ({yoy_s})")
+            else:
+                synced[tk_u] = 0
+        except Exception as e:
+            errors.append(f"{tk_u}: {e}")
+            log(f"[edgartools Linkbase] {tk_u} 部門拆解略過：{e}")
+
+    return {"enabled": True, "synced": synced, "total_rows": sum(synced.values()), "errors": errors}
+
+
 def sync_us_sec_customers(
     store: Store | None = None,
     *,
@@ -366,10 +628,17 @@ def sync_us_sec_customers(
     http: PublicHttp | None = None,
     ttl: float | None = 12 * 3600,
     keep_quarters: int = 12,
+    include_segments: bool = False,
+    allow_edgartools_fallback: bool = False,
     log=print,
 ) -> dict[str, Any]:
-    """同步 7 家美股核心客戶之 SEC EDGAR 官方 XBRL 財報至本機 us_sec_facts 表。"""
+    """同步美股核心客戶（10 家）之 SEC EDGAR 官方 XBRL 財報；嚴格經 PublicHttp 白名單與 TTL 快取。
+
+    include_segments 與 allow_edgartools_fallback 預設皆為 False（確保每日排程零繞過 PublicHttp）；
+    僅在使用者於 CLI 明確加 --segments / --use-edgartools 且已設合法 SEC 聯絡識別時才啟用 edgartools。
+    """
     store = store or Store()
+    custom_http = http is not None
     http = http or PublicHttp()
     targets = [t.upper() for t in (tickers or list(US_CUSTOMERS.keys())) if t.upper() in US_CUSTOMERS]
     synced: dict[str, int] = {}
@@ -379,14 +648,27 @@ def sync_us_sec_customers(
         info = US_CUSTOMERS[tk]
         url = SEC_FACTS_URL.format(cik=info["cik"])
         try:
-            raw, meta = http.fetch(url, ttl=ttl)
-            rows = parse_sec_companyfacts(raw, tk, meta.get("url") or url, keep_quarters=keep_quarters)
+            try:
+                raw, meta = http.fetch(url, ttl=ttl)
+                src_url = meta.get("url") or url
+            except Exception as http_err:
+                is_403 = "403" in str(http_err)
+                edgar_mod = _load_edgar() if (allow_edgartools_fallback and (not custom_http) and is_403) else None
+                if edgar_mod is not None and _set_edgar_identity(edgar_mod):
+                    time.sleep(0.25)
+                    from edgar import httprequests as _ehttp
+                    j_obj = _ehttp.download_json(url)
+                    raw = json.dumps(j_obj).encode("utf-8")
+                    src_url = f"edgartools:{url}"
+                else:
+                    raise
+            rows = parse_sec_companyfacts(raw, tk, src_url, keep_quarters=keep_quarters)
             n = store.upsert("us_sec_facts", rows) if rows else 0
             synced[tk] = n
             latest = rows[-1] if rows else None
             if latest:
-                rev_disp = f"${latest['rev_q']:,.0f}M" if latest.get("rev_q") is not None else "—"
-                cap_disp = f"${latest['capex_q']:,.0f}M" if latest.get("capex_q") is not None else "—"
+                rev_disp = f"USD {latest['rev_q']:,.0f}M" if latest.get("rev_q") is not None else "—"
+                cap_disp = f"USD {latest['capex_q']:,.0f}M" if latest.get("capex_q") is not None else "—"
                 log(
                     f"[SEC EDGAR] {tk}: 同步 {n} 季｜最新 {latest['fiscal_label']} "
                     f"({latest['end_date']}) 營收 {rev_disp} / CAPEX {cap_disp}"
@@ -395,7 +677,16 @@ def sync_us_sec_customers(
             errors.append(f"{tk}: {e}")
             log(f"[SEC EDGAR] {tk} 同步失敗：{e}")
 
-    return {"synced": synced, "total_rows": sum(synced.values()), "errors": errors}
+    seg_res: dict[str, Any] = {"enabled": False, "synced": {}, "total_rows": 0, "errors": []}
+    if include_segments and (not custom_http) and targets:
+        seg_res = sync_us_segments_edgartools(store, targets, log=log)
+
+    return {
+        "synced": synced,
+        "total_rows": sum(synced.values()),
+        "errors": errors,
+        "segments": seg_res,
+    }
 
 
 def _pct_chg(cur: float | None, base: float | None) -> float | None:
@@ -437,6 +728,31 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
     by_tk: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         by_tk.setdefault(r["ticker"], []).append(r)
+
+    # 讀取 edgartools Presentation Linkbase 部門級營收（若表不存在或為空安全略過）
+    seg_by_tk: dict[str, list[dict[str, Any]]] = {}
+    try:
+        seg_rows = [dict(r) for r in store.db.execute(
+            "SELECT * FROM us_sec_segments ORDER BY ticker, end_date DESC, rev_q DESC"
+        )]
+        latest_seg_end: dict[str, str] = {}
+        for sr in seg_rows:
+            tk_s = sr["ticker"]
+            if tk_s not in latest_seg_end:
+                latest_seg_end[tk_s] = sr["end_date"]
+            if sr["end_date"] == latest_seg_end[tk_s]:
+                seg_by_tk.setdefault(tk_s, []).append({
+                    "segment": sr["segment"],
+                    "axis": sr.get("axis"),
+                    "end_date": sr["end_date"],
+                    "rev_q_usd_m": sr["rev_q"],
+                    "rev_yoy_pct": sr["rev_yoy_pct"],
+                    "rev_share_pct": sr["rev_share_pct"],
+                    "filed": sr.get("filed"),
+                    "src": sr.get("src"),
+                })
+    except Exception:
+        seg_by_tk = {}
 
     companies: dict[str, dict[str, Any]] = {}
     csp_records: list[tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] = []
@@ -484,6 +800,24 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
         if info["group"] == "csp" and cur.get("capex_q") is not None:
             csp_records.append((cal_q, cur, prev, yoy_base))
 
+        segs = (seg_by_tk.get(tk) or [])[:6]
+        top_seg = None
+        if segs:
+            s0 = segs[0]
+            yoy_txt = f"YoY {s0['rev_yoy_pct']:+.1f}%" if s0.get("rev_yoy_pct") is not None else "YoY —"
+            sh_txt = f"佔 {s0['rev_share_pct']:.1f}%" if s0.get("rev_share_pct") is not None else ""
+            rev_b = round(s0["rev_q_usd_m"] / 1000.0, 2) if s0.get("rev_q_usd_m") is not None else None
+            seg_end = s0.get("end_date") or ""
+            dt_tag = f" [{seg_end}]" if seg_end else ""
+            top_seg = {
+                "segment": s0["segment"],
+                "end_date": seg_end,
+                "rev_q_usd_bn": rev_b,
+                "rev_yoy_pct": s0.get("rev_yoy_pct"),
+                "rev_share_pct": s0.get("rev_share_pct"),
+                "summary": f"{s0['segment']} {rev_b}B" + (f"（{sh_txt}，{yoy_txt}）" if sh_txt else f"（{yoy_txt}）") + dt_tag,
+            }
+
         companies[tk] = {
             "ticker": tk,
             "name": info["name"],
@@ -508,6 +842,8 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
             "inv_to_sales_ratio": cur["inv_to_sales_ratio"],
             "inv_ratio_qoq_chg": inv_ratio_chg,
             "inv_signal": inv_signal,
+            "segments": segs,
+            "top_segment": top_seg,
             "quarters": [
                 {
                     "end_date": x["end_date"],
@@ -543,10 +879,13 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
 
     chip_list = [companies[t] for t in ("NVDA", "AMD", "AVGO") if t in companies]
     csp_list = [companies[t] for t in ("MSFT", "GOOGL", "AMZN", "META") if t in companies]
+    infra_list = [companies[t] for t in ("VRT", "ANET", "MU") if t in companies]
 
     return {
         "ready": True,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "extraction_backend": "edgartools_linkbase+sec_companyfacts" if any(c.get("segments") for c in companies.values()) else "sec_companyfacts",
+        "has_segments": any(bool(c.get("segments")) for c in companies.values()),
         "csp_summary": {
             "count": csp_count,
             "latest_capex_sum_usd_bn": round(csp_latest_capex_sum / 1000.0, 2),
@@ -556,6 +895,7 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
         },
         "csp_companies": csp_list,
         "chip_companies": chip_list,
+        "infra_companies": infra_list,
         "companies": companies,
         "disclaimer": DISCLAIMER,
     }
@@ -585,6 +925,7 @@ def get_us_anchor_for_chain(store: Store, chain_id: str) -> dict[str, Any] | Non
                 "capex_yoy_pct": c["capex_yoy_pct"],
                 "inv_to_sales_ratio": c["inv_to_sales_ratio"],
                 "inv_signal": c["inv_signal"],
+                "top_segment": (c.get("top_segment") or {}).get("summary"),
             }
             for c in linked
         ],
@@ -632,13 +973,49 @@ def format_us_supply_chain_markdown(snap: dict[str, Any]) -> str:
             f"| {na(inv_b)} | {na(c['inv_to_sales_ratio'])} | {na(c['inv_ratio_qoq_chg'])} | {c['inv_signal']} |"
         )
 
+    infra_list = snap.get("infra_companies") or []
+    if infra_list:
+        L += [
+            "",
+            "## 三、AI 水冷電力、高速網通與 HBM 記憶體領先節點",
+            "| 代號 | 公司 | 最新期別(季末) | 單季營收(十億美元) | 營收 YoY | 毛利率 | 期末存貨(十億美元) | 存銷比 | 主力部門（Linkbase） |",
+            "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+        ]
+        for c in infra_list:
+            rev_b = round(c["rev_q_usd_m"] / 1000.0, 2) if c["rev_q_usd_m"] is not None else None
+            inv_b = round(c["inv_end_usd_m"] / 1000.0, 2) if c["inv_end_usd_m"] is not None else None
+            seg_txt = (c.get("top_segment") or {}).get("summary") or "—"
+            L.append(
+                f"| **{c['ticker']}** | {c['name']} | {c['latest_fiscal_label']} ({c['latest_end_date']}) "
+                f"| {na(rev_b)} | {na(c['rev_yoy_pct'], '%')} | {na(c['gross_margin_pct'], '%')} "
+                f"| {na(inv_b)} | {na(c['inv_to_sales_ratio'])} | {seg_txt} |"
+            )
+
+    seg_lines = []
+    for c in (snap.get("companies") or {}).values():
+        for s in (c.get("segments") or [])[:3]:
+            rev_b = round(s["rev_q_usd_m"] / 1000.0, 2) if s.get("rev_q_usd_m") is not None else None
+            seg_lines.append(
+                f"| **{c['ticker']}** | {s['end_date']} | {s['segment']} | {na(rev_b)} | {na(s.get('rev_share_pct'), '%')} | {na(s.get('rev_yoy_pct'), '%')} |"
+            )
+    if seg_lines:
+        L += [
+            "",
+            "## 四、SEC Presentation Linkbase 核心部門級營收成長（edgartools MIT 解析）",
+            "| 美股 | 季末 | 業務／產品部門 | 單季營收(十億美元) | 營收佔比 | 部門 YoY |",
+            "| :---: | :---: | :--- | ---: | ---: | ---: |",
+            *seg_lines,
+        ]
+
     L += ["", f"*{snap.get('disclaimer', DISCLAIMER)}*"]
     return "\n".join(L)
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 5.5 美股關鍵客戶 SEC EDGAR 連動引擎")
-    ap.add_argument("--sync", action="store_true", help="從美國 SEC EDGAR 免費官方公開 API 同步 7 家美股財報")
+    ap = argparse.ArgumentParser(description="UAnalyze 5.7 美股關鍵客戶 SEC EDGAR 連動引擎")
+    ap.add_argument("--sync", action="store_true", help="從美國 SEC EDGAR 免費官方公開 API 同步 10 家美股財報")
+    ap.add_argument("--segments", action="store_true", help="同步時一併以選配 edgartools 抓取最新 10-Q Presentation Linkbase 部門營收（需設 UANALYZE_SEC_CONTACT 或 EDGAR_IDENTITY）")
+    ap.add_argument("--use-edgartools", action="store_true", help="若 PublicHttp 遇 SEC 403 時允許改走 edgartools 備援（需設聯絡識別）")
     ap.add_argument("--tickers", help="指定同步代號（逗號分隔，如 MSFT,NVDA）")
     ap.add_argument("--format", choices=("markdown", "json"), default="markdown")
     a = ap.parse_args(argv)
@@ -647,7 +1024,13 @@ def main(argv=None) -> int:
     try:
         if a.sync:
             tks = [x.strip().upper() for x in a.tickers.split(",") if x.strip()] if a.tickers else None
-            sync_us_sec_customers(store, tickers=tks, log=print if a.format == "markdown" else (lambda *_: None))
+            sync_us_sec_customers(
+                store,
+                tickers=tks,
+                include_segments=a.segments,
+                allow_edgartools_fallback=a.use_edgartools,
+                log=print if a.format == "markdown" else (lambda *_: None),
+            )
         snap = compute_us_customer_snapshot(store)
         if a.format == "json":
             print(json.dumps(snap, ensure_ascii=False, indent=2))

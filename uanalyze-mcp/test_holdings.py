@@ -717,7 +717,7 @@ if real_debates:
 check("2026 模組 C：投委會辯論、組合診斷與本機 ic_debates.json 嚴格不含合規禁語及同義詞",
       not any(w in all_db_txt for w in db_mod.BANNED_PHRASES))
 if real_debates:
-    plain_jargon = ("ENB", "相關係數", "MDD", "Sharpe", "DCF", "FCF", "存銷比", "合約負債", "Crux", "Key Debate", "投委會", "風控長", "MRM", "PIC", "CPO", "HVDC", "PLTC", "NTC", "QFN", "WLP", "RDL", "CDU", "BIS", "MLCC")
+    plain_jargon = ("ENB", "相關係數", "MDD", "Sharpe", "DCF", "FCF", "HRP", "CVaR", "Ledoit-Wolf", "存銷比", "合約負債", "Crux", "Key Debate", "投委會", "風控長", "MRM", "PIC", "CPO", "HVDC", "PLTC", "NTC", "QFN", "WLP", "RDL", "CDU", "BIS", "MLCC")
     plain_all_txt = json.dumps({k: v.get("plain") for k, v in real_debates.items()}, ensure_ascii=False)
     full_deb_txt = json.dumps(real_debates, ensure_ascii=False)
     other_names = [n for n, _ in pf_mod.other_portfolios()]

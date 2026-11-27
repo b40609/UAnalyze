@@ -23,13 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from .charts import build_workbench_chart_packs, load_echarts_vendor_js, load_lwc_vendor_js
-from .data_integrity import check_table_freshness
+from .data_integrity import build_data_health_card, check_table_freshness
 from .factor_lab import run_factor_lab
 from .fundamentals import STRATEGIES, compute_market_fundamentals, screen_market_fundamentals
 from .peers import COMMODITY_SENSITIVITY_PROFILES, load_supply_chains
 from .portfolio import PRIVATE, has_holdings_csv
 from .regime import compute_regime_snapshot
-from .research_lab import DISCLAIMER, THESIS_LEDGER_PATH, audit_thesis_ledger
+from .research_lab import DISCLAIMER, THESIS_LEDGER_PATH, audit_thesis_ledger, compute_ic_scorecard
 from .router import PLAYBOOKS, route_playbooks
 from .source_tier import TIER_PUBLIC, TIER_UA_DATA, tag_record
 from .store import Store
@@ -366,6 +366,23 @@ def build_research_payload(
     except Exception as e:
         factor_lab = {"ready": False, "error": f"因子勝率實驗室計算異常：{e}"}
 
+    ic_scorecard = None
+    try:
+        ic_scorecard = compute_ic_scorecard(
+            store,
+            ledger_audit=({"entries": [], "falsified_count": 0} if public_only else ledger_audit),
+            ledger_path=ledger_path,
+            min_market_coverage=factor_lab_min_coverage,
+        )
+        if public_only and isinstance(ic_scorecard, dict):
+            ic_scorecard["ledger_scorecard"] = {
+                "total_entries": 0, "scored_entries": 0, "matured_entries": 0, "direction_hit_rate_pct": None,
+                "mean_signed_excess_pct": None, "falsified_count": 0,
+                "status": "公開分享模式不顯示個人論點帳本統計",
+            }
+    except Exception:
+        ic_scorecard = None
+
     # 5.5 B1/B2：美股關鍵客戶連動、開獎夜事件轉折榜與董監質押／法說行事曆（均零外網容錯，不外洩本機異常細節）
     us_customers = None
     try:
@@ -456,12 +473,18 @@ def build_research_payload(
         today=today,
         public_only=public_only,
     )
+    data_health = build_data_health_card(
+        store,
+        ua_dir=(private_dir / "ua_data") if not public_only else None,
+        public_only=public_only,
+    )
 
     return {
-        "version": "5.5.0",
+        "version": "5.7.0",
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "meta": meta,
         "freshness": freshness,
+        "data_health": data_health,
         "optional_links": optional_links,
         "regime": regime_snap,
         "routing": routing,
@@ -479,6 +502,7 @@ def build_research_payload(
         "ind_growth": ind_growth,
         "ledger": ledger_audit,
         "factor_lab": factor_lab,
+        "ic_scorecard": ic_scorecard,
         "chart_packs": chart_packs,
         "stocks": slim_stocks,
         "disclaimer": DISCLAIMER,

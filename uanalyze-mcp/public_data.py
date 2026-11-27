@@ -38,13 +38,15 @@ USER_AGENT = (
     else "UAnalyze-Research/5.5 (personal open-source research; github.com/b40609/UAnalyze)"
 )
 ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
-                 "www.twse.com.tw", "opendata.tdcc.com.tw", "fubon-ebrokerdj.fbs.com.tw",
+                 "www.twse.com.tw", "doc.twse.com.tw", "opendata.tdcc.com.tw", "fubon-ebrokerdj.fbs.com.tw",
                  "data.gov.tw", "ws.ndc.gov.tw", "openapi.taifex.com.tw",
                  "home.treasury.gov", "cdn.cboe.com", "data.sec.gov"}
 # www.twse.com.tw 常見說法是每 5 秒不超過 3 次【待驗證】，這裡取更保守的 3 秒一次。
+# doc.twse.com.tw：證交所電子書申報查詢，採保守 2.5 秒一次。
 # 富邦 e01（MoneyDJ）分點頁：個人低頻讀取，3 秒一次。
 # data.sec.gov：SEC Fair Access Policy 上限 10 req/s，這裡取保守 0.25 秒一次。
-HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "fubon-ebrokerdj.fbs.com.tw": 3.0,
+HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "doc.twse.com.tw": 2.5,
+                     "fubon-ebrokerdj.fbs.com.tw": 3.0,
                      "data.gov.tw": 1.0, "ws.ndc.gov.tw": 1.0, "openapi.taifex.com.tw": 1.5,
                      "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5, "data.sec.gov": 0.25}
 DEFAULT_MIN_INTERVAL = 2.0
@@ -67,6 +69,7 @@ MOPS_INCOME_SUMMARY = "https://mopsov.twse.com.tw/mops/web/ajax_t163sb04"
 MOPS_BALANCE_SUMMARY = "https://mopsov.twse.com.tw/mops/web/ajax_t163sb05"
 MOPS_CONFERENCE_CALENDAR = "https://mopsov.twse.com.tw/mops/web/ajax_t100sb02_1"
 MOPS_MONTHLY_REVENUE = "https://mopsov.twse.com.tw/nas/t21/{mkt}/t21sc03_{roc_year}_{month}_{kind}.html"
+TWSE_EBOOK_FILING_URL = "https://doc.twse.com.tw/server-java/t57sb01"
 
 
 class PublicDataError(Exception):
@@ -336,6 +339,70 @@ def _col_pick(row: list[str], col_idx: dict[str, int], names: tuple[str, ...]):
             if v is not None:
                 return v
     return None
+
+
+_QUARTER_ZH_MAP = {"第一季": 1, "第二季": 2, "第三季": 3, "第四季": 4, "全年度": 4, "年報": 4}
+_ROC_UPLOAD_RE = re.compile(r"(\d{2,3})/(\d{1,2})/(\d{1,2})")
+_YEAR_QUARTER_RE = re.compile(r"(\d{2,3})\s*年\s*(第一季|第二季|第三季|第四季|全年度|年報)")
+
+
+def parse_twse_ebook_filing_dates(html_text: str, code: str, *, src: str = TWSE_EBOOK_FILING_URL) -> list[dict]:
+    """純函式（100% 離線可測）：解析證交所電子書系統（doc.twse.com.tw/server-java/t57sb01）之 IFRSs 財報實際上傳日期。
+
+    以表頭列動態定位欄位（證券代號／資料年度／資料類型／資料細節說明／上傳日期），防止官方調整欄序時靜默壞掉；
+    僅採用中文正式 IFRSs 財務報告書（合併／個別／個體財報，排除英文版與非財報文件）；
+    若同年度同季存在多筆（如合併與個體分別上傳），取最早實際公開上傳日期以防前視偏差。
+    回傳 [{'code': '2330', 'date': '2026Q3', 'filed_date': '2026-11-13', 'src': ...}]。
+    """
+    code_clean = str(code).strip()
+    by_q: dict[str, str] = {}
+    col_idx: dict[str, int] = {}
+    for cells in _rows(html_text):
+        if "證券代號" in cells and "上傳日期" in cells:
+            col_idx = {c.strip(): i for i, c in enumerate(cells) if c.strip()}
+            continue
+        if not col_idx:
+            continue
+        i_code = col_idx.get("證券代號", 0)
+        i_yq = col_idx.get("資料年度", 1)
+        i_type = col_idx.get("資料類型")
+        i_det = col_idx.get("資料細節說明", 5)
+        i_up = col_idx.get("上傳日期", 9)
+        req_idx = [i_code, i_yq, i_det, i_up] + ([i_type] if i_type is not None else [])
+        if max(req_idx) >= len(cells):
+            continue
+        if cells[i_code].strip() != code_clean:
+            continue
+        detail = cells[i_det].strip()
+        if i_type is not None:
+            doc_type = cells[i_type].strip()
+            if "財務報告" not in doc_type:
+                continue
+        if "英文" in detail:
+            continue
+        if not any(k in detail for k in ("合併財報", "個別財報", "個體財報", "IFRSs")):
+            continue
+        m_q = _YEAR_QUARTER_RE.search(cells[i_yq])
+        m_d = _ROC_UPLOAD_RE.search(cells[i_up])
+        if not m_q or not m_d:
+            continue
+        ad_year = int(m_q.group(1)) + 1911
+        season = _QUARTER_ZH_MAP.get(m_q.group(2))
+        if not season:
+            continue
+        try:
+            filed_iso = _dt.date(int(m_d.group(1)) + 1911, int(m_d.group(2)), int(m_d.group(3))).isoformat()
+        except ValueError:
+            continue
+        q_lbl = f"{ad_year}Q{season}"
+        old = by_q.get(q_lbl)
+        if old is None or filed_iso < old:
+            by_q[q_lbl] = filed_iso
+
+    return [
+        {"code": code_clean, "date": q_lbl, "filed_date": f_iso, "src": src}
+        for q_lbl, f_iso in sorted(by_q.items())
+    ]
 
 
 def parse_mops_income_summary(html_text: str) -> dict[str, dict]:
@@ -693,6 +760,25 @@ class PublicData:
                 "unit": "仟元", "period": period,
                 "note": "自由現金流 = 營業活動淨現金流 + 取得不動產、廠房及設備（未扣無形資產、租賃本金）",
                 "sources": [p["source"] for p in parts], "parts": parts}
+
+    def stock_ebook_filing_dates(self, code: str, roc_year: int) -> tuple[list[dict], dict]:
+        """從證交所公開電子書系統（doc.twse.com.tw/server-java/t57sb01）取得單股指定民國年度各季實際財報上傳日期。"""
+        qs = urllib.parse.urlencode({
+            "step": "1", "colorchg": "1", "co_id": str(code).strip(),
+            "year": str(int(roc_year)), "seamon": "", "mtype": "A",
+        })
+        url = f"{TWSE_EBOOK_FILING_URL}?{qs}"
+        cur_roc = _dt.date.today().year - 1911
+        # 兩年前以上歷史年度不會再新增季報，永久快取；近兩年吃 12 小時快取
+        ttl = None if roc_year <= cur_roc - 2 else SNAPSHOT_TTL
+        raw, meta = self.http.fetch(url, ttl=ttl)
+        html_text = decode_html(raw)
+        # P2-11：若回應頁既無「證券代號」表頭亦非正式「查無」頁面（疑似限流／錯誤頁），立即清快取並拋錯
+        if ("證券代號" not in html_text) and ("查無" not in html_text) and ("沒有符合" not in html_text):
+            self.http.invalidate(url)
+            raise PublicDataError(f"證交所電子書頁缺少表頭（疑似暫時異常或限流），已清除快取：{url}")
+        rows = parse_twse_ebook_filing_dates(html_text, str(code).strip(), src=meta.get("url") or url)
+        return rows, meta
 
     def latest_season(self, code: str, market: str) -> tuple[int, int]:
         inc = self.income_snapshot(code, market)

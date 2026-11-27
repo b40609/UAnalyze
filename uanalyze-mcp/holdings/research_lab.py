@@ -19,6 +19,8 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
+import statistics
 import sys
 import uuid
 from pathlib import Path
@@ -30,6 +32,7 @@ from .fundamentals import compute_market_fundamentals, compute_stock_fundamental
 from .ontology import classify_business_model
 from .peers import compare_peers, resolve_supply_chain
 from .portfolio import PRIVATE
+from .stat_guard import multiple_testing_risk, student_t_two_sided_p
 from .store import Store, plausible_adj_factor
 from .valuation import what_if_dcf
 
@@ -319,6 +322,22 @@ def stock_debate(store: Store | None, code: str) -> dict[str, Any]:
                 "excess_band": pe.get("excess_band"),
             })
 
+    # ── 為每條多空證據配發穩定 EvidenceStore [e#] 編號（TradingAgents 1.0 強綁定溯源） ──
+    bull_top = bull[:5]
+    bear_top = bear[:5]
+    evidence_store: list[dict[str, str]] = []
+    for side_lbl, lst in (("bull", bull_top), ("bear", bear_top)):
+        for it in lst:
+            eid = f"e{len(evidence_store) + 1}"
+            it["id"] = eid
+            evidence_store.append({
+                "id": eid,
+                "side": side_lbl,
+                "level": it["level"],
+                "cite": it["cite"],
+                "point": it["point"],
+            })
+
     result = {
         "ok": True,
         "engine_role": "deterministic_fact_sheet",
@@ -334,8 +353,9 @@ def stock_debate(store: Store | None, code: str) -> dict[str, Any]:
             "roe_ttm_pct": fm.get("roe_ttm_pct"), "roic_approx_pct": fm.get("roic_approx_pct"),
             "core_purity_pct": fm.get("core_purity_pct"), "f_score": fm.get("f_score"), "f_score_max": fm.get("f_score_max"),
         },
-        "bull_case": bull[:5],
-        "bear_case": bear[:5],
+        "bull_case": bull_top,
+        "bear_case": bear_top,
+        "evidence_store": evidence_store,
         "the_crux": the_crux,
         "pre_mortem": pre_mortem,
         "suggested_kill_switches": _default_kill_switches(ctx),
@@ -871,6 +891,291 @@ def delete_thesis_entry(entry_id: str, path: Path = THESIS_LEDGER_PATH) -> dict[
     return {"ok": True, "deleted_id": entry_id, "remaining": len(kept)}
 
 
+# ── 四之二、ai-hedge-fund 風格「因子與分析師 Spearman Rank IC 計分卡」 ──────────
+
+def _average_ranks(vals: list[float]) -> list[float]:
+    """純標準庫平手平均秩次（Tie-aware Average Ranking），供精準計算 Spearman Rank IC。"""
+    n = len(vals)
+    indexed = sorted(enumerate(vals), key=lambda x: x[1])
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and indexed[j + 1][1] == indexed[i][1]:
+            j += 1
+        avg_r = 0.5 * (i + j) + 1.0
+        for k in range(i, j + 1):
+            ranks[indexed[k][0]] = avg_r
+        i = j + 1
+    return ranks
+
+
+def spearman_rank_ic(xs: list[float], ys: list[float]) -> float | None:
+    """計算橫截面 Spearman 秩相關係數（Information Coefficient, IC）。"""
+    n = len(xs)
+    if n < 5 or n != len(ys):
+        return None
+    rx = _average_ranks(xs)
+    ry = _average_ranks(ys)
+    mx = sum(rx) / n
+    my = sum(ry) / n
+    sxx = sum((a - mx) ** 2 for a in rx)
+    syy = sum((b - my) ** 2 for b in ry)
+    if sxx <= 1e-12 or syy <= 1e-12:
+        return None
+    sxy = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    return sxy / math.sqrt(sxx * syy)
+
+
+_IC_FACTORS: tuple[tuple[str, str], ...] = (
+    ("gm_yoy_pp", "毛利率年增（定價權改善）"),
+    ("om_yoy_pp", "營益率年增（本業營運槓桿）"),
+    ("rev_q_yoy_pct", "單季營收年增（成長動能）"),
+    ("roic_approx_pct", "TTM ROIC 近似（資本效率）"),
+    ("opex_dilution_pp", "費用率稀釋（營業費用飛輪）"),
+    ("f_score", "Piotroski F-Score（財務排雷）"),
+)
+
+
+def compute_ic_scorecard(
+    store: Store | None = None,
+    *,
+    ledger_audit: dict[str, Any] | None = None,
+    ledger_path: Path = THESIS_LEDGER_PATH,
+    min_cross_section: int = 30,
+    min_market_coverage: int = 1200,
+) -> dict[str, Any]:
+    """計算 PIT 季報因子橫截面 Spearman IC / ICIR 計分卡 ＋ 研究論點時光機命中率計分卡。
+
+    方法論與限制（誠實揭露）：
+    - 已同步至 fin_filing_dates 的個股採用實際上傳公告日（強制 filed_date < entry_date），其餘退回法定截止日。
+    - 單期橫截面僅涵蓋進出場皆有收盤價之個股（下市缺出場價標的未計入，存在輕微存活者偏誤）。
+    - 權重乘數須同時通過期數 >= 8 與 6 因子 Bonferroni 多重檢定門檻（alpha = 0.05 / 6）才啟用非 1.0x 乘數。
+    """
+    store = store or Store()
+    from .factor_lab import (
+        _clean_code,
+        _load_price_table,
+        build_pit_snapshot,
+        load_filing_dates_map,
+        quarter_statutory_deadline,
+        resolve_post_deadline_trading_day,
+    )
+
+    filed_map = load_filing_dates_map(store)
+    use_actual = bool(filed_map)
+
+    # 載入 fin_market 依個股整理（舊→新）與官方產業別
+    fm_by_code: dict[str, list[dict[str, Any]]] = {}
+    all_q_set: set[str] = set()
+    for r in store.db.execute("SELECT * FROM fin_market ORDER BY code, date ASC"):
+        d_row = dict(r)
+        if not _clean_code(d_row.get("code") or ""):
+            continue
+        fm_by_code.setdefault(d_row["code"], []).append(d_row)
+        all_q_set.add(d_row["date"])
+    all_qs = sorted(all_q_set)
+
+    ind_by_code: dict[str, str] = {}
+    for r in store.db.execute("SELECT code, industry FROM revenue WHERE industry IS NOT NULL AND industry != '' ORDER BY date"):
+        ind_by_code[r["code"]] = r["industry"]
+
+    fprices = _load_price_table(store)
+    adj_events: dict[str, list[tuple[str, float]]] = {}
+    for r in store.db.execute("SELECT code, date, factor FROM crash_adj WHERE factor IS NOT NULL ORDER BY code, date ASC"):
+        if plausible_adj_factor(r["factor"]):
+            adj_events.setdefault(r["code"], []).append((str(r["date"]), float(r["factor"])))
+    tdays = sorted(fprices.keys())
+
+    # 對應各季法定公告後首交易日
+    q_entry: dict[str, str] = {}
+    for ql in all_qs:
+        dl = quarter_statutory_deadline(ql)
+        if not dl:
+            continue
+        td = resolve_post_deadline_trading_day(dl, tdays)
+        if td and len(fprices.get(td) or {}) >= min_market_coverage:
+            q_entry[ql] = td
+
+    valid_qs = [q for q in all_qs if q in q_entry]
+    ic_series: dict[str, list[dict[str, Any]]] = {fk: [] for fk, _ in _IC_FACTORS}
+
+    def _adj_ret(code: str, d0: str, d1: str) -> float | None:
+        p0 = (fprices.get(d0) or {}).get(code)
+        p1 = (fprices.get(d1) or {}).get(code)
+        if not p0 or not p1 or p0 <= 0 or p1 <= 0:
+            return None
+        mult = 1.0
+        for ev_d, f in adj_events.get(code, ()):
+            if d0 < ev_d <= d1:
+                mult *= f
+        return (p1 * mult / p0) - 1.0
+
+    for idx in range(len(valid_qs) - 1):
+        q0 = valid_qs[idx]
+        q1 = valid_qs[idx + 1]
+        d0, d1 = q_entry[q0], q_entry[q1]
+        if d1 <= d0 or idx < 4:
+            continue
+        snap_rows = build_pit_snapshot(
+            q0,
+            d0,
+            fm_by_code,
+            fprices.get(d0) or {},
+            ind_by_code,
+            filed_map=filed_map,
+            use_actual_filing_dates=use_actual,
+        )
+        if not snap_rows:
+            continue
+        for fk, _ in _IC_FACTORS:
+            xs: list[float] = []
+            ys: list[float] = []
+            for ft in snap_rows:
+                if ft.get("sector_type") != "general":
+                    continue
+                val = ft.get(fk)
+                if val is None or not math.isfinite(float(val)):
+                    continue
+                ret = _adj_ret(ft["code"], d0, d1)
+                if ret is None or not math.isfinite(ret):
+                    continue
+                xs.append(float(val))
+                ys.append(float(ret))
+            if len(xs) >= min_cross_section:
+                ic = spearman_rank_ic(xs, ys)
+                if ic is not None:
+                    ic_series[fk].append({"quarter": q0, "n": len(xs), "ic": round(ic, 4)})
+
+    mt_info = multiple_testing_risk(len(_IC_FACTORS), alpha=0.05)
+    alpha_bonf = float(mt_info["bonferroni_alpha"])
+    factor_rows: list[dict[str, Any]] = []
+    for fk, flabel in _IC_FACTORS:
+        pts = ic_series[fk]
+        ics = [p["ic"] for p in pts]
+        m = len(ics)
+        if m == 0:
+            factor_rows.append({
+                "factor": fk,
+                "label": flabel,
+                "periods": 0,
+                "mean_ic": None,
+                "ic_std": None,
+                "icir": None,
+                "t_stat": None,
+                "p_value": None,
+                "pos_ic_rate_pct": None,
+                "weight_multiplier": 1.0,
+                "verdict": "樣本不足（尚未同步足夠 PIT 季別）",
+            })
+            continue
+        mean_ic = sum(ics) / m
+        ic_std = statistics.stdev(ics) if m >= 2 else 0.0
+        icir = (mean_ic / ic_std) if ic_std > 1e-9 else None
+        t_stat = (mean_ic / (ic_std / math.sqrt(m))) if (m >= 2 and ic_std > 1e-9) else None
+        p_val = student_t_two_sided_p(t_stat, m - 1) if (t_stat is not None and m >= 2) else None
+        pos_rate = round(sum(1 for x in ics if x > 0) / m * 100.0, 1)
+
+        # 保守權重乘數（ai-hedge-fund 精神＋Bonferroni 多重比較防過擬合）
+        if m >= 8 and p_val is not None and p_val < alpha_bonf and icir is not None:
+            mult = round(max(0.5, min(1.5, 1.0 + 0.5 * icir)), 2)
+            verdict = "通過多重檢定顯著正向（可適度加權觀察）" if mean_ic > 0 else "通過多重檢定顯著反向（須警覺反轉效應）"
+        elif m < 8:
+            mult = 1.0
+            verdict = f"期數偏少（{m} 期 < 8），維持基準 1.0x"
+        elif p_val is not None and p_val < 0.05:
+            mult = 1.0
+            verdict = f"未過 6 因子 Bonferroni 門檻（p={p_val:.4f} >= {alpha_bonf:.4f}），維持 1.0x"
+        else:
+            mult = 1.0
+            verdict = "未達 5% 統計顯著（與隨機難分，維持 1.0x）"
+
+        factor_rows.append({
+            "factor": fk,
+            "label": flabel,
+            "periods": m,
+            "mean_ic": round(mean_ic, 4),
+            "ic_std": round(ic_std, 4),
+            "icir": round(icir, 3) if icir is not None else None,
+            "t_stat": round(t_stat, 2) if t_stat is not None else None,
+            "p_value": round(p_val, 4) if p_val is not None else None,
+            "pos_ic_rate_pct": pos_rate,
+            "weight_multiplier": mult,
+            "verdict": verdict,
+        })
+
+    factor_rows.sort(key=lambda r: -(r["icir"] if r["icir"] is not None else -999.0))
+
+    # 論點時光機歷史命中率計分卡（排除未還原除權息與基準停更條目，並區分已屆滿期 vs 觀察中）
+    la = ledger_audit if ledger_audit is not None else audit_thesis_ledger(store, path=ledger_path)
+    entries = la.get("entries") or []
+    scored_entries = [
+        e for e in entries
+        if e.get("excess_return_pct") is not None
+        and e.get("return_basis") != "price_return_unadjusted_ex_div"
+        and "無基準" not in str(e.get("excess_band") or "")
+        and "停更" not in str(e.get("excess_band") or "")
+    ]
+    matured_entries = [e for e in scored_entries if str(e.get("horizon_status") or "").startswith("已屆滿")]
+    eval_pool = matured_entries if len(matured_entries) >= 5 else scored_entries
+    hits = 0
+    signed_excess: list[float] = []
+    for e in eval_pool:
+        ex = float(e["excess_return_pct"])
+        is_bear = "偏空" in str(e.get("stance") or "")
+        s_ex = -ex if is_bear else ex
+        signed_excess.append(s_ex)
+        if s_ex >= EXCESS_NEUTRAL_BAND_PCT:
+            hits += 1
+    n_sc = len(eval_pool)
+    ledger_card = {
+        "total_entries": len(entries),
+        "scored_entries": len(scored_entries),
+        "matured_entries": len(matured_entries),
+        "direction_hit_rate_pct": round(hits / n_sc * 100.0, 1) if n_sc > 0 else None,
+        "mean_signed_excess_pct": round(sum(signed_excess) / n_sc, 2) if n_sc > 0 else None,
+        "falsified_count": int(la.get("falsified_count") or 0),
+        "status": (
+            f"樣本累積中（已屆滿 {len(matured_entries)} 筆／有效對帳 {len(scored_entries)} 筆 < 5，暫不自動調權）"
+            if len(matured_entries) < 5
+            else f"已屆滿對帳 {len(matured_entries)} 筆，方向勝率 {round(hits / n_sc * 100.0, 1)}%"
+        ),
+    }
+
+    return {
+        "ok": True,
+        "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "horizon": "1Q (PIT 公告後首交易日至下季公告後首交易日，含除權息還原；進出場缺價標的未計入，含輕微存活者偏誤)",
+        "actual_filing_dates_used": len(filed_map),
+        "multiple_testing": mt_info,
+        "factors": factor_rows,
+        "ledger_scorecard": ledger_card,
+        "disclaimer": DISCLAIMER,
+    }
+
+
+def format_scorecard_markdown(sc: dict[str, Any]) -> str:
+    na = lambda x, suf="": "—" if x is None else f"{x}{suf}"
+    lc = sc.get("ledger_scorecard") or {}
+    L = [
+        f"# UAnalyze 因子與研究論點 Spearman IC 計分卡（{sc.get('generated_at', '')}）",
+        "",
+        f"> **檢驗口徑**：{sc.get('horizon', '')}",
+        f"> **論點時光機計分**：總筆數 {lc.get('total_entries', 0)} ｜ 有效對帳 {lc.get('scored_entries', 0)} ｜ {lc.get('status', '')}",
+        "",
+        "| 基本面因子（派別） | 有效期數 | 平均 Rank IC | IC 標準差 | ICIR | t 值 | p 值 | 正 IC 占比 | 建議乘數 | 客觀判讀 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for r in sc.get("factors") or []:
+        L.append(
+            f"| **{r['label']}** | {r['periods']} | {na(r['mean_ic'])} | {na(r['ic_std'])} "
+            f"| {na(r['icir'])} | {na(r['t_stat'])} | {na(r['p_value'])} | {na(r['pos_ic_rate_pct'], '%')} "
+            f"| {r['weight_multiplier']:.2f}x | {r['verdict']} |"
+        )
+    L += ["", f"※ {sc.get('disclaimer', DISCLAIMER)}"]
+    return "\n".join(L)
+
+
 # ── 五、Markdown 格式化（嚴格零 LaTeX、零買賣禁語） ───────────────────────────
 
 def format_debate_markdown(res: dict[str, Any]) -> str:
@@ -890,10 +1195,12 @@ def format_debate_markdown(res: dict[str, Any]) -> str:
         "## 二、正方論證（成長與護城河派）",
     ]
     for it in res["bull_case"]:
-        L.append(f"- `[{it['tag']}]` {it['point']} *（來源：{it['cite']}）*")
+        eid = f"[{it['id']}] " if it.get("id") else ""
+        L.append(f"- {eid}`[{it['tag']}]` {it['point']} *（來源：{it['cite']}）*")
     L += ["", "## 三、反方論證（空頭排雷與價值懷疑派）"]
     for it in res["bear_case"]:
-        L.append(f"- `[{it['tag']}]` {it['point']} *（來源：{it['cite']}）*")
+        eid = f"[{it['id']}] " if it.get("id") else ""
+        L.append(f"- {eid}`[{it['tag']}]` {it['point']} *（來源：{it['cite']}）*")
     L += ["", "## 四、事前驗屍（Pre-Mortem：1 年後若不如預期，最可能怎麼發生？）"]
     for pm in res["pre_mortem"]:
         L.append(f"- {pm}")
@@ -1017,11 +1324,17 @@ def main(argv=None):
     p_led.add_argument("--notes", type=str, default="")
     p_led.add_argument("--format", choices=["markdown", "json"], default="markdown")
 
+    p_sc = sub.add_parser("scorecard", help="因子與論點 Spearman Rank IC 計分卡")
+    p_sc.add_argument("--format", choices=["markdown", "json"], default="markdown")
+
     a = ap.parse_args(argv)
     store = Store()
     if a.cmd == "debate":
         res = stock_debate(store, a.code)
         print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_debate_markdown(res))
+    elif a.cmd == "scorecard":
+        res = compute_ic_scorecard(store)
+        print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_scorecard_markdown(res))
     elif a.cmd == "h2h":
         res = head_to_head_debate(store, a.code_a, a.code_b)
         print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_h2h_markdown(res))

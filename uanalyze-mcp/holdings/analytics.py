@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from .data_integrity import adjusted_daily_returns, load_ev_factors
+from .portfolio_hrp import compute_hrp_cvar_analysis
 from .store import Store
 
 
@@ -93,17 +95,22 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
     w_sum = float(raw_w.sum()) or 1.0
     w_norm = raw_w / w_sum  # 歸一化權重（總和 1）
 
-    # 計算各股對數日報酬與簡單日報酬
+    # 計算各股官方除權息／減資／分割還原後簡單日報酬（P1-1：防除權息與分割日被誤計為尾部大跌）
     ret_maps: dict[str, dict[str, float]] = {}
     vols: list[float] = []
     for code in codes:
         cm = close_maps[code]
         ds = sorted(cm)
-        rm = {}
-        for i in range(1, len(ds)):
-            c0, c1 = cm[ds[i - 1]], cm[ds[i]]
-            if c0 > 0 and c1 > 0:
-                rm[ds[i]] = (c1 / c0) - 1.0
+        px_seq = [{"date": d, "close": cm[d]} for d in ds]
+        try:
+            ev_fac = load_ev_factors(store, code)
+        except Exception:
+            ev_fac = {}
+        rm = {
+            d: float(r)
+            for d, r in adjusted_daily_returns(px_seq, ev_fac)
+            if r is not None and math.isfinite(float(r))
+        }
         ret_maps[code] = rm
         recent = [rm[d] for d in sorted(rm)[-60:]]
         v = float(np.std(recent, ddof=1) * math.sqrt(252)) if len(recent) >= 15 else 0.35
@@ -271,6 +278,39 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
 
     orig_w["CASH"] = 0.0
 
+    # 劇本 5（候選 2）：Ledoit-Wolf 協方差收縮 × 階層風險平價 HRP-CVaR95（解決高共振群組重複加權）
+    common_ret_dates = sorted(set.intersection(*(set(ret_maps[c]) for c in codes))) if codes else []
+    hrp_cvar: dict[str, Any] = {"ready": False, "reason": "共同有效交易日不足 20 日"}
+    if len(common_ret_dates) >= 20:
+        try:
+            ret_mat = np.array([[ret_maps[c][d] for c in codes] for d in common_ret_dates], dtype=float)
+            hrp_cvar = compute_hrp_cvar_analysis(
+                ret_mat, codes, names, w_norm, invested_total_pct=w_sum, alpha=0.05
+            )
+        except Exception as exc:
+            hrp_cvar = {"ready": False, "reason": f"階層風險平價計算異常：{exc}"}
+
+    de_corr_preset = {
+        "id": "de_correlate",
+        "label": "分散同向重疊＋留 2 成現金",
+        "plain_label": "分散同向重疊＋留 2 成現金",
+        "desc": "降低同方向高重疊比重並保留 20% 現金安全墊（純歷史試算）",
+        "weights": w_dec,
+    }
+    extra_presets = [de_corr_preset]
+    if hrp_cvar.get("ready") and hrp_cvar.get("weights_hrp_cvar"):
+        extra_presets.append({
+            "id": "hrp_cvar",
+            "label": "階層風險平價（HRP-CVaR）",
+            "plain_label": "依風險分組平均分配",
+            "desc": (
+                f"以 Ledoit-Wolf 收縮協方差（δ={hrp_cvar['shrinkage_delta']:.2f}）與階層聚類 CVaR95 "
+                "自動壓制高共振群組重複加權（純歷史尾部風險試算）"
+            ),
+            "plain_desc": "把走勢常一起漲跌的同類股先歸成同一組，避免重押同方向（純歷史試算）",
+            "weights": hrp_cvar["weights_hrp_cvar"],
+        })
+
     return {
         "eligible_count": n,
         "total_count": len(rows),
@@ -287,11 +327,13 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
         "edges": edges[:20],
         "risk_contrib": risk_contrib,
         "theme_clusters": theme_clusters,
+        "hrp_cvar": hrp_cvar,
         "replay_meta": {
             "crash_from": crash_from,
             "crash_dd_pct": round(max_dd * 100, 1),
             "total_days": len(valid_dates),
-            "extra_preset": {"id": "de_correlate", "label": "分散同向重疊＋留 2 成現金", "desc": "降低同方向高重疊比重並保留 20% 現金安全墊（純歷史試算）", "weights": w_dec},
+            "extra_preset": de_corr_preset,
+            "extra_presets": extra_presets,
         },
     }
 

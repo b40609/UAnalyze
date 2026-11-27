@@ -79,3 +79,44 @@ SOFTWARE.
 
 - **Apache ECharts**: bundled tree-shaken offline build in `uanalyze-mcp/holdings/vendor/echarts-charts.min.js` (Apache License 2.0).
 - **TradingView Lightweight Charts**: standalone build in `uanalyze-mcp/holdings/vendor/lightweight-charts.standalone.min.js` (Apache License 2.0).
+
+---
+
+## 4. dgunning/edgartools (MIT License)
+
+- **Source**: https://github.com/dgunning/edgartools
+- **Used in**:
+  - `uanalyze-mcp/holdings/us_supply_chain.py` (optional SEC EDGAR XBRL Presentation Linkbase and business-segment revenue extraction; graceful fallback to official SEC `companyfacts` JSON when offline or uninstalled)
+
+```text
+MIT License
+
+Copyright (c) 2022-present Dwight Gunning <dgunning@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 5. Clean-Room Methodology References (No Code Copied)
+
+The following open-source projects served strictly as architectural and mathematical references for clean-room implementations in UAnalyze:
+- **skfolio/skfolio** (BSD-3-Clause): Hierarchical Risk Parity (HRP) with CVaR tail-risk allocation and Ledoit-Wolf covariance shrinkage concepts, re-implemented from scratch in `uanalyze-mcp/holdings/portfolio_hrp.py`.
+- **TauricResearch/TradingAgents** (Apache-2.0): EvidenceStore `[e#]` citation ID binding design, re-implemented in `uanalyze-mcp/holdings/debate.py` and `uanalyze-mcp/holdings/research_lab.py`.
+- **virattt/ai-hedge-fund** (MIT): Analyst / factor Spearman Rank IC scorecard concept, re-implemented in `uanalyze-mcp/holdings/research_lab.py`.

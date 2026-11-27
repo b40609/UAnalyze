@@ -219,7 +219,7 @@ table.rtable tr.clk{cursor:pointer}table.rtable tr.clk:hover{background:var(--ra
 .sb-sliders{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 14px;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .sb-sl{display:flex;flex-direction:column;gap:3px;font-size:12px}
 .sb-slh{display:flex;justify-content:space-between;align-items:center;gap:6px}
-.sb-sl input[type=range]{width:100%;accent-color:var(--accent);margin:0}
+.sb-sl input[type=range]{width:100%;accent-color:var(--accent);margin:0;font-size:16px}
 /* 2026 A+B+C 旗艦主舞台：共振網路圖、雙層水下回撤沙盒、多代理投委會紅藍軍辯論 */
 .theme-strip{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 12px}
 .theme-pill{display:inline-block;padding:6px 10px;border-radius:8px;border:1px solid rgba(184,56,42,.32);background:rgba(184,56,42,.07);font-size:12px;line-height:1.5;color:var(--text)}
@@ -730,8 +730,12 @@ function sandboxChartSvg(dates, oEq, sEq, oDd, sDd, plain = false) {
 
 function allSandboxPresets(sb, an) {
   const base = (sb.presets || []).slice();
-  const extra = an && an.replay_meta && an.replay_meta.extra_preset;
-  if (extra && !base.some(p => p.id === extra.id)) base.push(extra);
+  const extras = (an && an.replay_meta && Array.isArray(an.replay_meta.extra_presets))
+    ? an.replay_meta.extra_presets
+    : ((an && an.replay_meta && an.replay_meta.extra_preset) ? [an.replay_meta.extra_preset] : []);
+  extras.forEach(extra => {
+    if (extra && !base.some(p => p.id === extra.id)) base.push(extra);
+  });
   return base;
 }
 
@@ -746,9 +750,15 @@ function sandboxBlock(sb, an) {
     </div>`).join('')}</div>`;
   const winBtns = [['all', '近 2 年'], ['1y', '近 1 年'], ['6m', '近 6 月'], ['crash', '最近急跌段']].map(([id, lbl]) =>
     `<button type="button" data-win="${id}" aria-pressed="${sbWindow === id}">${lbl}</button>`).join('');
+  const hrp = an && an.hrp_cvar && an.hrp_cvar.ready ? an.hrp_cvar : null;
+  const fmtNegPct = v => (v == null || Number.isNaN(Number(v))) ? '—' : `-${fmt(v, 2)}%`;
+  const hrpHtml = hrp ? `<div style="margin:6px 0 10px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--raised);font-size:12px;color:var(--text2)">
+      <b>階層風險平價（HRP-CVaR95 × Ledoit-Wolf 收縮 δ=${fmt(hrp.shrinkage_delta, 2)}，共 ${hrp.aligned_days} 個共同交易日，含除權息還原）</b>：原配置單日最差 5% 尾部平均跌幅 <b>${fmtNegPct(hrp.orig_metrics && hrp.orig_metrics.daily_cvar95_pct)}</b>（有效押注 ${fmt(hrp.orig_metrics && hrp.orig_metrics.effective_bets, 1)} 檔）→ HRP-CVaR <b>${fmtNegPct(hrp.hrp_cvar_metrics && hrp.hrp_cvar_metrics.daily_cvar95_pct)}</b>（有效押注 ${fmt(hrp.hrp_cvar_metrics && hrp.hrp_cvar_metrics.effective_bets, 1)} 檔；${(hrp.clusters || []).map(c => `群${c.cluster_id}[${c.names.slice(0, 3).map(esc).join('、')}${c.count > 3 ? '…' : ''}] ${fmt(c.orig_weight_pct, 0)}%→${fmt(c.hrp_weight_pct, 0)}%`).join(' ｜ ')}）。
+    </div>` : '';
   return `<div class="rv-card" id="sb-card">
     <h3>歷史調倉試算沙盒</h3>
     <p class="rv-sub">以真實日 K（${esc(sb.from)} ～ ${esc(sb.to)}，涵蓋上市櫃 ${fmt(sb.covered_weight, 1)}%）即時重播「目前配置（灰虛線）vs 調整後（藍實線）」淨值與水下回撤；未配滿比重自動視為現金。純歷史模擬，非未來報酬保證。</p>
+    ${hrpHtml}
     <div class="sb-bar-row">
       <div class="sb-presets" id="sb-presets" style="margin:0">${presets.map(p => `<button type="button" data-pre="${esc(p.id)}" class="${sbActivePreset === p.id ? 'on' : ''}" title="${esc(p.desc)}">${esc(p.label)}</button>`).join('')}</div>
       <div class="seg" id="sb-wins" role="group" aria-label="回測區間">${winBtns}</div>
@@ -1002,7 +1012,7 @@ function renderPlainReview(el, rv, an) {
       <summary>回頭試算：如果換個比重，過去最慘會少跌多少？</summary>
       <div class="pl-fold-body">
         <p class="rv-sub" id="pl-sb-sum" style="margin-bottom:8px"></p>
-        <div class="sb-presets" id="sb-presets">${presets.map(p => `<button type="button" data-pre="${esc(p.id)}" class="${sbActivePreset === p.id ? 'on' : ''}">${esc(p.label)}</button>`).join('')}</div>
+        <div class="sb-presets" id="sb-presets">${presets.map(p => `<button type="button" data-pre="${esc(p.id)}" class="${sbActivePreset === p.id ? 'on' : ''}" title="${esc(p.plain_desc || p.desc || '')}">${esc(p.plain_label || p.label)}</button>`).join('')}</div>
         <div class="pl-kpis" id="sb-kpis"></div>
         <div class="sb-chart" id="sb-chart"></div>
       </div>

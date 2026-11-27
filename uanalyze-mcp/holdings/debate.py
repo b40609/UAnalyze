@@ -191,27 +191,48 @@ def build_data_draft(
     cls = (c.get("lynch") or {}).get("class") or "未分類"
     ind = rev.get("industry") or ("興櫃" if row.get("market") == "esb" else "未分類")
 
+    # 建置免 LLM 數據初稿之確定性 EvidenceStore（依 public_only 隔離私有欄位）
+    draft_ev_src = {
+        "close": _mv(m, "close") or c.get("close"),
+        "pe": _mv(m, "pe") or (c.get("pe_pos") or {}).get("current"),
+        "pb": _mv(m, "pb") or (c.get("pb_pos") or {}).get("current"),
+        "revenue": rev,
+        "fin_market": c.get("fin_market") or {},
+        "fin": fin,
+        "dcf": ({k: v for k, v in dcf.items() if k != "consensus_cagr"} if public_only else dcf),
+    }
+    draft_ev_store = build_evidence_store(draft_ev_src, public_only=public_only)
+    ev_id_by_field = {it["field"]: it["id"] for it in draft_ev_store}
+
     bull, bear = [], []
     used_ua_consensus = False
     if rev.get("cum_yoy") is not None and rev["cum_yoy"] > 0:
-        bull.append({"point": f"累計月營收年增 {rev['cum_yoy']:+.1f}%，營收動能維持擴張", "cite": f"公開月營收 {rev.get('date') or ''}"})
+        eid = ev_id_by_field.get("cum_yoy")
+        etag = f" [{eid}]" if eid else ""
+        bull.append({"point": f"累計月營收年增 {rev['cum_yoy']:+.1f}%，營收動能維持擴張{etag}", "cite": f"公開月營收 {rev.get('date') or ''}", **({"evidence_ids": [eid]} if eid else {})})
     elif rev.get("cum_yoy") is not None and rev["cum_yoy"] < 0:
-        bear.append({"point": f"累計月營收年減 {rev['cum_yoy']:+.1f}%，成長動能轉弱", "cite": f"公開月營收 {rev.get('date') or ''}"})
+        eid = ev_id_by_field.get("cum_yoy")
+        etag = f" [{eid}]" if eid else ""
+        bear.append({"point": f"累計月營收年減 {rev['cum_yoy']:+.1f}%，成長動能轉弱{etag}", "cite": f"公開月營收 {rev.get('date') or ''}", **({"evidence_ids": [eid]} if eid else {})})
 
     if (not public_only) and dcf.get("implied") is not None and dcf.get("consensus_cagr") is not None:
         gap = round(dcf["consensus_cagr"] - dcf["implied"], 1)
+        eids = [x for x in (ev_id_by_field.get("implied_g"), ev_id_by_field.get("consensus_cagr")) if x]
+        etag = (" " + "".join(f"[{x}]" for x in eids)) if eids else ""
         if gap >= 10:
-            bull.append({"point": f"反推 DCF 隱含成長僅 {dcf['implied']}%，明顯低於法人預估 {dcf['consensus_cagr']}%", "cite": "反推 DCF 模型"})
+            bull.append({"point": f"反推 DCF 隱含成長僅 {dcf['implied']}%，明顯低於法人預估 {dcf['consensus_cagr']}%{etag}", "cite": "反推 DCF 模型", **({"evidence_ids": eids} if eids else {})})
             used_ua_consensus = True
         elif gap <= -10:
-            bear.append({"point": f"股價隱含成長 {dcf['implied']}% 高於法人預估 {dcf['consensus_cagr']}%，估值容錯率偏低", "cite": "反推 DCF 模型"})
+            bear.append({"point": f"股價隱含成長 {dcf['implied']}% 高於法人預估 {dcf['consensus_cagr']}%，估值容錯率偏低{etag}", "cite": "反推 DCF 模型", **({"evidence_ids": eids} if eids else {})})
             used_ua_consensus = True
 
     if fcf.get("fcf") is not None:
+        eids = [x for x in (ev_id_by_field.get("fcf_ttm_yi"), ev_id_by_field.get("fcf_conversion")) if x]
+        etag = (" " + "".join(f"[{x}]" for x in eids)) if eids else ""
         if fcf["fcf"] > 0:
-            bull.append({"point": f"近四季自由現金流為正（轉化率 {fcf.get('conversion')}%），獲利有真實現金支撐", "cite": f"MOPS 季財報 {fin.get('quarter') or ''}"})
+            bull.append({"point": f"近四季自由現金流為正（轉化率 {fcf.get('conversion')}%），獲利有真實現金支撐{etag}", "cite": f"MOPS 季財報 {fin.get('quarter') or ''}", **({"evidence_ids": eids} if eids else {})})
         else:
-            bear.append({"point": f"近四季自由現金流為負（{fcf['fcf'] / 1e5:.1f} 億），持續消耗現金或高資本支出", "cite": f"MOPS 季財報 {fin.get('quarter') or ''}"})
+            bear.append({"point": f"近四季自由現金流為負（{fcf['fcf'] / 1e5:.1f} 億），持續消耗現金或高資本支出{etag}", "cite": f"MOPS 季財報 {fin.get('quarter') or ''}", **({"evidence_ids": eids} if eids else {})})
 
     if "警戒" in (cyc.get("stage") or ""):
         bear.append({"point": f"存貨循環亮起「{cyc['stage']}」（{cyc.get('basis', '')}）", "cite": f"MOPS 季財報 {fin.get('quarter') or ''}"})
@@ -265,6 +286,7 @@ def build_data_draft(
         "key_debate": key_debate,
         "bull": bull[:3],
         "bear": bear[:3],
+        "evidence_store": draft_ev_store,
         "risk_officer": {"verdict": "依公開財報與走勢條件追蹤", "note": risk_note, "cite": "跨持股風險分解"},
         "the_crux": {
             "metric": "下季財報毛利率、自由現金流與月營收年增方向",
@@ -367,6 +389,122 @@ _NUM_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])([+-]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)\s*(%|倍|元|億|萬|張|bps|百分點|點)"
 )
 _NEG_CUE_RE = re.compile(r"(?:年減|季減|月減|下滑|減少|下跌|虧損|負值|賣超|低於|跌破|倒退|縮減|減幅)\s*$")
+_EVIDENCE_ID_RE = re.compile(r"\[?(e\d+)\]?", re.IGNORECASE)
+# 支援單一或多個括號清單形式：[e1]、[e1, e2]、【e3】、(e4)、（e5、e6）
+_BRACKET_EVIDENCE_GROUP_RE = re.compile(r"[\[\【\(\（]\s*(e\d+(?:\s*[,，、;\s]\s*e\d+)*)\s*[\]\】\)\）]", re.IGNORECASE)
+_SINGLE_EID_RE = re.compile(r"\b(e\d+)\b", re.IGNORECASE)
+
+
+def build_evidence_store(source: dict[str, Any], *, public_only: bool = False) -> list[dict[str, Any]]:
+    """建置 TradingAgents 1.0 風格之 EvidenceStore（穩定編號 e1, e2...），供紅藍軍強綁定溯源。
+
+    每條證據明確標示 source_tier（公開官方為 public_official；含法人預估者為 ua_private_data），
+    確保對外分享執行 strip_non_public 時不會外流任何私有共識數據。
+    """
+    items: list[dict[str, Any]] = []
+
+    def _add(field: str, label: str, val: Any, unit: str, tier: str = TIER_PUBLIC) -> None:
+        if val is None or isinstance(val, bool):
+            return
+        if public_only and tier != TIER_PUBLIC:
+            return
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            return
+        if fv != fv:
+            return
+        eid = f"e{len(items) + 1}"
+        disp = f"{fv:+.1f}" if (unit in ("%", "點") and field.endswith(("yoy", "pp", "chg"))) else f"{fv:g}"
+        items.append({
+            "id": eid,
+            "field": field,
+            "label": label,
+            "value": round(fv, 4),
+            "unit": unit,
+            "text": f"[{eid}] {label} {disp}{unit}",
+            "source_tier": tier,
+        })
+
+    _add("close", "最新收盤價", source.get("close"), "元")
+    fm = source.get("fin_market") if isinstance(source.get("fin_market"), dict) else {}
+    fin = source.get("fin") if isinstance(source.get("fin"), dict) else {}
+    fcf = fin.get("fcf") if isinstance(fin.get("fcf"), dict) else {}
+    rev = source.get("revenue") if isinstance(source.get("revenue"), dict) else {}
+    dcf = source.get("dcf") if isinstance(source.get("dcf"), dict) else {}
+    pe_pos = source.get("pe_pos") if isinstance(source.get("pe_pos"), dict) else {}
+    pb_pos = source.get("pb_pos") if isinstance(source.get("pb_pos"), dict) else {}
+
+    _add("pe", "本益比 PE", pe_pos.get("current") if pe_pos.get("current") is not None else source.get("pe"), "倍")
+    _add("pb", "股價淨值比 PB", pb_pos.get("current") if pb_pos.get("current") is not None else source.get("pb"), "倍")
+    _add("cum_yoy", "累計月營收年增", rev.get("cum_yoy"), "%")
+    _add("rev_yoy", "最新單月營收年增", rev.get("yoy"), "%")
+    _add("gross_margin_q", "單季毛利率", fm.get("gross_margin_q"), "%")
+    _add("gm_yoy_pp", "毛利率年增減", fm.get("gm_yoy_pp"), "點")
+    _add("op_margin_q", "單季營益率", fm.get("op_margin_q"), "%")
+    _add("om_yoy_pp", "營益率年增減", fm.get("om_yoy_pp"), "點")
+    _add("roe_ttm_pct", "近四季 ROE", fm.get("roe_ttm_pct"), "%")
+    _add("roic_approx_pct", "ROIC 近似值", fm.get("roic_approx_pct"), "%")
+    _add("core_purity_pct", "本業獲利純度", fm.get("core_purity_pct"), "%")
+    _add("f_score", "Piotroski F-Score", fm.get("f_score"), "分")
+    _add("fcf_ttm_yi", "近四季自由現金流", round(float(fcf["fcf"]) / 1e5, 2) if fcf.get("fcf") is not None else None, "億")
+    _add("fcf_conversion", "自由現金流轉化率", fcf.get("conversion"), "%")
+    _add("implied_g", "反推 5 年隱含成長率", dcf.get("implied"), "%")
+    if dcf.get("consensus_cagr") is not None:
+        _add("consensus_cagr", "法人預估 5 年成長率", dcf.get("consensus_cagr"), "%", tier=TIER_UA_DATA)
+    return items
+
+
+def audit_evidence_citations(debate_obj: dict[str, Any], dossier: dict[str, Any]) -> dict[str, Any]:
+    """稽核紅藍軍辯論輸出中的 [e#] 證據引用：抓出幽靈 ID（未登錄於 _evidence_store）與缺引用數值條目。"""
+    ev_list = dossier.get("_evidence_store") if isinstance(dossier.get("_evidence_store"), list) else []
+    valid_ids = {str(x.get("id") or "").lower() for x in ev_list if isinstance(x, dict) and x.get("id")}
+    cited_ids: list[str] = []
+    unknown_ids: list[str] = []
+    missing_citation_items = 0
+
+    def _scan_text(txt: str, item_eids: Any = None) -> tuple[bool, bool]:
+        found: list[str] = []
+        for grp in _BRACKET_EVIDENCE_GROUP_RE.finditer(txt):
+            for sm in _SINGLE_EID_RE.finditer(grp.group(1)):
+                found.append(sm.group(1).lower())
+        if isinstance(item_eids, list):
+            for raw_id in item_eids:
+                m = _EVIDENCE_ID_RE.fullmatch(str(raw_id or "").strip())
+                if m:
+                    found.append(m.group(1).lower())
+        for eid in found:
+            if eid in valid_ids:
+                if eid not in cited_ids:
+                    cited_ids.append(eid)
+            elif eid not in unknown_ids:
+                unknown_ids.append(eid)
+        has_num = bool(_NUM_TOKEN_RE.search(txt))
+        return bool(found), has_num
+
+    for k in ("stance", "key_debate", "industry_position", "competitive_threats", "bear_rebuttal_note"):
+        for s in _iter_strings(debate_obj.get(k)):
+            _scan_text(s)
+    for side in ("bull", "bear"):
+        for item in debate_obj.get(side) or []:
+            if not isinstance(item, dict):
+                continue
+            combined = f"{item.get('point') or ''} {item.get('cite') or ''}"
+            has_cit, has_num = _scan_text(combined, item.get("evidence_ids"))
+            if valid_ids and has_num and not has_cit:
+                missing_citation_items += 1
+    for block_k in ("risk_officer", "the_crux", "plain"):
+        for s in _iter_strings(debate_obj.get(block_k)):
+            _scan_text(s)
+
+    return {
+        "ok": len(unknown_ids) == 0,
+        "available_count": len(valid_ids),
+        "cited_count": len(cited_ids),
+        "cited_ids": cited_ids,
+        "unknown_ids": unknown_ids,
+        "missing_citation_items": missing_citation_items,
+    }
 
 
 def _collect_numbers_from_obj(obj: Any, out: set[float]) -> None:
@@ -512,10 +650,16 @@ def build_debate_dossier(card: dict[str, Any], max_chars: int = 12000) -> dict[s
     def _size(obj: dict[str, Any]) -> int:
         return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
-    # 先放入不可省略的最小核心識別
+    # 先放入不可省略的最小核心識別與預編 EvidenceStore（納入 max_chars 字元預算，絕不超標）
     for core_k in ("code", "name", "market", "industry", "close"):
         if core_k in card and card[core_k] is not None:
             dossier[core_k] = card[core_k]
+    ev_preview = build_evidence_store(card)
+    if ev_preview:
+        cand_ev = dict(dossier)
+        cand_ev["_evidence_store"] = ev_preview
+        if _size(cand_ev) <= max_chars:
+            dossier["_evidence_store"] = ev_preview
 
     for k in ordered_keys:
         if k in dossier or k not in card or card[k] is None:
@@ -547,6 +691,17 @@ def build_debate_dossier(card: dict[str, Any], max_chars: int = 12000) -> dict[s
 
     if omitted:
         dossier["_omitted_fields"] = omitted
+    # 僅保留實際存在於最終 dossier 欄位的證據項目（避免指向已省略欄位）
+    ev_final = build_evidence_store(dossier)
+    if ev_final:
+        cand_final = dict(dossier)
+        cand_final["_evidence_store"] = ev_final
+        if _size(cand_final) <= max_chars:
+            dossier["_evidence_store"] = ev_final
+        else:
+            dossier.pop("_evidence_store", None)
+    else:
+        dossier.pop("_evidence_store", None)
     return dossier
 
 
@@ -598,7 +753,8 @@ def run_debate_for_code(
     common_rules = (
         f"{DATA_ONLY_CLAUSE}\n"
         "嚴禁使用買進、賣出、目標價、停損價、加碼、減碼、續抱、出清等推介禁語；"
-        "嚴禁編造 JSON 卷宗以外的數字；凡引用第三方 AI 摘要（ua_extras）須明標「未核實第三方觀點」；"
+        "嚴禁編造 JSON 卷宗以外的數字；凡引用 _evidence_store 中的量化事實，請於論點或 cite 標註對應 [e#] 編號（嚴禁虛構不存在的 [e#]）；"
+        "凡引用第三方 AI 摘要（ua_extras）須明標「未核實第三方觀點」；"
         "凡 _mandatory_risk_flags 存在硬數據紅燈，風控長與不確定性不得予以淡化。\n"
     )
 
@@ -697,10 +853,19 @@ def run_debate_for_code(
     out["source_tier"] = _infer_dossier_source_tier(dossier)
     out["asof"] = dt.date.today().isoformat()
     audit_res = audit_debate_numbers(out, dossier)
+    ev_audit = audit_evidence_citations(out, dossier)
     out["number_audit"] = audit_res
+    out["evidence_audit"] = ev_audit
+    if dossier.get("_evidence_store"):
+        out["evidence_store"] = dossier["_evidence_store"]
+    warnings: list[str] = []
     if not audit_res["ok"]:
         preview = ", ".join(audit_res["ungrounded_numbers"][:5])
-        out["number_audit_warning"] = f"⚠ 含未對帳數字（共 {len(audit_res['ungrounded_numbers'])} 筆：{preview}），須回查原始財報與卷宗確認"
+        warnings.append(f"含未對帳數字（共 {len(audit_res['ungrounded_numbers'])} 筆：{preview}）")
+    if not ev_audit["ok"]:
+        warnings.append(f"含不存在之幽靈證據編號（{', '.join(ev_audit['unknown_ids'][:5])}）")
+    if warnings:
+        out["number_audit_warning"] = f"⚠ {'；'.join(warnings)}，須回查原始財報與卷宗確認"
     assert_clean_debate(out)
     if save:
         all_d = load_debates(debates_path)
