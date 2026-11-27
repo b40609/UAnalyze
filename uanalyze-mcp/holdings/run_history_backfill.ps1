@@ -1,5 +1,6 @@
 ﻿# 每晚 22:30 分批回補全歷史公開資料（日 K 回溯到上市 2004-02-11／上櫃 2007-04-23、月營收到 2005-01、財報實際上傳日、2004～2006 除權息係數）。
 # 全部遇錯即停、下次從斷點續跑；補完後每晚只做幾次檢查就結束。只連 TWSE／TPEx／MOPS 官方公開資料，不碰優分析。
+# 申報日走 doc.twse.com.tw，主機約每分鐘 12 次上限（2026-11-28 實測），程式端 6 秒一次；兩段合計 900 次約 90 分鐘。
 # 手動執行：pwsh -NoProfile -File uanalyze-mcp\holdings\run_history_backfill.ps1
 # 結束碼：0 全部成功；2 至少一段有抓取錯誤（詳見 private\data\history_backfill.log，下次會自動續跑）
 $ErrorActionPreference = 'Continue'
@@ -18,8 +19,8 @@ $steps = @(
     @{ name = 'adj';            args = @('--backfill-adj') },
     @{ name = 'quotes';         args = @('--backfill-quotes', '--max-days', '250') },
     @{ name = 'revenue';        args = @('--backfill-revenue', '--max-requests', '40') },
-    @{ name = 'filing_core';    args = @('--backfill-filing-dates', '--max-requests', '200') },
-    @{ name = 'filing_all';     args = @('--backfill-filing-dates', '--all-market', '--max-requests', '200') }
+    @{ name = 'filing_core';    args = @('--backfill-filing-dates', '--max-requests', '300') },
+    @{ name = 'filing_all';     args = @('--backfill-filing-dates', '--all-market', '--max-requests', '600') }
 )
 $final = 0
 foreach ($s in $steps) {

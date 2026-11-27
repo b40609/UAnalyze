@@ -568,6 +568,87 @@ def dataclasses_asdict(obj):
     return dataclasses.asdict(obj)
 
 
+def test_7_filing_backfill_throttle_and_budget() -> None:
+    """首跑實測回歸：電子書「查詢過量」限流頁要能辨識並暫停重試；近兩年 7 天內不重抓；已結束年度查無資料也記已抓。"""
+    import public_data as pd_mod
+    from holdings import fundamentals as fn_mod
+
+    assert pd_mod.HOST_MIN_INTERVAL["doc.twse.com.tw"] >= 5.0, "doc.twse.com.tw 實測每分鐘約 12 次上限，間隔不得低於 5 秒"
+
+    class _ThrottledHttp:
+        def __init__(self):
+            self.invalidated = []
+
+        def fetch(self, url, ttl=None):
+            return "<html><body>查詢過量，請稍後再查詢!</body></html>".encode("big5"), {"url": url}
+
+        def invalidate(self, url):
+            self.invalidated.append(url)
+
+    th = _ThrottledHttp()
+    try:
+        pd_mod.PublicData(http=th).stock_ebook_filing_dates("2330", 110)
+        raise AssertionError("限流頁應拋錯")
+    except pd_mod.PublicDataError as e:
+        assert "查詢過量" in str(e) and len(th.invalidated) == 1
+
+    today = dt.date(2026, 11, 28)  # 民國 115；113 年（含）以前為已結束年度
+
+    class _Pd:
+        def __init__(self, throttle_first=0, throttle_always=False, empty_years=()):
+            self.calls = []
+            self.throttle_left = throttle_first
+            self.throttle_always = throttle_always
+            self.empty_years = set(empty_years)
+
+        def stock_ebook_filing_dates(self, code, ry):
+            self.calls.append((code, ry))
+            if self.throttle_always or self.throttle_left > 0:
+                self.throttle_left -= 1
+                raise pd_mod.PublicDataError("證交所電子書查詢過量（限流），已清除快取：mock")
+            if ry in self.empty_years:
+                return [], {}
+            return [{"code": code, "date": f"{ry + 1911}Q3", "filed_date": f"{ry + 1911}-11-12", "src": "mock"}], {}
+
+    quiet = lambda *_: None  # noqa: E731
+
+    # 遇限流先暫停重試一次，成功就照常寫入、不記錯
+    slept = []
+    pd1 = _Pd(throttle_first=1)
+    r1 = fn_mod.sync_fin_filing_dates(Store(":memory:"), codes=["2330"], years=1, today=today, pd=pd1, sleep=slept.append, log=quiet)
+    assert slept == [65.0] and not r1["errors"] and r1["total_rows_written"] == 1 and len(pd1.calls) == 2, r1
+
+    # 重試後仍被擋：停止本批、只記一筆錯，不再對後面的代號連打
+    slept2 = []
+    pd2 = _Pd(throttle_always=True)
+    r2 = fn_mod.sync_fin_filing_dates(Store(":memory:"), codes=["2330", "3017"], years=3, today=today, pd=pd2,
+                                      sleep=slept2.append, log=quiet)
+    assert r2["stopped_early"] is True and len(r2["errors"]) == 1 and len(pd2.calls) == 2 and slept2 == [65.0], r2
+
+    # 已結束年度查無資料（當年未上市）記為已抓；近兩年 7 天內不重抓，超過 7 天才重抓
+    st3 = Store(":memory:")
+    pd3 = _Pd(empty_years={113})
+    fn_mod.sync_fin_filing_dates(st3, codes=["2330"], years=3, today=today, pd=pd3, sleep=slept.append, log=quiet)
+    assert sorted(ry for _, ry in pd3.calls) == [113, 114, 115]
+    assert st3.fetched("filing_y", "2330", "113") and st3.fetched("filing_recent", "2330", "115")
+    pd3b = _Pd()
+    r3b = fn_mod.sync_fin_filing_dates(st3, codes=["2330"], years=3, today=today, pd=pd3b, sleep=slept.append, log=quiet)
+    assert pd3b.calls == [] and r3b["skipped_requests"] == 3, f"同一天第二次跑不應重抓任何年度：{pd3b.calls}"
+    pd3c = _Pd()
+    fn_mod.sync_fin_filing_dates(st3, codes=["2330"], years=3, today=today + dt.timedelta(days=8), pd=pd3c,
+                                 sleep=slept.append, log=quiet)
+    assert sorted(ry for _, ry in pd3c.calls) == [114, 115], f"超過 7 天只重抓近兩年：{pd3c.calls}"
+
+    # 預算不被近兩年吃光：3 檔已補完歷史後，max_requests=2 下一晚仍要推進到第 4 檔
+    st4 = Store(":memory:")
+    fn_mod.sync_fin_filing_dates(st4, codes=["1101", "1102", "1103"], years=3, today=today, pd=_Pd(), sleep=slept.append, log=quiet)
+    pd4 = _Pd()
+    fn_mod.sync_fin_filing_dates(st4, codes=["1101", "1102", "1103", "1104"], years=3, today=today + dt.timedelta(days=1),
+                                 pd=pd4, max_requests=2, sleep=slept.append, log=quiet)
+    assert pd4.calls and all(c == "1104" for c, _ in pd4.calls), f"應直接推進到未補的 1104：{pd4.calls}"
+    print("PASS test_7_filing_backfill_throttle_and_budget")
+
+
 if __name__ == "__main__":
     test_1_schema_migration_and_consensus_radar()
     test_2_sim_engine_pit_and_event_study()
@@ -575,4 +656,5 @@ if __name__ == "__main__":
     test_4_local_server_and_share_isolation()
     test_5_redteam_p1_regressions()
     test_6_review_p2_regressions()
-    print("\nALL 6/6 UANALYZE 6.0 FULL SUITE TESTS PASSED!")
+    test_7_filing_backfill_throttle_and_budget()
+    print("\nALL 7/7 UANALYZE 6.0 FULL SUITE TESTS PASSED!")

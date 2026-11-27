@@ -42,10 +42,11 @@ ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
                  "data.gov.tw", "ws.ndc.gov.tw", "openapi.taifex.com.tw",
                  "home.treasury.gov", "cdn.cboe.com", "data.sec.gov"}
 # www.twse.com.tw 常見說法是每 5 秒不超過 3 次【待驗證】，這裡取更保守的 3 秒一次。
-# doc.twse.com.tw：證交所電子書申報查詢，採保守 2.5 秒一次。
+# doc.twse.com.tw：證交所電子書申報查詢。2026-11-28 實測 2.5 秒一次時第 13 次起回「查詢過量，請稍後再查詢!」，
+# 夜間批次呈「成功 12 次、被擋 12 次」交替（約每分鐘 12 次上限），改 6 秒一次（每分鐘 10 次）留餘裕。
 # 富邦 e01（MoneyDJ）分點頁：個人低頻讀取，3 秒一次。
 # data.sec.gov：SEC Fair Access Policy 上限 10 req/s，這裡取保守 0.25 秒一次。
-HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "doc.twse.com.tw": 2.5,
+HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "doc.twse.com.tw": 6.0,
                      "fubon-ebrokerdj.fbs.com.tw": 3.0,
                      "data.gov.tw": 1.0, "ws.ndc.gov.tw": 1.0, "openapi.taifex.com.tw": 1.5,
                      "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5, "data.sec.gov": 0.25}
@@ -778,6 +779,10 @@ class PublicData:
         ttl = None if roc_year <= cur_roc - 2 else SNAPSHOT_TTL
         raw, meta = self.http.fetch(url, ttl=ttl)
         html_text = decode_html(raw)
+        # 限流頁（HTTP 200、約 469 bytes，內文「查詢過量，請稍後再查詢!」）：清快取並拋出可辨識的錯誤，讓批次端暫停後重試
+        if "查詢過量" in html_text:
+            self.http.invalidate(url)
+            raise PublicDataError(f"證交所電子書查詢過量（限流），已清除快取：{url}")
         # P2-11：若回應頁既無「證券代號」表頭亦非正式「查無」頁面（疑似限流／錯誤頁），立即清快取並拋錯
         if ("證券代號" not in html_text) and ("查無" not in html_text) and ("沒有符合" not in html_text):
             self.http.invalidate(url)

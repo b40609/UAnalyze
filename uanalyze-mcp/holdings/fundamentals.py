@@ -376,13 +376,35 @@ def sync_fin_filing_dates(
     pd: PublicData | None = None,
     force: bool = False,
     max_requests: int | None = None,
+    recent_refresh_days: int = 7,
+    throttle_backoff_s: float = 65.0,
+    sleep=None,
     log=print,
 ) -> dict[str, Any]:
     """從證交所公開電子書系統（doc.twse.com.tw/server-java/t57sb01）批次同步各股實際財報上傳日期至 fin_filing_dates。
 
     - 若未指定 codes，預設優先同步 16 條細分供應鏈成員（可改傳完整代號清單分批補齊全市場）。
-    - 已結束超過 1 年之歷史民國年以 fetch_log('filing_y', code, roc_year) 永久快取跳過，支援斷點續跑。
+    - 已結束超過 1 年之歷史民國年以 fetch_log('filing_y', code, roc_year) 永久快取跳過，支援斷點續跑；
+      頁面正常但該年沒有財報（例如當年尚未上市）也記為已抓（0 筆），不再每晚重抓。
+    - 近兩年（還會新增季報）以 fetch_log('filing_recent', ...) 記錄抓取日，recent_refresh_days 天內不重抓，
+      避免全市場批次每晚把請求額度花在重抓近兩年、永遠推不到後面的代號。
+    - 遇「查詢過量」限流頁先暫停 throttle_backoff_s 秒重試一次，仍被擋就停止本批（下次續跑）。
     """
+    if sleep is None:
+        import time as _time
+        sleep = _time.sleep
+
+    def _recently_fetched(code_: str, ry_key_: str) -> bool:
+        row = store.db.execute(
+            "SELECT fetched_at FROM fetch_log WHERE kind='filing_recent' AND market=? AND date=?", (code_, ry_key_)
+        ).fetchone()
+        if not row or not row[0]:
+            return False
+        try:
+            return (today - dt.date.fromisoformat(str(row[0])[:10])).days < int(recent_refresh_days)
+        except ValueError:
+            return False
+
     store = store or Store()
     pd = pd or PublicData()
     today = today or dt.date.today()
@@ -410,25 +432,38 @@ def sync_fin_filing_dates(
                 break
             ry_key = str(ry)
             is_settled_year = ry <= cur_roc - 2
-            if (not force) and is_settled_year and store.fetched("filing_y", code, ry_key):
-                skipped += 1
-                continue
+            if not force:
+                if is_settled_year and store.fetched("filing_y", code, ry_key):
+                    skipped += 1
+                    continue
+                if (not is_settled_year) and _recently_fetched(code, ry_key):
+                    skipped += 1
+                    continue
             fetched += 1
-            try:
-                rows, _ = pd.stock_ebook_filing_dates(code, ry)
-            except (PublicDataError, Exception) as e:
-                err_s = str(e)
-                errors.append(f"{code} {ry}: {err_s}")
-                log(f"[filing_dates] {code} 民國 {ry} 抓取失敗：{err_s}")
-                if "過於頻繁" in err_s or "429" in err_s or "10054" in err_s:
-                    stop_early = True
+            rows = None
+            for attempt in (0, 1):
+                try:
+                    rows, _ = pd.stock_ebook_filing_dates(code, ry)
+                    break
+                except (PublicDataError, Exception) as e:
+                    err_s = str(e)
+                    if attempt == 0 and "查詢過量" in err_s:
+                        log(f"[filing_dates] {code} 民國 {ry} 遇查詢過量限流，暫停 {throttle_backoff_s:.0f} 秒後重試一次")
+                        sleep(throttle_backoff_s)
+                        continue
+                    errors.append(f"{code} {ry}: {err_s}")
+                    log(f"[filing_dates] {code} 民國 {ry} 抓取失敗：{err_s}")
+                    if any(k in err_s for k in ("過於頻繁", "查詢過量", "429", "10054")):
+                        stop_early = True
+                    break
+            if rows is None:
+                if stop_early:
                     break
                 continue
+            n = store.upsert("fin_filing_dates", rows) if rows else 0
+            total_rows += n
+            store.mark("filing_y" if is_settled_year else "filing_recent", code, ry_key, n)
             if rows:
-                n = store.upsert("fin_filing_dates", rows)
-                total_rows += n
-                if is_settled_year:
-                    store.mark("filing_y", code, ry_key, n)
                 log(f"[filing_dates] {code} 民國 {ry}：寫入 {n} 季實際上傳日（最新 {rows[-1]['date']} -> {rows[-1]['filed_date']}）")
 
     log(f"[filing_dates] 完成：實抓 {fetched} 次（略過 {skipped} 次），寫入 {total_rows} 筆實際財報公告日")
