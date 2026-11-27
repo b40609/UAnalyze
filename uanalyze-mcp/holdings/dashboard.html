@@ -66,7 +66,7 @@ h2{font-size:15px;font-weight:500;margin:0 0 12px}
 .chip{display:inline-flex;gap:6px;align-items:baseline;height:28px;padding:0 10px;border:1px solid var(--line2);border-radius:8px;background:var(--surface);color:var(--text);font:inherit;font-size:13px;cursor:pointer;transition:background-color .12s var(--ease)}
 .chip:hover{background:var(--raised)}.chip .mut{font-size:12px}
 .toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
-input[type=search]{height:32px;border:1px solid var(--line2);border-radius:8px;padding:0 12px;background:var(--surface);color:var(--text);font:inherit;width:200px}
+input[type=search]{height:34px;border:1px solid var(--line2);border-radius:8px;padding:0 12px;background:var(--surface);color:var(--text);font:16px/1.4 var(--sans);width:200px}
 input[type=search]:focus,button:focus-visible,tr:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .seg{display:inline-flex;border:1px solid var(--line2);border-radius:8px;overflow:hidden}
 .seg button{height:30px;border:0;background:var(--surface);color:var(--text2);padding:0 12px;font:inherit;font-size:13px;cursor:pointer;transition:background-color .15s var(--ease),color .15s var(--ease)}
@@ -107,8 +107,14 @@ table.mini{min-width:0;font-size:12px;margin-top:8px}table.mini th,table.mini td
 table.chk th,table.chk td{white-space:normal;text-align:left;height:auto;padding:5px 6px;line-height:1.5;vertical-align:top}
 table.chk td:first-child{width:20px;padding-left:6px}table.chk td:nth-child(2){white-space:nowrap}
 .srcline{color:var(--muted);font:11px/1.5 var(--mono);word-break:break-all}
-.vmwrap{display:flex;align-items:center;gap:8px;margin-left:auto}
+.vmwrap{display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap}
 .vmwrap .lbl{font-size:12px;color:var(--muted)}
+.priv-btn{height:30px;padding:0 11px;border:1px solid var(--line2);border-radius:8px;background:var(--surface);color:var(--text2);font:500 12px/1 var(--sans);cursor:pointer;transition:background-color .15s var(--ease),color .15s var(--ease),border-color .15s var(--ease)}
+.priv-btn:hover{border-color:var(--accent);color:var(--accent)}
+.priv-btn[aria-pressed="true"]{background:var(--accent-weak);border-color:var(--accent);color:var(--accent)}
+html[data-privacy="1"] .priv-mask{color:transparent!important;text-shadow:none!important;user-select:none;position:relative;display:inline-block;min-width:3.2em}
+html[data-privacy="1"] .priv-mask *{color:transparent!important}
+html[data-privacy="1"] .priv-mask::after{content:"••••";color:var(--muted);position:absolute;inset:0;display:inline-flex;align-items:center;justify-content:center;font-family:var(--mono);letter-spacing:1px;pointer-events:none}
 .badge{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:2px 8px;border-radius:6px;border:1px solid var(--line2);background:var(--raised);color:var(--text2);vertical-align:middle}
 .badge.good{color:var(--down);border-color:rgba(44,118,80,.3);background:rgba(44,118,80,.08)}
 .badge.warn{color:var(--warn);border-color:rgba(154,100,18,.35);background:var(--warn-weak)}
@@ -315,7 +321,7 @@ details.pl-fold[open] summary::after{content:'收合 ▾'}
   input[type=search]{width:100%;max-width:100%}
   input[type=checkbox]{min-height:20px;width:20px;height:20px}
   .seg{flex-wrap:wrap;max-width:100%}
-  .seg button{min-height:38px}
+  .seg button,.priv-btn{min-height:38px}
 }
 @media (max-width:360px){.pl-lamps,.pl-kpis{grid-template-columns:1fr}}
 </style>
@@ -333,6 +339,7 @@ details.pl-fold[open] summary::after{content:'收合 ▾'}
         <button data-vm="standard" aria-pressed="true" title="一般散戶：10 項檢查、估值足球場、反推 DCF 與核心籌碼">標準散戶</button>
         <button data-vm="pro" aria-pressed="false" title="操盤手：全量指標、關鍵分點明細、敏感度矩陣與證偽條件">專業操盤</button>
       </div>
+      <button type="button" class="priv-btn" id="btnPrivacy" aria-pressed="false" title="一鍵遮蔽金額、成本與損益元（保留百分比）">隱私遮蔽</button>
     </div>
   </header>
   <p class="notice" id="notice" hidden></p>
@@ -1251,8 +1258,8 @@ function stats() {
     return;
   }
   $('#stats').innerHTML = `
-    <div class="card"><div class="lbl">總市值</div><div class="big">${fmt(p.total_mv)}</div><div class="sub">元，以 ${DATA.last_trading_day} 收盤計</div></div>
-    <div class="card"><div class="lbl">未實現損益</div><div class="big ${p.total_pnl >= 0 ? 'up' : 'down'}">${p.total_pnl >= 0 ? '+' : ''}${fmt(p.total_pnl)}</div><div class="sub">清單 ${DATA.holdings_asof} 起算</div></div>
+    <div class="card"><div class="lbl">總市值</div><div class="big"><span class="priv-mask">${fmt(p.total_mv)}</span></div><div class="sub">元，以 ${DATA.last_trading_day} 收盤計</div></div>
+    <div class="card"><div class="lbl">未實現損益</div><div class="big ${p.total_pnl >= 0 ? 'up' : 'down'}"><span class="priv-mask">${p.total_pnl >= 0 ? '+' : ''}${fmt(p.total_pnl)}</span></div><div class="sub">清單 ${DATA.holdings_asof} 起算</div></div>
     <div class="card"><div class="lbl">融資部位</div><div class="big">${fmt(p.margin_pct, 1)}%</div><div class="sub">佔總市值</div></div>
     <div class="card"><div class="lbl">前三大</div><div class="big">${fmt(p.top.reduce((s, x) => s + x.weight, 0), 1)}%</div><div class="sub">${p.top.map(x => x.name).join('、')}</div></div>
     ${bars}`;
@@ -1412,7 +1419,7 @@ function open(code) {
       ${modeSwitcher}
       <button class="close" id="close" style="float:none">關閉</button>
     </div>
-    <div class="meta">${r.underlying_of ? `持有 ${esc(r.underlying_of)}（可轉債），以下看標的股　` : ''}比重 ${fmt(r.weight, 1)}%${DATA.mode === 'weights' ? '' : `　損益 ${r.pnl >= 0 ? '+' : ''}${fmt(r.pnl)} 元`}${brokerLink}</div>
+    <div class="meta">${r.underlying_of ? `持有 ${esc(r.underlying_of)}（可轉債），以下看標的股　` : ''}比重 ${fmt(r.weight, 1)}%${DATA.mode === 'weights' ? '' : `　損益 <span class="priv-mask">${r.pnl >= 0 ? '+' : ''}${fmt(r.pnl)}</span> 元`}${brokerLink}</div>
     ${bodyHtml}
     <p class="disclaimer">※ 本頁只整理公開市場資料，不構成任何買賣建議。</p>`;
   alertList(d.querySelector('#dal'), r.alerts);
@@ -1527,7 +1534,18 @@ function drawChart(m) {
   chart.timeScale().fitContent();
 }
 
+function setPrivacyMode(on) {
+  if (on) document.documentElement.setAttribute('data-privacy', '1');
+  else document.documentElement.removeAttribute('data-privacy');
+  const btn = $('#btnPrivacy');
+  if (btn) btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  try { localStorage.setItem('ua_privacy_mode', on ? '1' : '0'); } catch (e) {}
+}
+
 function init() {
+  try { if (localStorage.getItem('ua_privacy_mode') === '1') setPrivacyMode(true); } catch (e) {}
+  const privBtn = $('#btnPrivacy');
+  if (privBtn) privBtn.onclick = () => setPrivacyMode(document.documentElement.getAttribute('data-privacy') !== '1');
   if (!DATA) { document.body.innerHTML = '<p style="padding:24px">沒有資料：請先跑 python -X utf8 -m holdings.build</p>'; return; }
   $('#title').textContent = DATA.title || '持股總表'; document.title = DATA.title || '持股總表';
   $('#nav').innerHTML = (DATA.nav || []).map(n => `<a href="${n.href}" style="color:var(--accent);margin-right:10px">${n.name}</a>`).join('');

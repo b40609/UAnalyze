@@ -22,7 +22,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .charts import build_workbench_chart_packs, load_echarts_vendor_js
+from .charts import build_workbench_chart_packs, load_echarts_vendor_js, load_lwc_vendor_js
+from .data_integrity import check_table_freshness
 from .factor_lab import run_factor_lab
 from .fundamentals import STRATEGIES, compute_market_fundamentals, screen_market_fundamentals
 from .peers import COMMODITY_SENSITIVITY_PROFILES, load_supply_chains
@@ -30,6 +31,7 @@ from .portfolio import PRIVATE, has_holdings_csv
 from .regime import compute_regime_snapshot
 from .research_lab import DISCLAIMER, THESIS_LEDGER_PATH, audit_thesis_ledger
 from .router import PLAYBOOKS, route_playbooks
+from .source_tier import TIER_PUBLIC, TIER_UA_DATA, tag_record
 from .store import Store
 
 HERE = Path(__file__).resolve().parent
@@ -105,6 +107,92 @@ def _collect_share_map(store: Store) -> dict[str, dict[str, float]]:
         qs = sorted(qm.keys())[-5:]
         out[c] = {q: round(qm[q], 1) for q in qs}
     return out
+
+
+def _build_freshness_summary(
+    store: Store,
+    *,
+    private_dir: Path,
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    """離線組裝頂部資料新鮮度列：公開表與優分析私有日嚴格分層（source_tier）。
+
+    對外分享（share.sanitize_research_for_share）執行 strip_non_public 時，
+    標記為 TIER_UA_DATA 的項目會自動剔除，僅留公開官方資料表日期。
+    """
+    ua_dir = private_dir / "ua_data"
+    fr = check_table_freshness(store, ua_dir=ua_dir if ua_dir.exists() else None)
+    by_tbl = {e["table"]: e for e in (fr.get("tables") or [])}
+
+    items: list[dict[str, Any]] = []
+
+    def _add_pub(key: str, label: str, tbl_key: str | None = None, fallback_date: str | None = None) -> None:
+        e = by_tbl.get(tbl_key or key)
+        if e:
+            items.append(tag_record({
+                "key": key,
+                "label": label,
+                "date": e.get("latest_date"),
+                "lag_days": e.get("lag_trading_days"),
+                "status": e.get("status") or "warn",
+                "detail": e.get("detail") or "",
+            }, TIER_PUBLIC))
+        elif fallback_date:
+            items.append(tag_record({
+                "key": key,
+                "label": label,
+                "date": str(fallback_date),
+                "lag_days": 0,
+                "status": "pass",
+                "detail": f"最新期別 {fallback_date}",
+            }, TIER_PUBLIC))
+
+    # 行情日 K（優先呈現 market_quotes；若 prices 存在且落後則顯示較嚴格狀態）
+    mq = by_tbl.get("market_quotes")
+    px = by_tbl.get("prices")
+    if mq or px:
+        st_order = {"pass": 0, "warn": 1, "block": 2}
+        chosen = mq or px
+        if mq and px and st_order.get(px["status"], 0) > st_order.get(mq["status"], 0):
+            chosen = px
+        items.append(tag_record({
+            "key": "daily_price",
+            "label": "行情日K",
+            "date": (mq or px).get("latest_date"),
+            "lag_days": chosen.get("lag_trading_days"),
+            "status": chosen.get("status") or "pass",
+            "detail": chosen.get("detail") or "",
+        }, TIER_PUBLIC))
+
+    _add_pub("insti", "法人籌碼")
+    _add_pub("margin", "融資融券")
+    _add_pub("revenue", "月營收", fallback_date=meta.get("rev_latest"))
+    _add_pub("fin_market", "季財報", fallback_date=meta.get("fin_market_latest"))
+    if "us_sec_facts.filed" in by_tbl:
+        _add_pub("us_sec", "美股SEC", tbl_key="us_sec_facts.filed")
+
+    # 本機限定優分析共識新鮮度（標記 ua_private_data，分享版自動剔除）
+    if "ua_data" in by_tbl:
+        ue = by_tbl["ua_data"]
+        items.append(tag_record({
+            "key": "consensus_local",
+            "label": "優分析共識",
+            "date": ue.get("latest_date"),
+            "lag_days": ue.get("lag_trading_days"),
+            "status": ue.get("status") or "pass",
+            "detail": ue.get("detail") or "",
+        }, TIER_UA_DATA))
+
+    st_order = {"pass": 0, "warn": 1, "block": 2}
+    pub_statuses = [it["status"] for it in items if it.get("source_tier") == TIER_PUBLIC]
+    overall_pub = max(pub_statuses, key=lambda s: st_order.get(s, 0)) if pub_statuses else (fr.get("status") or "pass")
+
+    return {
+        "status": overall_pub,
+        "ref_date": fr.get("ref_date"),
+        "checked_at": fr.get("checked_at"),
+        "items": items,
+    }
 
 
 def build_research_payload(
@@ -236,12 +324,14 @@ def build_research_payload(
         chart_focus.append(str(ent.get("code") or ""))
     for r in universe[:25]:
         chart_focus.append(str(r.get("code") or ""))
-    chart_packs = build_workbench_chart_packs(store, chart_focus, max_codes=80)
+    chart_packs = build_workbench_chart_packs(store, chart_focus, max_codes=80, kline_days=120)
+    freshness = _build_freshness_summary(store, private_dir=private_dir, meta=meta)
 
     return {
         "version": "5.5.0",
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "meta": meta,
+        "freshness": freshness,
         "optional_links": optional_links,
         "regime": regime_snap,
         "routing": routing,
@@ -287,7 +377,12 @@ def build_research_workbench(
     tpl = tpl_path.read_text(encoding="utf-8")
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
     echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
-    html_text = tpl.replace("/*__ECHARTS_VENDOR__*/", echarts_js).replace("/*__WORKBENCH_DATA__*/null", blob)
+    lwc_js = load_lwc_vendor_js().replace("</script>", "<\\/script>")
+    html_text = (
+        tpl.replace("/*__ECHARTS_VENDOR__*/", echarts_js)
+        .replace("/*__LWC_VENDOR__*/", lwc_js)
+        .replace("/*__WORKBENCH_DATA__*/null", blob)
+    )
     out_html = out_dir / "research.html"
     out_html.write_text(html_text, encoding="utf-8")
     (out_dir / "research_data.json").write_text(

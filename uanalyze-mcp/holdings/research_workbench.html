@@ -133,7 +133,48 @@ tbody tr.hl{background:var(--accent-weak)}
 .trap-box{border:1px solid rgba(178,55,42,.35);background:var(--bad-weak);border-radius:10px;padding:10px 14px}
 .ok-box{border:1px solid rgba(35,108,72,.35);background:var(--good-weak);border-radius:10px;padding:10px 14px}
 .chart-box{width:100%;height:290px;touch-action:pan-y}
+.lwc-box{width:100%;height:420px;touch-action:pan-y}
+.panel.span-2{grid-column:1 / -1}
+@media (max-width:860px){.panel.span-2{grid-column:auto}}
+.lwc-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;font-family:var(--mono);color:var(--text2);margin-bottom:6px}
+.lwc-legend span{display:inline-flex;align-items:center;gap:4px}
+.lwc-dot{display:inline-block;width:10px;height:3px;border-radius:2px}
 .chart-empty{height:220px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:13px;background:var(--raised);border-radius:8px;padding:12px;text-align:center}
+
+/* Top Freshness Strip (Operate precision strip) */
+.fresh-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:7px 12px;margin-bottom:12px;background:var(--surface);border:1px solid var(--line);border-radius:9px;font-size:12px}
+.fresh-head{display:inline-flex;align-items:center;gap:6px;font-weight:600;color:var(--text2);white-space:nowrap}
+.fresh-list{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.fresh-item{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:6px;background:var(--raised);border:1px solid var(--line);font-family:var(--mono);font-size:11px;color:var(--text2)}
+.fresh-dot{width:7px;height:7px;border-radius:50%;display:inline-block;flex-shrink:0}
+.fresh-dot.pass{background:var(--good)}.fresh-dot.warn{background:var(--warn)}.fresh-dot.block{background:var(--bad)}
+
+/* Derived Number Provenance */
+details.prov{margin-top:8px;border-top:1px solid var(--line);padding-top:6px;font-size:12px;color:var(--text2)}
+details.prov summary{cursor:pointer;color:var(--muted);font-size:11px;font-weight:600;user-select:none;display:inline-flex;align-items:center;gap:4px}
+details.prov summary:hover{color:var(--accent)}
+details.prov .prov-body{margin-top:6px;padding:8px 10px;border-radius:7px;background:var(--raised);border:1px solid var(--line);font-family:var(--mono);font-size:11px;line-height:1.6;color:var(--text2);word-break:break-word}
+
+/* Privacy Mode (CSS-only masking; keeps % visible) */
+.btn[aria-pressed="true"]{background:var(--accent-weak);border-color:var(--accent);color:var(--accent)}
+html[data-privacy="1"] .priv-mask{color:transparent!important;text-shadow:none!important;user-select:none;position:relative;display:inline-block;min-width:2.8em}
+html[data-privacy="1"] .priv-mask *{color:transparent!important}
+html[data-privacy="1"] .priv-mask::after{content:"••••";color:var(--muted);position:absolute;inset:0;display:inline-flex;align-items:center;justify-content:center;font-family:var(--mono);letter-spacing:1px;pointer-events:none}
+
+/* Ctrl+K Command Palette */
+.kbd-hint{font-family:var(--mono);font-size:11px;padding:1px 5px;border-radius:4px;border:1px solid var(--line2);background:var(--raised);color:var(--muted)}
+.cmd-backdrop{position:fixed;inset:0;z-index:60;background:rgba(15,18,22,.46);display:flex;align-items:flex-start;justify-content:center;padding:min(10dvh,72px) 14px 18px}
+.cmd-box{width:min(620px,100%);background:var(--surface);border:1px solid var(--line2);border-radius:12px;box-shadow:0 18px 42px rgba(0,0,0,.22);overflow:hidden;display:flex;flex-direction:column;max-height:min(80dvh,560px)}
+.cmd-top{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}
+.cmd-top input{flex:1;min-width:0;border:0;background:transparent;color:var(--text);font:16px/1.4 var(--sans);outline:none;padding:4px 2px}
+.cmd-tips{padding:6px 12px;font-size:11px;color:var(--muted);background:var(--raised);border-bottom:1px solid var(--line);display:flex;gap:10px;flex-wrap:wrap}
+.cmd-list{overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding:6px}
+.cmd-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.cmd-item:hover,.cmd-item.sel{background:var(--accent-weak);border-color:rgba(34,71,122,.28)}
+.cmd-item-main{min-width:0;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.cmd-item-acts{display:flex;gap:5px;flex-shrink:0}
+.cmd-empty{padding:18px 12px;text-align:center;color:var(--muted);font-size:13px}
+
 footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
 @media (max-width:767px){
   .wrap{padding:12px 12px 44px}
@@ -142,12 +183,28 @@ footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--line);font-si
   input,select,textarea{font-size:16px!important;min-height:44px}
   input[type=checkbox]{min-height:20px;width:20px;height:20px}
   input[type=range]{min-height:36px}
+  .cmd-item-acts .btn.sm{min-height:36px}
 }
 </style>
 <script>/*__ECHARTS_VENDOR__*/</script>
+<script>/*__LWC_VENDOR__*/</script>
 </head>
 <body>
-<div class="wrap" id="root">載入 UAnalyze 5.0 全市場資料底座中...</div>
+<div class="wrap" id="root">載入 UAnalyze 5.5 全市場資料底座中...</div>
+<div id="cmdPalette" class="cmd-backdrop" hidden role="dialog" aria-modal="true" aria-label="全域快搜指令列">
+  <div class="cmd-box">
+    <div class="cmd-top">
+      <input id="cmdInput" type="text" autocomplete="off" spellcheck="false" placeholder="輸入代號、名稱或前綴（chart 3017 / dcf 2330 / debate 3324 / pk 水冷）">
+      <button type="button" class="btn sm" id="cmdClose">Esc</button>
+    </div>
+    <div class="cmd-tips">
+      <span><kbd class="kbd-hint">↑↓</kbd> 選取</span>
+      <span><kbd class="kbd-hint">Enter</kbd> 直達</span>
+      <span>前綴：<code>chart</code> 7圖 · <code>dcf</code> 估值 · <code>debate</code> 思辨 · <code>pk</code> 供應鏈</span>
+    </div>
+    <div class="cmd-list" id="cmdList"></div>
+  </div>
+</div>
 
 <script>
 const D = /*__WORKBENCH_DATA__*/null;
@@ -600,7 +657,7 @@ function renderScreenTab() {
   const bodyHtml = rows.slice(0, state.showLimit).map(s => `
     <tr>
       <td class="left"><b>${esc(s.c)}</b> ${esc(s.n)} <span class="muted" style="font-size:11px">${esc(s.i)}</span></td>
-      <td class="num">${fmt(s.p)}</td>
+      <td class="num"><span class="priv-mask">${fmt(s.p)}</span></td>
       <td class="num ${clsNum(s.cy)}">${fmt(s.cy, '%', true)}</td>
       <td class="num">${fmt(s.gm, '%')} <span class="${clsNum(s.gmy)}" style="font-size:11px">(${fmt(s.gmy, '', true)})</span></td>
       <td class="num">${fmt(s.om, '%')} <span class="${clsNum(s.omy)}" style="font-size:11px">(${fmt(s.omy, '', true)})</span></td>
@@ -610,7 +667,7 @@ function renderScreenTab() {
       <td class="num">${s.fs !== null ? `${s.fs}/${s.fsm}` : '—'}</td>
       <td class="num ${s.cyc ? 'warn' : ''}">${fmt(s.pe)}${s.cyc ? '▲循環' : ''}</td>
       <td class="num">${fmt(s.ig, '%')}</td>
-      <td class="num ${clsNum(s.f20)}">${s.f20 !== null ? Math.round(s.f20).toLocaleString() : '—'}</td>
+      <td class="num ${clsNum(s.f20)}"><span class="priv-mask">${s.f20 !== null ? Math.round(s.f20).toLocaleString() : '—'}</span></td>
       <td class="left">
         <button class="btn sm" data-act="jumpChart" data-arg="${esc(s.c)}">看圖</button>
         <button class="btn sm" data-act="jumpDcf" data-arg="${esc(s.c)}">估值</button>
@@ -753,7 +810,7 @@ function renderPkDcfTab() {
     return `
       <tr class="${s.c === state.dcfCode ? 'hl' : ''}">
         <td class="left"><b>${esc(s.c)}</b> ${esc(s.n)} <span class="badge">${esc(mm.layer || s.i)}</span></td>
-        <td class="num">${fmt(s.rev)}</td>
+        <td class="num"><span class="priv-mask">${fmt(s.rev)}</span></td>
         <td class="num">${shTxt}</td>
         <td class="num ${clsNum(s.cy)}">${fmt(s.cy, '%', true)}</td>
         <td class="num">${fmt(s.gm, '%')} (${fmt(s.gmy, '', true)})</td>
@@ -826,7 +883,7 @@ function renderPkDcfTab() {
           <div>
             <div style="margin-bottom:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
               <span class="badge accent">${esc(ds.c)} ${esc(ds.n)}</span>
-              <span class="muted" style="font-size:12px">${esc(ds.i)} ｜ 現價 <b class="num">${fmt(ds.p, ' 元')}</b> ｜ TTM EPS <b class="num">${baseEps}</b> → 調整後 <b class="num">${adjEps}</b></span>
+              <span class="muted" style="font-size:12px">${esc(ds.i)} ｜ 現價 <b class="num priv-mask">${fmt(ds.p, ' 元')}</b> ｜ TTM EPS <b class="num">${baseEps}</b> → 調整後 <b class="num">${adjEps}</b></span>
               ${ds.cyc ? '<span class="badge warn">景氣循環股警訊：勿以高點單年 EPS 誤判</span>' : ''}
               ${ds.nop ? '<span class="badge bad">業外佔比偏高警訊</span>' : ''}
             </div>
@@ -851,15 +908,23 @@ function renderPkDcfTab() {
             <div class="grid-2" style="margin-bottom:10px">
               <div class="kpi">
                 <div class="k-l">軌道 A（優分析教學版・100% EPS 折現）</div>
-                <div class="k-v ${clsNum(vsP)}">${bd ? bd.total : '—'} 元</div>
+                <div class="k-v ${clsNum(vsP)}"><span class="priv-mask">${bd ? bd.total : '—'}</span> 元</div>
                 <div class="k-s">相對現價 ${fmt(vsP, '%', true)} ｜ 第 5 年 EPS ${bd ? bd.eps5 : '—'} ｜ 隱含成長 ${fmt(impBase, '%')} → ${fmt(impAdj, '%')}</div>
               </div>
               <div class="kpi">
                 <div class="k-l">軌道 B（機構版・ROIC 校準 FCF 折現 ＋ 淨現金）</div>
-                <div class="k-v ${clsNum(vsPFcf)}">${bdFcf ? bdFcf.total : '—'} 元 <span class="muted" style="font-size:12px">(${fmt(trackGap, '% vs A', true)})</span></div>
+                <div class="k-v ${clsNum(vsPFcf)}"><span class="priv-mask">${bdFcf ? bdFcf.total : '—'}</span> 元 <span class="muted" style="font-size:12px">(${fmt(trackGap, '% vs A', true)})</span></div>
                 <div class="k-s">相對現價 ${fmt(vsPFcf, '%', true)} ｜ 再投資率 ${bdFcf ? bdFcf.reinv15Pct : '—'}%（${bdFcf ? esc(bdFcf.roicSource) : '—'}）｜ 隱含成長 ${fmt(impFcf, '%')}</div>
               </div>
             </div>
+            <details class="prov" style="margin:0 0 10px">
+              <summary>DCF 雙軌口徑與來源（Provenance）</summary>
+              <div class="prov-body">
+                <div><b>軌道 A 公式</b>：100% 會計 EPS 折現，前 5 年 g1 = ${state.dcfRevCagr}%、第 6～10 年 g2 = ${state.dcfG2}%、永續 gt = 2.0%、WACC = ${state.dcfWacc}%（二分法反推隱含 5Y 成長：基準 ${fmt(impBase, '%')}／調整後 ${fmt(impAdj, '%')}）。</div>
+                <div><b>軌道 B 公式</b>：FCF_t = EPS_t × (1 - g ÷ ROIC) 折現 ＋ 每股淨現金 ${nc} 元；ROIC = ${bdFcf ? bdFcf.roicUsed : '—'}%（${bdFcf ? esc(bdFcf.roicSource) : '—'}），再投資率 1～5Y ${bdFcf ? bdFcf.reinv15Pct : '—'}% ／ 6～10Y ${bdFcf ? bdFcf.reinv610Pct : '—'}% ／ 終期 ${bdFcf ? bdFcf.reinvTvPct : '—'}%。</div>
+                <div><b>資料基準</b>：基期 TTM EPS = ${baseEps}（季報 ${esc(ds.q || D.meta.fin_market_latest || '—')}，fin_market）｜行情報價截至 ${esc((D.freshness && D.freshness.ref_date) || D.meta.rev_latest || '—')}｜同業 Base-Rate：${brImp ? `${esc(ds.i)} 共 ${brImp.n} 家（累計營收年增中位 ${brImp.med}%）` : '樣本不足（< 5 家）'}。</div>
+              </div>
+            </details>
             <div class="kpi" style="margin-bottom:10px">
               <div class="k-l">現值結構拆解・軌道 A（前 5 年 ${p1Pct}% ＋ 6～10 年 ${p2Pct}% ＋ 終值 ${p3Pct}%）｜ ${brImp ? `同業 ${brImp.n} 家中 ${brImp.pct}% 達隱含增速（中位 ${brImp.med}%）` : '無同業基準率'}</div>
               <div class="pv-bar"><div class="pv-seg-1" style="width:${p1Pct}%"></div><div class="pv-seg-2" style="width:${p2Pct}%"></div><div class="pv-seg-3" style="width:${p3Pct}%"></div></div>
@@ -1071,12 +1136,23 @@ function renderDebateTab() {
   const ledgerHtml = allEntries.map(e => {
     const bCls = e.verdict_code === 'falsified' ? 'bad' : (e.verdict_code === 'strengthened' ? 'good' : 'accent');
     const es = e.entry_snapshot || {}, cs = e.current_snapshot || {};
+    const basisMap = {
+      total_return_adjusted: '官方除權息還原報酬（crash_adj）',
+      price_return: '純價格報酬（期間無除權息事件）',
+      price_return_unadjusted_ex_div: '期間含除權息（尚無還原係數，標示未還原）',
+      unavailable: '無足夠行情資料',
+    };
+    const basisTxt = basisMap[e.return_basis] || (e._src === '瀏覽器暫存' ? '瀏覽器暫存純價格對照（不含除權息還原與基準對齊）' : esc(e.return_basis || '—'));
+    const bmCode = e.benchmark_code || es.benchmark_code || '0050/TAIEX';
+    const exBadge = e.excess_return_pct !== null && e.excess_return_pct !== undefined
+      ? `<span class="badge ${e.excess_return_pct >= 2 ? 'good' : (e.excess_return_pct <= -2 ? 'bad' : 'neu')}">超額 ${fmt(e.excess_return_pct, '%', true)} (${esc(e.excess_band || '—')})</span>`
+      : '';
     return `
       <div class="ledger-card">
         <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center">
-          <div><span class="badge ${bCls}">${esc(e.verdict)}</span> <b>${esc(e.code)} ${esc(e.name)}</b> <span class="muted" style="font-size:12px">建卡 ${esc(e.created_at)} · ${esc(e._src)}</span></div>
+          <div><span class="badge ${bCls}">${esc(e.verdict)}</span> <b>${esc(e.code)} ${esc(e.name)}</b> ${exBadge} <span class="muted" style="font-size:12px">建卡 ${esc(e.created_at)} · ${esc(e._src)}</span></div>
           <div style="display:flex;gap:6px;align-items:center">
-            <span class="num ${clsNum(e.price_change_pct)}" style="font-size:12px">股價 ${fmt(es.price)} → ${fmt(cs.price)} (${fmt(e.price_change_pct, '%', true)})</span>
+            <span class="num ${clsNum(e.price_change_pct)}" style="font-size:12px">股價 <span class="priv-mask">${fmt(es.price)}</span> → <span class="priv-mask">${fmt(cs.price)}</span> (${fmt(e.price_change_pct, '%', true)})</span>
             ${e._src === '瀏覽器暫存' ? `<button class="btn sm" data-act="delLedger" data-arg="${esc(e.id)}">移除</button>` : ''}
           </div>
         </div>
@@ -1084,6 +1160,13 @@ function renderDebateTab() {
         <div style="display:flex;gap:6px;flex-wrap:wrap">${(e.ks_checks || []).map(ck =>
           `<span class="badge ${ck.triggered ? 'bad' : ''}">${ck.triggered ? '【已觸發】' : '【未觸發】'} ${esc(ck.label)}（現 ${fmt(ck.current, ck.unit || '')}）</span>`
         ).join('')}</div>
+        <details class="prov">
+          <summary>報酬與基準溯源（Provenance）</summary>
+          <div class="prov-body">
+            <div><b>公式</b>：超額報酬 = 個股期間報酬 (${fmt(e.price_change_pct, '%', true)}) - 基準商品 ${esc(bmCode)} 同期報酬 (${fmt(e.benchmark_change_pct, '%', true)}) = ${fmt(e.excess_return_pct, '%', true)}（中性帶 ±2%）。</div>
+            <div><b>口徑與期間</b>：${basisTxt} ｜ 個股 ${esc(es.price_date || e.created_at || '—')} → ${esc(cs.price_date || (D.freshness && D.freshness.ref_date) || '—')} ｜ 基準 ${esc(bmCode)} ${esc(es.benchmark_date || '—')} → ${esc(cs.benchmark_date || '—')}。</div>
+          </div>
+        </details>
       </div>`;
   }).join('') || '<div class="muted">目前尚未儲存論點卡；點上方「一鍵寫入」或在下方快速新增，系統會在每次資料更新時自動亮燈對答案。</div>';
 
@@ -1432,9 +1515,14 @@ function renderUsEventsTab() {
   return usHtml + radarHtml + govHtml;
 }
 
-// ── Tab: 優分析同款 6 大離線互動圖表（Chart Studio） ───────────────────────
+// ── Tab: 7 大離線互動圖表（Chart Studio：LWC v5 日 K 均線籌碼聯動 ＋ 6 大基本面） ──
 let __uaCharts = [];
+let __uaLwcChart = null;
 function disposeChartStudio() {
+  if (__uaLwcChart) {
+    try { __uaLwcChart.remove(); } catch {}
+    __uaLwcChart = null;
+  }
   for (const inst of __uaCharts) {
     try { inst.dispose(); } catch {}
   }
@@ -1454,8 +1542,8 @@ function renderChartsTab() {
   const headHtml = `
     <div class="panel">
       <div class="panel-head">
-        <h2>優分析同款 6 大離線互動圖表工作檯（Chart Studio）</h2>
-        <span class="badge ok">100% 本機官方公開資料 · 離線內嵌 Apache ECharts · 零額外優分析請求</span>
+        <h2>7 大離線互動圖表工作檯（Chart Studio）</h2>
+        <span class="badge ok">100% 本機官方公開資料 · Lightweight Charts v5 ＋ Apache ECharts · 零外網請求</span>
       </div>
       <div class="filters">
         <div class="field" style="min-width:210px">
@@ -1471,7 +1559,7 @@ function renderChartsTab() {
           <button class="btn sm" data-act="chartRiverMode" data-arg="${state.chartRiverMode === 'pe' ? 'pb' : 'pe'}">${state.chartRiverMode === 'pe' ? '目前：PE 河流（切 PB）' : '目前：PB 河流（切 PE）'}</button>
         </div>
         <div class="field">
-          <label>圖 6 視角</label>
+          <label>圖 7 視角</label>
           <button class="btn sm" data-act="chart6Mode" data-arg="${state.chart6Mode === 'cf' ? 'eps' : 'cf'}">${state.chart6Mode === 'cf' ? '目前：CAPEX／FCF（切 EPS）' : '目前：年度 EPS（切 CAPEX／FCF）'}</button>
         </div>
         ${STOCK_MAP.has(curCode) ? `<div class="field"><label>快速跳轉</label><div style="display:flex;gap:6px"><button class="btn sm" data-act="jumpDcf" data-arg="${esc(curCode)}">估值滑桿</button><button class="btn sm" data-act="jumpDebate" data-arg="${esc(curCode)}">紅藍思辨</button></div></div>` : ''}
@@ -1483,7 +1571,7 @@ function renderChartsTab() {
     const label = s ? `${s.c} ${s.n}` : (curCode || '未指定');
     const localHint = D.shared
       ? `<p class="muted">此檔未收錄於本次公開分享的精選圖表包（為兼顧手機開啟速度，分享版僅收錄精選供應鏈與焦點股）。</p>`
-      : `<p class="muted">為確保單檔離線網頁在手機與桌面皆能秒開，本頁僅預先內嵌供應鏈與精選焦點股。全市場任一檔皆可在本機一鍵產生獨立離線 6 圖網頁：</p>
+      : `<p class="muted">為確保單檔離線網頁在手機與桌面皆能秒開，本頁僅預先內嵌供應鏈與精選焦點股。全市場任一檔皆可在本機一鍵產生獨立離線 7 圖網頁：</p>
          <pre style="background:var(--raised);padding:10px 12px;border-radius:8px;overflow-x:auto;font-family:var(--mono);font-size:12px">python -X utf8 -m holdings.charts ${esc(curCode || '2330')} --html</pre>`;
     return headHtml + `
       <div class="panel">
@@ -1492,30 +1580,52 @@ function renderChartsTab() {
       </div>`;
   }
 
+  const kcPv = (pack.kline_chip && pack.kline_chip.provenance) || null;
+  const rvPv = (pack.river && pack.river.provenance) || null;
+  const kcProvHtml = kcPv
+    ? `<details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(kcPv.formula)} ｜ 來源表：${esc((kcPv.source_tables || []).join(', '))} ｜ 口徑：${kcPv.ohlc_source === 'prices_ohlc' ? '真實開高低收日 K' : '全市場收盤價序列'} ｜ 樣本：${kcPv.sample_days} 交易日（${esc(kcPv.date_from)} ～ ${esc(kcPv.date_to)}；法人 ${kcPv.insti_days} 日）。</div></details>`
+    : '';
+  const rvProvHtml = rvPv
+    ? `<details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(rvPv.formula)} ｜ 來源表：${esc((rvPv.source_tables || []).join(', '))} ｜ 月頻樣本：${rvPv.sample_months} 月（有效 PE ${rvPv.pe_valid_months} 月／PB ${rvPv.pb_valid_months} 月；${esc(rvPv.date_from)} ～ ${esc(rvPv.date_to)}）。</div></details>`
+    : '';
+
   return headHtml + `
     <div class="grid-2" id="chartStudioGrid" data-code="${esc(curCode)}" data-rmode="${esc(state.chartRiverMode)}">
-      <div class="panel">
-        <div class="panel-head"><h3>1. ${state.chartRiverMode === 'pe' ? '本益比（PE）' : '股價淨值比（PB）'}河流圖</h3><span class="badge neu" id="csTagRiver">—</span></div>
-        <div class="chart-box" data-chart-id="river" id="csChartRiver"></div>
+      <div class="panel span-2">
+        <div class="panel-head"><h3>1. 還原日 K 線＋MA20／MA60／MA240＋外資／投信籌碼副圖聯動</h3><span class="badge neu" id="csTagKline">—</span></div>
+        <div class="lwc-legend">
+          <span><i class="lwc-dot" style="background:#d97706"></i>MA20</span>
+          <span><i class="lwc-dot" style="background:#2563eb"></i>MA60</span>
+          <span><i class="lwc-dot" style="background:#7c3aed"></i>MA240</span>
+          <span>副圖 1：外資日買賣超（張）</span>
+          <span>副圖 2：投信日買賣超（張）</span>
+        </div>
+        <div class="lwc-box" data-chart-id="kline_chip" id="csChartKline"></div>
+        ${kcProvHtml}
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>2. 月營收＋3M／12M 均線與 YoY%</h3><span class="badge neu" id="csTagRev">—</span></div>
+        <div class="panel-head"><h3>2. ${state.chartRiverMode === 'pe' ? '本益比（PE）' : '股價淨值比（PB）'}河流圖</h3><span class="badge neu" id="csTagRiver">—</span></div>
+        <div class="chart-box" data-chart-id="river" id="csChartRiver"></div>
+        ${rvProvHtml}
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>3. 月營收＋3M／12M 均線與 YoY%</h3><span class="badge neu" id="csTagRev">—</span></div>
         <div class="chart-box" data-chart-id="rev" id="csChartRev"></div>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>3. 單季三率與營業費用率飛輪</h3><span class="badge neu" id="csTagMar">—</span></div>
+        <div class="panel-head"><h3>4. 單季三率與營業費用率飛輪</h3><span class="badge neu" id="csTagMar">—</span></div>
         <div class="chart-box" data-chart-id="mar" id="csChartMar"></div>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>4. 存貨結構與存銷比轉折（作弊工具主圖）</h3><span class="badge neu" id="csTagInv">—</span></div>
+        <div class="panel-head"><h3>5. 存貨結構與存銷比轉折（作弊工具主圖）</h3><span class="badge neu" id="csTagInv">—</span></div>
         <div class="chart-box" data-chart-id="inv" id="csChartInv"></div>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>5. 合約負債與佔單季營收比重（5% 顯著基準）</h3><span class="badge neu" id="csTagCl">—</span></div>
+        <div class="panel-head"><h3>6. 合約負債與佔單季營收比重（5% 顯著基準）</h3><span class="badge neu" id="csTagCl">—</span></div>
         <div class="chart-box" data-chart-id="cl" id="csChartCl"></div>
       </div>
       <div class="panel">
-        <div class="panel-head"><h3>6. 年度 EPS 軌跡與法人預估銜接／現金流</h3><span class="badge neu" id="csTagEps">—</span></div>
+        <div class="panel-head"><h3>7. 年度 EPS 軌跡與法人預估銜接／現金流</h3><span class="badge neu" id="csTagEps">—</span></div>
         <div class="chart-box" data-chart-id="eps" id="csChartEps"></div>
       </div>
     </div>`;
@@ -1526,6 +1636,64 @@ function mountChartStudio() {
   if (state.tab !== 'charts') return;
   const pack = (D.chart_packs || {})[state.chartCode];
   if (!pack) return;
+  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  const bg = css('--surface'), tc = css('--text'), mc = css('--muted'), lc = css('--line'), ac = css('--accent'), gc = css('--good'), bc = css('--bad'), wc = css('--warn');
+  const setTag = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  const empty = (id, msg) => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = `<div class="chart-empty">${esc(msg)}</div>`;
+  };
+
+  // 1. 還原日 K 線＋均線＋外資／投信副圖聯動（Apache-2.0 Lightweight Charts v5.3.0）
+  const kc = pack.kline_chip || {};
+  const kEl = document.getElementById('csChartKline');
+  if (kEl) {
+    if (kc.ready && window.LightweightCharts && kc.bars && kc.bars.length) {
+      kEl.innerHTML = '';
+      const f20 = kc.foreign_20d != null ? `外資20D ${kc.foreign_20d > 0 ? '+' : ''}${Math.round(kc.foreign_20d).toLocaleString()}張` : '無外資日資料';
+      const t20 = kc.trust_20d != null ? ` · 投信20D ${kc.trust_20d > 0 ? '+' : ''}${Math.round(kc.trust_20d).toLocaleString()}張` : '';
+      const kTag = document.getElementById('csTagKline');
+      if (kTag) kTag.innerHTML = `截至 ${esc(kc.last_date)} 收盤 <span class="priv-mask">${esc(kc.last_close)}</span>｜<span class="priv-mask">${esc(f20 + t20)}</span>`;
+      const lwc = window.LightweightCharts.createChart(kEl, {
+        width: kEl.clientWidth || 720,
+        height: 420,
+        layout: { background: { type: window.LightweightCharts.ColorType.Solid, color: bg }, textColor: mc, fontFamily: css('--mono') },
+        grid: { vertLines: { color: lc }, horzLines: { color: lc } },
+        crosshair: { mode: window.LightweightCharts.CrosshairMode.Normal },
+        rightPriceScale: { borderColor: lc },
+        timeScale: { borderColor: lc, timeVisible: false },
+        handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+        handleScale: { mouseWheel: false, pinch: true, axisPressedMouseMove: true },
+      });
+      const candle = lwc.addSeries(window.LightweightCharts.CandlestickSeries, {
+        upColor: bc, downColor: gc, borderUpColor: bc, borderDownColor: gc, wickUpColor: bc, wickDownColor: gc,
+      }, 0);
+      candle.setData(kc.bars);
+      if (kc.ma20 && kc.ma20.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: '#d97706', lineWidth: 1.4, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma20);
+      if (kc.ma60 && kc.ma60.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: '#2563eb', lineWidth: 1.6, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma60);
+      if (kc.ma240 && kc.ma240.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: '#7c3aed', lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma240);
+      let paneIdx = 1;
+      if (kc.foreign && kc.foreign.length) {
+        const fSer = lwc.addSeries(window.LightweightCharts.HistogramSeries, { priceLineVisible: false, title: '外資(張)' }, paneIdx);
+        fSer.setData(kc.foreign.map(x => ({ time: x.time, value: x.value, color: x.value >= 0 ? bc : gc })));
+        paneIdx += 1;
+      }
+      if (kc.trust && kc.trust.length) {
+        const tSer = lwc.addSeries(window.LightweightCharts.HistogramSeries, { priceLineVisible: false, title: '投信(張)' }, paneIdx);
+        tSer.setData(kc.trust.map(x => ({ time: x.time, value: x.value, color: x.value >= 0 ? '#d97706' : '#64748b' })));
+        paneIdx += 1;
+      }
+      try {
+        const panes = lwc.panes ? lwc.panes() : [];
+        for (let i = 1; i < panes.length; i++) panes[i].setHeight(84);
+      } catch {}
+      lwc.timeScale().fitContent();
+      __uaLwcChart = lwc;
+    } else {
+      empty('csChartKline', window.LightweightCharts ? '本機尚無足夠日 K 線資料' : '未內嵌離線 Lightweight Charts 腳本');
+    }
+  }
+
   if (!window.echarts) {
     for (const id of ['csChartRiver', 'csChartRev', 'csChartMar', 'csChartInv', 'csChartCl', 'csChartEps']) {
       const el = document.getElementById(id);
@@ -1533,10 +1701,7 @@ function mountChartStudio() {
     }
     return;
   }
-  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-  const tc = css('--text'), mc = css('--muted'), lc = css('--line'), ac = css('--accent'), gc = css('--good'), bc = css('--bad'), wc = css('--warn');
   const baseGrid = { left: 48, right: 48, top: 34, bottom: 42 };
-  const setTag = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
   const mount = (id, opt) => {
     const el = document.getElementById(id);
     if (!el) return;
@@ -1544,10 +1709,6 @@ function mountChartStudio() {
     const inst = window.echarts.init(el, null, { devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2) });
     inst.setOption(opt);
     __uaCharts.push(inst);
-  };
-  const empty = (id, msg) => {
-    const el = document.getElementById(id);
-    if (el) el.innerHTML = `<div class="chart-empty">${esc(msg)}</div>`;
   };
 
   // 1. River（等權月頻分位帶；真實收盤與缺日收盤推估價分線；僅留滑桿免攔住手機捲動）
@@ -1717,6 +1878,22 @@ function mountChartStudio() {
   } else empty('csChartEps', '尚無年度 EPS 或現金流資料');
 }
 
+function renderFreshnessBar() {
+  const fr = D.freshness;
+  if (!fr || !Array.isArray(fr.items) || !fr.items.length) return '';
+  const st = fr.status || 'pass';
+  const stLabel = st === 'block' ? '有斷檔表' : (st === 'warn' ? '部分延遲' : '同步正常');
+  const pills = fr.items.map(it => {
+    const s = it.status || 'warn';
+    const lagTxt = (it.lag_days != null && it.lag_days > 0) ? ` (-${it.lag_days}D)` : '';
+    return `<span class="fresh-item" title="${esc(it.detail || '')}"><i class="fresh-dot ${esc(s)}"></i><span>${esc(it.label)}</span><b>${esc(it.date || '無')}</b>${lagTxt}</span>`;
+  }).join('');
+  return `<div class="fresh-bar" id="freshBar" role="status" aria-label="本機資料新鮮度">
+    <span class="fresh-head"><i class="fresh-dot ${esc(st)}"></i>資料新鮮度：${stLabel}${fr.ref_date ? `（基準 ${esc(fr.ref_date)}）` : ''}</span>
+    <div class="fresh-list">${pills}</div>
+  </div>`;
+}
+
 function render() {
   if (!D) { document.getElementById('root').innerHTML = '無資料'; return; }
   const ol = D.optional_links || {};
@@ -1733,7 +1910,7 @@ function render() {
   const cpCnt = Object.keys(D.chart_packs || {}).length + ' 檔';
   const tabs = [
     ['screen', '全市場選股與遺珠', D.meta.universe_size],
-    ['charts', '個股互動 6 圖', cpCnt],
+    ['charts', '個股互動 7 圖', cpCnt],
     ['pk_dcf', '供應鏈 PK × 估值滑桿', (D.chains || []).length + ' 鏈'],
     ['debate', '反討好思辨 × 論點時光機', ((D.ledger && D.ledger.total) || 0) + state.localLedger.length],
     ['regime', '全景體制與輪動', D.routing ? D.routing.primary_id : '—'],
@@ -1751,6 +1928,11 @@ function render() {
     : state.tab === 'us_events' ? renderUsEventsTab()
     : renderRegimeTab();
 
+  const privOn = document.documentElement.getAttribute('data-privacy') === '1';
+
+  // 先卸載舊圖表實例再做 DOM 更新，避免切出 charts 分頁時 echarts.dispose() 清空新分頁被複用的容器
+  disposeChartStudio();
+
   mountHtml(document.getElementById('root'), `
     <header class="topbar">
       <div class="brand">
@@ -1759,11 +1941,14 @@ function render() {
       </div>
       <div class="top-actions">
         ${navLinks}
-        <button class="btn sm" onclick="toggleTheme()">切換明暗</button>
+        <button type="button" class="btn sm" id="btnCmdOpen" data-act="openCmd" title="全域快搜指令列（Ctrl+K / ⌘K）">快搜 <kbd class="kbd-hint">Ctrl+K</kbd></button>
+        <button type="button" class="btn sm" id="btnPrivacy" data-act="togglePrivacy" aria-pressed="${privOn ? 'true' : 'false'}" title="一鍵遮蔽價格、金額與張數（保留百分比與倍數）">隱私遮蔽</button>
+        <button type="button" class="btn sm" onclick="toggleTheme()">切換明暗</button>
       </div>
     </header>
+    ${renderFreshnessBar()}
     <nav class="nav-tabs" aria-label="主工作區">${tabs}</nav>
-    <main>${body}</main>
+    <main data-view="${esc(state.tab)}">${body}</main>
     <footer>${esc(D.disclaimer)}</footer>
   `);
   mountChartStudio();
@@ -1784,6 +1969,7 @@ function morphChildren(from, to, active) {
     if (!f) { from.appendChild(t); continue; }
     if (f.nodeType !== t.nodeType || f.nodeName !== t.nodeName) { from.replaceChild(t, f); continue; }
     if (f.nodeType !== 1) { if (f.nodeValue !== t.nodeValue) f.nodeValue = t.nodeValue; continue; }
+    if (f.getAttribute('data-view') !== t.getAttribute('data-view')) { from.replaceChild(t, f); continue; }
     syncAttrs(f, t);
     const tag = f.nodeName;
     if (tag === 'INPUT') {
@@ -1900,12 +2086,188 @@ function copyLedgerMarkdown() {
   const txt = lines.join('\n');
   if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
 }
+function setPrivacyMode(on) {
+  if (on) document.documentElement.setAttribute('data-privacy', '1');
+  else document.documentElement.removeAttribute('data-privacy');
+  const b = document.getElementById('btnPrivacy');
+  if (b) b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  try { localStorage.setItem('ua_privacy_mode', on ? '1' : '0'); } catch {}
+}
+function togglePrivacy() {
+  setPrivacyMode(document.documentElement.getAttribute('data-privacy') !== '1');
+}
+
+// ── Ctrl+K / ⌘K 全域快搜指令列（置於 #root 外，不干擾主區 DOM morph） ───────
+let cmdOpen = false;
+let cmdIdx = 0;
+let cmdItems = [];
+
+function parseCmdQuery(raw) {
+  const s = String(raw || '').trim();
+  const m = s.match(/^(chart|kline|圖|dcf|val|估值|debate|deb|思辨|pk|鏈)\s+(.*)$/i);
+  if (m) {
+    const kw = m[1].toLowerCase();
+    const mode = (kw === 'chart' || kw === 'kline' || kw === '圖') ? 'chart'
+      : (kw === 'dcf' || kw === 'val' || kw === '估值') ? 'dcf'
+      : (kw === 'debate' || kw === 'deb' || kw === '思辨') ? 'debate'
+      : 'pk';
+    return { mode, q: m[2].trim() };
+  }
+  return { mode: 'auto', q: s };
+}
+
+function queryCmdItems(raw) {
+  const { mode, q } = parseCmdQuery(raw);
+  const ql = q.toLowerCase();
+  const packs = (D && D.chart_packs) || {};
+  if (mode === 'pk') {
+    const chs = (D && D.chains) || [];
+    const hit = ql
+      ? chs.filter(c => c.name.toLowerCase().includes(ql) || c.id.toLowerCase().includes(ql) || (c.summary || '').toLowerCase().includes(ql))
+      : chs;
+    return hit.slice(0, 10).map(c => ({ kind: 'chain', id: c.id, title: c.name, sub: `${(c.members || []).length} 檔供應鏈`, mode: 'pk' }));
+  }
+  const stocks = (D && D.stocks) || [];
+  let hits = [];
+  if (!ql) {
+    // 無輸入時優先列出精選已內嵌 7 圖的核心股前 12 檔
+    for (const c of Object.keys(packs).slice(0, 12)) {
+      const s = STOCK_MAP.get(c);
+      if (s) hits.push(s);
+    }
+    if (!hits.length) hits = stocks.slice(0, 12);
+  } else {
+    const exact = [], prefix = [], body = [];
+    for (const s of stocks) {
+      const cl = s.c.toLowerCase(), nl = s.n.toLowerCase(), il = (s.i || '').toLowerCase();
+      if (cl === ql || nl === ql) exact.push(s);
+      else if (cl.startsWith(ql) || nl.startsWith(ql)) prefix.push(s);
+      else if (cl.includes(ql) || nl.includes(ql) || il.includes(ql)) body.push(s);
+      if (exact.length + prefix.length + body.length >= 40) break;
+    }
+    hits = [...exact, ...prefix, ...body].slice(0, 12);
+  }
+  return hits.map(s => {
+    const hasChart = Boolean(packs[s.c]);
+    const defAct = mode === 'auto' ? (hasChart ? 'chart' : 'dcf') : mode;
+    return { kind: 'stock', code: s.c, name: s.n, ind: s.i, pe: s.pe, cy: s.cy, hasChart, mode: defAct };
+  });
+}
+
+function renderCmdList() {
+  const inp = document.getElementById('cmdInput');
+  const list = document.getElementById('cmdList');
+  if (!inp || !list) return;
+  cmdItems = queryCmdItems(inp.value);
+  if (cmdIdx >= cmdItems.length) cmdIdx = Math.max(0, cmdItems.length - 1);
+  if (!cmdItems.length) {
+    list.innerHTML = '<div class="cmd-empty">找不到符合的台股代號、名稱或供應鏈。</div>';
+    return;
+  }
+  list.innerHTML = cmdItems.map((it, i) => {
+    const selCls = i === cmdIdx ? ' sel' : '';
+    if (it.kind === 'chain') {
+      return `<div class="cmd-item${selCls}" data-cmd-idx="${i}">
+        <div class="cmd-item-main"><b>${esc(it.title)}</b><span class="muted" style="font-size:12px">${esc(it.sub)}</span></div>
+        <div class="cmd-item-acts"><button type="button" class="btn sm" data-cmd-idx="${i}" data-cmd-act="pk">開啟供應鏈 PK</button></div>
+      </div>`;
+    }
+    const tag7 = it.hasChart ? '<span class="badge ok">7圖</span>' : '';
+    return `<div class="cmd-item${selCls}" data-cmd-idx="${i}">
+      <div class="cmd-item-main">
+        <b>${esc(it.code)} ${esc(it.name)}</b> ${tag7}
+        <span class="muted" style="font-size:12px">${esc(it.ind)} · PE ${fmt(it.pe)} · 累計YoY ${fmt(it.cy, '%', true)}</span>
+      </div>
+      <div class="cmd-item-acts">
+        <button type="button" class="btn sm" data-cmd-idx="${i}" data-cmd-act="chart">7圖</button>
+        <button type="button" class="btn sm" data-cmd-idx="${i}" data-cmd-act="dcf">DCF</button>
+        <button type="button" class="btn sm" data-cmd-idx="${i}" data-cmd-act="debate">思辨</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function execCmdItem(item, forceAct) {
+  if (!item) return;
+  const act = forceAct || item.mode;
+  closeCmdPalette();
+  if (item.kind === 'chain' || act === 'pk') {
+    state.pkChainId = item.id;
+    state.pkCustom = '';
+    state.tab = 'pk_dcf';
+    render();
+    window.scrollTo(0, 0);
+    return;
+  }
+  if (act === 'chart') jumpToChart(item.code);
+  else if (act === 'debate') jumpToDebate(item.code);
+  else jumpToDcf(item.code);
+}
+
+function openCmdPalette() {
+  const pal = document.getElementById('cmdPalette');
+  const inp = document.getElementById('cmdInput');
+  if (!pal || !inp) return;
+  cmdOpen = true;
+  cmdIdx = 0;
+  pal.hidden = false;
+  inp.value = '';
+  renderCmdList();
+  setTimeout(() => inp.focus(), 0);
+}
+
+function closeCmdPalette() {
+  const pal = document.getElementById('cmdPalette');
+  if (!pal) return;
+  cmdOpen = false;
+  pal.hidden = true;
+}
+
+function initCmdPalette() {
+  const pal = document.getElementById('cmdPalette');
+  const inp = document.getElementById('cmdInput');
+  const closeBtn = document.getElementById('cmdClose');
+  const list = document.getElementById('cmdList');
+  if (!pal || !inp || !list) return;
+  if (closeBtn) closeBtn.addEventListener('click', closeCmdPalette);
+  pal.addEventListener('click', (ev) => {
+    if (ev.target === pal) closeCmdPalette();
+  });
+  inp.addEventListener('input', () => { cmdIdx = 0; renderCmdList(); });
+  inp.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowDown') { ev.preventDefault(); if (cmdItems.length) { cmdIdx = (cmdIdx + 1) % cmdItems.length; renderCmdList(); } }
+    else if (ev.key === 'ArrowUp') { ev.preventDefault(); if (cmdItems.length) { cmdIdx = (cmdIdx - 1 + cmdItems.length) % cmdItems.length; renderCmdList(); } }
+    else if (ev.key === 'Enter') { ev.preventDefault(); execCmdItem(cmdItems[cmdIdx]); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); closeCmdPalette(); }
+  });
+  list.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('[data-cmd-idx]') : null;
+    if (!btn) return;
+    const idx = Number(btn.getAttribute('data-cmd-idx'));
+    const act = btn.getAttribute('data-cmd-act') || null;
+    if (!Number.isNaN(idx) && cmdItems[idx]) execCmdItem(cmdItems[idx], act);
+  });
+  document.addEventListener('keydown', (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k') {
+      ev.preventDefault();
+      if (cmdOpen) closeCmdPalette(); else openCmdPalette();
+    } else if (ev.key === 'Escape' && cmdOpen) {
+      ev.preventDefault();
+      closeCmdPalette();
+    }
+  });
+}
+
 function toggleTheme() {
   const cur = document.documentElement.getAttribute('data-theme');
   document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
   mountChartStudio();
 }
-window.addEventListener('resize', () => { for (const c of __uaCharts) { try { c.resize(); } catch {} } });
+window.addEventListener('resize', () => {
+  for (const c of __uaCharts) { try { c.resize(); } catch {} }
+  const kEl = document.getElementById('csChartKline');
+  if (__uaLwcChart && kEl) { try { __uaLwcChart.applyOptions({ width: kEl.clientWidth }); } catch {} }
+});
 
 // 統一事件委派（消除所有動態 onclick 字串插值 XSS 風險）
 document.getElementById('root').addEventListener('click', (ev) => {
@@ -1914,6 +2276,8 @@ document.getElementById('root').addEventListener('click', (ev) => {
   const act = el.getAttribute('data-act');
   const arg = el.getAttribute('data-arg') || '';
   if (act === 'tab') setTab(arg);
+  else if (act === 'openCmd') openCmdPalette();
+  else if (act === 'togglePrivacy') togglePrivacy();
   else if (act === 'strategy') setStrategy(arg);
   else if (act === 'sort') toggleSort(arg);
   else if (act === 'jumpChart') jumpToChart(arg);
@@ -1930,6 +2294,8 @@ document.getElementById('root').addEventListener('click', (ev) => {
   else if (act === 'flStrat') setFlStrat(arg);
 });
 
+try { if (localStorage.getItem('ua_privacy_mode') === '1') setPrivacyMode(true); } catch {}
+initCmdPalette();
 initMaps();
 render();
 </script>

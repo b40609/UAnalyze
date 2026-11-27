@@ -159,6 +159,16 @@ class TestWorkbenchInputsSurviveRerender(unittest.TestCase):
         self.assertEqual(len(set(seen)), 3, f"滑桿拖曳途中沒有跟著動：{seen}")
         self.page.click("[data-tab=screen]")
 
+    def test_4b_charts_to_pk_dcf_preserves_right_pane(self):
+        """切進 Chart Studio 渲染完 ECharts 再切到 pk_dcf，右側 DCF 結果與 provenance 不得被 dispose() 清空。"""
+        self.page.click("[data-tab=charts]")
+        self.page.wait_for_selector("#chartStudioGrid")
+        self.page.click("[data-tab=pk_dcf]")
+        self.page.wait_for_selector("details.prov")
+        self.assertGreaterEqual(self.page.locator("details.prov").count(), 1)
+        self.assertIn("軌道 A", self.page.locator("main").inner_text())
+        self.page.click("[data-tab=screen]")
+
     def test_5_no_page_errors(self):
         self.assertEqual(self.errors, [])
 

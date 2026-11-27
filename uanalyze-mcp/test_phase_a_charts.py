@@ -9,10 +9,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from holdings.charts import build_stock_chart_pack, build_workbench_chart_packs, render_standalone_chart_html
+from holdings.charts import (
+    VENDOR_LWC,
+    build_stock_chart_pack,
+    build_workbench_chart_packs,
+    load_lwc_vendor_js,
+    render_standalone_chart_html,
+)
 from holdings.debate import assert_clean_debate
-from holdings.source_tier import TIER_UA_DATA, assert_no_private_leak, strip_non_public
+from holdings.share import render_research_html, sanitize_research_for_share
+from holdings.source_tier import TIER_PUBLIC, TIER_UA_DATA, assert_no_private_leak, strip_non_public
 from holdings.store import Store
+from holdings.workbench import build_research_payload
 
 
 def _seed_store() -> Store:
@@ -39,7 +47,25 @@ def _seed_store() -> Store:
         per_rows.append({"code": "3017", "date": d, "pe": 25.0, "pb": 5.0, "yield": 1.2, "src": "test"})
         px_rows.append({"code": "3017", "date": d, "open": 625, "high": 625, "low": 625, "close": 625.0, "volume": 1000, "src": "test"})
     st.upsert("per", per_rows)
+    # 額外塞入 260 個交易日完整 OHLC 與外資／投信籌碼，驗證第 7 張日 K＋MA20/60/240＋籌碼副圖聯動
+    import datetime as dt
+    d0 = dt.date(2025, 1, 2)
+    insti_rows = []
+    for k in range(260):
+        dd = (d0 + dt.timedelta(days=k)).isoformat()
+        close = round(450.0 + k * 0.7, 2)
+        px_rows.append({
+            "code": "3017", "date": dd,
+            "open": round(close - 2.0, 2), "high": round(close + 4.0, 2),
+            "low": round(close - 5.0, 2), "close": close, "volume": 1500 + k, "src": "test",
+        })
+        insti_rows.append({
+            "code": "3017", "date": dd,
+            "foreign_net": float((k % 7 - 3) * 120), "trust": float((k % 5 - 2) * 40),
+            "dealer": 10.0, "total": 100.0, "src": "test",
+        })
     st.upsert("prices", px_rows)
+    st.upsert("insti", insti_rows)
 
     # 15 個月月營收
     rev_rows = []
@@ -145,11 +171,67 @@ class TestChartsEngine(unittest.TestCase):
             self.assertEqual(pack["eps_bridge"]["actual_years"]["2025"], 32.0)
             self.assertEqual(pack["eps_bridge"]["ua_forecast"]["source_tier"], TIER_UA_DATA)
             self.assertEqual(pack["eps_bridge"]["ua_forecast"]["eps"]["2027"], 56.0)
+            # 第 7 張圖：還原日 K＋MA20/60/240＋外資／投信副圖聯動與 provenance
+            kc = pack["kline_chip"]
+            self.assertTrue(kc["ready"])
+            self.assertEqual(kc["ohlc_source"], "prices_ohlc")
+            self.assertEqual(len(kc["bars"]), 180)
+            self.assertTrue(len(kc["ma20"]) == 180 and len(kc["ma60"]) == 180 and len(kc["ma240"]) >= 20)
+            self.assertGreater(len(kc["foreign"]), 100)
+            self.assertGreater(len(kc["trust"]), 100)
+            self.assertIn("provenance", kc)
+            self.assertIn("provenance", pack["river"])
+            self.assertIn("provenance", pack["eps_bridge"])
 
             # 驗證對外分享白名單自動剝除法人預估虛線，不留任何私有節點
             cleaned = strip_non_public(pack)
             assert_no_private_leak(cleaned)
             self.assertNotIn("ua_forecast", cleaned["eps_bridge"])
+
+    def test_lwc_vendor_freshness_privacy_and_cmd_palette(self):
+        # 1. Apache-2.0 Lightweight Charts v5 離線單檔完整落地
+        self.assertTrue(VENDOR_LWC.exists(), "缺少 vendor/lightweight-charts.standalone.min.js")
+        lwc_js = load_lwc_vendor_js()
+        self.assertIn("Apache-2.0", lwc_js[:400])
+        self.assertIn("LightweightCharts", lwc_js)
+
+        # 2. 工作檯頂部資料新鮮度列：本機含優分析共識，對外分享自動剝離只留公開官方表
+        st = _seed_store()
+        with tempfile.TemporaryDirectory() as td:
+            priv = Path(td) / "priv"
+            ua_dir = priv / "ua_data"
+            ua_dir.mkdir(parents=True)
+            (ua_dir / "2025-09-18.json").write_text(json.dumps({"asof": "2025-09-18", "stocks": {}}), encoding="utf-8")
+            payload = build_research_payload(
+                st,
+                private_dir=priv,
+                ledger_path=Path(td) / "ledger.json",
+                factor_lab_min_coverage=1,
+            )
+            fr = payload.get("freshness") or {}
+            items = fr.get("items") or []
+            self.assertTrue(any(it.get("source_tier") == TIER_UA_DATA for it in items), "本機新鮮度列應含優分析共識")
+            self.assertTrue(any(it.get("source_tier") == TIER_PUBLIC for it in items), "本機新鮮度列應含公開官方表")
+
+            clean = sanitize_research_for_share(payload)
+            assert_no_private_leak(clean)
+            clean_items = (clean.get("freshness") or {}).get("items") or []
+            self.assertFalse(any(it.get("source_tier") == TIER_UA_DATA for it in clean_items), "分享版不得外流優分析共識新鮮度")
+            self.assertTrue(any(it.get("key") == "daily_price" for it in clean_items), "分享版應保留公開官方表新鮮度")
+
+            html_share = render_research_html(clean)
+            self.assertIn("LightweightCharts", html_share)
+            self.assertIn('id="cmdPalette"', html_share)
+            self.assertIn('data-privacy="1"', html_share)
+            self.assertNotIn("/*__LWC_VENDOR__*/", html_share)
+            self.assertNotIn("/*__ECHARTS_VENDOR__*/", html_share)
+
+        # 3. 持股總表 dashboard.html 同步具備一鍵隱私模式與純 CSS 遮蔽
+        dash_tpl = (Path(__file__).resolve().parent / "holdings" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn('id="btnPrivacy"', dash_tpl)
+        self.assertIn('html[data-privacy="1"] .priv-mask', dash_tpl)
+        self.assertIn("ua_privacy_mode", dash_tpl)
+        self.assertNotIn("100vh", dash_tpl)
 
     def test_standalone_html_and_security_guards(self):
         st = _seed_store()
@@ -198,6 +280,10 @@ class TestChartsEngine(unittest.TestCase):
             self.assertIn("3017 奇鋐", txt)
             self.assertIn("100dvh", txt)
             self.assertIn("btnChart6Mode", txt)
+            self.assertIn("btnPrivacy", txt)
+            self.assertIn("LightweightCharts", txt)
+            self.assertIn("cKline", txt)
+            self.assertIn("Provenance", txt)
             self.assertNotIn("100vh", txt)
             assert_clean_debate(txt)
 
