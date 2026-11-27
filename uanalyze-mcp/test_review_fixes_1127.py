@@ -231,11 +231,10 @@ class TestF03UaConsensusStaleness(unittest.TestCase):
         self.assertFalse(any("優分析個股共識" in x for x in again), "同一個狀態不重複洗版")
 
     def test_ua_schedule_script_defaults_to_full_sync(self):
-        """獨立排程腳本不帶參數時要跑完整同步（含個股共識）；排程不該固定帶 -TablesOnly。"""
+        """獨立排程腳本不帶參數時要跑完整同步（含個股共識）；檔頭要寫明帶 -TablesOnly 時個股共識不會更新。"""
         ps1 = (HERE / "holdings" / "run_ua_sync.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("holdings.ua_sync --phase1a", ps1)
-        doc = (HERE / "holdings" / "run_ua_sync.ps1").read_text(encoding="utf-8-sig")
-        self.assertIn("排程不要帶 -TablesOnly", doc)
+        self.assertIn("帶 -TablesOnly 時", ps1)
 
 
 class TestF04BuildFailuresAreVisible(unittest.TestCase):
