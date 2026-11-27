@@ -286,7 +286,10 @@ def test_share_research_sanitize_encrypt_and_mobile_baseline():
                     patch("holdings.share.build_research_payload", side_effect=RuntimeError("模擬研究表異常")),
                 ):
                     res_fault = sh.export_all(cfg_p, site_dir=site_d, files_dir=files_d, store=st)
-                    assert len(res_fault) == 1 and res_fault[0]["name"] == "朋友A"
+                    ok_items = [r for r in res_fault if not r.get("error")]
+                    assert len(ok_items) == 1 and ok_items[0]["name"] == "朋友A"
+                    # 2026-11-27 審查 F-04：研究頁匯出失敗要留在結果裡，不能無聲略過
+                    assert [r["name"] for r in res_fault if r.get("error")] == ["research"]
         finally:
             st.db.close()
 

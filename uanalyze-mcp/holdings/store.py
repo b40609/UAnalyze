@@ -138,7 +138,22 @@ class Store:
         if since_date:
             px = [p for p in px if (p.get("date") or "") >= since_date]
         if len(px) >= min(limit, 240):
-            return px
+            # 個股日 K 夠長時不必合併歷史，但仍要補上 market_quotes 比它新的收盤（F-02）：
+            # prices 因單月抓取失敗停在幾天前時，總表與分享頁不能拿舊價當今天的價。
+            newer = [dict(r) for r in self.db.execute(
+                "SELECT date, close, volume, src FROM market_quotes WHERE code=? AND close>0 AND date>? ORDER BY date",
+                (code, px[-1]["date"]),
+            )]
+            if not newer:
+                return px
+            for r in newer:
+                c = float(r["close"])
+                px.append({
+                    "code": code, "date": r["date"],
+                    "open": c, "high": c, "low": c, "close": c, "volume": r["volume"],
+                    "src": r["src"] or "market_quotes",
+                })
+            return px[-limit:] if limit > 0 else px
         by_date: dict[str, dict] = {}
         if include_crash_prices:
             if since_date:

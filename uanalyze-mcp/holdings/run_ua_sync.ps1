@@ -1,6 +1,9 @@
 ﻿# 優分析選項 A 獨立低頻同步排程（Phase 1a：27 檔共識＋隨頁免費 3 件套＋2 張全市場整表，約 30 動作／16 分鐘）。
 # 設計目的：自 18:30 build.py / run_daily.ps1 拆離，避開 19:00 紙上模擬與使用者看盤時段，降低單裝置登入互擠。
 # 建議 Windows 工作排程器時間：平日 02:30（或使用者非看盤離峰時段）。
+# 排程不要帶 -TablesOnly：那樣只會更新 2 張全市場整表，27 檔個股共識（private\ua_data\*.json）就沒有任何排程在更新，
+# 總表與朋友頁的法人共識會靜默停在舊日期（2026-11-27 審查 F-03）。-TablesOnly 只給手動補抓整表用。
+# 個股共識停更超過 2 個交易日時，18:30 的新鮮度檢查會列進 alert 並由盤後推播提醒。
 # 手動執行：
 #   pwsh -NoProfile -File uanalyze-mcp\holdings\run_ua_sync.ps1
 #   pwsh -NoProfile -File uanalyze-mcp\holdings\run_ua_sync.ps1 -TablesOnly

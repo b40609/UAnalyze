@@ -16,9 +16,18 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+
 # 2026-11-27：根目錄改由檔案位置推得（預設值與原本寫死的路徑相同），整個資料夾複製到別處時會讀副本，供演練使用。
-ROOT = Path(__file__).resolve().parents[3]
-WORK = ROOT / "private" / "research" / "route_b1_monthly"
+def _find_root(start: Path) -> Path:
+    """repo 根目錄：往上找含 uanalyze-mcp/holdings 的那一層（審查 F-07：從 frozen/route_b1/ 執行也要對）；找不到退回原本算法。"""
+    for p in (start, *start.parents):
+        if (p / "uanalyze-mcp" / "holdings").is_dir():
+            return p
+    return start.parents[2]
+
+
+ROOT = _find_root(Path(__file__).resolve().parent)
+WORK =ROOT / "private" / "research" / "route_b1_monthly"
 DB_PATH = WORK / "b1_data.db"
 OUT_DIR = WORK / "outputs"
 OUT_DIR.mkdir(parents=True, exist_ok=True)

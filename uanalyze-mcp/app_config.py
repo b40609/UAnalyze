@@ -23,6 +23,8 @@ ENV_PATH = REPO_ROOT / ".env"
 KNOWN_KEYS: dict[str, str] = {
     "TELEGRAM_BOT_TOKEN": "holdings/notify.py：盤後例外推播",
     "TELEGRAM_CHAT_ID": "holdings/notify.py：盤後例外推播",
+    "TELEGRAM_CREDENTIAL_SOURCE": "app_config.py：上面兩個沒設定時，改從這個路徑的 .env 借（共用另一個專案的 Bot）",
+    "NOTIFY_QUIET_HOURS": "holdings/notify.py：推播靜音時段（選用）",
     "UANALYZE_SEC_CONTACT": "public_data.py：SEC EDGAR 要求 User-Agent 帶聯絡信箱，沒設會被 403",
     "UANALYZE_PUBLIC_MIN_INTERVAL": "public_data.py：公開資料同主機最小請求間隔（秒）",
     "GEMINI_API_KEY": "holdings/debate.py：紅藍軍思辨（選用）",
@@ -30,10 +32,18 @@ KNOWN_KEYS: dict[str, str] = {
     "UANALYZE_TOKEN": "uanalyze_client.py（總開關開啟時才會用到）",
     "UANALYZE_API_BASE": "uanalyze_client.py",
     "UANALYZE_GIDP_TOKEN": "uanalyze_client.py（已停用的殘留端點）",
+    "UANALYZE_MIN_INTERVAL": "uanalyze_client.py：優分析請求最小間隔（秒，選用）",
+    "UANALYZE_PROXY": "早期設定留下的鍵，目前沒有程式在讀（登記在這裡只是避免被當成打錯的鍵）",
 }
+
+# 借用另一個專案 .env 的 Telegram 設定：來源檔的鍵 → 這邊要補的鍵。只借這兩個，來源檔其他鍵一律不碰。
+CREDENTIAL_SOURCE_KEY = "TELEGRAM_CREDENTIAL_SOURCE"
+_SOURCE_TOKEN_KEY = "TELEGRAM_BOT_TOKEN"
+_SOURCE_USERS_KEY = "TELEGRAM_ALLOWED_USER_IDS"
 
 _loaded_from: Path | None = None
 _loaded_keys: list[str] = []
+_borrowed_keys: list[str] = []
 
 
 def _under_test() -> bool:
@@ -55,9 +65,47 @@ def parse_env_text(text: str) -> dict[str, str]:
     return out
 
 
+def _borrow_telegram_credentials(applied: list[str]) -> list[str]:
+    """`TELEGRAM_BOT_TOKEN`／`TELEGRAM_CHAT_ID` 還沒設定時，從 `TELEGRAM_CREDENTIAL_SOURCE` 指到的 .env 補上。
+
+    - 「還沒設定」＝行程環境沒有這個鍵，或是這次從自己的 .env 載進來但值是空的（照 .env.example 留的空白列）。
+      行程原本就有的環境變數（含空字串）一律不動。
+    - 對象取來源檔 `TELEGRAM_ALLOWED_USER_IDS` 逗號分隔的第一筆，而且必須是數字（個人或群組 id）。
+    - 只在記憶體裡傳遞，不寫回任何檔案、不印出任何值；回傳補上的鍵名。
+    """
+    def unset(key: str) -> bool:
+        if key not in os.environ:
+            return True
+        return key in applied and not os.environ[key].strip()
+
+    need_token, need_chat = unset("TELEGRAM_BOT_TOKEN"), unset("TELEGRAM_CHAT_ID")
+    if not (need_token or need_chat):
+        return []
+    src = os.environ.get(CREDENTIAL_SOURCE_KEY, "").strip()
+    if not src:
+        return []
+    try:
+        src_path = Path(src)
+        if not src_path.is_file():
+            return []
+        pairs = parse_env_text(src_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    borrowed: list[str] = []
+    token = pairs.get(_SOURCE_TOKEN_KEY, "").strip()
+    if need_token and token:
+        os.environ["TELEGRAM_BOT_TOKEN"] = token
+        borrowed.append("TELEGRAM_BOT_TOKEN")
+    first_user = pairs.get(_SOURCE_USERS_KEY, "").split(",")[0].strip()
+    if need_chat and first_user.lstrip("-").isdigit():
+        os.environ["TELEGRAM_CHAT_ID"] = first_user
+        borrowed.append("TELEGRAM_CHAT_ID")
+    return borrowed
+
+
 def load_env(path: Path | None = None, *, force: bool = False) -> list[str]:
     """把 `.env` 的鍵灌進 os.environ（不覆寫既有值），回傳這次實際設定的鍵名。可重複呼叫。"""
-    global _loaded_from, _loaded_keys
+    global _loaded_from, _loaded_keys, _borrowed_keys
     flag = os.getenv("UANALYZE_DOTENV", "").strip()
     if flag == "0":
         return []
@@ -67,7 +115,7 @@ def load_env(path: Path | None = None, *, force: bool = False) -> list[str]:
     if _loaded_from == p and not force:
         return list(_loaded_keys)
     if not p.exists():
-        _loaded_from, _loaded_keys = p, []
+        _loaded_from, _loaded_keys, _borrowed_keys = p, [], []
         return []
     try:
         pairs = parse_env_text(p.read_text(encoding="utf-8-sig"))
@@ -78,6 +126,7 @@ def load_env(path: Path | None = None, *, force: bool = False) -> list[str]:
         if k not in os.environ:
             os.environ[k] = v
             applied.append(k)
+    _borrowed_keys = _borrow_telegram_credentials(applied)
     _loaded_from, _loaded_keys = p, applied
     return applied
 
@@ -92,6 +141,14 @@ def main(argv=None) -> int:
     print(f".env：{'存在' if ENV_PATH.exists() else '不存在'}（{ENV_PATH}）")
     for k, has in status().items():
         print(f"- {k}：{'已設定' if has else '未設定'}｜{KNOWN_KEYS[k]}")
+    src = os.environ.get(CREDENTIAL_SOURCE_KEY, "").strip()
+    if src:
+        try:
+            src_ok = Path(src).is_file()
+        except (OSError, ValueError):
+            src_ok = False
+        print(f"{CREDENTIAL_SOURCE_KEY} 指到的檔案：{'存在' if src_ok else '不存在'}；"
+              f"這次從它補上的鍵：{'、'.join(_borrowed_keys) if _borrowed_keys else '無'}")
     return 0
 
 

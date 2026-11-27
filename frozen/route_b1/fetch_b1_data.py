@@ -23,9 +23,18 @@ from pathlib import Path
 
 import pandas as pd
 
+
 # 2026-11-27：根目錄改由檔案位置推得（預設值與原本寫死的路徑相同），整個資料夾複製到別處時會讀寫副本，供演練使用。
-ROOT = Path(__file__).resolve().parents[3]
-WORK = ROOT / "private" / "research" / "route_b1_monthly"
+def _find_root(start: Path) -> Path:
+    """repo 根目錄：往上找含 uanalyze-mcp/holdings 的那一層（審查 F-07：從 frozen/route_b1/ 執行也要對）；找不到退回原本算法。"""
+    for p in (start, *start.parents):
+        if (p / "uanalyze-mcp" / "holdings").is_dir():
+            return p
+    return start.parents[2]
+
+
+ROOT = _find_root(Path(__file__).resolve().parent)
+WORK =ROOT / "private" / "research" / "route_b1_monthly"
 CACHE = WORK / "cache"
 DB_OUT = WORK / "b1_data.db"
 MARKET_DB = ROOT / "private" / "data" / "market.db"
@@ -33,15 +42,15 @@ PUBLIC_CACHE_RO = ROOT / "uanalyze-mcp" / "cache" / "public"
 OFFICIAL_0050 = ROOT / "private" / "research" / "quant_20261124" / "red_team" / "raw" / "official_0050.csv"
 
 sys.path.insert(0, str(ROOT / "uanalyze-mcp"))
-from public_data import decode_html, to_number, _rows  # noqa: E402
 from holdings.sources import (  # noqa: E402
-    num,
-    roc_to_iso,
     _roc_any,
     _tpex_table,
-    parse_twse_quotes,
+    num,
     parse_tpex_quotes,
+    parse_twse_quotes,
+    roc_to_iso,
 )
+from public_data import _rows, decode_html, to_number  # noqa: E402
 
 CACHE.mkdir(parents=True, exist_ok=True)
 UA = "UAnalyze-Research/5.5 (personal open-source research; github.com/b40609/UAnalyze)"

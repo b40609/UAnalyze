@@ -237,7 +237,16 @@ def build_notify_state(
         if fresh_blocked and isinstance(freshness_state, dict)
         else ""
     )
+    # 不擋發佈但要提醒的來源（例如優分析個股共識停更）：用「來源＋它停在哪一天」當簽章，停更期間只提醒一次
+    fresh_alerts = sorted((freshness_state or {}).get("alert_tables") or []) if isinstance(freshness_state, dict) else []
+    alert_dates = {
+        t.get("table"): t.get("latest_date")
+        for t in ((freshness_state or {}).get("tables") or [])
+        if isinstance(t, dict)
+    } if fresh_alerts else {}
+    alert_sig = "|".join(f"{n}@{alert_dates.get(n) or ''}" for n in fresh_alerts)
     return {
+        "freshness_alert_sig": alert_sig,
         "regime_code": syn.get("regime_code"),
         "regime_label": syn.get("regime_label"),
         "primary_id": rt.get("primary_id"),
@@ -281,6 +290,14 @@ def extract_research_signals(
         ]
         summary_s = "、".join(details[:6]) if details else "、".join(fresh_blocked[:6])
         lines.append(f"🚨 日更資料表斷檔警報（基準日 {ref_d}）：{summary_s}")
+
+    # 0.6 不擋發佈但已停更的來源（F-03：優分析個股共識沒人更新時不能每晚靜默通過）
+    cur_alert_sig = cur_state.get("freshness_alert_sig") or ""
+    if cur_alert_sig and cur_alert_sig != (prev.get("freshness_alert_sig") or ""):
+        alert_names = set((freshness_state or {}).get("alert_tables") or [])
+        for t in ((freshness_state or {}).get("tables") or []):
+            if isinstance(t, dict) and t.get("table") in alert_names:
+                lines.append(f"⚠️ 資料來源停更：{t.get('detail') or t.get('table')}")
 
     if not isinstance(research, dict):
         return lines, cur_state

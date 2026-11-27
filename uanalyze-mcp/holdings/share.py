@@ -686,12 +686,15 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
         except Exception as e:
             if research_only or only == "research":
                 raise
-            print(f"[share] 5.0 研究工作檯匯出略過（不影響朋友持股頁發佈）：{e}", file=sys.stderr)
+            # 朋友持股頁照常發佈，但這次失敗要留在結果裡：線上的研究頁仍是上一版，不能當成已更新（F-04）
+            print(f"[share] 5.0 研究工作檯匯出失敗（朋友持股頁照常發佈，研究頁維持上一版）：{e}", file=sys.stderr)
+            results.append({"name": "research", "kind": "research", "error": str(e)})
 
     return results
 
 
 EXIT_STALE_NO_PUBLISH = 4  # --publish-if-auto：新鮮度沒通過，沒有發佈
+EXIT_PARTIAL_PUBLISH = 5  # 朋友持股頁已發佈，但研究工作檯匯出失敗（線上研究頁仍是上一版）
 
 
 def freshness_gate(store: Store | None = None) -> dict:
@@ -714,8 +717,17 @@ def freshness_gate(store: Store | None = None) -> dict:
     return {"ok": True, "status": fr.get("status"), "reason": f"基準日 {fr.get('ref_date')}；{dates}", "freshness": fr}
 
 
+GIT_TIMEOUT_SECONDS = 180
+
+
 def _run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8")
+    """跑 git 指令。背景排程沒有人可以按視窗，所以關掉所有互動式帳密詢問並設逾時（審查 F-08）：
+    憑證失效時會直接失敗、由 run_daily 推異常，而不是卡住整個排程。"""
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8",
+                          timeout=GIT_TIMEOUT_SECONDS, env=env)
 
 
 def publish_site(config_path: Path = CONFIG_PATH, *, force_public_only: bool = False,
@@ -800,9 +812,13 @@ def main(argv=None):
             return EXIT_STALE_NO_PUBLISH
         print(f"[auto-publish] 新鮮度通過（{gate['reason']}）")
         res = publish_site(CONFIG_PATH, force_public_only=a.public_only, with_research=a.with_research)
+        failed = [r for r in res if r.get("error")]
         for r in res:
-            print(f"[auto-publish] {r['name']} ({r['auth']}) -> slug={r['slug']} ({r['encrypted_kb']} KB)")
-        return 0
+            if r.get("error"):
+                print(f"[auto-publish] {r['name']} 匯出失敗，線上維持上一版：{r['error']}", file=sys.stderr)
+            else:
+                print(f"[auto-publish] {r['name']} ({r['auth']}) -> slug={r['slug']} ({r['encrypted_kb']} KB)")
+        return EXIT_PARTIAL_PUBLISH if failed else 0
 
     if a.init or a.repo or a.enable_auto or a.auth or ((a.with_research or a.research_only) and not (a.export or a.publish)):
         cfg = load_or_init_config(
@@ -831,6 +847,10 @@ def main(argv=None):
             with_research=a.with_research, research_only=a.research_only,
         )
 
+    failed = [r for r in res if r.get("error")]
+    for r in failed:
+        print(f"{r['name']} 匯出失敗，線上維持上一版：{r['error']}", file=sys.stderr)
+    res = [r for r in res if not r.get("error")]
     has_pw = any(r["auth"] == "password" for r in res)
     for r in res:
         if r.get("kind") == "research":
@@ -840,7 +860,7 @@ def main(argv=None):
         print(f"{r['name']} [{mode_s}｜{r['auth']}] -> {r['url']}（加密頁 {r['encrypted_kb']} KB）｜單檔：{r['plain_file']}")
     if has_pw:
         print(f"密碼請至本機設定檔查看或修改：{CONFIG_PATH}")
-    return 0
+    return EXIT_PARTIAL_PUBLISH if failed else 0
 
 
 if __name__ == "__main__":

@@ -197,7 +197,17 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     return data
 
 
-def main(argv=None):
+EXIT_HARD_FAILURE = 1  # regime.html 或 research.html 建不出來：推播會讀到昨天的研究資料，這次不該發佈
+EXIT_SOFT_FAILURE = 3  # 總表已建好，但分點或優分析同步失敗：照常發佈，排程另外推一則異常
+
+
+def main(argv=None) -> int:
+    """結束碼：0 全部成功；1 研究頁建置失敗（硬失敗）；3 只有分點或優分析同步失敗（軟失敗）。
+
+    以前這些子步驟的例外都只印一行就回 0，排程全綠、沒有人知道（2026-11-27 審查 F-04）。
+    """
+    hard: list[str] = []
+    soft: list[str] = []
     ap = argparse.ArgumentParser()
     ap.add_argument("--update", action="store_true", help="先跑每日更新再組表（公開資料與分點；優分析已拆為獨立排程 run_ua_sync.ps1）")
     ap.add_argument("--with-ua", action="store_true", help="搭配 --update 時一併執行優分析瀏覽器同步（預設拆離避開看盤與紙上模擬時段）")
@@ -211,13 +221,15 @@ def main(argv=None):
                 try:
                     from .ua_sync import sync as ua_sync  # 選配：手動指定 --with-ua 才內嵌執行；平日改走獨立 run_ua_sync.ps1
                     ua_sync()
-                except Exception as e:  # 優分析失敗不擋總表
+                except Exception as e:  # 優分析失敗不擋總表，但要讓排程知道
                     print(f"優分析同步失敗：{e}")
+                    soft.append(f"優分析同步失敗：{e}")
             try:
                 from .branch_update import run as branch_run
                 branch_run()
-            except Exception as e:  # 分點來源失敗不擋總表
+            except Exception as e:  # 分點來源失敗不擋總表，但要讓排程知道
                 print(f"分點更新失敗：{e}")
+                soft.append(f"分點更新失敗：{e}")
     others = other_portfolios()
     if has_holdings_csv():
         nav = [{"name": "主組合", "href": "../index.html"}] + [{"name": n, "href": f"../{n}/index.html"} for n, _ in others]
@@ -239,13 +251,22 @@ def main(argv=None):
             out_reg = build_regime_html(st_reg)
             print(f"已同步更新 4.0 五維全景體制頁：{out_reg}")
     except Exception as e:
-        print(f"4.0 五維全景體制頁更新略過：{e}")
+        print(f"4.0 五維全景體制頁更新失敗：{e}")
+        hard.append(f"regime.html 更新失敗：{e}")
     try:
         from .workbench import build_research_workbench
         out_r = build_research_workbench()
         print(f"已同步更新 5.0 免持股全市場研究工作檯：{out_r}")
     except Exception as e:
-        print(f"5.0 研究工作檯更新略過：{e}")
+        print(f"5.0 研究工作檯更新失敗：{e}")
+        hard.append(f"research.html 更新失敗：{e}")
+    if hard:
+        print("BUILD FAILED（硬失敗，這次不該發佈也不該用舊的研究資料推播）：" + "；".join(hard), file=sys.stderr)
+        return EXIT_HARD_FAILURE
+    if soft:
+        print("BUILD PARTIAL（總表已建好，但有步驟失敗）：" + "；".join(soft), file=sys.stderr)
+        return EXIT_SOFT_FAILURE
+    return 0
 
 
 if __name__ == "__main__":

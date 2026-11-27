@@ -1,20 +1,25 @@
 {
   "strategy_id": "B1_S5c_Frozen_v1",
   "spec_sha256": "edb22f0e49238925",
-  "code_sha256": "6f444916d0531557",
+  "code_sha256": "64b02d9d8d567a8b",
   "hash": "sha256，換行統一成 LF；code_sha256 是前四支的合併指紋取前 16 碼",
   "files": {
-    "paper_tracker.py": "afb9db5a8b67499a75850823bf4767108aacc11c91c165c2b00a8e3300d0eea8",
+    "paper_tracker.py": "f303cdbb79d98c436ce047dc6912da7bb5b3493b3645c03121e72329e83d2b36",
     "b1_monthly_lab.py": "90ab5c36cd6ebec2c835f1a6019acfa6a2e797f359f779a2d032702828d7e054",
-    "b1_audit_and_engine.py": "d6820756800e6a66c39b5f10c73e9c5f03320d7ff7349e93ad4079a940b685fc",
-    "fetch_b1_data.py": "66c6d41fde1001dba7fa7134286b8d58377467ce995cc8d66021edbf35d0ab8c",
-    "test_paper_tracker.py": "919e754f064fe3d7287dfe7b6249358753564f6ba539eef63572f66a39819635"
+    "b1_audit_and_engine.py": "bb8a4452bcdda191c34414131089cc1e70e3a7dc8d39eb8dda9ad2bf4bf6bf1f",
+    "fetch_b1_data.py": "c905c7068f3e3591eba7929c0e1b45eea7bbf26a8c642ef69fbb067abc07427f",
+    "test_paper_tracker.py": "8bb866da24bbffca6bb88505fc0ed36dbe01dd5f3a268722f8c99b93e1fc093b"
   },
   "history": [
     {
       "date": "2026-11-27",
       "code_sha256": "6f444916d0531557",
       "note": "首次凍結：含 A-02（0050 基準接續 market.db）、A-07（沒報價持股留在帳本）、程式內容指紋"
+    },
+    {
+      "date": "2026-11-27",
+      "code_sha256": "64b02d9d8d567a8b",
+      "note": "審查 F-01／F-06／F-07：資料不齊拒絕出訊號、沒有報價的持股獨立隔離並補乘停牌期間係數、根目錄改用往上搜尋（快照可直接執行）、相依檔指紋記入帳本"
     }
   ]
 }

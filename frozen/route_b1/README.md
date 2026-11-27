@@ -14,7 +14,7 @@
 | `b1_monthly_lab.py` | 組每期橫截面面板（營收、籌碼、動能、流動性） | 是 |
 | `b1_audit_and_engine.py` | 資料載入、0050 基準序列 | 是 |
 | `fetch_b1_data.py` | 官方來源解析與資料庫結構 | 是 |
-| `test_paper_tracker.py` | 上面幾支的離線測試（5 項） | 否 |
+| `test_paper_tracker.py` | 上面幾支的離線測試（10 項） | 否 |
 
 兩層指紋：
 
@@ -47,6 +47,16 @@ python -X utf8 uanalyze-mcp/frozen_snapshot.py --update --note "為什麼改"
 - 沒有報價的持股（A-07）：成交日停牌或下市、沒有報價的持股，原本在要減碼時會直接從帳本消失（市值憑空不見），在要加碼時會 KeyError。現在一律照最後已知市值留在帳本，並在該期紀錄的 `no_quote_carried` 列出。
 - 根目錄不再寫死：`b1_audit_and_engine.py`、`fetch_b1_data.py` 的根目錄改由檔案位置推得（預設與原本相同），整個資料夾連同資料庫複製到別處就能在副本上演練。
 - 失敗看得見：B1 子程序失敗時 `paper_runner` 回非 0 並把錯誤寫進 `private/data/paper_track.log`。
+
+## 2026-11-27 跨家審查後的二次修補（首期前，程式指紋 `64b02d9d8d567a8b`）
+
+參數指紋 `edb22f0e49238925` 沒有變；以下都不動 `FROZEN_SPEC`。
+
+- 資料不齊就不出訊號（F-01）：`sync-month` 原本把月營收四張表的抓取失敗吞掉、固定回 0，殘缺的母體會被算成名單寫進帳本。現在任何一張表抓不到或解析出 0 筆、或這一期的月營收／月法人／當日全市場收盤低於下限（`COMPLETENESS_MIN`：月營收 1,800 筆；法人與收盤上市 900、上櫃 700），`sync-month` 回 2，`signal` 也會在寫帳本前再檢查一次並拒絕寫入（`--dry-run` 仍可看，但會印警告）。`paper_runner` 看到非 0 就不會接著跑 `signal`／`settle`。
+- 沒有報價的持股獨立隔離（F-06）：停牌或下市、成交日沒有報價的既有持股，不再被當成「跌停鎖死」佔掉 15 席之一，也不拿它的市值去算其他股票的目標金額（再平衡基數改用扣掉這些部位後的可動用淨值）；一律列在 `no_quote_carried`，市值合計記在 `no_quote_value_ntd`。在榜但停牌的持股不再計入 `lock_up_skipped`（那會灌水漲停漏單率紅線）。停牌期間的還原係數（例如減資）先累乘存在部位的 `pending_adj_factor`，復牌有報價那一期補乘回股數。
+- 快照可以直接執行（F-07）：四支檔的根目錄改成往上找含 `uanalyze-mcp/holdings` 的那一層，資料（`b1_data.db`、帳本）固定讀寫 `private/research/route_b1_monthly/`；所以 `python -X utf8 frozen/route_b1/test_paper_tracker.py` 可以直接跑，全套測試（`test_review_fixes_1127.py`）也會跑它。
+- 先對照再執行（F-07）：`paper_runner` 改成在執行 B1 子腳本之前就對照快照；不一致就不跑 `signal`／`settle`，而且不管當天有沒有 B1 動作都回非 0。
+- 相依檔指紋（F-07）：`holdings/sources.py`、`public_data.py`、`holdings/paper_runner.py` 與兩個種子檔（`outputs/extra_splits.json`、`route_b1_redteam/out/disposal_2020_2026.csv`）的雜湊另外算成 `deps_sha256`，每次 `signal`／`settle` 記進帳本與該期紀錄，變動會追加到帳本的 `deps_changes`。這些檔平常維護就會合法變動，所以只記錄、不擋執行。
 
 ## 演練紀錄（2026-11-27）
 

@@ -107,7 +107,10 @@ class TestEmptyCacheGuards(unittest.TestCase):
             self.assertEqual(len(calls), 1)
 
     def test_true_holiday_empty_is_refetched_once_only(self):
-        """真的沒資料的日子：隔天 08:00 之後抓到的空表可信，不會每次執行都重打來源。"""
+        """真的沒資料的日子：過了定案期（目標日後第 3 天 08:00）抓到的空表可信，不會每次執行都重打來源。
+
+        2026-11-27 審查 F-05 之後界線從「隔天 08:00」延到第 3 天：隔天早上交易所延遲公布時，空表不能就此定案。
+        """
         with tempfile.TemporaryDirectory() as td:
             mode, calls = {"cur": "empty"}, []
             http = self._http(td, mode, {"empty": SBL_OK_EMPTY}, calls)
@@ -117,11 +120,11 @@ class TestEmptyCacheGuards(unittest.TestCase):
             cf.parent.mkdir(parents=True, exist_ok=True)
             cf.write_bytes(SBL_OK_EMPTY)
             cf.with_suffix(".json").write_text(
-                json.dumps({"url": url, "post": None, "fetched_at": "2026-11-26T18:31:00"}), encoding="utf-8")
-            src = MarketSource(http=http, today=dt.date(2026, 11, 27))
+                json.dumps({"url": url, "post": None, "fetched_at": "2026-11-28T18:31:00"}), encoding="utf-8")
+            src = MarketSource(http=http, today=dt.date(2026, 11, 30))
             self.assertEqual(src.day("sbl", "sii", target), [])
             self.assertEqual(src.day("sbl", "sii", target), [])
-            self.assertEqual(calls, [], "隔天 18:31 抓到的空表視為可信，不應再重抓")
+            self.assertEqual(calls, [], "定案期之後抓到的空表視為可信，不應再重抓")
 
 
 class TestSingleConfigLoader(unittest.TestCase):
@@ -347,15 +350,16 @@ class TestFrozenB1Snapshot(unittest.TestCase):
             self.assertFalse(frozen_snapshot.check(live, frozen, man_p)["ok"])
 
 
+# 2026-11-27：改用 findstr 比對。原本的 if "%ARGS:x=%"=="%ARGS%" 遇到帶引號與空白的 --ops-alert 文字會解析失敗（exit 255）。
 FAKE_PYTHON_CMD = r"""@echo off
 setlocal
 echo %* >> "%FAKE_CALLS%"
-set "ARGS=%*"
-if not "%ARGS:holdings.build=%"=="%ARGS%" exit /b %FAKE_BUILD%
-if not "%ARGS:test_system_invariants=%"=="%ARGS%" exit /b %FAKE_INV%
-if not "%ARGS:holdings.data_integrity=%"=="%ARGS%" exit /b %FAKE_FRESH%
-if not "%ARGS:holdings.share=%"=="%ARGS%" exit /b %FAKE_SHARE%
-if not "%ARGS:holdings.notify=%"=="%ARGS%" exit /b %FAKE_NOTIFY%
+echo %* >"%FAKE_CALLS%.last"
+findstr /c:"holdings.build" "%FAKE_CALLS%.last" >nul && exit /b %FAKE_BUILD%
+findstr /c:"test_system_invariants" "%FAKE_CALLS%.last" >nul && exit /b %FAKE_INV%
+findstr /c:"holdings.data_integrity" "%FAKE_CALLS%.last" >nul && exit /b %FAKE_FRESH%
+findstr /c:"holdings.share" "%FAKE_CALLS%.last" >nul && exit /b %FAKE_SHARE%
+findstr /c:"holdings.notify" "%FAKE_CALLS%.last" >nul && exit /b %FAKE_NOTIFY%
 exit /b 0
 """
 
@@ -422,6 +426,23 @@ class TestRunDailyScript(unittest.TestCase):
         self.assertFalse(summary.get("published"))
         self.assertNotIn("holdings.share", called)
         self.assertIn("--ops-only", called, "build 失敗仍要推排程異常，且不重送舊的持股變化")
+
+    def test_build_soft_failure_still_publishes_but_alerts_and_exits_nonzero(self):
+        """審查 F-04：分點或優分析同步失敗（build exit 3）總表照發，但要推異常、結束碼非 0。"""
+        rc, called, summary, log = self._run(build=3)
+        self.assertEqual(rc, 15, log)
+        self.assertIn("holdings.share --publish-if-auto", called)
+        self.assertTrue(summary.get("published"))
+        self.assertIn("--ops-alert", called)
+        self.assertNotIn("--ops-only", called, "軟失敗不能把當天的持股變化推播也吃掉")
+        self.assertEqual(len(summary.get("soft_failures") or []), 1)
+
+    def test_partial_publish_alerts_and_exits_nonzero(self):
+        """審查 F-04：朋友頁已發佈但研究頁匯出失敗（share exit 5）。"""
+        rc, called, summary, log = self._run(share=5)
+        self.assertEqual(rc, 13, log)
+        self.assertTrue(summary.get("published"), "朋友頁確實發了，摘要要照實寫")
+        self.assertIn("--ops-alert", called)
 
     def test_notify_not_delivered_exits_nonzero(self):
         rc, called, summary, log = self._run(notify=3)

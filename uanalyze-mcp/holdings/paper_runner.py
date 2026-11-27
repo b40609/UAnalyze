@@ -530,7 +530,24 @@ def run_daily(
     b1_ledger = json.loads(route_b1_ledger_path.read_text(encoding="utf-8")) if route_b1_ledger_path.exists() else None
     b1_plan = plan_b1_action(as_of, b1_ledger)
     b1_result: dict[str, Any] = {"plan": b1_plan, "executed": False}
-    if b1_plan["action"] in ("signal", "settle") and ROUTE_B1_SCRIPT.exists() and do_sync:
+    # 實際在跑的 B1 程式（private/，不進版控）與 repo 內凍結快照每天對照一次（A-06）。
+    # 2026-11-27（審查 F-07）：對照移到執行之前；不一致就不跑 signal／settle，免得用沒紀錄的程式寫進帳本。
+    try:
+        import frozen_snapshot
+
+        fz = frozen_snapshot.check()
+        b1_result["code_check"] = {"ok": fz["ok"], "code_sha256": fz["code_sha256"], "problems": fz["problems"]}
+        if not fz["ok"]:
+            log("[路線 B1 紙上追蹤] 【注意】程式與凍結快照不一致：" + "；".join(fz["problems"]))
+    except Exception as e:  # noqa: BLE001  對照本身失敗一律當成不一致處理
+        b1_result["code_check"] = {"ok": False, "code_sha256": None, "problems": [f"對照失敗：{e}"]}
+        log(f"[路線 B1 紙上追蹤] 【注意】凍結快照對照失敗：{e}")
+    code_ok = bool(b1_result["code_check"]["ok"])
+    if b1_plan["action"] in ("signal", "settle") and not code_ok:
+        b1_result["blocked_by_code_check"] = True
+        b1_result["stderr"] = "程式與凍結快照不一致，這次不執行 " + b1_plan["action"] + "：" + "；".join(b1_result["code_check"]["problems"])
+        log(f"[路線 B1 紙上追蹤] 已停止 {b1_plan['action']}：先把程式與 frozen/route_b1/ 對齊（frozen_snapshot.py --check）")
+    elif b1_plan["action"] in ("signal", "settle") and ROUTE_B1_SCRIPT.exists() and do_sync:
         cwd = str(ROUTE_B1_SCRIPT.parent)
         if b1_plan["action"] == "signal":
             p1 = subprocess.run(
@@ -558,17 +575,6 @@ def run_daily(
             b1_result["stdout"] = (p2.stdout if p2 else p1.stdout)[-1200:]
             b1_result["stderr"] = (p2.stderr if p2 else p1.stderr)[-500:]
     log(f"[路線 B1 紙上追蹤] 動作={b1_plan['action']}｜{b1_plan['reason']}")
-    # 實際在跑的 B1 程式（private/，不進版控）與 repo 內凍結快照每天對照一次，不一致就寫進 log（A-06）
-    try:
-        import frozen_snapshot
-
-        fz = frozen_snapshot.check()
-        b1_result["code_check"] = {"ok": fz["ok"], "code_sha256": fz["code_sha256"], "problems": fz["problems"]}
-        if not fz["ok"]:
-            log("[路線 B1 紙上追蹤] 【注意】程式與凍結快照不一致：" + "；".join(fz["problems"]))
-    except Exception as e:  # noqa: BLE001  對照失敗不擋紙上追蹤本身
-        b1_result["code_check"] = {"ok": False, "code_sha256": None, "problems": [f"對照失敗：{e}"]}
-        log(f"[路線 B1 紙上追蹤] 【注意】凍結快照對照失敗：{e}")
     return {"sync": sync_info, "route_a": route_a_result, "route_b1": b1_result, "disclaimer": DISCLAIMER}
 
 
@@ -608,7 +614,12 @@ def main(argv=None) -> int:
     if b1_expected and not b1_ok:
         err_msg = (res.get("route_b1") or {}).get("stderr") or "B1 子腳本回傳非零退出碼"
         print(f"[路線 B1 紙上追蹤] 執行失敗（{b1_plan_act}）：{err_msg}", file=sys.stderr)
-    return 0 if (ra_ok and b1_ok) else 1
+    # 審查 F-07：程式與凍結快照不一致時，不管今天有沒有 B1 動作都回非 0，排程的「上次執行結果」才看得出來
+    code_check = (res.get("route_b1") or {}).get("code_check") or {}
+    code_ok = bool(code_check.get("ok", True))
+    if not code_ok:
+        print("[路線 B1 紙上追蹤] 實際程式與凍結快照不一致：" + "；".join(code_check.get("problems") or []), file=sys.stderr)
+    return 0 if (ra_ok and b1_ok and code_ok) else 1
 
 
 if __name__ == "__main__":

@@ -542,18 +542,41 @@ class MarketSource:
             return self.http.fetch(url, ttl=ttl, force_refresh=True)
         return self.http.fetch(url, ttl=ttl)
 
+    # 過去日期的「沒資料」回應（0 列，或上櫃回了別天的表）要過了這個定案期才算數：目標日後第 3 天 08:00。
+    # 在那之前抓到的都可能只是「還沒公布」——跨午夜重跑、隔天早上補抓時交易所延遲或維護都遇過（2026-11-27 審查 F-05）。
+    EMPTY_SETTLE_DAYS = 3
+    # 還沒定案的空快取，距上次確認不到這麼久就先不重打來源（同一輪排程會查同一個網址好幾次）。
+    EMPTY_RECHECK_MIN_SECONDS = 3600
+
     def _refresh_empty_cache_if_stale(self, url: str, d: dt.date, meta: dict) -> tuple[bytes, dict] | None:
-        """若命中『於目標資料當日寫入的空回應快取』（例如 18:30 融資融券／借券尚未公布），隔日自動重抓；
-        若目標為當日且仍空，移除該空快取，避免晚間重跑被 12 小時快取卡死或隔日轉成永久快取毒化。
+        """「沒資料」的回應不得變成永久快取：目標是今天就清掉快取；目標是過去日期、而且快取是在定案期之前寫的就重抓。
+
+        回傳重抓的結果；不需要重抓（剛從網路抓的、已定案、或一小時內才確認過）回 None。
         """
+        if d >= self.today:
+            if hasattr(self.http, "invalidate"):
+                self.http.invalidate(url)
+            return None
+        if not meta.get("from_cache"):
+            return None  # 這次就是剛從網路抓的，內容即現況
         fetched_at = str(meta.get("fetched_at") or "")
-        # 「還沒公布」的判定界線：目標日隔天 08:00 之前抓到的空表都不可信（含跨午夜手動重跑，例如 00:30 抓前一日）。
-        publish_safe_after = (d + dt.timedelta(days=1)).isoformat() + "T08:00:00"
-        if d < self.today and meta.get("from_cache") and fetched_at and fetched_at < publish_safe_after:
-            return self._get(url, d, force_refresh=True)
-        if d >= self.today and hasattr(self.http, "invalidate"):
-            self.http.invalidate(url)
-        return None
+        settled_after = (d + dt.timedelta(days=self.EMPTY_SETTLE_DAYS)).isoformat() + "T08:00:00"
+        if fetched_at and fetched_at >= settled_after:
+            return None  # 定案期之後確認過仍是空的：真的沒資料（假日、該檔當天沒交易）
+        if fetched_at:
+            try:
+                age = (dt.datetime.now() - dt.datetime.fromisoformat(fetched_at)).total_seconds()
+            except ValueError:
+                age = None
+            if age is not None and 0 <= age < self.EMPTY_RECHECK_MIN_SECONDS:
+                return None
+        return self._get(url, d, force_refresh=True)
+
+    @staticmethod
+    def _tpex_date_matches(raw: bytes, iso: str) -> bool:
+        """TPEx 對還沒出爐或非交易日的查詢會回「最近一個交易日」的整張表；用回應裡的日期核對。"""
+        t = _tpex_table(raw)
+        return not (t and t.get("date") and roc_to_iso(t["date"]) != iso)
 
     def stock_month(self, code: str, market: str, month_first: dt.date) -> list[dict]:
         done = (month_first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) <= self.today
@@ -584,20 +607,18 @@ class MarketSource:
                 "sbl": (f"{TPEX}/margin/sbl?date={slash(d)}&response=json", parse_tpex_sbl),
                 "per": (f"{TPEX}/afterTrading/peQryDate?date={slash(d)}&response=json", parse_tpex_per),
             }[kind]
+        def parse(raw_bytes: bytes) -> list[dict]:
+            # 上櫃回的表日期對不上就當沒資料（和 0 列走同一條「不得永久快取」的路）
+            if market == "otc" and not self._tpex_date_matches(raw_bytes, iso):
+                return []
+            return parser(raw_bytes, iso, url)
+
         raw, meta = self._get(url, d)
-        rows = parser(raw, iso, url)
+        rows = parse(raw)
         if not rows:
             refreshed = self._refresh_empty_cache_if_stale(url, d, meta)
             if refreshed is not None:
-                raw, _ = refreshed
-                rows = parser(raw, iso, url)
-        # TPEx 對非交易日會回最近一個交易日的資料；用回應裡的日期核對，對不上就當沒資料。
-        if market == "otc" and rows:
-            t = _tpex_table(raw)
-            if t and t.get("date") and roc_to_iso(t["date"]) != iso:
-                if d >= self.today and hasattr(self.http, "invalidate"):
-                    self.http.invalidate(url)
-                return []
+                rows = parse(refreshed[0])
         return rows
 
     def per_month(self, code: str, market: str, month_first: dt.date) -> list[dict]:
@@ -831,21 +852,19 @@ class MarketSource:
     def tpex_margin_summary(self, d: dt.date) -> dict | None:
         """TPEx 上櫃信用交易合計（margin/balance summary）。"""
         url = f"{TPEX}/margin/balance?date={slash(d)}&response=json"
+        iso = d.isoformat()
+
+        def parse(raw_bytes: bytes) -> dict | None:
+            if not self._tpex_date_matches(raw_bytes, iso):
+                return None
+            return parse_tpex_margin_summary(raw_bytes, iso, url)
+
         raw, meta = self._get(url, d)
-        t = _tpex_table(raw)
-        if t and t.get("date") and roc_to_iso(t["date"]) != d.isoformat():
-            if d >= self.today and hasattr(self.http, "invalidate"):
-                self.http.invalidate(url)
-            return None
-        res = parse_tpex_margin_summary(raw, d.isoformat(), url)
+        res = parse(raw)
         if res is None:
             refreshed = self._refresh_empty_cache_if_stale(url, d, meta)
             if refreshed is not None:
-                raw, _ = refreshed
-                t = _tpex_table(raw)
-                if t and t.get("date") and roc_to_iso(t["date"]) != d.isoformat():
-                    return None
-                res = parse_tpex_margin_summary(raw, d.isoformat(), url)
+                res = parse(refreshed[0])
         return res
 
     def ndc_macro(self) -> list[dict]:

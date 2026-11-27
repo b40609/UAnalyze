@@ -47,6 +47,11 @@ DAILY_FRESHNESS_TABLES: tuple[str, ...] = (
 # 美股 SEC 財報最新申報日超過這個天數沒動就警示（季報節奏約 90 天，留緩衝）
 SEC_FILED_MAX_AGE_DAYS = 100
 
+# 優分析個股共識（private/ua_data/YYYY-MM-DD.json）落後超過這個交易日數就告警（F-03）。
+# 獨立排程在週二到週六 02:30 跑，正常情況最多落後 1 個交易日；只告警、不擋朋友頁發佈。
+UA_MAX_LAG_TRADING_DAYS = 2
+UA_DATA_DIR = PRIVATE / "ua_data"
+
 # 台股漲跌幅限制：2015-06-01 起 10%，之前 7%
 LIMIT_CHANGE_DATE = "2015-06-01"
 LIMIT_PCT_POST = 10.0
@@ -329,8 +334,13 @@ def check_table_freshness(
     daily_tables: Iterable[str] = DAILY_FRESHNESS_TABLES,
     max_lag_trading_days: int = 1,
     strict: bool = False,
+    ua_dir: Path | None = None,
 ) -> dict[str, Any]:
     """日更表新鮮度守衛（零網路、純查 SQLite）：比對各日更表最新日期與本機最近交易日，防靜默斷檔。
+
+    - `prices`（個股日 K）有資料時一併檢核（F-02）；沒有持股日 K 的全市場研究模式不檢核。
+    - 給了 `ua_dir` 就多看優分析個股共識最新檔的日期（F-03）：落後超過 `UA_MAX_LAG_TRADING_DAYS`
+      列進 `alert_tables`（盤後推播會提醒），不列進 `blocked_tables`、不擋發佈。
 
     - 容忍設計：平日 18:30 排程時融資融券／借券可能尚未公布（20:00 後公布），預設 `max_lag_trading_days=1`
       代表落後 1 個交易日為 `warn`，連續落後 >= 2 個交易日直接升級 `block`（`strict=True` 時落後 >= 1 日即 `block`）。
@@ -409,6 +419,15 @@ def check_table_freshness(
             latest = None
         _eval_one(tbl, latest)
 
+    # 個股日 K（持股用）：有資料才檢核。它不在 daily_tables 裡是因為全市場研究模式（沒有持股檔）這張表是空的。
+    if "prices" not in tuple(daily_tables):
+        try:
+            px_latest = store.latest_date("prices")
+        except Exception:
+            px_latest = None
+        if px_latest:
+            _eval_one("prices", str(px_latest), "個股日 K（總表與朋友頁的現價來源）")
+
     # 額外細部檢核：market_stats 裡的上市融資金額（sii_margin_amt）與上櫃融資金額（otc_margin_amt）
     try:
         r_ms = store.db.execute("SELECT MAX(date) FROM market_stats WHERE sii_margin_amt IS NOT NULL").fetchone()
@@ -445,9 +464,37 @@ def check_table_freshness(
     for tbl in ("prices", "margin", "sbl"):
         try:
             key_dates[tbl] = store.latest_date(tbl)
-        except Exception:
+        except Exception:  # noqa: BLE001 — 表不存在或傳進來的是測試替身，都當沒資料
             key_dates[tbl] = None
     key_dates["us_sec_facts.filed"] = str(sec_latest)[:10] if sec_latest else None
+
+    # 優分析個股共識：不是資料庫的表，看 ua_dir 裡最新一份 YYYY-MM-DD.json 的日期（只告警、不擋發佈）
+    alert_tables: list[str] = []
+    if ua_dir is not None:
+        ua_dates: list[str] = []
+        try:
+            for f in Path(ua_dir).glob("*.json"):
+                try:
+                    ua_dates.append(dt.date.fromisoformat(f.stem).isoformat())
+                except ValueError:
+                    continue
+        except OSError:
+            ua_dates = []
+        if ua_dates:
+            ua_latest = max(ua_dates)
+            ua_lag = _lag_tdays(ua_latest) or 0
+            ua_stale = ua_lag > UA_MAX_LAG_TRADING_DAYS
+            entries.append({
+                "table": "ua_data", "latest_date": ua_latest, "lag_trading_days": ua_lag,
+                "status": "warn" if ua_stale else "pass",
+                "detail": (f"優分析個股共識停在 {ua_latest}，已落後基準日 {ref_date} {ua_lag} 個交易日"
+                           f"（超過 {UA_MAX_LAG_TRADING_DAYS} 日；請查「UAnalyze 優分析低頻同步」排程與 private/data/ua_sync.log）"
+                           if ua_stale else f"優分析個股共識最新 {ua_latest}"),
+            })
+            key_dates["ua_data"] = ua_latest
+            if ua_stale:
+                warned.append("ua_data")
+                alert_tables.append("ua_data")
 
     overall = _worst(*[e["status"] for e in entries]) if entries else "pass"
     return {
@@ -458,6 +505,7 @@ def check_table_freshness(
         "tables": entries,
         "blocked_tables": blocked,
         "warned_tables": warned,
+        "alert_tables": alert_tables,
         "checked_at": dt.datetime.now().isoformat(timespec="seconds"),
     }
 
@@ -490,7 +538,8 @@ def main(argv=None):
             base_ev_factor=load_ev_factors(store, b), lev_ev_factor=load_ev_factors(store, lv),
         )
     if a.check_freshness or a.strict_freshness:
-        fr = check_table_freshness(store, max_lag_trading_days=a.max_lag, strict=a.strict_freshness)
+        fr = check_table_freshness(store, max_lag_trading_days=a.max_lag, strict=a.strict_freshness,
+                                   ua_dir=UA_DATA_DIR)
         out["freshness"] = fr
         if a.write_state:
             sp = Path(a.state_path)
@@ -518,6 +567,7 @@ def main(argv=None):
             print(f"\n## 日更表新鮮度守衛（基準日 {fr['ref_date']}，容許落後 {fr.get('max_lag_trading_days', 1)} 交易日）：{fr['status']}")
             print(f"- 斷檔告警（block）：{'、'.join(fr['blocked_tables']) or '無'}")
             print(f"- 延遲觀察（warn）：{'、'.join(fr['warned_tables']) or '無'}")
+            print(f"- 會推播提醒但不擋發佈（alert）：{'、'.join(fr.get('alert_tables') or []) or '無'}")
             kd = fr.get("key_dates") or {}
             if kd:
                 print("- 關鍵表最新日期：" + "、".join(f"{k} {v or '無資料'}" for k, v in kd.items()))

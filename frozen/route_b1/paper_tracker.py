@@ -47,15 +47,31 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-WORK = Path(__file__).resolve().parent
-ROOT = WORK.parents[2]
-DB_PATH = WORK / "b1_data.db"
+
+def _find_root(start: Path) -> Path:
+    """repo 根目錄：往上找含 uanalyze-mcp/holdings 的那一層。
+
+    2026-11-27（審查 F-07）：原本寫死 WORK.parents[2]，只有放在 private/research/route_b1_monthly/ 才對；
+    從 repo 內的凍結快照 frozen/route_b1/ 執行會算到 repo 外面，import 直接失敗。找不到時退回原本的算法。
+    """
+    for p in (start, *start.parents):
+        if (p / "uanalyze-mcp" / "holdings").is_dir():
+            return p
+    return start.parents[2]
+
+
+WORK = Path(__file__).resolve().parent  # 程式所在目錄：兄弟模組與程式指紋用
+ROOT = _find_root(WORK)
+# 資料（b1_data.db、帳本）固定放在 private/ 底下，不跟著程式所在目錄走：從凍結快照執行時讀寫的仍是同一份
+DATA_HOME = ROOT / "private" / "research" / "route_b1_monthly"
+DB_PATH = DATA_HOME / "b1_data.db"
 MARKET_DB = ROOT / "private" / "data" / "market.db"
 REDTEAM_DISPOSAL_CSV = ROOT / "private" / "research" / "route_b1_redteam" / "out" / "disposal_2020_2026.csv"
 OFFICIAL_0050_CSV = ROOT / "private" / "research" / "quant_20261124" / "red_team" / "raw" / "official_0050.csv"
 
-LEDGER_DIR = WORK / "paper_ledger"
-LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+LEDGER_DIR = DATA_HOME / "paper_ledger"
+if DATA_HOME.is_dir():  # 沒有 private 資料的環境（乾淨 clone、worktree）不要憑空建目錄
+    LEDGER_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_LEDGER_PATH = LEDGER_DIR / "b1_s5c_ledger.json"
 DEFAULT_DISPOSAL_CACHE = LEDGER_DIR / "disposal_cache.json"
 
@@ -150,6 +166,48 @@ def note_code_fingerprint(ledger: dict[str, Any], when: str | None = None) -> di
         ledger.setdefault("code_changes", []).append(change)
     ledger["code_sha256"] = cur["combined"]
     ledger["code_files_sha256"] = cur["files"]
+    return change
+
+
+# 相依檔指紋（2026-11-27，審查 F-07 缺陷 3）：上面四支之外，還有會影響名單與結算的共用模組與種子檔。
+# 這些檔會隨平常維護合法變動（例如新增一筆還原事件），所以只「記錄」進帳本與每期紀錄，不拿來擋執行。
+def _deps_paths() -> dict[str, Path]:
+    return {
+        "uanalyze-mcp/holdings/sources.py": ROOT / "uanalyze-mcp" / "holdings" / "sources.py",
+        "uanalyze-mcp/public_data.py": ROOT / "uanalyze-mcp" / "public_data.py",
+        "uanalyze-mcp/holdings/paper_runner.py": ROOT / "uanalyze-mcp" / "holdings" / "paper_runner.py",
+        "extra_splits.json": DATA_HOME / "outputs" / "extra_splits.json",
+        "disposal_2020_2026.csv": REDTEAM_DISPOSAL_CSV,
+    }
+
+
+def deps_fingerprint(paths: dict[str, Path] | None = None) -> dict[str, Any]:
+    files: dict[str, str | None] = {}
+    h_all = hashlib.sha256()
+    for name, p in (paths or _deps_paths()).items():
+        digest = hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest() if p.exists() else None
+        files[name] = digest
+        h_all.update(f"{name}:{digest or 'MISSING'}\n".encode())
+    return {"combined": h_all.hexdigest()[:16], "files": files}
+
+
+def note_deps_fingerprint(ledger: dict[str, Any], when: str | None = None) -> dict[str, Any] | None:
+    """把相依檔指紋記進帳本；跟上次不同就追加一筆 deps_changes（回傳那一筆，沒變回傳 None）。"""
+    cur = deps_fingerprint()
+    prev = ledger.get("deps_sha256")
+    change = None
+    if prev and prev != cur["combined"]:
+        prev_files = ledger.get("deps_files_sha256") or {}
+        change = {
+            "at": when or dt.datetime.now().isoformat(timespec="seconds"),
+            "from": prev,
+            "to": cur["combined"],
+            "files": sorted(k for k, v in cur["files"].items() if prev_files.get(k) != v),
+            "after_periods": len(ledger.get("history") or []),
+        }
+        ledger.setdefault("deps_changes", []).append(change)
+    ledger["deps_sha256"] = cur["combined"]
+    ledger["deps_files_sha256"] = cur["files"]
     return change
 
 
@@ -515,20 +573,32 @@ def settle_paper_rebalance(
     cash = float(ledger.get("cash_ntd", 1_000_000.0))
 
     # 1. 以最新 T_exec 官方價與還原係數計算既有部位市值（除權息／配股自動轉入等值現值）
+    #    2026-11-27（審查 F-06）：沒有報價的既有持股獨立成 frozen_codes，整筆隔離在再平衡之外。
     pos_vals: dict[str, float] = {}
+    frozen_codes: list[str] = []
     for code, pos in list(positions.items()):
         q = exec_quotes.get(code)
         fac = float(adj_prev_to_exec.get(code, 1.0))
         if q and q.get("close", 0) > 0:
-            # 持有期間除權息／分割反映在等值股數乘上 fac（或以還原報酬直接更新部位現值）
+            # 持有期間除權息／分割反映在等值股數乘上 fac（或以還原報酬直接更新部位現值）；
+            # 之前停牌期間沒套用到的係數（pending_adj_factor）在復牌這一期補乘回來
+            fac *= float(positions[code].pop("pending_adj_factor", 1.0))
             eff_shares = float(pos["shares"]) * fac
             positions[code]["shares"] = eff_shares
             pos_vals[code] = eff_shares * float(q["close"])
         else:
-            # 若 T_exec 停牌／下市無報價，保留最後已知市值並標記待處理（不假設免費變現）
+            # 若 T_exec 停牌／下市無報價，保留最後已知市值（不假設免費變現）；這一期的還原係數先累乘存著
             pos_vals[code] = float(pos.get("last_value_ntd", 0.0))
+            pend = float(pos.get("pending_adj_factor", 1.0)) * fac
+            if abs(pend - 1.0) > 1e-12:
+                positions[code]["pending_adj_factor"] = pend
+            frozen_codes.append(code)
+    frozen_set = set(frozen_codes)
+    frozen_value = sum(pos_vals[c] for c in frozen_codes)
 
     nav_before = cash + sum(pos_vals.values())
+    # 再平衡只分配「動得了」的資金：凍結部位既賣不掉也買不到，不拿它的市值去算其他股票的目標金額
+    nav_tradable = nav_before - frozen_value
 
     def _is_lock_up(c: str) -> bool:
         q = exec_quotes.get(c)
@@ -561,18 +631,20 @@ def settle_paper_rebalance(
 
     # 2. 檢查既有部位：續留目標或跌停鎖死強制續抱
     for c in list(positions.keys()):
+        if c in frozen_set:
+            continue  # 沒有報價：不是跌停鎖死，不佔席位（審查 F-06 缺陷 1）
         if c in planned_target_set:
-            if c in exec_quotes and exec_quotes[c].get("close", 0) > 0:
-                final_codes.append(c)
-        else:
-            if _is_lock_dn(c):
-                final_codes.append(c)
-                locked_dn_kept.append(c)
+            final_codes.append(c)
+        elif _is_lock_dn(c):
+            final_codes.append(c)
+            locked_dn_kept.append(c)
 
     # 3. 補進新候選（StrictLU：T_exec 收盤漲停鎖死則跳過，由備取池遞補）
+    #    在榜但停牌的既有持股不進候選佇列：它不是「漲停買不到」，不得計入 lock_up_skipped（審查 F-06 缺陷 3）
     final_set = set(final_codes)
-    candidate_queue = [x["code"] for x in target_entries if x["code"] not in final_set] + [
-        x["code"] for x in reserve_entries if x["code"] not in final_set
+    skip_set = final_set | frozen_set
+    candidate_queue = [x["code"] for x in target_entries if x["code"] not in skip_set] + [
+        x["code"] for x in reserve_entries if x["code"] not in skip_set
     ]
     for c in candidate_queue:
         if len(final_codes) >= k_in:
@@ -598,24 +670,24 @@ def settle_paper_rebalance(
     new_positions: dict[str, dict[str, Any]] = {}
     no_quote_carried: list[str] = []
 
-    # 4a. 先執行全部賣出／減碼，釋放現金
-    all_codes = sorted(set(positions.keys()) | set(final_codes))
+    # 4.0 沒有報價的既有持股：照最後已知市值原樣留在帳本並記錄（A-07：不得讓部位憑空消失；F-06：一律留下紀錄）
+    for c in sorted(frozen_codes):
+        kept = dict(positions[c])
+        kept["last_value_ntd"] = pos_vals[c]
+        new_positions[c] = kept
+        no_quote_carried.append(c)
+
+    # 4a. 先執行全部賣出／減碼，釋放現金（以下只處理有報價的股票）
+    all_codes = sorted((set(positions.keys()) - frozen_set) | set(final_codes))
     desired_delta: dict[str, float] = {}
     for c in all_codes:
         cur_v = pos_vals.get(c, 0.0)
-        tgt_v = nav_before * target_w.get(c, 0.0)
+        tgt_v = nav_tradable * target_w.get(c, 0.0)
         desired_delta[c] = tgt_v - cur_v
 
     for c in all_codes:
         dv = desired_delta[c]
         if dv < -1.0:
-            if c not in exec_quotes or exec_quotes[c].get("close", 0) <= 0:
-                # 停牌／下市沒有報價：賣不掉，原部位照最後已知市值留在帳本並記錄（A-07：不得讓部位憑空從帳本消失）
-                kept = dict(positions[c])
-                kept["last_value_ntd"] = pos_vals.get(c, float(kept.get("last_value_ntd", 0.0)))
-                new_positions[c] = kept
-                no_quote_carried.append(c)
-                continue
             sell_v = min(-dv, pos_vals.get(c, 0.0))
             fee = sell_v * sell_rate
             cash += sell_v - fee
@@ -639,14 +711,6 @@ def settle_paper_rebalance(
     for c in all_codes:
         dv = desired_delta[c]
         if dv > 1.0 and c in final_set:
-            if c not in exec_quotes or exec_quotes[c].get("close", 0) <= 0:
-                # 沒有報價就買不到：既有部位原樣留在帳本，不加碼（A-07；原本這裡會 KeyError）
-                if c in positions and c not in new_positions:
-                    kept = dict(positions[c])
-                    kept["last_value_ntd"] = pos_vals.get(c, float(kept.get("last_value_ntd", 0.0)))
-                    new_positions[c] = kept
-                    no_quote_carried.append(c)
-                continue
             px = float(exec_quotes[c]["close"])
             buy_v = dv * buy_scale
             fee = buy_v * buy_rate
@@ -684,7 +748,9 @@ def settle_paper_rebalance(
         "lock_up_skipped": lock_up_skipped,
         "locked_dn_kept": locked_dn_kept,
         "no_quote_carried": no_quote_carried,
+        "no_quote_value_ntd": round(frozen_value, 2),
         "code_sha256": code_fingerprint()["combined"],
+        "deps_sha256": deps_fingerprint()["combined"],
         "trades_count": len(trades),
         "trades": trades,
     }
@@ -802,9 +868,38 @@ def load_panel_for_period(rev_ym: str | None = None) -> tuple[pd.DataFrame, pd.D
     return sub, cal, target_ym
 
 
+# 資料完整性下限（2026-11-27，審查 F-01）。這是資料品質檢查，不是策略參數，所以不放進 FROZEN_SPEC（參數指紋不變）。
+# 依 b1_data.db 2025-09 以來各期實際筆數訂定：月營收每期約 1,984 到 1,988 筆；月法人上市 1,056 到 1,088、上櫃 836 到 884；
+# 全市場收盤上市約 1,085 到 1,091、上櫃約 868 到 889。下限抓在「少掉一整張表一定會被擋」的位置。
+COMPLETENESS_MIN: dict[str, Any] = {
+    "monthly_rev": 1800,
+    "monthly_insti": {"sii": 900, "otc": 700},
+    "daily_quotes": {"sii": 900, "otc": 700},
+}
+_MKT_LABEL = {"sii": "上市", "otc": "上櫃"}
+
+
+def check_month_completeness(con: sqlite3.Connection, rev_ym: str, dates: list[str]) -> list[str]:
+    """檢查某一期要用到的資料是否抓齊，回傳問題清單（空清單＝完整）。只讀不寫。"""
+    problems: list[str] = []
+    n_rev = con.execute("SELECT COUNT(*) FROM monthly_rev WHERE ym=?", (rev_ym,)).fetchone()[0]
+    if n_rev < COMPLETENESS_MIN["monthly_rev"]:
+        problems.append(f"{rev_ym} 月營收只有 {n_rev} 筆（下限 {COMPLETENESS_MIN['monthly_rev']}）")
+    insti = dict(con.execute("SELECT market, COUNT(*) FROM monthly_insti WHERE ym=? GROUP BY market", (rev_ym,)).fetchall())
+    short = [f"{_MKT_LABEL[k]} {insti.get(k, 0)} 筆（下限 {v}）" for k, v in COMPLETENESS_MIN["monthly_insti"].items() if insti.get(k, 0) < v]
+    if short:
+        problems.append(f"{rev_ym} 月法人買賣超不齊：" + "、".join(short))
+    for d in dates:
+        q = dict(con.execute("SELECT market, COUNT(*) FROM daily_quotes WHERE date=? AND close>0 GROUP BY market", (d,)).fetchall())
+        short = [f"{_MKT_LABEL[k]} {q.get(k, 0)} 筆（下限 {v}）" for k, v in COMPLETENESS_MIN["daily_quotes"].items() if q.get(k, 0) < v]
+        if short:
+            problems.append(f"{d} 全市場收盤不齊：" + "、".join(short))
+    return problems
+
+
 def sync_month_to_b1_db(rev_ym: str, sig_date: str, exec_date: str | None = None) -> dict[str, Any]:
     """每月 10 日（及次一交易日）從官方公開來源增量同步單期月營收、法人月報、全市場收盤與處置股公告至 b1_data.db。"""
-    from holdings.sources import MarketSource, TWSE, TPEX, ymd, slash
+    from holdings.sources import TPEX, TWSE, MarketSource, slash, ymd
     from public_data import PublicHttp
 
     sys.path.insert(0, str(WORK))
@@ -825,15 +920,23 @@ def sync_month_to_b1_db(rev_ym: str, sig_date: str, exec_date: str | None = None
     init_db(con)
 
     # 1. 月營收（MOPS t21sc03 上市/上櫃 × 國內/KY）
+    #    2026-11-27（審查 F-01）：任何一張表抓不到或解析出 0 筆都記進 fetch_problems，最後讓整個指令回非 0；
+    #    原本只印一行 stderr 就繼續，殘缺的母體會被當成完整資料算出名單。
     rev_rows: list[dict[str, Any]] = []
+    fetch_problems: list[str] = []
     for mkt in ("sii", "otc"):
         for kind in (0, 1):
             url = f"https://mopsov.twse.com.tw/nas/t21/{mkt}/t21sc03_{roc_y}_{m}_{kind}.html"
             try:
                 raw, _ = http.fetch(url, ttl=12 * 3600)
-                rev_rows += parse_mops_rev_with_industry(raw, rev_ym, mkt, url)
-            except Exception as e:
-                print(f"[sync-month] MOPS {mkt}/{kind} 略過：{e}", file=sys.stderr)
+                got = parse_mops_rev_with_industry(raw, rev_ym, mkt, url)
+            except Exception as e:  # noqa: BLE001  逐表記錄後繼續抓其他表，最後統一回報失敗
+                fetch_problems.append(f"月營收表 {mkt}/{kind} 抓取失敗：{type(e).__name__}: {e}")
+                print(f"[sync-month] MOPS {mkt}/{kind} 失敗：{e}", file=sys.stderr)
+                continue
+            if not got:
+                fetch_problems.append(f"月營收表 {mkt}/{kind} 解析出 0 筆")
+            rev_rows += got
     if rev_rows:
         con.executemany(
             "INSERT OR REPLACE INTO monthly_rev VALUES "
@@ -921,6 +1024,7 @@ def sync_month_to_b1_db(rev_ym: str, sig_date: str, exec_date: str | None = None
         (rev_ym, f"{py:04d}-{pm:02d}", deadline, sig_date, exec_date or sig_date, t_mid_est, prev_sig),
     )
     con.commit()
+    problems = fetch_problems + check_month_completeness(con, rev_ym, dates_to_fetch)
     con.close()
 
     disposals = fetch_official_disposals([sig_d.year], http=http)
@@ -932,6 +1036,8 @@ def sync_month_to_b1_db(rev_ym: str, sig_date: str, exec_date: str | None = None
         "quote_rows": q_count,
         "insti_rows": len(mi_rows),
         "disposal_cache_total": len(disposals),
+        "ok": not problems,
+        "problems": problems,
     }
 
 
@@ -1110,6 +1216,9 @@ def main(argv=None) -> int:
     if args.cmd == "sync-month":
         res = sync_month_to_b1_db(args.rev_ym, args.sig_date, args.exec_date)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res["ok"]:
+            print("[sync-month] 資料沒有抓齊，這一期不得拿去算訊號或結算：" + "；".join(res["problems"]), file=sys.stderr)
+            return 2
         return 0
 
     if args.cmd == "signal":
@@ -1123,11 +1232,26 @@ def main(argv=None) -> int:
         sig["sig_date"] = t_sig
         sig["planned_exec_date"] = t_exec
         _print_signal_report(sig)
+        # 審查 F-01：這一期的月營收、法人、訊號日行情沒抓齊就不寫帳本（名單是用殘缺母體算的，不能當成正式訊號）
+        con_chk = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        try:
+            gaps = check_month_completeness(con_chk, ym, [t_sig])
+        finally:
+            con_chk.close()
+        if gaps:
+            print(f"【資料不齊】{ym} 這一期的母體不完整：" + "；".join(gaps), file=sys.stderr)
+            if not args.dry_run:
+                print("已拒絕寫入待結算訊號；請先重跑 sync-month 把資料補齊。", file=sys.stderr)
+                return 2
         if not args.dry_run:
             sig["code_sha256"] = code_fingerprint()["combined"]
+            sig["deps_sha256"] = deps_fingerprint()["combined"]
             chg = note_code_fingerprint(led)
             if chg:
                 print(f"【注意】程式內容指紋自上次紀錄後變動：{chg['from']} -> {chg['to']}（{', '.join(chg['files'])}），已記入帳本 code_changes", file=sys.stderr)
+            dchg = note_deps_fingerprint(led)
+            if dchg:
+                print(f"【注意】共用模組或種子檔自上次紀錄後變動（{', '.join(dchg['files'])}），已記入帳本 deps_changes", file=sys.stderr)
             led["pending_signal"] = sig
             lpath.write_text(json.dumps(led, ensure_ascii=False, indent=2), encoding="utf-8")
             (LEDGER_DIR / f"signal_{ym}.json").write_text(json.dumps(sig, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1158,6 +1282,9 @@ def main(argv=None) -> int:
         chg = note_code_fingerprint(updated)
         if chg:
             print(f"【注意】程式內容指紋自上次紀錄後變動：{chg['from']} -> {chg['to']}（{', '.join(chg['files'])}），已記入帳本 code_changes", file=sys.stderr)
+        dchg = note_deps_fingerprint(updated)
+        if dchg:
+            print(f"【注意】共用模組或種子檔自上次紀錄後變動（{', '.join(dchg['files'])}），已記入帳本 deps_changes", file=sys.stderr)
         lpath.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
         last_h = updated["history"][-1]
         if last_h.get("no_quote_carried"):
