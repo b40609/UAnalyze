@@ -186,11 +186,16 @@ def sanitize_research_for_share(payload: dict, *, include_ledger: bool = False) 
 
 def render_research_html(payload: dict) -> str:
     """將清理後之 5.0 研究工作檯載荷塞入 research_workbench.html 模板，回傳完整單檔 HTML。"""
-    from .charts import load_echarts_vendor_js
+    from .charts import load_echarts_vendor_js, load_lwc_vendor_js
     tpl = (HERE / "research_workbench.html").read_text(encoding="utf-8")
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
     echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
-    return tpl.replace("/*__ECHARTS_VENDOR__*/", echarts_js).replace("/*__WORKBENCH_DATA__*/null", blob)
+    lwc_js = load_lwc_vendor_js().replace("</script>", "<\\/script>")
+    return (
+        tpl.replace("/*__ECHARTS_VENDOR__*/", echarts_js)
+        .replace("/*__LWC_VENDOR__*/", lwc_js)
+        .replace("/*__WORKBENCH_DATA__*/null", blob)
+    )
 
 
 def encrypt_payload(plaintext: bytes, password: str, *, iterations: int = PBKDF2_ITERATIONS) -> dict:

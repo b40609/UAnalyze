@@ -35,6 +35,7 @@ from .ua_tables import MARKET_TABLES_DIR, compute_eps_growth_cagr, load_market_t
 
 HERE = Path(__file__).resolve().parent
 VENDOR_ECHARTS = HERE / "vendor" / "echarts-charts.min.js"
+VENDOR_LWC = HERE / "vendor" / "lightweight-charts.standalone.min.js"
 OUT_DIR = PRIVATE / "dashboard"
 
 _VALID_CODE_RE = re.compile(r"^[0-9A-Za-z]{4,6}$")
@@ -230,6 +231,15 @@ def _build_river(
         "pb_bands": pb_bands,
         "pb_current": cur_pb,
         "pb_percentile": pb_pct,
+        "provenance": {
+            "formula": "每月最後一筆等權重取樣，計算歷史 P10／P25／P50／P75／P90 倍數分位帶；收盤價取真實日收盤，早期缺日收盤另線標註推估參考價",
+            "source_tables": ["per", "prices", "market_quotes", "fin_market"],
+            "sample_months": len(monthly_rows),
+            "pe_valid_months": len(pe_pos),
+            "pb_valid_months": len(pb_pos),
+            "date_from": str(monthly_rows[0]["date"]) if monthly_rows else None,
+            "date_to": str(per_rows[-1]["date"]) if per_rows else None,
+        },
     }
 
 
@@ -421,6 +431,12 @@ def _build_eps_bridge(
         "ready": bool(actual_years or ttm_eps is not None),
         "actual_years": actual_years,
         "ttm_eps": ttm_eps,
+        "provenance": {
+            "formula": "實際年度 EPS 取 MOPS 公開單季 EPS 滿四季加總；法人預估虛線（僅本機）採個人優分析共識或最後完整年度連乘整表預估成長率",
+            "source_tables": ["fin_market"],
+            "actual_years_count": len(actual_years),
+            "latest_actual_year": sorted(actual_years.keys())[-1] if actual_years else None,
+        },
     }
 
     is_default_db = str(store.path) != ":memory:" and store.path.resolve() == DEFAULT_DB.resolve()
@@ -483,6 +499,109 @@ def _build_eps_bridge(
     return out
 
 
+def _build_kline_chip_chart(store: Store, code: str, *, days: int = 180) -> dict[str, Any]:
+    """第 7 張圖：還原日 K 線＋MA20／MA60／MA240 均線＋外資／投信日買賣超多副圖聯動資料。
+
+    - 價格優先採 `store.adjusted_prices(..., include_crash_prices=False)`（含除權息／減資向前還原，對齊最新真實市價）；
+    - 先取 `days + 260` 筆計算完整 240 日均線，再截取最後 `days` 筆輸出以控制單檔離線網頁體積；
+    - 明確標註 `ohlc_source`（`prices_ohlc` 具真實開高低收；`market_quotes_close_only` 為全市場日收盤價序列），不混充假影線。
+    """
+    raw = store.adjusted_prices(code, days + 260, include_crash_prices=False)
+    # 過濾無效收盤並去重排序（lightweight-charts 要求時間嚴格遞增）
+    valid: list[dict[str, Any]] = []
+    seen_dates: set[str] = set()
+    for p in raw:
+        d = str(p.get("date") or "")[:10]
+        c = p.get("adj_close")
+        if not d or d in seen_dates or c is None or float(c) <= 0:
+            continue
+        seen_dates.add(d)
+        o = p.get("adj_open") if (p.get("adj_open") is not None and float(p.get("adj_open")) > 0) else c
+        h = p.get("adj_high") if (p.get("adj_high") is not None and float(p.get("adj_high")) > 0) else c
+        lo = p.get("adj_low") if (p.get("adj_low") is not None and float(p.get("adj_low")) > 0) else c
+        cf, of, hf, lf = float(c), float(o), float(h), float(lo)
+        # 防呆確保 high >= max(o, c) 且 low <= min(o, c)
+        hf = max(hf, of, cf)
+        lf = min(lf, of, cf)
+        valid.append({
+            "time": d,
+            "open": round(of, 2),
+            "high": round(hf, 2),
+            "low": round(lf, 2),
+            "close": round(cf, 2),
+            "src": str(p.get("src") or ""),
+        })
+
+    if not valid:
+        return {"ready": False, "bars": [], "ma20": [], "ma60": [], "ma240": [], "foreign": [], "trust": []}
+
+    closes = [b["close"] for b in valid]
+    start_idx = max(0, len(valid) - days)
+
+    def _ma_series(window: int) -> list[dict[str, Any]]:
+        out_ma: list[dict[str, Any]] = []
+        if len(valid) < window:
+            return out_ma
+        run_sum = sum(closes[: window - 1])
+        for i in range(window - 1, len(valid)):
+            run_sum += closes[i]
+            if i >= window:
+                run_sum -= closes[i - window]
+            if i >= start_idx:
+                out_ma.append({"time": valid[i]["time"], "value": round(run_sum / window, 2)})
+        return out_ma
+
+    sliced = valid[start_idx:]
+    has_real_ohlc = any((b["high"] != b["low"] or b["open"] != b["close"]) for b in sliced)
+    ohlc_source = "prices_ohlc" if has_real_ohlc else "market_quotes_close_only"
+    bars = [{k: b[k] for k in ("time", "open", "high", "low", "close")} for b in sliced]
+
+    bar_dates = {b["time"] for b in bars}
+    insti_rows = store.series("insti", code, days + 60)
+    foreign_arr: list[dict[str, Any]] = []
+    trust_arr: list[dict[str, Any]] = []
+    seen_insti: set[str] = set()
+    for r in insti_rows:
+        d = str(r.get("date") or "")[:10]
+        if d not in bar_dates or d in seen_insti:
+            continue
+        seen_insti.add(d)
+        if r.get("foreign_net") is not None:
+            foreign_arr.append({"time": d, "value": round(float(r["foreign_net"]), 1)})
+        if r.get("trust") is not None:
+            trust_arr.append({"time": d, "value": round(float(r["trust"]), 1)})
+
+    ma20 = _ma_series(20)
+    ma60 = _ma_series(60)
+    ma240 = _ma_series(240)
+    f_20d = round(sum(x["value"] for x in foreign_arr[-20:]), 1) if foreign_arr else None
+    t_20d = round(sum(x["value"] for x in trust_arr[-20:]), 1) if trust_arr else None
+
+    return {
+        "ready": True,
+        "ohlc_source": ohlc_source,
+        "bars": bars,
+        "ma20": ma20,
+        "ma60": ma60,
+        "ma240": ma240,
+        "foreign": foreign_arr,
+        "trust": trust_arr,
+        "last_close": bars[-1]["close"],
+        "last_date": bars[-1]["time"],
+        "foreign_20d": f_20d,
+        "trust_20d": t_20d,
+        "provenance": {
+            "formula": "向前還原日 K（除權息／減資係數對齊最新真實市價）＋ 簡單移動平均 MA20／MA60／MA240 ＋ 外資／投信每日買賣超（張）",
+            "source_tables": ["prices" if has_real_ohlc else "market_quotes", "crash_adj", "insti"],
+            "ohlc_source": ohlc_source,
+            "sample_days": len(bars),
+            "insti_days": len(foreign_arr),
+            "date_from": bars[0]["time"],
+            "date_to": bars[-1]["time"],
+        },
+    }
+
+
 def build_stock_chart_pack(
     store: Store,
     code: str,
@@ -491,8 +610,9 @@ def build_stock_chart_pack(
     ua_dir: Path | None = None,
     tables_dir: Path | None = None,
     river_points: int = 140,
+    kline_days: int = 180,
 ) -> dict[str, Any]:
-    """為單一代號組裝 6 張優分析同款互動圖表完整資料包。"""
+    """為單一代號組裝 7 張離線互動圖表完整資料包（日 K＋均線＋外資投信聯動 ＋ 6 大優分析基本面圖）。"""
     code = _validate_stock_code(code)
     names = store.names()
     rec = names.get(code)
@@ -511,6 +631,7 @@ def build_stock_chart_pack(
         "name": name,
         "market": market,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "kline_chip": _build_kline_chip_chart(store, code, days=kline_days),
         "river": _build_river(store, code, max_points=river_points),
         "revenue": _build_revenue_chart(store, code),
         "margins": _build_margins_chart(store, code),
@@ -531,8 +652,9 @@ def build_workbench_chart_packs(
     include_ua: bool = True,
     ua_dir: Path | None = None,
     tables_dir: Path | None = None,
+    kline_days: int = 120,
 ) -> dict[str, dict[str, Any]]:
-    """為 research.html 打包精選核心股圖表集（控制在合理單檔體積內，確保手機 WebKit 秒開）。"""
+    """為 research.html 打包精選核心股 7 圖資料集（控制在合理單檔體積內，確保手機 WebKit 秒開）。"""
     seen: list[str] = []
     for c in codes:
         s = str(c).strip()
@@ -549,8 +671,9 @@ def build_workbench_chart_packs(
             ua_dir=ua_dir,
             tables_dir=tables_dir,
             river_points=100,
+            kline_days=kline_days,
         )
-        if pack["river"]["ready"] or pack["revenue"]["ready"] or pack["margins"]["ready"]:
+        if pack["kline_chip"]["ready"] or pack["river"]["ready"] or pack["revenue"]["ready"] or pack["margins"]["ready"]:
             out[c] = pack
     return out
 
@@ -562,6 +685,13 @@ def load_echarts_vendor_js() -> str:
     return ""
 
 
+def load_lwc_vendor_js() -> str:
+    """讀取本機離線 Apache-2.0 Lightweight Charts v5 standalone JS（供日 K＋籌碼多副圖內嵌）。"""
+    if VENDOR_LWC.exists():
+        return VENDOR_LWC.read_text(encoding="utf-8")
+    return ""
+
+
 def render_standalone_chart_html(
     store: Store,
     code: str,
@@ -569,14 +699,15 @@ def render_standalone_chart_html(
     out_dir: Path = OUT_DIR,
     include_ua: bool = True,
 ) -> Path:
-    """針對全市場任意個股產出單檔離線互動 6 圖網頁（private/dashboard/chart_<代號>.html）。"""
-    pack = build_stock_chart_pack(store, code, include_ua=include_ua, river_points=180)
+    """針對全市場任意個股產出單檔離線互動 7 圖網頁（private/dashboard/chart_<代號>.html）。"""
+    pack = build_stock_chart_pack(store, code, include_ua=include_ua, river_points=180, kline_days=180)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = (out_dir / f"chart_{pack['code']}.html").resolve()
     if out_path.parent != out_dir.resolve():
         raise ValueError(f"輸出路徑超出目標目錄：{out_path}")
     echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
+    lwc_js = load_lwc_vendor_js().replace("</script>", "<\\/script>")
     pack_json = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
     esc_code = html_lib.escape(str(pack["code"]))
     esc_name = html_lib.escape(str(pack["name"]))
@@ -588,11 +719,11 @@ def render_standalone_chart_html(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>{esc_code} {esc_name}｜UAnalyze 離線互動圖表工作檯</title>
+<title>{esc_code} {esc_name}｜UAnalyze 7 大離線互動圖表工作檯</title>
 <style>
-:root{{--bg:#f6f6f4;--surface:#ffffff;--raised:#fafaf8;--line:rgba(28,30,33,.10);--text:#1c1e21;--text2:#4c5158;--muted:#767b82;--accent:#22477a;--good:#236c48;--bad:#b2372a;--warn:#966010;--mono:ui-monospace,Consolas,monospace;--sans:"Noto Sans TC","Microsoft JhengHei UI",system-ui,sans-serif}}
-@media (prefers-color-scheme:dark){{:root:not([data-theme="light"]){{--bg:#121417;--surface:#191c21;--raised:#20242b;--line:rgba(230,234,240,.10);--text:#e6eaf0;--text2:#a8b0bc;--muted:#7a828e;--accent:#7fa7dc;--good:#56b886;--bad:#e06b5d;--warn:#d8a44c}}}}
-:root[data-theme="dark"]{{--bg:#121417;--surface:#191c21;--raised:#20242b;--line:rgba(230,234,240,.10);--text:#e6eaf0;--text2:#a8b0bc;--muted:#7a828e;--accent:#7fa7dc;--good:#56b886;--bad:#e06b5d;--warn:#d8a44c}}
+:root{{--bg:#f6f6f4;--surface:#ffffff;--raised:#fafaf8;--line:rgba(28,30,33,.10);--text:#1c1e21;--text2:#4c5158;--muted:#767b82;--accent:#22477a;--accent-weak:rgba(34,71,122,.09);--good:#236c48;--bad:#b2372a;--warn:#966010;--mono:ui-monospace,Consolas,monospace;--sans:"Noto Sans TC","Microsoft JhengHei UI",system-ui,sans-serif}}
+@media (prefers-color-scheme:dark){{:root:not([data-theme="light"]){{--bg:#121417;--surface:#191c21;--raised:#20242b;--line:rgba(230,234,240,.10);--text:#e6eaf0;--text2:#a8b0bc;--muted:#7a828e;--accent:#7fa7dc;--accent-weak:rgba(127,167,220,.14);--good:#56b886;--bad:#e06b5d;--warn:#d8a44c}}}}
+:root[data-theme="dark"]{{--bg:#121417;--surface:#191c21;--raised:#20242b;--line:rgba(230,234,240,.10);--text:#e6eaf0;--text2:#a8b0bc;--muted:#7a828e;--accent:#7fa7dc;--accent-weak:rgba(127,167,220,.14);--good:#56b886;--bad:#e06b5d;--warn:#d8a44c}}
 *{{box-sizing:border-box}}
 html,body{{margin:0;padding:0;min-height:100dvh;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans);overflow-x:hidden;overscroll-behavior:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch}}
 .wrap{{max-width:1440px;margin:0 auto;padding:16px 20px 44px}}
@@ -600,47 +731,133 @@ html,body{{margin:0;padding:0;min-height:100dvh;background:var(--bg);color:var(-
 .head h1{{margin:0;font-size:18px}}
 .sub{{font-size:12px;color:var(--muted);font-family:var(--mono)}}
 .btn{{padding:6px 12px;min-height:38px;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--text);cursor:pointer;font:500 13px var(--sans)}}
+.btn[aria-pressed="true"]{{background:var(--accent-weak);border-color:var(--accent);color:var(--accent)}}
 .grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}
-@media (max-width:900px){{.grid{{grid-template-columns:1fr}}}}
+.card.wide{{grid-column:1 / -1}}
+@media (max-width:900px){{.grid{{grid-template-columns:1fr}}.card.wide{{grid-column:auto}}}}
 .card{{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px;min-width:0}}
 .card h2{{margin:0 0 8px;font-size:14px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}}
 .tag{{font-size:11px;font-family:var(--mono);color:var(--muted)}}
 .chart-box{{width:100%;height:300px;touch-action:pan-y}}
+.lwc-box{{width:100%;height:420px;touch-action:pan-y}}
+.lwc-legend{{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;font-family:var(--mono);color:var(--text2);margin-bottom:6px}}
+.lwc-legend span{{display:inline-flex;align-items:center;gap:4px}}
+.lwc-dot{{display:inline-block;width:10px;height:3px;border-radius:2px}}
+details.prov{{margin-top:8px;border-top:1px solid var(--line);padding-top:6px;font-size:12px;color:var(--text2)}}
+details.prov summary{{cursor:pointer;color:var(--muted);font-size:11px;user-select:none}}
+details.prov .prov-body{{margin-top:6px;font-family:var(--mono);font-size:11px;line-height:1.55;color:var(--text2);background:var(--raised);padding:8px 10px;border-radius:6px}}
+html[data-privacy="1"] .priv-mask{{color:transparent!important;user-select:none;position:relative;display:inline-block;min-width:3.2em}}
+html[data-privacy="1"] .priv-mask::after{{content:"••••";color:var(--muted);position:absolute;inset:0;display:inline-flex;align-items:center;justify-content:center;font-family:var(--mono);letter-spacing:1px;pointer-events:none}}
 .empty{{height:200px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:13px;background:var(--raised);border-radius:8px}}
 footer{{margin-top:20px;font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:10px}}
 </style>
 <script>{echarts_js}</script>
+<script>{lwc_js}</script>
 </head>
 <body>
 <div class="wrap">
   <div class="head">
     <div>
-      <h1>{esc_code} {esc_name}｜優分析同款 6 大離線互動圖表</h1>
+      <h1>{esc_code} {esc_name}｜7 大離線互動圖表工作檯</h1>
       <div class="sub">100% 本機官方公開資料庫（TWSE／TPEx／MOPS）＋ 選配個人法人預估虛線 ｜ 產出 {esc_gen}</div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="btn" id="btnRiverMode">切換 PE／PB 河流</button>
-      <button class="btn" id="btnChart6Mode">圖 6：切 CAPEX／FCF</button>
+      <button class="btn" id="btnChart6Mode">圖 7：切 CAPEX／FCF</button>
+      <button class="btn" id="btnPrivacy" aria-pressed="false">隱私遮蔽</button>
       <button class="btn" id="btnTheme">切換明暗</button>
     </div>
   </div>
   <div class="grid">
-    <div class="card"><h2><span>1. 本益比／本淨比河流圖</span><span class="tag" id="tRiver"></span></h2><div id="cRiver" class="chart-box"></div></div>
-    <div class="card"><h2><span>2. 月營收與 3M／12M 均線＋YoY%</span><span class="tag" id="tRev"></span></h2><div id="cRev" class="chart-box"></div></div>
-    <div class="card"><h2><span>3. 單季三率與營業費用率飛輪</span><span class="tag" id="tMar"></span></h2><div id="cMar" class="chart-box"></div></div>
-    <div class="card"><h2><span>4. 存貨結構與存銷比轉折</span><span class="tag" id="tInv"></span></h2><div id="cInv" class="chart-box"></div></div>
-    <div class="card"><h2><span>5. 合約負債與佔單季營收比重（5% 基準）</span><span class="tag" id="tCl"></span></h2><div id="cCl" class="chart-box"></div></div>
-    <div class="card"><h2><span>6. 年度 EPS 預估銜接 ／ CAPEX・折舊・FCF</span><span class="tag" id="tCf"></span></h2><div id="cCf" class="chart-box"></div></div>
+    <div class="card wide">
+      <h2><span>1. 還原日 K 線＋MA20／MA60／MA240＋外資／投信籌碼副圖聯動</span><span class="tag" id="tKline"></span></h2>
+      <div class="lwc-legend">
+        <span><i class="lwc-dot" style="background:#d97706"></i>MA20</span>
+        <span><i class="lwc-dot" style="background:#2563eb"></i>MA60</span>
+        <span><i class="lwc-dot" style="background:#7c3aed"></i>MA240</span>
+        <span>副圖 1：外資日買賣超（張）</span>
+        <span>副圖 2：投信日買賣超（張）</span>
+      </div>
+      <div id="cKline" class="lwc-box"></div>
+      <details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body" id="pKline"></div></details>
+    </div>
+    <div class="card"><h2><span>2. 本益比／本淨比河流圖</span><span class="tag" id="tRiver"></span></h2><div id="cRiver" class="chart-box"></div><details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body" id="pRiver"></div></details></div>
+    <div class="card"><h2><span>3. 月營收與 3M／12M 均線＋YoY%</span><span class="tag" id="tRev"></span></h2><div id="cRev" class="chart-box"></div></div>
+    <div class="card"><h2><span>4. 單季三率與營業費用率飛輪</span><span class="tag" id="tMar"></span></h2><div id="cMar" class="chart-box"></div></div>
+    <div class="card"><h2><span>5. 存貨結構與存銷比轉折</span><span class="tag" id="tInv"></span></h2><div id="cInv" class="chart-box"></div></div>
+    <div class="card"><h2><span>6. 合約負債與佔單季營收比重（5% 基準）</span><span class="tag" id="tCl"></span></h2><div id="cCl" class="chart-box"></div></div>
+    <div class="card"><h2><span>7. 年度 EPS 預估銜接 ／ CAPEX・折舊・FCF</span><span class="tag" id="tCf"></span></h2><div id="cCf" class="chart-box"></div></div>
   </div>
-  <footer>※ 本圖表資料完全取自本機公開官方資料與選配個人紀錄，僅供客觀量化研究參考，不構成任何個別有價證券之評價建議或交易指示。</footer>
+  <footer>※ 本圖表資料完全取自本機公開官方資料與選配個人紀錄（圖 1 採用 Apache-2.0 TradingView Lightweight Charts v5，圖 2～7 採用 Apache ECharts），僅供客觀量化研究參考，不構成任何個別有價證券之評價建議或交易指示。</footer>
 </div>
 <script>
 const P = {pack_json};
 let riverMode = 'pe';
 let chart6Mode = 'eps';
 let charts = [];
+let lwcChart = null;
 function css(v){{return getComputedStyle(document.documentElement).getPropertyValue(v).trim();}}
+function drawKline(){{
+  if (lwcChart) {{ try{{lwcChart.remove();}}catch{{}} lwcChart = null; }}
+  const el = document.getElementById('cKline');
+  const kc = P.kline_chip || {{}};
+  const pkEl = document.getElementById('pKline');
+  if (pkEl && kc.provenance) {{
+    const pv = kc.provenance;
+    pkEl.textContent = '公式：' + pv.formula + '｜來源表：' + (pv.source_tables || []).join(', ')
+      + '｜口徑：' + (pv.ohlc_source === 'prices_ohlc' ? '開高低收日K' : '收盤價序列')
+      + '｜樣本：' + pv.sample_days + ' 交易日（' + pv.date_from + ' ～ ' + pv.date_to + '；法人 ' + pv.insti_days + ' 日）';
+  }}
+  if (!el) return;
+  if (!kc.ready || !window.LightweightCharts || !kc.bars || !kc.bars.length) {{
+    el.innerHTML = '<div class="empty">本機尚無足夠日 K 線資料</div>';
+    return;
+  }}
+  el.innerHTML = '';
+  const bg = css('--surface'), tc = css('--text'), mc = css('--muted'), lc = css('--line'), up = css('--bad'), dn = css('--good');
+  const tEl = document.getElementById('tKline');
+  if (tEl) {{
+    const f20 = kc.foreign_20d != null ? ('外資20D ' + (kc.foreign_20d > 0 ? '+' : '') + Math.round(kc.foreign_20d).toLocaleString() + '張') : '無外資日資料';
+    const t20 = kc.trust_20d != null ? ('投信20D ' + (kc.trust_20d > 0 ? '+' : '') + Math.round(kc.trust_20d).toLocaleString() + '張') : '';
+    tEl.innerHTML = '截至 ' + kc.last_date + ' 收盤 <span class="priv-mask">' + kc.last_close + '</span>｜<span class="priv-mask">' + f20 + (t20 ? ' · ' + t20 : '') + '</span>';
+  }}
+  lwcChart = LightweightCharts.createChart(el, {{
+    width: el.clientWidth || 800,
+    height: 420,
+    layout: {{ background: {{ type: LightweightCharts.ColorType.Solid, color: bg }}, textColor: mc, fontFamily: css('--mono') }},
+    grid: {{ vertLines: {{ color: lc }}, horzLines: {{ color: lc }} }},
+    crosshair: {{ mode: LightweightCharts.CrosshairMode.Normal }},
+    rightPriceScale: {{ borderColor: lc }},
+    timeScale: {{ borderColor: lc, timeVisible: false }},
+    handleScroll: {{ mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false }},
+    handleScale: {{ mouseWheel: false, pinch: true, axisPressedMouseMove: true }},
+  }});
+  const candle = lwcChart.addSeries(LightweightCharts.CandlestickSeries, {{
+    upColor: up, downColor: dn, borderUpColor: up, borderDownColor: dn, wickUpColor: up, wickDownColor: dn,
+  }}, 0);
+  candle.setData(kc.bars);
+  if (kc.ma20 && kc.ma20.length) lwcChart.addSeries(LightweightCharts.LineSeries, {{ color: '#d97706', lineWidth: 1.4, priceLineVisible: false, lastValueVisible: false }}, 0).setData(kc.ma20);
+  if (kc.ma60 && kc.ma60.length) lwcChart.addSeries(LightweightCharts.LineSeries, {{ color: '#2563eb', lineWidth: 1.6, priceLineVisible: false, lastValueVisible: false }}, 0).setData(kc.ma60);
+  if (kc.ma240 && kc.ma240.length) lwcChart.addSeries(LightweightCharts.LineSeries, {{ color: '#7c3aed', lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }}, 0).setData(kc.ma240);
+  let paneIdx = 1;
+  if (kc.foreign && kc.foreign.length) {{
+    const fSer = lwcChart.addSeries(LightweightCharts.HistogramSeries, {{ priceLineVisible: false, title: '外資(張)' }}, paneIdx);
+    fSer.setData(kc.foreign.map(x => ({{ time: x.time, value: x.value, color: x.value >= 0 ? up : dn }})));
+    paneIdx += 1;
+  }}
+  if (kc.trust && kc.trust.length) {{
+    const tSer = lwcChart.addSeries(LightweightCharts.HistogramSeries, {{ priceLineVisible: false, title: '投信(張)' }}, paneIdx);
+    tSer.setData(kc.trust.map(x => ({{ time: x.time, value: x.value, color: x.value >= 0 ? '#d97706' : '#64748b' }})));
+    paneIdx += 1;
+  }}
+  try {{
+    const panes = lwcChart.panes ? lwcChart.panes() : [];
+    for (let i = 1; i < panes.length; i++) panes[i].setHeight(84);
+  }} catch {{}}
+  lwcChart.timeScale().fitContent();
+}}
 function drawAll(){{
+  drawKline();
   charts.forEach(c => {{try{{c.dispose();}}catch{{}}}});
   charts = [];
   if (!window.echarts) return;
@@ -656,8 +873,14 @@ function drawAll(){{
   }};
   const empty = (id, msg) => {{ const el = document.getElementById(id); if (el) el.innerHTML = '<div class="empty">'+msg+'</div>'; }};
 
-  // 1. River（等權月頻分位帶；真實收盤與早期推估參考價嚴格分線；僅留滑桿避免手機手勢攔捲）
+  // 2. River（等權月頻分位帶；真實收盤與早期推估參考價嚴格分線；僅留滑桿避免手機手勢攔捲）
   const rv = P.river || {{}};
+  const prEl = document.getElementById('pRiver');
+  if (prEl && rv.provenance) {{
+    const pv = rv.provenance;
+    prEl.textContent = '公式：' + pv.formula + '｜來源表：' + (pv.source_tables || []).join(', ')
+      + '｜月頻樣本：' + pv.sample_months + ' 月（有效 PE ' + pv.pe_valid_months + ' 月／PB ' + pv.pb_valid_months + ' 月；' + pv.date_from + ' ～ ' + pv.date_to + '）';
+  }}
   const mults = riverMode === 'pe' ? (rv.pe_mults || []) : (rv.pb_mults || []);
   const bands = riverMode === 'pe' ? (rv.pe_bands || []) : (rv.pb_bands || []);
   if (rv.ready && mults.length) {{
@@ -686,7 +909,7 @@ function drawAll(){{
     }});
   }} else empty('cRiver', '本機尚無足夠本益比／本淨比歷史資料');
 
-  // 2. Revenue
+  // 3. Revenue
   const rev = P.revenue || {{}};
   if (rev.ready) {{
     document.getElementById('tRev').textContent = '最新 ' + rev.months[rev.months.length-1] + '｜YoY ' + (rev.yoy[rev.yoy.length-1] ?? '—') + '%';
@@ -706,7 +929,7 @@ function drawAll(){{
     }});
   }} else empty('cRev', '本機尚無月營收資料');
 
-  // 3. Margins
+  // 4. Margins
   const ma = P.margins || {{}};
   if (ma.ready) {{
     document.getElementById('tMar').textContent = '涵蓋 ' + ma.quarters.length + ' 季（至 ' + ma.quarters[ma.quarters.length-1] + '）';
@@ -723,7 +946,7 @@ function drawAll(){{
     }});
   }} else empty('cMar', '本機尚無季財報三率資料');
 
-  // 4. Inventory
+  // 5. Inventory
   const inv = P.inventory || {{}};
   if (inv.ready) {{
     document.getElementById('tInv').textContent = inv.has_split ? '含附註三細項' : '總存貨＋存銷比';
@@ -747,7 +970,7 @@ function drawAll(){{
     }});
   }} else empty('cInv', '尚未抓取 Stage B 精細財報（可執行 card --fetch 補齊）');
 
-  // 5. Contract Liabilities
+  // 6. Contract Liabilities
   const cl = P.contract_liab || {{}};
   if (cl.ready) {{
     document.getElementById('tCl').textContent = '顯著門檻 >= 5%';
@@ -766,14 +989,14 @@ function drawAll(){{
     }});
   }} else empty('cCl', '尚未抓取合約負債精細財報（可執行 card --fetch 補齊）');
 
-  // 6. EPS 軌跡 ／ CAPEX・折舊・FCF 可一鍵切換
+  // 7. EPS 軌跡 ／ CAPEX・折舊・FCF 可一鍵切換
   const eb = P.eps_bridge || {{}};
   const cf = P.cashflow || {{}};
   const actYrs = Object.keys(eb.actual_years || {{}});
   const fcObj = (eb.ua_forecast && eb.ua_forecast.eps) || {{}};
   const fcYrs = Object.keys(fcObj);
   const btn6 = document.getElementById('btnChart6Mode');
-  if (btn6) btn6.textContent = chart6Mode === 'eps' ? '圖 6：切 CAPEX／FCF' : '圖 6：切年度 EPS';
+  if (btn6) btn6.textContent = chart6Mode === 'eps' ? '圖 7：切 CAPEX／FCF' : '圖 7：切年度 EPS';
   if (chart6Mode === 'cf' && cf.ready) {{
     document.getElementById('tCf').textContent = 'CAPEX vs 折舊攤提與 FCF(TTM)';
     mount('cCf', {{
@@ -820,6 +1043,15 @@ function drawAll(){{
     }});
   }} else empty('cCf', '尚無年度 EPS 或現金流資料');
 }}
+function setPrivacy(on){{
+  if (on) document.documentElement.setAttribute('data-privacy', '1');
+  else document.documentElement.removeAttribute('data-privacy');
+  const b = document.getElementById('btnPrivacy');
+  if (b) b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  try{{ localStorage.setItem('ua_privacy_mode', on ? '1' : '0'); }}catch{{}}
+}}
+try{{ if (localStorage.getItem('ua_privacy_mode') === '1') setPrivacy(true); }}catch{{}}
+document.getElementById('btnPrivacy').onclick = () => setPrivacy(document.documentElement.getAttribute('data-privacy') !== '1');
 document.getElementById('btnRiverMode').onclick = () => {{ riverMode = riverMode === 'pe' ? 'pb' : 'pe'; drawAll(); }};
 document.getElementById('btnChart6Mode').onclick = () => {{ chart6Mode = chart6Mode === 'eps' ? 'cf' : 'eps'; drawAll(); }};
 document.getElementById('btnTheme').onclick = () => {{
@@ -827,7 +1059,11 @@ document.getElementById('btnTheme').onclick = () => {{
   document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
   drawAll();
 }};
-window.addEventListener('resize', () => charts.forEach(c => c.resize()));
+window.addEventListener('resize', () => {{
+  charts.forEach(c => c.resize());
+  const el = document.getElementById('cKline');
+  if (lwcChart && el) lwcChart.applyOptions({{ width: el.clientWidth }});
+}});
 drawAll();
 </script>
 </body>
@@ -838,7 +1074,7 @@ drawAll();
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="優分析同款 6 大離線互動圖表引擎（100% 公開資料＋選配法人共識虛線）")
+    ap = argparse.ArgumentParser(description="優分析同款 7 大離線互動圖表引擎（100% 公開資料＋選配法人共識虛線）")
     ap.add_argument("code", help="台股股票代號（如 3017、2330、6187）")
     ap.add_argument("--html", action="store_true", help="產出單檔離線互動網頁 private/dashboard/chart_<代號>.html")
     ap.add_argument("--no-ua", action="store_true", help="純公開模式（不疊加個人優分析法人預估虛線）")
@@ -848,12 +1084,13 @@ def main(argv=None) -> int:
     st = Store()
     if a.html:
         p = render_standalone_chart_html(st, a.code, out_dir=Path(a.out), include_ua=not a.no_ua)
-        print(f"已產出離線互動 6 圖工作頁：{p}（{p.stat().st_size / 1024:.1f} KB）")
+        print(f"已產出離線互動 7 圖工作頁：{p}（{p.stat().st_size / 1024:.1f} KB）")
         return 0
 
     pack = build_stock_chart_pack(st, a.code, include_ua=not a.no_ua)
     print(
         f"{pack['code']} {pack['name']} 圖表就緒度："
+        f"日K籌碼={len(pack['kline_chip']['bars'])}日(法人{len(pack['kline_chip']['foreign'])}日)｜"
         f"河流圖={len(pack['river']['dates'])}點(PE分位 {pack['river'].get('pe_percentile')}%)｜"
         f"月營收={len(pack['revenue']['months'])}月｜三率={len(pack['margins']['quarters'])}季｜"
         f"存貨={len(pack['inventory']['quarters'])}季｜合約負債={len(pack['contract_liab']['quarters'])}季｜"
