@@ -853,14 +853,20 @@ def compute_market_fundamentals(
             f20_map[r["code"]] = round(float(r["fn"] or 0.0), 1)
             t20_map[r["code"]] = round(float(r["tn"] or 0.0), 1)
 
-    # 6. 最新收盤價與 20 日報酬
+    # 6. 最新收盤價、個股自身最新報價日與 20 日報酬
     q_dates = [r[0] for r in store.db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date")]
     px_now: dict[str, float] = {}
+    px_date_map: dict[str, str] = {}
     ret20_map: dict[str, float] = {}
     if q_dates:
-        last_q = q_dates[-1]
-        for r in store.db.execute("SELECT code, close FROM market_quotes WHERE date=? AND close>0", (last_q,)):
+        # 允許停牌或當日零成交個股保留自身近期最新有效收盤與真實報價日（F-03）
+        recent_floor = q_dates[-60] if len(q_dates) >= 60 else q_dates[0]
+        for r in store.db.execute(
+            "SELECT code, date, close FROM market_quotes WHERE date>=? AND close>0 ORDER BY date ASC",
+            (recent_floor,),
+        ):
             px_now[r["code"]] = float(r["close"])
+            px_date_map[r["code"]] = str(r["date"])
         if len(q_dates) >= 5:
             ref_q = q_dates[-20] if len(q_dates) >= 20 else q_dates[0]
             for r in store.db.execute("SELECT code, close FROM market_quotes WHERE date=? AND close>0", (ref_q,)):
@@ -870,8 +876,9 @@ def compute_market_fundamentals(
     else:
         cp_last = store.latest_date("crash_prices")
         if cp_last:
-            for r in store.db.execute("SELECT code, close FROM crash_prices WHERE date=? AND close>0", (cp_last,)):
+            for r in store.db.execute("SELECT code, date, close FROM crash_prices WHERE close>0 ORDER BY date ASC"):
                 px_now[r["code"]] = float(r["close"])
+                px_date_map[r["code"]] = str(r["date"])
 
     all_codes = sorted(
         c for c in (set(rev_by_code) | set(per_map) | set(fm_by_code))
@@ -921,6 +928,7 @@ def compute_market_fundamentals(
             "is_construction": is_construction,
             "cyclical_peak_warning": cyclical_peak_warning,
             "price": px_now.get(c),
+            "price_date": px_date_map.get(c),
             "ret_20d": ret20_map.get(c),
             "pe": pe_val,
             "implied_g_pct": implied_g_val,

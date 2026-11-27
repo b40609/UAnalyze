@@ -922,7 +922,7 @@ function renderPkDcfTab() {
               <div class="prov-body">
                 <div><b>軌道 A 公式</b>：100% 會計 EPS 折現，前 5 年 g1 = ${state.dcfRevCagr}%、第 6～10 年 g2 = ${state.dcfG2}%、永續 gt = 2.0%、WACC = ${state.dcfWacc}%（二分法反推隱含 5Y 成長：基準 ${fmt(impBase, '%')}／調整後 ${fmt(impAdj, '%')}）。</div>
                 <div><b>軌道 B 公式</b>：FCF_t = EPS_t × (1 - g ÷ ROIC) 折現 ＋ 每股淨現金 ${nc} 元；ROIC = ${bdFcf ? bdFcf.roicUsed : '—'}%（${bdFcf ? esc(bdFcf.roicSource) : '—'}），再投資率 1～5Y ${bdFcf ? bdFcf.reinv15Pct : '—'}% ／ 6～10Y ${bdFcf ? bdFcf.reinv610Pct : '—'}% ／ 終期 ${bdFcf ? bdFcf.reinvTvPct : '—'}%。</div>
-                <div><b>資料基準</b>：基期 TTM EPS = ${baseEps}（季報 ${esc(ds.q || D.meta.fin_market_latest || '—')}，fin_market）｜行情報價截至 ${esc((D.freshness && D.freshness.ref_date) || D.meta.rev_latest || '—')}｜同業 Base-Rate：${brImp ? `${esc(ds.i)} 共 ${brImp.n} 家（累計營收年增中位 ${brImp.med}%）` : '樣本不足（< 5 家）'}。</div>
+                <div><b>資料基準</b>：基期 TTM EPS = ${baseEps}（季報 ${esc(ds.q || D.meta.fin_market_latest || '—')}，fin_market）｜行情報價截至 ${esc(ds.pd || (((D.chart_packs || {})[ds.c] || {}).kline_chip || {}).last_date || '—')}｜同業 Base-Rate：${brImp ? `${esc(ds.i)} 共 ${brImp.n} 家（累計營收年增中位 ${brImp.med}%）` : '樣本不足（< 5 家）'}。</div>
               </div>
             </details>
             <div class="kpi" style="margin-bottom:10px">
@@ -1144,8 +1144,19 @@ function renderDebateTab() {
     };
     const basisTxt = basisMap[e.return_basis] || (e._src === '瀏覽器暫存' ? '瀏覽器暫存純價格對照（不含除權息還原與基準對齊）' : esc(e.return_basis || '—'));
     const bmCode = e.benchmark_code || es.benchmark_code || '0050/TAIEX';
+    const exCls = (() => {
+      const band = String(e.excess_band || '');
+      if (band.includes('吻合') || band === '領先基準') return 'good';
+      if (band.includes('背離') || band === '落後基準') return 'bad';
+      if (band.includes('中性') || band.includes('無基準')) return 'neu';
+      const st = String(e.stance || '').toLowerCase();
+      const isBear = st.includes('偏空') || st === 'bear' || st === 'short';
+      const ex = e.excess_return_pct;
+      if (ex === null || ex === undefined || Math.abs(ex) < 2) return 'neu';
+      return (isBear ? ex <= -2 : ex >= 2) ? 'good' : 'bad';
+    })();
     const exBadge = e.excess_return_pct !== null && e.excess_return_pct !== undefined
-      ? `<span class="badge ${e.excess_return_pct >= 2 ? 'good' : (e.excess_return_pct <= -2 ? 'bad' : 'neu')}">超額 ${fmt(e.excess_return_pct, '%', true)} (${esc(e.excess_band || '—')})</span>`
+      ? `<span class="badge ${exCls}">超額 ${fmt(e.excess_return_pct, '%', true)} (${esc(e.excess_band || '—')})</span>`
       : '';
     return `
       <div class="ledger-card">
@@ -1583,7 +1594,7 @@ function renderChartsTab() {
   const kcPv = (pack.kline_chip && pack.kline_chip.provenance) || null;
   const rvPv = (pack.river && pack.river.provenance) || null;
   const kcProvHtml = kcPv
-    ? `<details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(kcPv.formula)} ｜ 來源表：${esc((kcPv.source_tables || []).join(', '))} ｜ 口徑：${kcPv.ohlc_source === 'prices_ohlc' ? '真實開高低收日 K' : '全市場收盤價序列'} ｜ 樣本：${kcPv.sample_days} 交易日（${esc(kcPv.date_from)} ～ ${esc(kcPv.date_to)}；法人 ${kcPv.insti_days} 日）。</div></details>`
+    ? `<details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(kcPv.formula)} ｜ 來源表：${esc((kcPv.source_tables || []).join(', '))} ｜ 口徑：${(!D.public_only && !D.shared && kcPv.ohlc_source === 'prices_ohlc') ? '真實開高低收日 K' : '全市場收盤價序列'} ｜ 樣本：${kcPv.sample_days} 交易日（${esc(kcPv.date_from)} ～ ${esc(kcPv.date_to)}；法人 ${kcPv.insti_days} 日）。</div></details>`
     : '';
   const rvProvHtml = rvPv
     ? `<details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(rvPv.formula)} ｜ 來源表：${esc((rvPv.source_tables || []).join(', '))} ｜ 月頻樣本：${rvPv.sample_months} 月（有效 PE ${rvPv.pe_valid_months} 月／PB ${rvPv.pb_valid_months} 月；${esc(rvPv.date_from)} ～ ${esc(rvPv.date_to)}）。</div></details>`
@@ -2235,6 +2246,7 @@ function initCmdPalette() {
   });
   inp.addEventListener('input', () => { cmdIdx = 0; renderCmdList(); });
   inp.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === 'ArrowDown') { ev.preventDefault(); if (cmdItems.length) { cmdIdx = (cmdIdx + 1) % cmdItems.length; renderCmdList(); } }
     else if (ev.key === 'ArrowUp') { ev.preventDefault(); if (cmdItems.length) { cmdIdx = (cmdIdx - 1 + cmdItems.length) % cmdItems.length; renderCmdList(); } }
     else if (ev.key === 'Enter') { ev.preventDefault(); execCmdItem(cmdItems[cmdIdx]); }

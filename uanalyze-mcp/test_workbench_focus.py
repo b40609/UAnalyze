@@ -29,7 +29,11 @@ TEMPLATE = HERE / "holdings" / "research_workbench.html"
 
 
 def _seed_store() -> Store:
-    """兩檔假公司：夠讓選股分頁與估值滑桿分頁都有內容。"""
+    """兩檔假公司（含 260 日 OHLC 日 K、法人籌碼、月頻 PER 與 Stage B 明細）：
+    確保 Chart Studio 實際掛滿 6 個 ECharts 實例與 1 個 Lightweight Charts 實例，避免切頁測試假綠（F-02）。
+    """
+    import datetime as dt
+
     st = Store(":memory:")
     st.upsert("names", [
         {"code": "3017", "market": "sii", "name": "奇鋐"},
@@ -45,18 +49,65 @@ def _seed_store() -> Store:
                 "revenue_ytd": rev, "cogs_ytd": rev * 0.7, "gross_ytd": rev * 0.3, "opex_ytd": rev * 0.1,
                 "op_inc_ytd": rev * 0.2, "non_op_ytd": 0, "pretax_ytd": rev * 0.2, "net_parent_ytd": rev * 0.16,
                 "eps_ytd": 5.0 * mult, "current_assets": 54000, "non_current_assets": 36000, "total_assets": 90000,
-                "current_liab": 22500, "non_current_liab": 13500, "total_liab": 36000,
-                "share_capital": 9000, "equity_parent": 45000, "equity_total": 45000, "nav_per_share": 100.0,
-                "src": "test",
+                "current_liab": 22500, "non_current_liab": 13500,
+                "total_liab": 36000, "share_capital": 9000, "equity_parent": 45000, "equity_total": 45000,
+                "nav_per_share": 100.0, "src": "test",
             })
         st.upsert("fin_market", rows)
     fnd.recompute_standalone_quarters(st)
-    st.upsert("revenue", [
-        {"code": "3017", "date": "2026-10", "revenue": 10000, "yoy": 60.0, "mom": 5.0, "cum_yoy": 65.0,
-         "industry": "電腦及週邊設備業", "src": "test"},
-        {"code": "3324", "date": "2026-10", "revenue": 3600, "yoy": 45.0, "mom": 4.0, "cum_yoy": 68.0,
-         "industry": "其他電子業", "src": "test"},
-    ])
+
+    per_rows, px_rows, mq_rows, insti_rows, rev_rows = [], [], [], [], []
+    d0 = dt.date(2025, 11, 3)
+    for code, mkt, base_px, yoy_v, ind in (
+        ("3017", "sii", 520.0, 65.0, "電腦及週邊設備業"),
+        ("3324", "otc", 480.0, 68.0, "其他電子業"),
+    ):
+        for i in range(20):
+            yr = 2025 + (i // 12)
+            mo = (i % 12) + 1
+            d_m = f"{yr}-{mo:02d}-28"
+            per_rows.append({
+                "code": code, "date": d_m, "pe": 16.0 + i * 0.4,
+                "pb": 3.5 + i * 0.1, "yield": 1.6, "src": "test",
+            })
+        for k in range(260):
+            dd = (d0 + dt.timedelta(days=k)).isoformat()
+            cl = round(base_px + k * 0.6, 2)
+            px_rows.append({
+                "code": code, "date": dd,
+                "open": round(cl - 2.0, 2), "high": round(cl + 4.0, 2),
+                "low": round(cl - 5.0, 2), "close": cl, "volume": 1500 + k, "src": "test",
+            })
+            mq_rows.append({
+                "code": code, "date": dd, "market": mkt, "close": cl, "volume": 1500 + k, "src": "test",
+            })
+            insti_rows.append({
+                "code": code, "date": dd,
+                "foreign_net": float((k % 7 - 3) * 120), "trust": float((k % 5 - 2) * 40),
+                "dealer": 10.0, "total": 100.0, "src": "test",
+            })
+        for m_i in range(15):
+            yr = 2025 + ((m_i + 7) // 12)
+            mo = ((m_i + 7) % 12) + 1
+            rev_rows.append({
+                "code": code, "date": f"{yr}-{mo:02d}", "revenue": (8000 + m_i * 300),
+                "yoy": 45.0 + m_i, "mom": 4.0, "cum_yoy": yoy_v, "industry": ind, "src": "test",
+            })
+        st.upsert("fin", [{
+            "code": code, "date": "2026Q3", "revenue": 28000, "cogs": 19600, "net_parent": 4480,
+            "inventory": 9000, "contract_liab": 2100, "ocf_ttm": 15000, "capex_ttm": -4500, "fcf_ttm": 10500,
+            "fcf_period": "2026Q3", "src": "test",
+        }])
+        st.upsert("fin_detail", [{
+            "code": code, "date": "2026Q3", "receivables": 5000, "ppe": 20000,
+            "depreciation_ytd": 1800, "amortization_ytd": 200, "dep_amort_ttm": 2400, "capex_ttm_abs": 4500,
+            "inv_raw": 3000, "inv_wip": 3500, "inv_fg": 2500, "inv_note": "財報附註", "src": "test",
+        }])
+    st.upsert("per", per_rows)
+    st.upsert("prices", px_rows)
+    st.upsert("market_quotes", mq_rows)
+    st.upsert("insti", insti_rows)
+    st.upsert("revenue", rev_rows)
     return st
 
 
@@ -160,13 +211,20 @@ class TestWorkbenchInputsSurviveRerender(unittest.TestCase):
         self.page.click("[data-tab=screen]")
 
     def test_4b_charts_to_pk_dcf_preserves_right_pane(self):
-        """切進 Chart Studio 渲染完 ECharts 再切到 pk_dcf，右側 DCF 結果與 provenance 不得被 dispose() 清空。"""
+        """切進 Chart Studio 渲染滿載 ECharts＋LWC 再切到 pk_dcf，右側 DCF 結果與 provenance 不得被 dispose() 清空（F-02）。"""
         self.page.click("[data-tab=charts]")
         self.page.wait_for_selector("#chartStudioGrid")
+        mounted = self.page.evaluate("({ec: __uaCharts.length, lwc: __uaLwcChart !== null})")
+        self.assertGreaterEqual(mounted["ec"], 6, f"charts 分頁未掛滿 6 個 ECharts 實例：{mounted}")
+        self.assertTrue(mounted["lwc"], "charts 分頁未建立 Lightweight Charts 實例")
         self.page.click("[data-tab=pk_dcf]")
-        self.page.wait_for_selector("details.prov")
-        self.assertGreaterEqual(self.page.locator("details.prov").count(), 1)
-        self.assertIn("軌道 A", self.page.locator("main").inner_text())
+        self.page.wait_for_selector("[data-view=pk_dcf]")
+        kpi_cnt = self.page.locator(".kpi").count()
+        prov_cnt = self.page.locator("details.prov").count()
+        main_txt = self.page.locator("main").inner_text()
+        self.assertGreaterEqual(kpi_cnt, 3, f"切回 pk_dcf 後 .kpi 被清空，剩 {kpi_cnt} 個")
+        self.assertGreaterEqual(prov_cnt, 1, f"切回 pk_dcf 後 details.prov 被清空，剩 {prov_cnt} 個")
+        self.assertIn("軌道 A", main_txt, "切回 pk_dcf 後右側缺少『軌道 A』估值區塊")
         self.page.click("[data-tab=screen]")
 
     def test_5_no_page_errors(self):

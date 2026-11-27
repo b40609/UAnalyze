@@ -47,6 +47,7 @@ def _slim_stock_row(r: dict[str, Any]) -> dict[str, Any]:
         "bm": r.get("business_model_id") or "general_operating",
         "bml": (r.get("business_model") or "")[:12],
         "p": r.get("price"),
+        "pd": r.get("price_date"),
         "r20": r.get("ret_20d"),
         "pe": r.get("pe"),
         "ig": r.get("implied_g_pct"),
@@ -109,11 +110,115 @@ def _collect_share_map(store: Store) -> dict[str, dict[str, float]]:
     return out
 
 
+def _rev_statutory_deadline(year: int, month: int) -> dt.date:
+    """月營收法定公告截止日：次月 10 日。"""
+    if month == 12:
+        return dt.date(year + 1, 1, 10)
+    return dt.date(year, month + 1, 10)
+
+
+def _eval_monthly_revenue_freshness(latest_ym: str | None, ref_day: dt.date) -> dict[str, Any]:
+    """依月營收法定公告期限（次月 10 日）計算落後天數與狀態（過期不得為 pass，F-03）。"""
+    steps = 1 if ref_day.day > 10 else 2
+    exp_y, exp_m = ref_day.year, ref_day.month
+    for _ in range(steps):
+        exp_y, exp_m = (exp_y, exp_m - 1) if exp_m > 1 else (exp_y - 1, 12)
+    exp_ym = f"{exp_y:04d}-{exp_m:02d}"
+
+    s = str(latest_ym or "").strip()
+    if len(s) < 7 or s[4] != "-":
+        return {
+            "date": None,
+            "lag_days": None,
+            "status": "warn",
+            "detail": f"尚無月營收資料（應到位 {exp_ym}）",
+        }
+    try:
+        ly, lm = int(s[:4]), int(s[5:7])
+    except ValueError:
+        return {"date": s, "lag_days": None, "status": "warn", "detail": f"月營收期別格式異常：{s}"}
+
+    lag_periods = (exp_y * 12 + exp_m) - (ly * 12 + lm)
+    if lag_periods <= 0:
+        return {
+            "date": s,
+            "lag_days": 0,
+            "status": "pass",
+            "detail": f"最新期別 {s}（符合次月 10 日法定公告期限，應到位 {exp_ym}）",
+        }
+    miss_y, miss_m = (ly, lm + 1) if lm < 12 else (ly + 1, 1)
+    miss_deadline = _rev_statutory_deadline(miss_y, miss_m)
+    overdue_days = max(1, (ref_day - miss_deadline).days)
+    status = "warn" if (lag_periods == 1 and overdue_days <= 3) else "block"
+    return {
+        "date": s,
+        "lag_days": overdue_days,
+        "status": status,
+        "detail": f"停在 {s}（應到位 {exp_ym}，法定 {miss_deadline.isoformat()} 截止，已逾期 {overdue_days} 日，落後 {lag_periods} 期）",
+    }
+
+
+def _quarter_statutory_deadline(year: int, q: int) -> dt.date:
+    """台股季財報法定揭露期限：Q1→05-15、Q2→08-14、Q3→11-14、Q4→隔年03-31。"""
+    if q == 1:
+        return dt.date(year, 5, 15)
+    if q == 2:
+        return dt.date(year, 8, 14)
+    if q == 3:
+        return dt.date(year, 11, 14)
+    return dt.date(year + 1, 3, 31)
+
+
+def _eval_quarterly_fin_freshness(latest_q: str | None, ref_day: dt.date) -> dict[str, Any]:
+    """依季財報法定揭露期限計算落後天數與狀態（過期不得為 pass，F-03）。"""
+    candidates = [
+        (ref_day.year - 1, 3),
+        (ref_day.year - 1, 4),
+        (ref_day.year, 1),
+        (ref_day.year, 2),
+        (ref_day.year, 3),
+        (ref_day.year, 4),
+    ]
+    passed_qs = [(y, q) for (y, q) in candidates if _quarter_statutory_deadline(y, q) < ref_day]
+    exp_y, exp_q = passed_qs[-1] if passed_qs else (ref_day.year - 1, 3)
+    exp_lbl = f"{exp_y}Q{exp_q}"
+
+    s = str(latest_q or "").strip().upper()
+    if len(s) != 6 or s[4] != "Q" or s[5] not in "1234" or not s[:4].isdigit():
+        return {
+            "date": None,
+            "lag_days": None,
+            "status": "warn",
+            "detail": f"尚無季財報資料（應到位 {exp_lbl}）",
+        }
+    ly, lq = int(s[:4]), int(s[5])
+    lag_quarters = (exp_y * 4 + exp_q) - (ly * 4 + lq)
+    if lag_quarters <= 0:
+        return {
+            "date": s,
+            "lag_days": 0,
+            "status": "pass",
+            "detail": f"最新期別 {s}（符合法定財報揭露期限，應到位 {exp_lbl}）",
+        }
+    miss_y, miss_q = (ly, lq + 1) if lq < 4 else (ly + 1, 1)
+    miss_deadline = _quarter_statutory_deadline(miss_y, miss_q)
+    overdue_days = max(1, (ref_day - miss_deadline).days)
+    status = "warn" if (lag_quarters == 1 and overdue_days <= 3) else "block"
+    return {
+        "date": s,
+        "lag_days": overdue_days,
+        "status": status,
+        "detail": f"停在 {s}（應到位 {exp_lbl}，法定 {miss_deadline.isoformat()} 截止，已逾期 {overdue_days} 日，落後 {lag_quarters} 季）",
+    }
+
+
 def _build_freshness_summary(
     store: Store,
     *,
     private_dir: Path,
     meta: dict[str, Any],
+    today: dt.date | None = None,
+    public_only: bool = False,
 ) -> dict[str, Any]:
     """離線組裝頂部資料新鮮度列：公開表與優分析私有日嚴格分層（source_tier）。
 
@@ -121,12 +226,16 @@ def _build_freshness_summary(
     標記為 TIER_UA_DATA 的項目會自動剔除，僅留公開官方資料表日期。
     """
     ua_dir = private_dir / "ua_data"
-    fr = check_table_freshness(store, ua_dir=ua_dir if ua_dir.exists() else None)
+    fr = check_table_freshness(
+        store,
+        ua_dir=(ua_dir if (not public_only and ua_dir.exists()) else None),
+    )
     by_tbl = {e["table"]: e for e in (fr.get("tables") or [])}
+    eval_day = today or dt.date.today()
 
     items: list[dict[str, Any]] = []
 
-    def _add_pub(key: str, label: str, tbl_key: str | None = None, fallback_date: str | None = None) -> None:
+    def _add_pub(key: str, label: str, tbl_key: str | None = None) -> None:
         e = by_tbl.get(tbl_key or key)
         if e:
             items.append(tag_record({
@@ -137,19 +246,10 @@ def _build_freshness_summary(
                 "status": e.get("status") or "warn",
                 "detail": e.get("detail") or "",
             }, TIER_PUBLIC))
-        elif fallback_date:
-            items.append(tag_record({
-                "key": key,
-                "label": label,
-                "date": str(fallback_date),
-                "lag_days": 0,
-                "status": "pass",
-                "detail": f"最新期別 {fallback_date}",
-            }, TIER_PUBLIC))
 
-    # 行情日 K（優先呈現 market_quotes；若 prices 存在且落後則顯示較嚴格狀態）
+    # 行情日 K：公開分享版純看公開 market_quotes（無 market_quotes 才退回 px）；本機版若 prices 落後則呈現較嚴格狀態
     mq = by_tbl.get("market_quotes")
-    px = by_tbl.get("prices")
+    px = None if public_only else by_tbl.get("prices")
     if mq or px:
         st_order = {"pass": 0, "warn": 1, "block": 2}
         chosen = mq or px
@@ -166,13 +266,19 @@ def _build_freshness_summary(
 
     _add_pub("insti", "法人籌碼")
     _add_pub("margin", "融資融券")
-    _add_pub("revenue", "月營收", fallback_date=meta.get("rev_latest"))
-    _add_pub("fin_market", "季財報", fallback_date=meta.get("fin_market_latest"))
+
+    rev_ev = _eval_monthly_revenue_freshness(meta.get("rev_latest"), eval_day)
+    if rev_ev["date"] is not None:
+        items.append(tag_record({"key": "revenue", "label": "月營收", **rev_ev}, TIER_PUBLIC))
+    fin_ev = _eval_quarterly_fin_freshness(meta.get("fin_market_latest"), eval_day)
+    if fin_ev["date"] is not None:
+        items.append(tag_record({"key": "fin_market", "label": "季財報", **fin_ev}, TIER_PUBLIC))
+
     if "us_sec_facts.filed" in by_tbl:
         _add_pub("us_sec", "美股SEC", tbl_key="us_sec_facts.filed")
 
     # 本機限定優分析共識新鮮度（標記 ua_private_data，分享版自動剔除）
-    if "ua_data" in by_tbl:
+    if not public_only and "ua_data" in by_tbl:
         ue = by_tbl["ua_data"]
         items.append(tag_record({
             "key": "consensus_local",
@@ -187,12 +293,22 @@ def _build_freshness_summary(
     pub_statuses = [it["status"] for it in items if it.get("source_tier") == TIER_PUBLIC]
     overall_pub = max(pub_statuses, key=lambda s: st_order.get(s, 0)) if pub_statuses else (fr.get("status") or "pass")
 
-    return {
+    out_fr: dict[str, Any] = {
         "status": overall_pub,
-        "ref_date": fr.get("ref_date"),
+        "ref_date": (mq.get("latest_date") if (public_only and mq and mq.get("latest_date")) else fr.get("ref_date")),
         "checked_at": fr.get("checked_at"),
         "items": items,
     }
+    if not public_only and mq:
+        out_fr["_public_daily_price"] = tag_record({
+            "key": "daily_price",
+            "label": "行情日K",
+            "date": mq.get("latest_date"),
+            "lag_days": mq.get("lag_trading_days"),
+            "status": mq.get("status") or "pass",
+            "detail": mq.get("detail") or "",
+        }, TIER_PUBLIC)
+    return out_fr
 
 
 def build_research_payload(
@@ -202,6 +318,7 @@ def build_research_payload(
     private_dir: Path = PRIVATE,
     ledger_path: Path = THESIS_LEDGER_PATH,
     factor_lab_min_coverage: int = 1400,
+    public_only: bool = False,
 ) -> dict[str, Any]:
     """組裝全市場研究與思辨主工作檯所需之完整本機 JSON 載荷（零外網、免持股檔）。"""
     store = store or Store()
@@ -324,8 +441,21 @@ def build_research_payload(
         chart_focus.append(str(ent.get("code") or ""))
     for r in universe[:25]:
         chart_focus.append(str(r.get("code") or ""))
-    chart_packs = build_workbench_chart_packs(store, chart_focus, max_codes=80, kline_days=120)
-    freshness = _build_freshness_summary(store, private_dir=private_dir, meta=meta)
+    chart_packs = build_workbench_chart_packs(
+        store,
+        chart_focus,
+        max_codes=80,
+        kline_days=120,
+        include_ua=not public_only,
+        public_only=public_only,
+    )
+    freshness = _build_freshness_summary(
+        store,
+        private_dir=private_dir,
+        meta=meta,
+        today=today,
+        public_only=public_only,
+    )
 
     return {
         "version": "5.5.0",
@@ -372,6 +502,12 @@ def build_research_workbench(
         ledger_path=ledger_path,
         factor_lab_min_coverage=factor_lab_min_coverage,
     )
+    for pk in (payload.get("chart_packs") or {}).values():
+        if isinstance(pk, dict):
+            pk.pop("_public_kline_chip", None)
+            pk.pop("_public_river", None)
+    if isinstance(payload.get("freshness"), dict):
+        payload["freshness"].pop("_public_daily_price", None)
     out_dir.mkdir(parents=True, exist_ok=True)
     tpl_path = HERE / "research_workbench.html"
     tpl = tpl_path.read_text(encoding="utf-8")

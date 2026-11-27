@@ -89,11 +89,13 @@ def _build_river(
     code: str,
     *,
     max_points: int = 160,
+    public_only: bool = False,
 ) -> dict[str, Any]:
     """建置本益比／本淨比河流圖序列：
     - 分位數與倍數帶嚴格按「每月最後一筆（月底月頻）」等權重取樣計算，消除近期日頻樣本權重偏誤；
     - 真實交易所收盤價與推估價（缺日收盤之早期月份）嚴格分線標示，不混充收盤價；
-    - 最新本益比／本淨比只看最新一筆，為空（虧損）時回傳 None 絕不拿舊值充當現值。
+    - 最新本益比／本淨比只看最新一筆，為空（虧損）時回傳 None 絕不拿舊值充當現值；
+    - public_only=True 時純讀 market_quotes，絕不讀 prices 表，消除持股密度側通道（F-01）。
     """
     per_rows = store.db.execute(
         "SELECT date, pe, pb, yield FROM per WHERE code=? ORDER BY date ASC",
@@ -102,11 +104,15 @@ def _build_river(
     if not per_rows:
         return {"ready": False, "dates": []}
 
-    # 合併收盤價對照（優先 prices，其次 market_quotes）
+    # 收盤價對照：本機版優先 prices 其次 market_quotes；公開分享版純用 market_quotes 絕不讀 prices
     px_map: dict[str, float] = {}
-    for tbl in ("market_quotes", "prices"):
-        for r in store.db.execute(f"SELECT date, close FROM {tbl} WHERE code=? AND close>0", (code,)):
+    for r in store.db.execute("SELECT date, close FROM market_quotes WHERE code=? AND close>0", (code,)):
+        px_map[r["date"]] = float(r["close"])
+    used_prices_tbl = False
+    if not public_only:
+        for r in store.db.execute("SELECT date, close FROM prices WHERE code=? AND close>0", (code,)):
             px_map[r["date"]] = float(r["close"])
+            used_prices_tbl = True
 
     # 由 fin_market 建 TTM EPS 與每股淨值序列（嚴格對齊法定公告期限防前視偏誤）
     fm_rows = store.db.execute(
@@ -233,7 +239,11 @@ def _build_river(
         "pb_percentile": pb_pct,
         "provenance": {
             "formula": "每月最後一筆等權重取樣，計算歷史 P10／P25／P50／P75／P90 倍數分位帶；收盤價取真實日收盤，早期缺日收盤另線標註推估參考價",
-            "source_tables": ["per", "prices", "market_quotes", "fin_market"],
+            "source_tables": (
+                ["per", "prices", "market_quotes", "fin_market"]
+                if (not public_only and used_prices_tbl)
+                else ["per", "market_quotes", "fin_market"]
+            ),
             "sample_months": len(monthly_rows),
             "pe_valid_months": len(pe_pos),
             "pb_valid_months": len(pb_pos),
@@ -499,14 +509,26 @@ def _build_eps_bridge(
     return out
 
 
-def _build_kline_chip_chart(store: Store, code: str, *, days: int = 180) -> dict[str, Any]:
+def _build_kline_chip_chart(
+    store: Store,
+    code: str,
+    *,
+    days: int = 180,
+    public_only: bool = False,
+) -> dict[str, Any]:
     """第 7 張圖：還原日 K 線＋MA20／MA60／MA240 均線＋外資／投信日買賣超多副圖聯動資料。
 
-    - 價格優先採 `store.adjusted_prices(..., include_crash_prices=False)`（含除權息／減資向前還原，對齊最新真實市價）；
-    - 先取 `days + 260` 筆計算完整 240 日均線，再截取最後 `days` 筆輸出以控制單檔離線網頁體積；
-    - 明確標註 `ohlc_source`（`prices_ohlc` 具真實開高低收；`market_quotes_close_only` 為全市場日收盤價序列），不混充假影線。
+    - 本機版（public_only=False）採 `store.adjusted_prices(..., include_crash_prices=False)`（含真實 OHLC）；
+    - 對外分享版（public_only=True）純用 `market_quotes`＋`crash_adj`（絕不讀 `prices` 表），
+      固定 `ohlc_source="market_quotes_close_only"` 與公開 `source_tables`，根除持股側通道（F-01）；
+    - 先取 `days + 260` 筆計算完整 240 日均線，再截取最後 `days` 筆輸出以控制單檔離線網頁體積。
     """
-    raw = store.adjusted_prices(code, days + 260, include_crash_prices=False)
+    raw = store.adjusted_prices(
+        code,
+        days + 260,
+        include_crash_prices=False,
+        public_quotes_only=public_only,
+    )
     # 過濾無效收盤並去重排序（lightweight-charts 要求時間嚴格遞增）
     valid: list[dict[str, Any]] = []
     seen_dates: set[str] = set()
@@ -516,6 +538,17 @@ def _build_kline_chip_chart(store: Store, code: str, *, days: int = 180) -> dict
         if not d or d in seen_dates or c is None or float(c) <= 0:
             continue
         seen_dates.add(d)
+        if public_only:
+            cf = round(float(c), 2)
+            valid.append({
+                "time": d,
+                "open": cf,
+                "high": cf,
+                "low": cf,
+                "close": cf,
+                "src": "market_quotes",
+            })
+            continue
         o = p.get("adj_open") if (p.get("adj_open") is not None and float(p.get("adj_open")) > 0) else c
         h = p.get("adj_high") if (p.get("adj_high") is not None and float(p.get("adj_high")) > 0) else c
         lo = p.get("adj_low") if (p.get("adj_low") is not None and float(p.get("adj_low")) > 0) else c
@@ -552,8 +585,14 @@ def _build_kline_chip_chart(store: Store, code: str, *, days: int = 180) -> dict
         return out_ma
 
     sliced = valid[start_idx:]
-    has_real_ohlc = any((b["high"] != b["low"] or b["open"] != b["close"]) for b in sliced)
-    ohlc_source = "prices_ohlc" if has_real_ohlc else "market_quotes_close_only"
+    if public_only:
+        has_real_ohlc = False
+        ohlc_source = "market_quotes_close_only"
+        src_tables = ["market_quotes", "crash_adj", "insti"]
+    else:
+        has_real_ohlc = any((b["high"] != b["low"] or b["open"] != b["close"]) for b in sliced)
+        ohlc_source = "prices_ohlc" if has_real_ohlc else "market_quotes_close_only"
+        src_tables = ["prices" if has_real_ohlc else "market_quotes", "crash_adj", "insti"]
     bars = [{k: b[k] for k in ("time", "open", "high", "low", "close")} for b in sliced]
 
     bar_dates = {b["time"] for b in bars}
@@ -592,7 +631,7 @@ def _build_kline_chip_chart(store: Store, code: str, *, days: int = 180) -> dict
         "trust_20d": t_20d,
         "provenance": {
             "formula": "向前還原日 K（除權息／減資係數對齊最新真實市價）＋ 簡單移動平均 MA20／MA60／MA240 ＋ 外資／投信每日買賣超（張）",
-            "source_tables": ["prices" if has_real_ohlc else "market_quotes", "crash_adj", "insti"],
+            "source_tables": src_tables,
             "ohlc_source": ohlc_source,
             "sample_days": len(bars),
             "insti_days": len(foreign_arr),
@@ -607,6 +646,7 @@ def build_stock_chart_pack(
     code: str,
     *,
     include_ua: bool = True,
+    public_only: bool = False,
     ua_dir: Path | None = None,
     tables_dir: Path | None = None,
     river_points: int = 140,
@@ -614,6 +654,7 @@ def build_stock_chart_pack(
 ) -> dict[str, Any]:
     """為單一代號組裝 7 張離線互動圖表完整資料包（日 K＋均線＋外資投信聯動 ＋ 6 大優分析基本面圖）。"""
     code = _validate_stock_code(code)
+    eff_include_ua = False if public_only else include_ua
     names = store.names()
     rec = names.get(code)
     if isinstance(rec, dict):
@@ -626,22 +667,28 @@ def build_stock_chart_pack(
     else:
         name, market = code, ""
     inv_c, cl_c, cf_c = _build_inventory_and_cl_charts(store, code)
-    return {
+    out_pack: dict[str, Any] = {
         "code": code,
         "name": name,
         "market": market,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
-        "kline_chip": _build_kline_chip_chart(store, code, days=kline_days),
-        "river": _build_river(store, code, max_points=river_points),
+        "kline_chip": _build_kline_chip_chart(store, code, days=kline_days, public_only=public_only),
+        "river": _build_river(store, code, max_points=river_points, public_only=public_only),
         "revenue": _build_revenue_chart(store, code),
         "margins": _build_margins_chart(store, code),
         "inventory": inv_c,
         "contract_liab": cl_c,
         "cashflow": cf_c,
         "eps_bridge": _build_eps_bridge(
-            store, code, include_ua=include_ua, ua_dir=ua_dir, tables_dir=tables_dir
+            store, code, include_ua=eff_include_ua, ua_dir=ua_dir, tables_dir=tables_dir
         ),
     }
+    if not public_only:
+        has_priv_px = store.db.execute("SELECT 1 FROM prices WHERE code=? LIMIT 1", (code,)).fetchone() is not None
+        if has_priv_px:
+            out_pack["_public_kline_chip"] = _build_kline_chip_chart(store, code, days=kline_days, public_only=True)
+            out_pack["_public_river"] = _build_river(store, code, max_points=river_points, public_only=True)
+    return out_pack
 
 
 def build_workbench_chart_packs(
@@ -650,6 +697,7 @@ def build_workbench_chart_packs(
     *,
     max_codes: int = 90,
     include_ua: bool = True,
+    public_only: bool = False,
     ua_dir: Path | None = None,
     tables_dir: Path | None = None,
     kline_days: int = 120,
@@ -668,6 +716,7 @@ def build_workbench_chart_packs(
             store,
             c,
             include_ua=include_ua,
+            public_only=public_only,
             ua_dir=ua_dir,
             tables_dir=tables_dir,
             river_points=100,
@@ -701,6 +750,8 @@ def render_standalone_chart_html(
 ) -> Path:
     """針對全市場任意個股產出單檔離線互動 7 圖網頁（private/dashboard/chart_<代號>.html）。"""
     pack = build_stock_chart_pack(store, code, include_ua=include_ua, river_points=180, kline_days=180)
+    pack.pop("_public_kline_chip", None)
+    pack.pop("_public_river", None)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = (out_dir / f"chart_{pack['code']}.html").resolve()
@@ -819,7 +870,14 @@ function drawKline(){{
   if (tEl) {{
     const f20 = kc.foreign_20d != null ? ('外資20D ' + (kc.foreign_20d > 0 ? '+' : '') + Math.round(kc.foreign_20d).toLocaleString() + '張') : '無外資日資料';
     const t20 = kc.trust_20d != null ? ('投信20D ' + (kc.trust_20d > 0 ? '+' : '') + Math.round(kc.trust_20d).toLocaleString() + '張') : '';
-    tEl.innerHTML = '截至 ' + kc.last_date + ' 收盤 <span class="priv-mask">' + kc.last_close + '</span>｜<span class="priv-mask">' + f20 + (t20 ? ' · ' + t20 : '') + '</span>';
+    tEl.replaceChildren();
+    const sClose = document.createElement('span');
+    sClose.className = 'priv-mask';
+    sClose.textContent = String(kc.last_close ?? '—');
+    const sInsti = document.createElement('span');
+    sInsti.className = 'priv-mask';
+    sInsti.textContent = f20 + (t20 ? ' · ' + t20 : '');
+    tEl.append('截至 ' + String(kc.last_date ?? '—') + ' 收盤 ', sClose, '｜', sInsti);
   }}
   lwcChart = LightweightCharts.createChart(el, {{
     width: el.clientWidth || 800,

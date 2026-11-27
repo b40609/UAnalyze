@@ -155,8 +155,15 @@ def render_html(data: dict) -> str:
     return tpl.replace("/*__DATA__*/null", payload)
 
 
-def sanitize_research_for_share(payload: dict, *, include_ledger: bool = False) -> dict:
+def sanitize_research_for_share(
+    payload: dict,
+    *,
+    include_ledger: bool = False,
+    store: Store | None = None,
+) -> dict:
     """清理 5.0 全市場研究工作檯外部分享載荷：移除本機連結與分享者私有筆記，保留 100% 公開研究功能。"""
+    from .charts import _build_kline_chip_chart, _build_river
+
     d = copy.deepcopy(payload)
     d["shared"] = True
     d["public_only"] = True
@@ -178,9 +185,80 @@ def sanitize_research_for_share(payload: dict, *, include_ledger: bool = False) 
             "entries": [],
             "disclaimer": d.get("disclaimer", ""),
         }
+
+    # F-01 持股側通道根除防線：將 chart_packs 全面切換為純 market_quotes＋crash_adj 公開序列，絕不殘留 prices 痕跡
+    cp = d.get("chart_packs")
+    if isinstance(cp, dict):
+        clean_packs: dict[str, dict] = {}
+        for code_k, pack in cp.items():
+            if not isinstance(pack, dict):
+                continue
+            if "_public_kline_chip" in pack:
+                pack["kline_chip"] = pack.pop("_public_kline_chip")
+            elif store is not None:
+                pack["kline_chip"] = _build_kline_chip_chart(store, str(code_k), days=120, public_only=True)
+            if "_public_river" in pack:
+                pack["river"] = pack.pop("_public_river")
+            elif store is not None:
+                pack["river"] = _build_river(store, str(code_k), max_points=100, public_only=True)
+
+            kc = pack.get("kline_chip")
+            if isinstance(kc, dict):
+                if kc.get("ready"):
+                    kc["ohlc_source"] = "market_quotes_close_only"
+                    for b in kc.get("bars") or []:
+                        if isinstance(b, dict) and b.get("close") is not None:
+                            cf = b["close"]
+                            b["open"] = cf
+                            b["high"] = cf
+                            b["low"] = cf
+                    pv = kc.get("provenance")
+                    if isinstance(pv, dict):
+                        pv["ohlc_source"] = "market_quotes_close_only"
+                        pv["source_tables"] = ["market_quotes", "crash_adj", "insti"]
+                elif "provenance" in kc and isinstance(kc["provenance"], dict):
+                    kc["provenance"]["ohlc_source"] = "market_quotes_close_only"
+                    kc["provenance"]["source_tables"] = [
+                        t for t in (kc["provenance"].get("source_tables") or []) if t != "prices"
+                    ]
+
+            rv = pack.get("river")
+            if isinstance(rv, dict) and isinstance(rv.get("provenance"), dict):
+                rv["provenance"]["source_tables"] = [
+                    t for t in (rv["provenance"].get("source_tables") or []) if t != "prices"
+                ]
+
+            if any(
+                isinstance(pack.get(sec), dict) and pack[sec].get("ready")
+                for sec in ("kline_chip", "river", "revenue", "margins")
+            ):
+                clean_packs[code_k] = pack
+        d["chart_packs"] = clean_packs
+
+    fr = d.get("freshness")
+    if isinstance(fr, dict):
+        pub_dp = fr.pop("_public_daily_price", None)
+        if isinstance(pub_dp, dict) and isinstance(fr.get("items"), list):
+            fr["items"] = [pub_dp if (isinstance(it, dict) and it.get("key") == "daily_price") else it for it in fr["items"]]
+            if pub_dp.get("date"):
+                fr["ref_date"] = pub_dp["date"]
+            st_order = {"pass": 0, "warn": 1, "block": 2}
+            pub_sts = [it.get("status", "pass") for it in fr["items"] if isinstance(it, dict) and it.get("source_tier") == TIER_PUBLIC]
+            if pub_sts:
+                fr["status"] = max(pub_sts, key=lambda s: st_order.get(s, 0))
+
     # 5.0 公開研究工作檯分享強制白名單僅放行 public_official，絕不外洩任何優分析整表或摘要
     d = strip_non_public(d, allowed_tiers=PUBLIC_ONLY_TIERS, drop_private_keys=True)
     assert_no_private_leak(d, allowed_tiers=PUBLIC_ONLY_TIERS, context="sanitize_research_for_share")
+    for code_k, pack in (d.get("chart_packs") or {}).items():
+        kc = (pack or {}).get("kline_chip") or {}
+        rv = (pack or {}).get("river") or {}
+        if kc.get("ohlc_source") == "prices_ohlc":
+            raise ValueError(f"sanitize_research_for_share 偵測到 {code_k} 殘留 prices_ohlc 持股側通道")
+        for sec_name, sec in (("kline_chip", kc), ("river", rv)):
+            stbls = ((sec.get("provenance") or {}).get("source_tables")) or []
+            if "prices" in stbls:
+                raise ValueError(f"sanitize_research_for_share 偵測到 {code_k}.{sec_name} 殘留 prices 來源表")
     return d
 
 
@@ -657,9 +735,9 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
     want_research = research_only or (not only) or (only == "research" and "research" not in others)
     if research_enabled and want_research:
         try:
-            raw_res = build_research_payload(store)
+            raw_res = build_research_payload(store, public_only=True)
             clean_res = sanitize_research_for_share(
-                raw_res, include_ledger=bool(r_info.get("include_ledger", False))
+                raw_res, include_ledger=bool(r_info.get("include_ledger", False)), store=store
             )
             r_plain_html = render_research_html(clean_res)
             r_plain_path = files_dir / f"research-{today_str}.html"

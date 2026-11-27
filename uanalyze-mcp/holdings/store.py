@@ -81,8 +81,14 @@ RENAME = {"foreign": "foreign_net"}
 
 
 class Store:
-    def __init__(self, path: Path | str = DEFAULT_DB):
+    def __init__(self, path: Path | str = DEFAULT_DB, *, readonly: bool = False):
         self.path = Path(path)
+        self.readonly = bool(readonly)
+        if self.readonly and str(path) != ":memory:":
+            uri = f"file:{self.path.resolve().as_posix()}?mode=ro"
+            self.db = sqlite3.connect(uri, uri=True)
+            self.db.row_factory = sqlite3.Row
+            return
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path))
@@ -127,14 +133,16 @@ class Store:
         *,
         include_crash_prices: bool = True,
         since_date: str | None = None,
+        public_quotes_only: bool = False,
     ) -> list[dict]:
         """統一價格查詢底座：優先讀取個人持股詳細日 K（prices），不足時自動合併全市場日收盤（market_quotes／可選 crash_prices）。
         解決非持股 1,960+ 檔股票在體檢卡、流動性與組合沙盒查詢時價格孤島斷裂問題。
         註：查詢「近 52 週」或「近期均線」等連續窗口時應傳 include_crash_prices=False 與 since_date，
         避免歷史崩盤事件關鍵日（如 2008 年）混入近期高低點。
+        當 public_quotes_only=True 時（供對外分享版消除持股側通道），一律不讀 prices 表，純用公開全市場表。
         """
         code = str(code).strip()
-        px = self.series("prices", code, limit)
+        px = [] if public_quotes_only else self.series("prices", code, limit)
         if since_date:
             px = [p for p in px if (p.get("date") or "") >= since_date]
         if len(px) >= min(limit, 240):
@@ -203,13 +211,20 @@ class Store:
         *,
         include_crash_prices: bool = True,
         since_date: str | None = None,
+        public_quotes_only: bool = False,
     ) -> list[dict]:
         """回傳附帶官方除權息與減資向前還原價（adj_close / adj_high / adj_low / adj_open）之統一價格序列。
 
         對齊最新一天真實市價（最新日還原係數 = 1.0），歷史除權息日之前價格除以連乘 factor（pre_close / ref_price），
         消除除權息或減資當日之假破均線、假回撤與分點擇時假暴賠。
         """
-        raw = self.unified_prices(code, limit, include_crash_prices=include_crash_prices, since_date=since_date)
+        raw = self.unified_prices(
+            code,
+            limit,
+            include_crash_prices=include_crash_prices,
+            since_date=since_date,
+            public_quotes_only=public_quotes_only,
+        )
         if not raw:
             return []
         d_first, d_last = raw[0]["date"], raw[-1]["date"]
