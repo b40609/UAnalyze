@@ -52,6 +52,7 @@ from .stat_guard import (
     build_negative_expectancy_alert,
     evaluate_return_series,
     multiple_testing_risk,
+    walk_forward_efficiency,
 )
 from .store import Store
 
@@ -67,6 +68,11 @@ BLOWUP_THRESHOLD_PCT = -20.0
 DEFAULT_ROUNDTRIP_COST_PCT = 0.685
 DEFAULT_STRESS2X_COST_PCT = round(DEFAULT_ROUNDTRIP_COST_PCT * 2.0, 4)
 BENCHMARK_ETF_CODE = "0050"
+# 1Q 持有期滾動重選參數驗證：訓練 12 季、測試 4 季，網格為既有 ±20% 對稱擾動三格（0.8／1.0／1.2）
+WF_TRAIN_QUARTERS = 12
+WF_TEST_QUARTERS = 4
+WF_PARAM_SCALES: tuple[float, ...] = (0.8, 1.0, 1.2)
+WF_MIN_FOLDS = 3
 
 STRATEGY_ORDER = (
     "B0_market_eq",
@@ -1099,6 +1105,10 @@ def run_factor_lab(
         }
         pairs_used: list[dict[str, str]] = []
         pair_idx = 0
+        # 1Q 滾動驗證用：每期每個擾動尺度的扣費淨報酬（無選股＝持有現金記 0）與有效成交檔數，逐期對齊
+        wf_cells: dict[str, dict[float, list[float]]] = {s: {sc: [] for sc in WF_PARAM_SCALES} for s in STRATEGY_ORDER}
+        wf_trades: dict[str, dict[float, list[float]]] = {s: {sc: [] for sc in WF_PARAM_SCALES} for s in STRATEGY_ORDER}
+        wf_bench: list[float | None] = []  # 同期含息 0050 報酬，供滾動驗證改看「對 0050 扣費淨超額」
 
         for ql in valid_signal_quarters:
             parsed = parse_quarter_label(ql)
@@ -1152,6 +1162,15 @@ def run_factor_lab(
             b0_med = round(statistics.median(b0_rets), 2) if b0_rets else None
             b0_mean = round(sum(b0_rets) / len(b0_rets), 2) if b0_rets else None
 
+            if h_q == 1:
+                wf_bench.append(bench_0050_pct)
+                for p_sc in (0.8, 1.2):
+                    p_map = pit_perturb_cache[ql][p_sc]
+                    for s in STRATEGY_ORDER:
+                        r_p = [code_ret[c] for c in p_map[s] if code_ret.get(c) is not None]
+                        wf_cells[s][p_sc].append(round(sum(r_p) / len(r_p) - cost_1x, 4) if r_p else 0.0)
+                        wf_trades[s][p_sc].append(float(len(r_p)))
+
             # 計算 ±20% 參數擾動於非重疊期之扣費淨報酬
             if is_non_ov_slot:
                 for p_sc in (0.8, 1.2):
@@ -1200,6 +1219,10 @@ def run_factor_lab(
                     a_0050_gross = None
                     a_0050_net = None
 
+                if h_q == 1:
+                    wf_cells[s][1.0].append(float(p_net) if p_net is not None else 0.0)
+                    wf_trades[s][1.0].append(float(len(valid_rets)))
+
                 per_strat_periods[s].append({
                     "signal_quarter": ql,
                     "entry_date": d0,
@@ -1244,6 +1267,13 @@ def run_factor_lab(
                 param_perturbation_means=(p08_mean, p12_mean),
                 k_strategies=len(STRATEGY_ORDER),
             )
+            if h_q == 1 and meta_s["group"] != "baseline":
+                stats_s["walk_forward"] = _walk_forward_for_strategy(
+                    wf_cells[s], wf_trades[s], k_strategies=len(STRATEGY_ORDER),
+                )
+                stats_s["walk_forward_vs_0050"] = _walk_forward_for_strategy(
+                    wf_cells[s], wf_trades[s], k_strategies=len(STRATEGY_ORDER), bench=wf_bench,
+                )
             if stats_s.get("negative_expectancy_alert") and meta_s["group"] == "core":
                 horizon_alerts.append({"strategy_id": s, **stats_s["negative_expectancy_alert"]})
             strat_table.append({
@@ -1271,6 +1301,7 @@ def run_factor_lab(
             "ablation": ablation,
             "multiple_testing": multiple_testing_risk(len(STRATEGY_ORDER)),
             "negative_expectancy_alerts": horizon_alerts,
+            **({"walk_forward_summary": _walk_forward_feasibility(strat_table)} if h_q == 1 else {}),
         }
 
     if not any_period:
@@ -1338,6 +1369,70 @@ def run_factor_lab(
         },
         "disclaimer": DISCLAIMER,
     }
+
+
+def _walk_forward_for_strategy(
+    cells: dict[float, list[float]],
+    trades: dict[float, list[float]],
+    *,
+    k_strategies: int,
+    bench: list[float | None] | None = None,
+) -> dict[str, Any]:
+    """以 ±20% 擾動三格（1D 網格）做 1Q 滾動重選參數樣本外效率。
+
+    每期淨報酬已扣完整進出成本（等權每季全部換股），換參數不多出換手，故 seam_cost_included=True。
+    多重比較次數沿用本實驗室同時比較的策略組數。
+    bench 有值時改檢驗「對同期含息 0050 的扣費淨超額」；該期 0050 報酬缺漏則整期剔除（各格同步剔除，維持對齊）。
+    """
+    grid = [list(cells[sc]) for sc in WF_PARAM_SCALES]
+    tgrid = [list(trades[sc]) for sc in WF_PARAM_SCALES]
+    basis = "absolute_net"
+    dropped = 0
+    if bench is not None:
+        keep = [i for i, b in enumerate(bench) if b is not None]
+        dropped = len(bench) - len(keep)
+        grid = [[row[i] - float(bench[i]) for i in keep] for row in grid]  # type: ignore[arg-type]
+        tgrid = [[row[i] for i in keep] for row in tgrid]
+        basis = "excess_vs_0050_net"
+    if not grid[0]:
+        return {"status": "insufficient_folds", "passed": False, "n_folds": 0, "basis": basis, "summary": "1Q 持有期沒有任何有效期數。"}
+    res = walk_forward_efficiency(
+        n_trials=max(1, int(k_strategies)),
+        train_periods=WF_TRAIN_QUARTERS,
+        test_periods=WF_TEST_QUARTERS,
+        param_net_returns_pct=grid,
+        param_trade_counts=tgrid,
+        seam_cost_included=True,
+        col_values=list(WF_PARAM_SCALES),
+        row_name="unused",
+        col_name="param_scale",
+        annualize_per_year=4.0,
+        min_folds=WF_MIN_FOLDS,
+    )
+    res["basis"] = basis
+    if dropped:
+        res["warnings"].append(f"{dropped} 期缺同期 0050 報酬，已從對 0050 超額序列剔除。")
+    return res
+
+
+def _walk_forward_feasibility(strat_table: list[dict[str, Any]]) -> dict[str, Any]:
+    """Blave 深拆報告決策鏈 5 改判條件：核心策略的有效滾動折數若全部少於 3，季頻不提供滾動驗證。"""
+    core = [s for s in strat_table if s.get("group") == "core" and s.get("walk_forward_vs_0050")]
+    folds = {s["id"]: int(s["walk_forward_vs_0050"].get("n_folds") or 0) for s in core}
+    if not folds:
+        return {"core_folds": {}, "falsifier_triggered": None, "summary": "沒有核心策略的滾動驗證結果。"}
+    triggered = all(v < WF_MIN_FOLDS for v in folds.values())
+    if triggered:
+        summary = (
+            f"核心策略有效滾動折數全部少於 {WF_MIN_FOLDS}（{min(folds.values())}～{max(folds.values())} 折），"
+            "依決策鏈 5 改判條件，季頻不採用滾動驗證，維持既有前後期切分檢查。"
+        )
+    else:
+        summary = (
+            f"核心策略有效滾動折數 {min(folds.values())}～{max(folds.values())} 折（訓練 {WF_TRAIN_QUARTERS} 季、"
+            f"測試 {WF_TEST_QUARTERS} 季），未觸發決策鏈 5 改判條件，季頻可提供滾動驗證。"
+        )
+    return {"core_folds": folds, "falsifier_triggered": triggered, "summary": summary}
 
 
 def _build_ablation_takeaways(by_id: dict[str, dict[str, Any]]) -> list[str]:
@@ -1467,6 +1562,35 @@ def format_factor_lab_markdown(res: dict[str, Any], horizon: str = "all") -> str
                 f"{p_abs} | {p_ex} | {na(s['worst_case_mean_minus100_pct'], '%', True)} | {na(s['blowup_rate_pct'], '%')} |"
             )
         L.append("")
+
+        wf_sum = h.get("walk_forward_summary")
+        if wf_sum:
+            L += [
+                f"### 滾動重選參數樣本外效率（{hk}，±20% 三格，訓練 {WF_TRAIN_QUARTERS} 季／測試 {WF_TEST_QUARTERS} 季）",
+                f"- {wf_sum.get('summary')}",
+                "",
+                "- 主要判讀看「對 0050 扣費淨超額」；「絕對淨報酬」只回答扣費後是否大於 0，不代表贏過大盤。",
+                "",
+                "| 策略實驗組 | 口徑 | 判定 | 折數 | 樣本內 Sharpe | 樣本外 Sharpe | 效率 | 樣本外成交檔數 | 說明 |",
+                "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+            ]
+            wf_rows = [
+                (s, basis_label, s.get(key))
+                for s in h["strategies"]
+                for key, basis_label in (("walk_forward_vs_0050", "對0050淨超額"), ("walk_forward", "絕對淨報酬"))
+            ]
+            for s, basis_label, wf in wf_rows:
+                if not wf:
+                    continue
+                eff = wf.get("efficiency")
+                eff_txt = na(eff) if eff is not None else (
+                    f"不可靠 {wf['efficiency_raw_unreliable']}" if wf.get("efficiency_raw_unreliable") is not None else "—"
+                )
+                L.append(
+                    f"| {s['short']} | {basis_label} | {wf.get('status')} | {wf.get('n_folds', 0)} | {na(wf.get('is_sharpe_mean'))} | "
+                    f"{na(wf.get('oos_sharpe'))} | {eff_txt} | {na(wf.get('oos_trades'))} | {wf.get('summary', '')} |"
+                )
+            L.append("")
 
         # 附上 S2 排雷護城河逐季 Out-of-Sample 明細，讓研究員直觀檢查多空年景表現
         s2 = next((x for x in h["strategies"] if x["id"] == "S2_pure_roic_moat"), None)

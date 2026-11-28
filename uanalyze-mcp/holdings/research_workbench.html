@@ -1375,6 +1375,18 @@ function renderSimLabPanel() {
     return `<tr><td class="left num"><b>${esc(y)}</b></td>${tds}</tr>`;
   }).join('');
 
+  // 報告卡三燈（通過／未通過／不適用，附原因；不設總結綠燈，任何一燈未通過或不適用都不得視為通過）
+  const rc = curRes.report_card || null;
+  const rcCls = { pass: 'ok', fail: 'warn', not_applicable: 'neu' };
+  const rcHtml = rc && rc.lights ? `<div style="margin:4px 0 12px">
+      <div style="font-size:13px;margin-bottom:6px"><b>報告卡三燈</b>｜${esc(rc.overall_label || '')}</div>
+      ${[['honest_cost', '誠實成本'], ['significance', '統計顯著'], ['robustness', '參數與時點穩健']].map(([k, nm]) => {
+        const lt = rc.lights[k];
+        if (!lt) return '';
+        return `<div style="margin-bottom:8px"><span class="badge ${rcCls[lt.status] || 'neu'}">${esc(nm)}：${esc(lt.label || '')}</span><div class="muted" style="font-size:12px;margin-top:4px;line-height:1.55;overflow-wrap:anywhere">${esc(lt.summary || '')}</div></div>`;
+      }).join('')}
+    </div>` : '';
+
   const curHoldHtml = (curRes.current_holdings || []).slice(0, 12).map(h =>
     `<span class="badge neu"><b>${esc(h.code)}</b> ${esc(h.name)} ${fmt(h.weight_pct, '%')} (<span class="${clsNum(h.unrealized_ret_pct)}">${fmt(h.unrealized_ret_pct, '%', true)}</span>)</span>`
   ).join(' ');
@@ -1399,6 +1411,7 @@ function renderSimLabPanel() {
         <div class="kpi"><div class="k-l">2 倍費稅壓力年化</div><div class="k-v ${clsNum(g.stress_2x_cagr_pct)}">${fmt(g.stress_2x_cagr_pct, '%', true)}</div><div class="k-s">換倉單邊均換手 ${fmt(ts.avg_one_way_turnover_pct, '%')}${ts.annualized_one_way_turnover_pct != null ? `｜全年化 ${fmt(ts.annualized_one_way_turnover_pct, '%')}` : ''}</div></div>
         <div class="kpi"><div class="k-l">交易勝率 / 已平倉數</div><div class="k-v">${fmt(ts.win_rate_pct, '%')}</div><div class="k-s">${ts.closed_trades || 0} 筆（均賺 ${fmt(ts.avg_win_pct, '%', true)} / 均賠 ${fmt(ts.avg_loss_pct, '%')}）</div></div>
       </div>
+      ${rcHtml}
       ${svgHtml}
       ${curHoldHtml ? `<div style="margin:8px 0 12px;font-size:12px"><b>最新一期訊號部位（期末現金 ${fmt(ts.cash_weight_pct, '%')}）</b>：<div style="margin-top:5px;display:flex;gap:5px;flex-wrap:wrap">${curHoldHtml}</div></div>` : ''}
       <details class="prov"><summary>展開歷年月度與年度扣費淨報酬熱力表（${esc(m.from_date)} ～ ${esc(m.to_date)}）</summary>

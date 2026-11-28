@@ -491,9 +491,14 @@ def build_research_payload(
         mq_days = int(store.db.execute("SELECT COUNT(DISTINCT date) FROM market_quotes").fetchone()[0])
         if mq_days >= 40:
             from .sim_engine import load_market_panel, run_backtest, run_stock_event_study
+            from .trial_ledger import default_ledger_path
             panel_sim = load_market_panel(store, start_date="2015-01-01", public_only=public_only)
             for p_key in ("monthly_rev_quality", "three_margins_up", "roic_moat"):
-                bt_r = run_backtest(store, {"preset": p_key, "start_date": "2015-01-01"}, panel=panel_sim, public_only=public_only)
+                # 夜間固定預設只讀試驗帳本做顯著性校正，不新增紀錄（不是研究者的新嘗試）
+                bt_r = run_backtest(
+                    store, {"preset": p_key, "start_date": "2015-01-01"}, panel=panel_sim, public_only=public_only,
+                    trial_ledger=default_ledger_path(), record_trial_entry=False,
+                )
                 # 靜態預載保留最近 80 筆交易明細以控管 research.html 體積
                 bt_r["recent_trades"] = (bt_r.get("recent_trades") or [])[:80]
                 sim_lab["presets"][p_key] = bt_r

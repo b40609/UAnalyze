@@ -1191,6 +1191,7 @@ def walk_forward_efficiency(
     param_net_returns_pct: Any = None,
     param_trade_counts: Any = None,
     seam_switch_cost_pct: float = 0.0,
+    seam_cost_included: bool = False,
     row_values: Sequence[Any] | None = None,
     col_values: Sequence[Any] | None = None,
     row_name: str = "param_row",
@@ -1212,7 +1213,8 @@ def walk_forward_efficiency(
        樣本外交易筆數 = 樣本外部位有變動的期數。
     B. 淨報酬模式（組合策略）：param_net_returns_pct（網格，每格為長度 T、已扣該格自身成本之每期淨報酬%）
        ＋ param_trade_counts（同形網格，每期成交筆數；缺漏則無法驗證交易筆數下限，fail-closed 不判通過）
-       ＋ seam_switch_cost_pct（換參數當期額外扣除之接縫成本%）。
+       ＋ seam_switch_cost_pct（換參數當期額外扣除之接縫成本%）。若每格每期淨報酬已扣完整進出成本
+       （例如每期全部換股的等權季報策略），換參數不會多出換手，可設 seam_cost_included=True 免除接縫警示。
 
     網格可為 1D（格點序列清單）或 2D（列 x 欄，每格一條序列）。
 
@@ -1396,7 +1398,7 @@ def walk_forward_efficiency(
         warnings.append(f"{skipped} 折樣本內無有效格點可選，已略過（不產生樣本外紀錄）。")
     if valid_folds and edge_picks:
         warnings.append(f"{edge_picks}/{valid_folds} 折所選參數落在網格邊界，建議外擴掃描範圍後重跑。")
-    if not pos_mode and switches and float(seam_switch_cost_pct) == 0.0:
+    if not pos_mode and switches and float(seam_switch_cost_pct) == 0.0 and not seam_cost_included:
         warnings.append(f"共換參數 {switches} 次但 seam_switch_cost_pct=0，接縫換手成本未計入，樣本外結果可能偏樂觀。")
     if valid_folds >= 3 and switches >= valid_folds - 1:
         warnings.append(f"{valid_folds} 折中換參數 {switches} 次，最佳參數極不穩定。")
@@ -1459,6 +1461,7 @@ def walk_forward_efficiency(
         "status": status,
         "passed": status == "pass",
         "mode": "positions" if pos_mode else "net_returns",
+        "seam_cost_included": bool(seam_cost_included),
         "anchored": bool(anchored),
         "grid_shape": [n_rows, n_cols],
         "n_folds": valid_folds,

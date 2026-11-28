@@ -33,6 +33,7 @@ from .portfolio import PRIVATE
 from .sim_engine import render_backtest_html, run_backtest, run_stock_event_study
 from .store import DEFAULT_DB, Store
 from .trade_review import DEFAULT_LEDGER_PATH, analyze_trade_records, parse_broker_csv_text
+from .trial_ledger import default_ledger_path
 from .workbench import OUT_DIR, build_research_workbench
 
 _SAFE_CODE_RE = re.compile(r"^[0-9A-Za-z]{4,6}$")
@@ -102,8 +103,12 @@ def dispatch_api_request(
     *,
     db_path: Path | str = DEFAULT_DB,
     ledger_path: Path | None = DEFAULT_LEDGER_PATH,
+    trial_ledger_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """純函式風格之 API 路由核心（可直接於離線單元測試無網路呼叫驗證）。"""
+    """純函式風格之 API 路由核心（可直接於離線單元測試無網路呼叫驗證）。
+
+    trial_ledger_path：回測試驗帳本；正式伺服器由 make_handler 傳入預設路徑，純函式預設 None 不記錄。
+    """
     parsed = urllib.parse.urlsplit(path)
     route = parsed.path.rstrip("/") or "/"
 
@@ -157,7 +162,7 @@ def dispatch_api_request(
         want_html = bool(req.pop("include_html", False))
         st = Store(db_path, readonly=True)
         try:
-            res = run_backtest(st, req)
+            res = run_backtest(st, req, trial_ledger=trial_ledger_path)
             if want_html:
                 res["standalone_html"] = render_backtest_html(res)
         except Exception as e:
@@ -189,7 +194,14 @@ def dispatch_api_request(
     return 404, {"ok": False, "error": f"未知 API 路徑：{route}"}
 
 
-def make_handler(db_path: Path = DEFAULT_DB, dash_dir: Path = OUT_DIR, ledger_path: Path = DEFAULT_LEDGER_PATH):
+def make_handler(
+    db_path: Path = DEFAULT_DB,
+    dash_dir: Path = OUT_DIR,
+    ledger_path: Path = DEFAULT_LEDGER_PATH,
+    trial_ledger_path: Path | None = None,
+):
+    trial_path = trial_ledger_path if trial_ledger_path is not None else default_ledger_path()
+
     class WorkbenchHandler(http.server.BaseHTTPRequestHandler):
         timeout = REQUEST_TIMEOUT_S
 
@@ -226,7 +238,9 @@ def make_handler(db_path: Path = DEFAULT_DB, dash_dir: Path = OUT_DIR, ledger_pa
             parsed = urllib.parse.urlsplit(self.path)
             p = parsed.path
             if p.startswith("/api/"):
-                status, payload = dispatch_api_request("GET", self.path, db_path=db_path, ledger_path=ledger_path)
+                status, payload = dispatch_api_request(
+                "GET", self.path, db_path=db_path, ledger_path=ledger_path, trial_ledger_path=trial_path,
+            )
                 self._send_json(status, payload)
                 return
 
@@ -259,7 +273,9 @@ def make_handler(db_path: Path = DEFAULT_DB, dash_dir: Path = OUT_DIR, ledger_pa
                 self._send_json(413, {"ok": False, "error": "Payload too large"})
                 return
             body = self.rfile.read(length) if length > 0 else b""
-            status, payload = dispatch_api_request("POST", self.path, body, db_path=db_path, ledger_path=ledger_path)
+            status, payload = dispatch_api_request(
+                "POST", self.path, body, db_path=db_path, ledger_path=ledger_path, trial_ledger_path=trial_path,
+            )
             self._send_json(status, payload)
 
     return WorkbenchHandler

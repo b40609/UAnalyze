@@ -37,8 +37,14 @@ from .ontology import CYCLICAL_CODES_MAP
 _CONSTRUCTION_KWS = ("營建", "營造")
 from .portfolio import PRIVATE
 from .portfolio_hrp import compute_hrp_weights, ledoit_wolf_shrinkage
-from .stat_guard import centered_bootstrap_test, temporal_holdout_check
+from .stat_guard import (
+    centered_bootstrap_test,
+    multiple_testing_risk,
+    temporal_holdout_check,
+    walk_forward_efficiency,
+)
 from .store import DEFAULT_DB, Store, plausible_adj_factor
+from .trial_ledger import record_trial, summarize_trials
 
 OUT_DIR = PRIVATE / "dashboard"
 
@@ -1392,18 +1398,356 @@ def _compute_perf_metrics(dates: list[str], eq: np.ndarray, bm: np.ndarray) -> d
     }
 
 
+# ── Phase 2：成交延遲掃描、滾動重選參數樣本外效率、報告卡三燈 ─────────────────
+# 借鏡 Blave-TW/blave-agent（Apache-2.0）lib/runner.py 成交延遲重算、lib/walk_forward.py 滾動驗證、
+# 報告卡 gate_checks 三燈之思路，自行重寫；延遲最小為 1 日（0 日等於同盤偷看收盤，不掃）。
+
+EXEC_DELAY_SCAN_DAYS: tuple[int, ...] = (1, 2, 3, 5)
+WF_TRAIN_MONTHS = 36
+WF_TEST_MONTHS = 6
+WF_MIN_OOS_TRADES = 30
+# 各預設策略做滾動驗證時掃描的主門檻欄位（另一軸固定掃持股檔數）
+WF_PRIMARY_AXIS: dict[str, str] = {
+    "monthly_rev_quality": "min_rev_yoy",
+    "three_margins_up": "min_rev_yoy",
+    "roic_moat": "min_roic",
+    "revenue_breakout": "min_rev_yoy",
+    "forensic_turnaround": "min_f_score",
+}
+_WF_CUSTOM_AXIS_ORDER = (
+    "min_rev_yoy", "min_roic", "min_op_margin", "min_gross_margin", "min_rev_cum_yoy", "min_rev_mom", "min_f_score",
+)
+LIGHT_LABELS = {"pass": "通過", "fail": "未通過", "not_applicable": "不適用"}
+
+
+def _roundtrip_cost_pct(spec: SimSpec) -> float:
+    """完整進出一次的成本（%）：雙邊手續費＋證交稅＋雙邊滑價。"""
+    return (0.001425 * float(spec.fee_discount) * 2.0 + float(spec.tax_rate) + float(spec.slippage_bps) / 10000.0 * 2.0) * 100.0
+
+
+def _monthly_returns_and_trades(sim: dict[str, Any]) -> tuple[list[str], list[float], list[float]]:
+    """把逐日淨值轉成逐月報酬（%），並依進場月份統計每月新建部位筆數（含期末未平倉）。"""
+    dates = list(sim["dates"])
+    eq = sim["eq_curve"]
+    month_end_idx: dict[str, int] = {}
+    for i, d in enumerate(dates):
+        month_end_idx[d[:7]] = i
+    yms = sorted(month_end_idx)
+    rets: list[float] = []
+    prev = float(eq[0])
+    for ym in yms:
+        cur = float(eq[month_end_idx[ym]])
+        rets.append((cur / prev - 1.0) * 100.0 if prev > 0 else 0.0)
+        prev = cur
+    cnt: dict[str, int] = {}
+    for t in sim.get("trades") or []:
+        k = str(t.get("entry_date") or "")[:7]
+        cnt[k] = cnt.get(k, 0) + 1
+    for h in sim.get("current_holdings") or []:
+        k = str(h.get("entry_date") or "")[:7]
+        cnt[k] = cnt.get(k, 0) + 1
+    return yms, rets, [float(cnt.get(ym, 0)) for ym in yms]
+
+
+def run_exec_delay_scan(
+    panel: MarketPanel,
+    spec: SimSpec,
+    *,
+    delays: tuple[int, ...] = EXEC_DELAY_SCAN_DAYS,
+) -> dict[str, Any]:
+    """成交延遲穩健度：把收盤訊號到收盤成交的延遲改成 1、2、3、5 個交易日重算。
+
+    判定：基準延遲下年化夏普 <= 0 為「不適用」；所有延遲的年化報酬皆 > 0 且最差夏普至少保留基準的 50%
+    為「通過」；否則「未通過」（策略獲利高度依賴成交時點）。
+    """
+    base_delay = max(1, min(5, int(spec.exec_delay_days)))
+    scan = sorted({max(1, min(5, int(d))) for d in delays} | {base_delay})
+    rows: list[dict[str, Any]] = []
+    for d in scan:
+        sim = _simulate_core(panel, dataclasses.replace(spec, exec_delay_days=d), cost_mult=1.0)
+        perf = _compute_perf_metrics(sim["dates"], sim["eq_curve"], sim["bm_curve"])
+        rows.append({
+            "delay_days": d,
+            "cagr_pct": perf.get("cagr_pct"),
+            "sharpe": perf.get("sharpe"),
+            "excess_cagr_pp": perf.get("excess_cagr_pp"),
+            "max_drawdown_pct": perf.get("max_drawdown_pct"),
+        })
+    base = next(r for r in rows if r["delay_days"] == base_delay)
+    base_sh = float(base.get("sharpe") or 0.0)
+    sharpes = [float(r.get("sharpe") or 0.0) for r in rows]
+    cagrs = [float(r.get("cagr_pct") or 0.0) for r in rows]
+    worst = min(rows, key=lambda r: float(r.get("sharpe") or 0.0))
+    if base_sh <= 0.0:
+        status = "not_applicable"
+        summary = f"基準延遲 {base_delay} 日下年化夏普 {base_sh:.2f} <= 0，策略本身沒有正向表現，延遲敏感度無判讀意義。"
+        retention = None
+    else:
+        retention = min(sharpes) / base_sh
+        if all(c > 0.0 for c in cagrs) and retention >= 0.5:
+            status = "pass"
+            summary = (
+                f"延遲 {scan[0]} 到 {scan[-1]} 日成交，年化報酬皆為正，最差夏普 {worst['sharpe']}"
+                f"（延遲 {worst['delay_days']} 日）保留基準 {base_sh:.2f} 的 {retention * 100:.0f}%。"
+            )
+        else:
+            status = "fail"
+            neg = [r["delay_days"] for r in rows if float(r.get("cagr_pct") or 0.0) <= 0.0]
+            neg_txt = f"延遲 {'、'.join(str(x) for x in neg)} 日年化報酬轉負；" if neg else ""
+            summary = (
+                f"{neg_txt}最差夏普 {worst['sharpe']}（延遲 {worst['delay_days']} 日）只保留基準 {base_sh:.2f} 的 "
+                f"{retention * 100:.0f}%（門檻 50%），獲利高度依賴成交時點。"
+            )
+    return {
+        "status": status,
+        "passed": status == "pass",
+        "base_delay_days": base_delay,
+        "sharpe_retention": round(retention, 3) if retention is not None else None,
+        "rows": rows,
+        "summary": summary,
+    }
+
+
+def _wf_axis_values(spec: SimSpec) -> tuple[str | None, list[Any] | None, str]:
+    field = WF_PRIMARY_AXIS.get(spec.preset)
+    if field is None:
+        field = next((f for f in _WF_CUSTOM_AXIS_ORDER if getattr(spec, f) is not None), None)
+    if field is None:
+        return None, None, "沒有啟用任何可掃描的數值門檻，無法建立參數網格。"
+    base = getattr(spec, field)
+    if base is None:
+        return None, None, f"主門檻 {field} 未設定，無法建立參數網格。"
+    if field == "min_f_score":
+        b = int(base)
+        vals = sorted({max(0, b - 1), b, b + 1})
+        if len(vals) < 3:
+            return None, None, f"{field}={b} 無法對稱前後各掃 1 分。"
+        return field, vals, ""
+    bf = float(base)
+    if bf <= 0.0:
+        return None, None, f"主門檻 {field}={bf} 不是正數，無法做 ±20% 對稱掃描。"
+    return field, [round(bf * 0.8, 4), bf, round(bf * 1.2, 4)], ""
+
+
+def run_walk_forward_sim(
+    panel: MarketPanel,
+    spec: SimSpec,
+    *,
+    n_trials: int = 1,
+    train_months: int = WF_TRAIN_MONTHS,
+    test_months: int = WF_TEST_MONTHS,
+    min_oos_trades: int = WF_MIN_OOS_TRADES,
+) -> dict[str, Any]:
+    """滾動重選參數樣本外效率：持股檔數 ×（主門檻 ±20%）3x3 網格，逐月淨報酬接 stat_guard.walk_forward_efficiency。
+
+    每格以相同面板與成本模型完整模擬（每期淨報酬已含該格自身換倉成本）；
+    換參數時另扣一次完整進出成本作為接縫成本保守上限。
+    """
+    field, col_vals, why = _wf_axis_values(spec)
+    if field is None or col_vals is None:
+        return {"status": "not_applicable", "passed": False, "summary": why, "grid": None}
+    mp = int(spec.max_positions)
+    row_vals = sorted({max(3, mp - 5), mp, mp + 5})
+    if len(row_vals) < 3:
+        row_vals = [mp, mp + 5, mp + 10]
+    grid: list[list[list[float]]] = []
+    trades_grid: list[list[list[float]]] = []
+    yms_ref: list[str] | None = None
+    for rv in row_vals:
+        g_row: list[list[float]] = []
+        t_row: list[list[float]] = []
+        for cv in col_vals:
+            cell_spec = dataclasses.replace(spec, max_positions=int(rv), **{field: cv})
+            sim = _simulate_core(panel, cell_spec, cost_mult=1.0)
+            yms, rets, tcnt = _monthly_returns_and_trades(sim)
+            if yms_ref is None:
+                yms_ref = yms
+            elif yms != yms_ref:
+                return {"status": "not_applicable", "passed": False, "summary": "各參數格月份不一致，無法對齊。", "grid": None}
+            g_row.append(rets)
+            t_row.append(tcnt)
+        grid.append(g_row)
+        trades_grid.append(t_row)
+    n_months = len(yms_ref or [])
+    if n_months < train_months + test_months:
+        return {
+            "status": "not_applicable",
+            "passed": False,
+            "summary": f"回測僅 {n_months} 個月，不足訓練 {train_months} 個月加測試 {test_months} 個月，無法滾動驗證。",
+            "grid": {"rows": {"max_positions": row_vals}, "cols": {field: col_vals}},
+        }
+    wf = walk_forward_efficiency(
+        n_trials=max(1, int(n_trials)),
+        train_periods=train_months,
+        test_periods=test_months,
+        param_net_returns_pct=grid,
+        param_trade_counts=trades_grid,
+        seam_switch_cost_pct=round(_roundtrip_cost_pct(spec), 4),
+        row_values=row_vals,
+        col_values=col_vals,
+        row_name="max_positions",
+        col_name=field,
+        annualize_per_year=12.0,
+        min_oos_trades=min_oos_trades,
+    )
+    wf["grid"] = {"rows": {"max_positions": row_vals}, "cols": {field: col_vals}}
+    wf["months"] = {"first": (yms_ref or [None])[0], "last": (yms_ref or [None])[-1], "count": n_months}
+    wf["train_months"] = train_months
+    wf["test_months"] = test_months
+    return wf
+
+
+# 滾動驗證狀態對應到穩健度燈號：效率本身的判讀（顯著性另由顯著性燈號負責）
+_WF_LIGHT = {
+    "pass": "pass",
+    "oos_not_significant": "pass",
+    "negative_oos": "fail",
+    "low_efficiency": "fail",
+}
+
+
+def _light(status: str, summary: str, **extra: Any) -> dict[str, Any]:
+    return {"status": status, "label": LIGHT_LABELS[status], "summary": summary, **extra}
+
+
+def build_report_card(
+    *,
+    spec: SimSpec,
+    perf: dict[str, Any],
+    stress_2x_cagr: float | None,
+    delay_scan: dict[str, Any] | None,
+    walk_forward: dict[str, Any] | None,
+    trials: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """報告卡三燈：誠實成本、統計顯著、參數與時點穩健；每燈只有通過／未通過／不適用（附原因）。
+
+    不設「已驗證」之類的總結綠燈：overall 只有在三燈全部通過時才是 pass，任何一燈未通過或不適用都不得顯示通過。
+    """
+    # 一、誠實成本：成本假設不得低於台股現股實際，且 2 倍費稅壓力下年化報酬仍為正
+    if stress_2x_cagr is None:
+        cost_l = _light("not_applicable", "未執行 2 倍費稅壓力測試。")
+    elif float(spec.tax_rate) < 0.003 or float(spec.slippage_bps) <= 0.0:
+        cost_l = _light(
+            "fail",
+            f"成本假設低於台股現股實際（證交稅 {float(spec.tax_rate) * 100:.2f}% 應 >= 0.30%、滑價 {float(spec.slippage_bps):.0f} bps 應 > 0）。",
+        )
+    elif float(stress_2x_cagr) > 0.0:
+        cost_l = _light(
+            "pass",
+            f"費稅加倍後年化報酬 {float(stress_2x_cagr):+.2f}%（原始 {float(perf.get('cagr_pct') or 0.0):+.2f}%）仍為正。",
+        )
+    else:
+        cost_l = _light(
+            "fail",
+            f"費稅加倍後年化報酬 {float(stress_2x_cagr):+.2f}% 不為正，獲利撐不住較高的實際成本。",
+        )
+
+    # 二、統計顯著：逐月超額報酬（對基準）單尾檢定，門檻依試驗帳本做 Bonferroni 校正
+    p_ex = perf.get("excess_monthly_pvalue")
+    n_tr = (trials or {}).get("n_trials_for_correction")
+    if p_ex is None:
+        sig_l = _light("not_applicable", "逐月超額報酬不足 8 期，無法檢定。")
+    elif n_tr is None:
+        sig_l = _light("not_applicable", "未接上試驗帳本，不知道累計試了幾組設定，無法做多重比較校正。", p_value=p_ex)
+    else:
+        mt = multiple_testing_risk(int(n_tr))
+        thr = float(mt["bonferroni_alpha_exact"])
+        corrected_note = "" if (trials or {}).get("corrected") else "（帳本雜湊鏈異常，次數已放大 10 倍保守計算）"
+        if float(p_ex) <= thr:
+            sig_l = _light(
+                "pass",
+                f"對基準逐月超額單尾 p={float(p_ex):.4g} <= Bonferroni 門檻 {thr:.4g}（累計 {n_tr} 組設定）{corrected_note}。",
+                p_value=p_ex, threshold=thr, n_trials=n_tr,
+            )
+        else:
+            sig_l = _light(
+                "fail",
+                f"對基準逐月超額單尾 p={float(p_ex):.4g} 未過 Bonferroni 門檻 {thr:.4g}（累計 {n_tr} 組設定）{corrected_note}，"
+                "無法排除運氣。",
+                p_value=p_ex, threshold=thr, n_trials=n_tr,
+            )
+
+    # 三、參數與時點穩健：前後期切分、成交延遲掃描、滾動重選參數樣本外效率，三項子檢查
+    hold = perf.get("holdout_check") or {}
+    h_status = hold.get("status")
+    if h_status == "pass":
+        sub_hold = ("pass", "前後期切分通過。")
+    elif h_status in ("fail", "warn"):
+        sub_hold = ("fail", f"前後期切分未通過（{hold.get('summary') or hold.get('reason') or h_status}）。")
+    else:
+        sub_hold = ("not_applicable", f"前後期切分不適用（{hold.get('reason') or hold.get('summary') or '樣本不足'}）。")
+    if delay_scan is None:
+        sub_delay = ("not_applicable", "未執行成交延遲掃描。")
+    else:
+        sub_delay = (delay_scan["status"], f"成交延遲：{delay_scan['summary']}")
+    if walk_forward is None:
+        sub_wf = ("not_applicable", "未執行滾動重選參數驗證。")
+    else:
+        sub_wf = (_WF_LIGHT.get(str(walk_forward.get("status")), "not_applicable"), f"滾動驗證：{walk_forward.get('summary')}")
+    subs = {"temporal_holdout": sub_hold, "exec_delay": sub_delay, "walk_forward": sub_wf}
+    sub_states = [s for s, _ in subs.values()]
+    if "fail" in sub_states:
+        rob_status = "fail"
+    elif "not_applicable" in sub_states:
+        rob_status = "not_applicable"
+    else:
+        rob_status = "pass"
+    rob_l = _light(
+        rob_status,
+        " ".join(txt for _, txt in subs.values()),
+        checks={k: {"status": s, "label": LIGHT_LABELS[s], "summary": t} for k, (s, t) in subs.items()},
+    )
+
+    lights = {"honest_cost": cost_l, "significance": sig_l, "robustness": rob_l}
+    all_pass = all(v["status"] == "pass" for v in lights.values())
+    blockers = [f"{name}：{v['label']}" for name, v in (("誠實成本", cost_l), ("統計顯著", sig_l), ("參數與時點穩健", rob_l)) if v["status"] != "pass"]
+    return {
+        "lights": lights,
+        "overall": "pass" if all_pass else "not_pass",
+        "overall_label": "三燈全部通過" if all_pass else "未全部通過（任何一燈未通過或不適用都不得視為通過）",
+        "blockers": blockers,
+        "trial_ledger": trials,
+    }
+
+
+def _data_fingerprint(panel: MarketPanel) -> str:
+    if not panel.dates:
+        return "empty"
+    return f"{panel.dates[0]}~{panel.dates[-1]}:{len(panel.codes)}"
+
+
 def run_backtest(
     store: Store | None = None,
     spec_in: dict[str, Any] | SimSpec | None = None,
     *,
     panel: MarketPanel | None = None,
     include_stress_gates: bool = True,
+    include_robustness_scan: bool = True,
     public_only: bool = False,
+    trial_ledger: Path | str | None = None,
+    record_trial_entry: bool = True,
 ) -> dict[str, Any]:
-    """執行通用策略回測並自動產出三關防自欺檢驗（前後期切分、2x 費稅壓力、含息 0050 對照）。"""
+    """執行通用策略回測並自動產出三關防自欺檢驗（前後期切分、2x 費稅壓力、含息 0050 對照）與報告卡三燈。
+
+    trial_ledger：試驗帳本路徑。提供時（且 record_trial_entry=True）先記錄本次設定，再讀帳本的不重複設定數
+    做顯著性 Bonferroni 校正；未提供時顯著性燈號標為「不適用」。只有使用者觸發的入口應記錄。
+    include_robustness_scan：是否執行成交延遲掃描（4 次模擬）與 3x3 滾動驗證（9 次模擬）。
+    """
     store = store or Store(readonly=True)
     spec = resolve_spec(spec_in)
     panel = panel or load_market_panel(store, start_date=spec.start_date, end_date=spec.end_date, public_only=public_only)
+
+    trials: dict[str, Any] | None = None
+    if trial_ledger is not None:
+        if record_trial_entry:
+            record_trial(
+                kind="sim_backtest",
+                strategy_id=spec.preset,
+                params=dataclasses.asdict(spec),
+                data_fingerprint=_data_fingerprint(panel),
+                path=trial_ledger,
+            )
+        trials = summarize_trials(kind="sim_backtest", path=trial_ledger)
 
     sim = _simulate_core(panel, spec, cost_mult=1.0)
     perf = _compute_perf_metrics(sim["dates"], sim["eq_curve"], sim["bm_curve"])
@@ -1425,6 +1769,23 @@ def run_backtest(
         "stress_2x_cagr_pct": stress_2x_cagr,
         "temporal_holdout_pass": bool((perf.get("holdout_check") or {}).get("passed")),
     }
+    delay_scan: dict[str, Any] | None = None
+    walk_fwd: dict[str, Any] | None = None
+    if include_robustness_scan:
+        delay_scan = run_exec_delay_scan(panel, spec)
+        walk_fwd = run_walk_forward_sim(
+            panel, spec, n_trials=int((trials or {}).get("n_trials_for_correction") or 1),
+        )
+        if trials is None and walk_fwd.get("multiple_testing") is not None:
+            walk_fwd["n_trials_note"] = "未接試驗帳本，滾動驗證的 Bonferroni 以 1 次計（偏樂觀，顯著性燈號另標不適用）。"
+    report_card = build_report_card(
+        spec=spec,
+        perf=perf,
+        stress_2x_cagr=stress_2x_cagr,
+        delay_scan=delay_scan,
+        walk_forward=walk_fwd,
+        trials=trials,
+    )
     preset_info = PRESET_TEMPLATES.get(spec.preset, {})
     return {
         "title": preset_info.get("title") or f"策略回測：{spec.preset}",
@@ -1432,6 +1793,9 @@ def run_backtest(
         "benchmark_name": sim["bm_name"],
         "metrics": perf,
         "three_gates": gates,
+        "report_card": report_card,
+        "exec_delay_scan": delay_scan,
+        "walk_forward": walk_fwd,
         "trade_summary": {
             "closed_trades": len(trades),
             "win_rate_pct": round(len(win_trades) / len(trades) * 100.0, 1) if trades else 0.0,
@@ -1629,6 +1993,19 @@ def render_backtest_html(res: dict[str, Any]) -> str:
     m = res.get("metrics") or {}
     ts = res.get("trade_summary") or {}
     gates = res.get("three_gates") or {}
+    rc = res.get("report_card") or {}
+    rc_lights = rc.get("lights") or {}
+    rc_cls = {"pass": "ok", "fail": "warn", "not_applicable": "na"}
+    rc_rows = "".join(
+        f'<div class="light"><span class="badge {rc_cls.get(str(lt.get("status")), "na")}">{esc(nm)}：{esc(str(lt.get("label") or ""))}</span>'
+        f'<div class="lsum">{esc(str(lt.get("summary") or ""))}</div></div>'
+        for key, nm in (("honest_cost", "誠實成本"), ("significance", "統計顯著"), ("robustness", "參數與時點穩健"))
+        if (lt := rc_lights.get(key))
+    )
+    rc_html = (
+        f'<div class="sec"><h2>報告卡三燈｜{esc(str(rc.get("overall_label") or ""))}</h2>{rc_rows}</div>'
+        if rc_rows else ""
+    )
     cs = m.get("chart_series") or {"dates": [], "strategy_eq": [], "benchmark_eq": [], "strategy_dd": [], "benchmark_dd": []}
     hm = m.get("monthly_heatmap") or {}
     bm_lbl = str(res.get("benchmark_name") or "含息 0050")
@@ -1685,7 +2062,9 @@ th, td {{ padding:7px 8px; border-bottom:1px solid var(--line); text-align:left;
 .num {{ text-align:right; }}
 .pos {{ color:var(--up); }} .neg {{ color:var(--down); }} .mut {{ color:var(--muted); }}
 .badge {{ display:inline-block; padding:3px 8px; border-radius:6px; font-size:12px; margin-right:6px; border:1px solid var(--line); }}
-.ok {{ color:#5ce0a8; border-color:#266b50; }} .warn {{ color:#ffca63; border-color:#75571e; }}
+.ok {{ color:#5ce0a8; border-color:#266b50; }} .warn {{ color:#ffca63; border-color:#75571e; }} .na {{ color:var(--muted); }}
+.light {{ margin-bottom:10px; }}
+.lsum {{ font-size:13px; color:var(--muted); margin-top:4px; line-height:1.55; overflow-wrap:anywhere; }}
 </style>
 </head>
 <body>
@@ -1697,6 +2076,7 @@ th, td {{ padding:7px 8px; border-bottom:1px solid var(--line); text-align:left;
     <span class="badge {'ok' if gates.get('survives_2x_cost') else 'warn'}">2 倍成本壓力：年化 {gates.get('stress_2x_cagr_pct') if gates.get('stress_2x_cagr_pct') is not None else '–'}%</span>
     <span class="badge {'ok' if gates.get('temporal_holdout_pass') else 'warn'}">前後樣本切分：{'通過' if gates.get('temporal_holdout_pass') else '待觀察'}</span>
   </div>
+  {rc_html}
   <div class="kpis">
     <div class="kpi"><div class="k">策略年化報酬（CAGR）</div><div class="v">{m.get('cagr_pct', 0):+.2f}%</div><div class="d">{esc(bm_lbl)} {m.get('bm_cagr_pct', 0):+.2f}%</div></div>
     <div class="kpi"><div class="k">累積總報酬</div><div class="v">{m.get('total_return_pct', 0):+.1f}%</div><div class="d">{esc(bm_lbl)} {m.get('bm_total_return_pct', 0):+.1f}%</div></div>
@@ -1784,7 +2164,8 @@ def main(argv: list[str] | None = None) -> int:
             return 3
         return 0 if chk["passed"] is True else 1
 
-    res = run_backtest(st, overrides, panel=panel)
+    from .trial_ledger import default_ledger_path
+    res = run_backtest(st, overrides, panel=panel, trial_ledger=default_ledger_path())
     if args.html_out:
         out_p = Path(args.html_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1794,6 +2175,7 @@ def main(argv: list[str] | None = None) -> int:
         "title": res["title"],
         "metrics": {k: v for k, v in res["metrics"].items() if k not in ("chart_series", "monthly_heatmap")},
         "three_gates": res["three_gates"],
+        "report_card": {k: v for k, v in res["report_card"].items() if k != "trial_ledger"},
         "trade_summary": res["trade_summary"],
         "top_holdings": res["current_holdings"][:10],
     }

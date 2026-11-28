@@ -767,7 +767,8 @@ def handle_request():
                 if _parse_bool(args.get("verify_pit"), False):
                     res = verify_no_lookahead(st, args)
                 else:
-                    res = run_backtest(st, args)
+                    from holdings.trial_ledger import default_ledger_path
+                    res = run_backtest(st, args, trial_ledger=default_ledger_path())
                     if out_p is not None:
                         out_p.parent.mkdir(parents=True, exist_ok=True)
                         out_p.write_text(render_backtest_html(res), encoding="utf-8")
