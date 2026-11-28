@@ -92,6 +92,10 @@ KEYS = {"names": "code", "fetch_log": "kind, market, date", "br_top": "code, dat
 # sources 的欄位名 → 資料表欄位名
 RENAME = {"foreign": "foreign_net"}
 
+# 等鎖秒數：Python 預設 5 秒。2026-11-28 22:30 夜間回補在申報日寫入時，因另一支程式正長時間讀同一個 market.db，
+# 等滿 5 秒仍拿不到寫入鎖，直接拋出 `database is locked` 中止。排程與研究批次都可以多等，拉長到 60 秒。
+SQLITE_BUSY_TIMEOUT_S = 60.0
+
 
 class Store:
     def __init__(self, path: Path | str = DEFAULT_DB, *, readonly: bool = False):
@@ -99,13 +103,13 @@ class Store:
         self.readonly = bool(readonly)
         if self.readonly and str(path) != ":memory:":
             uri = f"file:{self.path.resolve().as_posix()}?mode=ro"
-            self.db = sqlite3.connect(uri, uri=True)
+            self.db = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_S)
             self.db.row_factory = sqlite3.Row
             self._mq_has_ohl = self._detect_mq_ohl()
             return
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path))
+        self.db = sqlite3.connect(str(path), timeout=SQLITE_BUSY_TIMEOUT_S)
         self.db.row_factory = sqlite3.Row
         existing_tables = {
             r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")

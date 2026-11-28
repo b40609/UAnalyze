@@ -649,6 +649,27 @@ def test_7_filing_backfill_throttle_and_budget() -> None:
     print("PASS test_7_filing_backfill_throttle_and_budget")
 
 
+def test_8_store_busy_timeout() -> None:
+    """2026-11-28 22:30 回補撞 `database is locked`：寫入與唯讀連線都要等鎖 60 秒，不能回到預設 5 秒。"""
+    import tempfile
+
+    from holdings import store as store_mod
+
+    assert store_mod.SQLITE_BUSY_TIMEOUT_S >= 60
+    with tempfile.TemporaryDirectory() as td:
+        db_p = Path(td) / "m.db"
+        rw = Store(db_p)
+        ro = Store(db_p, readonly=True)
+        try:
+            for label, st in (("寫入", rw), ("唯讀", ro)):
+                ms = st.db.execute("PRAGMA busy_timeout").fetchone()[0]
+                assert ms >= 60000, f"{label}連線等鎖只有 {ms} ms"
+        finally:
+            ro.db.close()
+            rw.db.close()
+    print("PASS test_8_store_busy_timeout")
+
+
 if __name__ == "__main__":
     test_1_schema_migration_and_consensus_radar()
     test_2_sim_engine_pit_and_event_study()
@@ -657,4 +678,5 @@ if __name__ == "__main__":
     test_5_redteam_p1_regressions()
     test_6_review_p2_regressions()
     test_7_filing_backfill_throttle_and_budget()
-    print("\nALL 7/7 UANALYZE 6.0 FULL SUITE TESTS PASSED!")
+    test_8_store_busy_timeout()
+    print("\nALL 8/8 UANALYZE 6.0 FULL SUITE TESTS PASSED!")
