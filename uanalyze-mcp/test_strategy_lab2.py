@@ -394,14 +394,28 @@ def test_4_strategy_paper_hardening_and_monthly() -> None:
             assert "status_note" in mt
         _assert_clean_all([sm4, led4["deviation_log"]], "strategy_paper 摘要")
 
-        # 手算對照 compute_book_mintrl：3 季穩定正超額 [+4%, +6%, +5%]，平均 5、標準差 1 → 夏普 5 → MinTRL 約 1.3 → 還需 0 季
+        # 手算對照 compute_book_mintrl：3 季穩定正超額 [+4%, +6%, +5%]，平均 5、標準差 1 → 夏普 5 → MinTRL 約 1.3 季；
+        # 但只有 3 季，未滿最低 12 季前不得宣告達標（2026-11-29 複審 P1-2），還需補到 12 季
         fake_hist = [
             {"books": {"S": {"net_pct": 5.0}, "0050": {"net_pct": 1.0}}},
             {"books": {"S": {"net_pct": 7.0}, "0050": {"net_pct": 1.0}}},
             {"books": {"S": {"net_pct": 6.0}, "0050": {"net_pct": 1.0}}},
         ]
         mt_fast = sp.compute_book_mintrl(fake_hist, "S", hold="1Q")
-        assert mt_fast["remaining_periods"] == 0 and mt_fast["remaining_quarters"] == 0, mt_fast
+        assert mt_fast["min_trl_periods"] is not None and mt_fast["min_trl_periods"] < 3, mt_fast
+        assert mt_fast["sample_sufficient"] is False and mt_fast["remaining_periods"] == 9, mt_fast
+        assert "已達" not in mt_fast["status_note"] and "樣本不足" in mt_fast["status_note"], mt_fast
+        # 兩期就算出極高夏普的情形（複審原例 +1.0%、+1.2%）也不可宣告達標
+        two_hist = [{"books": {"S": {"net_pct": 2.0}, "0050": {"net_pct": 1.0}}},
+                    {"books": {"S": {"net_pct": 2.2}, "0050": {"net_pct": 1.0}}}]
+        mt_two = sp.compute_book_mintrl(two_hist, "S", hold="1Q")
+        assert "已達" not in mt_two["status_note"] and mt_two["remaining_periods"] == 10, mt_two
+        # 月頻最低 36 期：35 期穩定正超額仍不判定，滿 36 期才可宣告達標
+        m35 = [{"books": {"S": {"net_pct": 1.0 + (0.4 if i % 2 else 0.6)}, "0050": {"net_pct": 1.0}}} for i in range(35)]
+        assert "已達" not in sp.compute_book_mintrl(m35, "S", hold="1M")["status_note"]
+        m36 = m35 + [{"books": {"S": {"net_pct": 1.5}, "0050": {"net_pct": 1.0}}}]
+        mt36 = sp.compute_book_mintrl(m36, "S", hold="1M")
+        assert mt36["sample_sufficient"] is True and mt36["remaining_periods"] == 0 and "已達" in mt36["status_note"], mt36
         # 微幅正超額 [+0.5%, +0.1%, +0.3%]，平均 0.3、標準差 0.2 → 夏普 1.5 → 還需要 > 0 季（或更低夏普 [+0.2, -0.1, +0.5]）
         slow_hist = [
             {"books": {"S": {"net_pct": 1.2}, "0050": {"net_pct": 1.0}}},

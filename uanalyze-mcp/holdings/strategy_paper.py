@@ -58,6 +58,8 @@ MAX_STALE_DAYS = 10  # 進場價最多往前找幾天（停牌等）；出場價
 MONTHLY_BUY_COST_PCT = 0.1925
 MONTHLY_SELL_COST_PCT = 0.4925
 ETF_SWITCH_ONE_WAY_PCT = 0.25
+# MinTRL 判定前的最低結算期數（季頻 3 年、月頻 3 年）；未滿只給估計、不宣告「已達門檻」（2026-11-29 複審 P1-2）
+MINTRL_MIN_SAMPLE: dict[str, int] = {"1Q": 12, "1M": 36}
 TIMING_STRATEGY_ID = "T7_00631l_ma200_timing"
 
 # 注意：v1 規格與 rules_hash 嚴禁改動（現有 route_c_strategy_lab.json 已寫入此雜湊）
@@ -236,18 +238,26 @@ def compute_book_mintrl(
     if mt is None:
         base["status_note"] = f"已結算 {n} {unit}之偏態與峰度調整項異常，無法計算 MinTRL"
         return base
-    need_total = math.ceil(mt)
+    # 2026-11-29 複審 P1-2：期數太少時樣本夏普、偏態、峰度都不可信（兩期就可能算出 MinTRL 約 1 期），
+    # 未滿最低期數前只給估計，不宣告達標；還需期數至少補到最低期數。
+    min_n = MINTRL_MIN_SAMPLE.get(hold, MINTRL_MIN_SAMPLE["1Q"])
+    need_total = max(math.ceil(mt), min_n)
     rem = max(0, need_total - n)
     rem_q = math.ceil(rem / 3.0) if hold == "1M" else rem
+    if n < min_n:
+        note = (f"樣本不足：已結算 {n} {unit}，未滿 {min_n} {unit}前不判定是否贏 {benchmark_id}；"
+                f"依目前超額夏普粗估門檻 {round(mt, 1)} {unit}（僅供參考），至少還需 {rem} {unit}")
+    elif rem == 0:
+        note = f"已達 95% 信心最短紀錄門檻（已結算 {n} {unit} >= 門檻 {round(mt, 1)} {unit}）"
+    else:
+        note = f"依目前超額夏普估算，至少還需 {rem} {unit}（總計 {need_total} {unit}）才能以 95% 信心宣稱贏 {benchmark_id}"
     base.update({
         "min_trl_periods": round(mt, 1),
+        "min_sample_periods": min_n,
+        "sample_sufficient": n >= min_n,
         "remaining_periods": rem,
         "remaining_quarters": rem_q,
-        "status_note": (
-            f"已達 95% 信心最短紀錄門檻（已結算 {n} {unit} >= 門檻 {round(mt, 1)} {unit}）"
-            if rem == 0
-            else f"依目前超額夏普估算，至少還需 {rem} {unit}（總計 {need_total} {unit}）才能以 95% 信心宣稱贏 {benchmark_id}"
-        ),
+        "status_note": note,
     })
     return base
 
