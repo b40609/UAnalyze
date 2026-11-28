@@ -1,4 +1,4 @@
-"""路線 A（每日收盤）＋ 路線 B1（每月 10～11 日）自動化本地紙上模擬追蹤調度器（純 Mock，嚴禁實盤下單）。
+"""路線 A（每日收盤）＋ 路線 B1（每月 10～11 日）＋ 路線 C（季頻）自動化本地紙上模擬追蹤調度器（純 Mock，嚴禁實盤下單）。
 
 用途：
 1. 路線 A（`0050` / `00631L` 雙核混搭 `HYBRID_Fix_Dyn`＋極簡固定 `BM1_50_50_Band5`）：
@@ -11,6 +11,9 @@
    - 依官方交易日曆自動判斷當日是否為次月 10 日（遇假日順延）之訊號日 `T_sig` 或次交易日 `T_exec`；
    - 命中 `T_sig` 自動執行 `sync-month` → `signal`；命中 `T_exec` 自動執行 `sync-month` → `settle`（並自動傳入同期官方 `0050` 含息報酬）；
    - 其餘交易日保持靜默觀察，避免誤觸提前調倉。
+3. 路線 C（`C_strategy_lab_v1` 凍結規格，2026-11-28 起）：strategy_lab 實證中扣費後年化高於含息 0050 的
+   「台股月營收創新高動能」與「歐夏尼西趨勢價值（近似）」季頻等權紙上帳本，對照含息 0050 與正 2
+   （`holdings/strategy_paper.py`，帳本 `private/data/paper_ledgers/route_c_strategy_lab.json`）。
 
 用法（於 uanalyze-mcp 資料夾）：
   python -X utf8 -m holdings.paper_runner              # 每日收盤自動跑路線 A ＋ 檢查路線 B1 是否到換股日
@@ -33,6 +36,7 @@ from .portfolio import PRIVATE
 from .sources import MarketSource, PublicDataError
 from .stat_guard import build_negative_expectancy_alert, evaluate_return_series
 from .store import Store
+from .strategy_paper import ROUTE_C_LEDGER, run_route_c, summarize_route_c
 
 LEDGER_DIR = PRIVATE / "data" / "paper_ledgers"
 ROUTE_A_LEDGER = LEDGER_DIR / "route_a_ledger.json"
@@ -486,6 +490,7 @@ def run_daily(
     do_sync: bool = True,
     route_a_ledger_path: Path = ROUTE_A_LEDGER,
     route_b1_ledger_path: Path = ROUTE_B1_LEDGER,
+    route_c_ledger_path: Path | None = None,
     log=print,
 ) -> dict[str, Any]:
     today = today or dt.date.today()
@@ -576,7 +581,17 @@ def run_daily(
             b1_result["stdout"] = (p2.stdout if p2 else p1.stdout)[-1200:]
             b1_result["stderr"] = (p2.stderr if p2 else p1.stderr)[-500:]
     log(f"[路線 B1 紙上追蹤] 動作={b1_plan['action']}｜{b1_plan['reason']}")
-    return {"sync": sync_info, "route_a": route_a_result, "route_b1": b1_result, "disclaimer": DISCLAIMER}
+
+    # 路線 C：strategy_lab 實證勝出候選的季頻紙上帳本（只在呼叫端給帳本路徑時跑；失敗不影響 A／B1）
+    route_c_result: dict[str, Any] | None = None
+    if route_c_ledger_path is not None:
+        try:
+            route_c_result = run_route_c(store, today=today, ledger_path=route_c_ledger_path, log=log)
+        except Exception as e:  # noqa: BLE001  路線 C 任何錯誤都要寫進結果並讓排程回非 0
+            route_c_result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            log(f"[路線 C 紙上追蹤] 失敗：{e}")
+    return {"sync": sync_info, "route_a": route_a_result, "route_b1": b1_result, "route_c": route_c_result,
+            "disclaimer": DISCLAIMER}
 
 
 def _safe_finite_float(val: Any) -> float | None:
@@ -656,10 +671,12 @@ def main(argv=None) -> int:
     if a.status:
         ra = json.loads(ROUTE_A_LEDGER.read_text(encoding="utf-8")) if ROUTE_A_LEDGER.exists() else None
         rb = json.loads(ROUTE_B1_LEDGER.read_text(encoding="utf-8")) if ROUTE_B1_LEDGER.exists() else None
+        rc = json.loads(ROUTE_C_LEDGER.read_text(encoding="utf-8")) if ROUTE_C_LEDGER.exists() else None
         expectancy = evaluate_paper_expectancy(ra, rb)
         out = {
             "route_a": {"last_date": ra.get("last_date"), "nav_ntd": ra.get("nav_ntd"), "last_target": ra.get("last_target"), "pending_order": ra.get("pending_order")} if ra else None,
             "route_b1": {"spec_id": rb.get("spec_id"), "last_nav_ntd": rb.get("last_nav_ntd"), "positions": sorted((rb.get("positions") or {}).keys()), "history_count": len(rb.get("history") or [])} if rb else None,
+            "route_c": summarize_route_c(rc),
             "expectancy_audit": expectancy,
             "disclaimer": DISCLAIMER,
         }
@@ -671,10 +688,11 @@ def main(argv=None) -> int:
                 print(f"!!! {al['title']}：{al['detail']}")
             print("路線 A：", out["route_a"] or "尚未初始化")
             print("路線 B1：", out["route_b1"] or "尚未初始化")
+            print("路線 C：", out["route_c"] or "尚未初始化")
             print(DISCLAIMER)
         return 0
 
-    res = run_daily(do_sync=not a.no_sync)
+    res = run_daily(do_sync=not a.no_sync, route_c_ledger_path=ROUTE_C_LEDGER)
     if a.format == "json":
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
@@ -691,7 +709,10 @@ def main(argv=None) -> int:
     code_ok = bool(code_check.get("ok", True))
     if not code_ok:
         print("[路線 B1 紙上追蹤] 實際程式與凍結快照不一致：" + "；".join(code_check.get("problems") or []), file=sys.stderr)
-    return 0 if (ra_ok and b1_ok and code_ok) else 1
+    rc_ok = bool((res.get("route_c") or {"ok": True}).get("ok"))
+    if not rc_ok:
+        print(f"[路線 C 紙上追蹤] 執行失敗：{(res.get('route_c') or {}).get('error')}", file=sys.stderr)
+    return 0 if (ra_ok and b1_ok and code_ok and rc_ok) else 1
 
 
 if __name__ == "__main__":

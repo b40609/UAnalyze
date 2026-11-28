@@ -364,6 +364,59 @@ class TestPhase1aUATables(unittest.TestCase):
         self.assertIn("3017", eps_p["stocks"])
         self.assertIn("3017", ov_p["stocks"])
 
+    def test_08_nav_classification_auto_read_from_guides(self):
+        """導航員分類自動讀：解析同頁已載入的 guides，零額外請求；同一天人工讀的分類優先。"""
+
+        def _guides(rating_desc: str, cycle_desc: str, *, rating_type: str = "IndexRating") -> dict:
+            return {"status": "success", "data": {"stock_code": "9999", "generated_at": "2026-11-25T03:06:30Z",
+                    "stages": [{"id": 1, "name": "第一階段", "steps": [
+                        {"id": 1, "name": "認識核心營運模式", "description": "營收八成來自本業，股價看10分鐘線無意義。",
+                         "metadata": {"single_type": "aiChat"}},
+                        {"id": 2, "name": "看懂股票分類屬性", "description": rating_desc,
+                         "metadata": {"single_type": rating_type}},
+                    ]}, {"id": 2, "name": "第二階段", "steps": [
+                        {"id": 6, "name": "確認循環週期位階", "description": cycle_desc,
+                         "metadata": {"single_type": "KeyIndicator"}},
+                    ]}]}}
+
+        nav = ua_tables.parse_nav_classification(_guides(
+            "此股被評為景氣循環股70分、轉機股62分，代表股價受景氣驅動；位於歷史80分位不算分類。",
+            "循環週期顯示目前處於復甦中段，谷底距今約4個季度。"))
+        self.assertEqual(nav["nav_class"], "景氣循環 70、轉機 62")
+        self.assertEqual(nav["nav_scores"], {"景氣循環": 70, "轉機": 62})
+        self.assertEqual(nav["nav_primary"], "景氣循環")
+        self.assertEqual(nav["cycle_stage"], "復甦中段")
+        self.assertIn("未核實", nav["nav_src"])
+        nav2 = ua_tables.parse_nav_classification(_guides(
+            "看股票分類套件，評分結果顯示長期成長屬性75分，主要屬性是成長股。",
+            "瞭解目前處於高速成長期中段，谷底已遠。", rating_type="IndexRating"))
+        self.assertEqual(nav2["nav_class"], "長期成長 75")
+        self.assertEqual(nav2["cycle_stage"], "高速成長期中段")
+        # 沒有分類步驟、空回應都回 None，不會寫入假分類
+        self.assertIsNone(ua_tables.parse_nav_classification(_guides("營收成長20%。", "無週期資訊。", rating_type="aiChat")))
+        self.assertIsNone(ua_tables.parse_nav_classification(None))
+        # parse_guides 一併帶出 nav（extras 檔也看得到）
+        g = ua_tables.parse_guides(_guides("被評為轉機股80分。", "目前處於谷底。"), "9999")
+        self.assertEqual(g["nav"]["nav_class"], "轉機 80")
+        # 每日快照合併：同一天人工讀的分類優先、自動讀的以最新為準
+        with tempfile.TemporaryDirectory() as td:
+            snap = Path(td) / "2026-11-28.json"
+            snap.write_text(json.dumps({"asof": "2026-11-28", "stocks": {
+                "1111": {"nav_class": "轉機 80、景氣循環 75", "note": "人工備註"},
+                "2222": {"nav_class": "長期成長 60", "nav_src": ua_tables.NAV_SRC},
+            }}, ensure_ascii=False), encoding="utf-8")
+            auto = {**nav, "eps": {}}
+            j = ua_sync.merge_snapshot(snap, "2026-11-28", {"1111": dict(auto), "2222": dict(auto)})
+            self.assertEqual(j["stocks"]["1111"]["nav_class"], "轉機 80、景氣循環 75")
+            self.assertNotIn("nav_src", j["stocks"]["1111"])
+            self.assertEqual(j["stocks"]["1111"]["note"], "人工備註")
+            self.assertEqual(j["stocks"]["2222"]["nav_class"], "景氣循環 70、轉機 62")
+            self.assertEqual(j["stocks"]["2222"]["cycle_stage"], "復甦中段")
+        # 體檢卡標籤：並陳與本系統林區分類是否一致
+        self.assertIn("與本系統林區分類一致", card.nav_tag(nav, "景氣循環"))
+        self.assertIn("不同", card.nav_tag(nav2, "景氣循環"))
+        self.assertIn("循環位置：復甦中段", card.nav_tag(nav, None))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

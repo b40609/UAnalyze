@@ -116,6 +116,52 @@ def record_trial(
     return entry
 
 
+def record_trials_once(
+    items: list[tuple[str, dict[str, Any]]],
+    *,
+    kind: str,
+    data_fingerprint: str = "",
+    path: Path | str | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, int]:
+    """批次記錄多組試驗 [(strategy_id, params)]，一次寫入、雜湊鏈連續。
+
+    同一 (kind, strategy_id, param_hash) 已在帳本就略過：重跑同一批設定不灌水，換任何參數照記新的一筆。
+    """
+    p = Path(path) if path is not None else default_ledger_path()
+    ts = (now or dt.datetime.now()).isoformat(timespec="seconds")
+    added = skipped = 0
+    with _LOCK:
+        entries, _ = _read_entries(p)
+        seen = {(str(e.get("kind")), str(e.get("strategy_id")), str(e.get("param_hash"))) for e in entries}
+        prev = str(entries[-1].get("hash") or GENESIS_HASH) if entries else GENESIS_HASH
+        lines: list[str] = []
+        for sid, params in items:
+            ph = params_hash(params)
+            key = (str(kind), str(sid), ph)
+            if key in seen:
+                skipped += 1
+                continue
+            body = {
+                "ts": ts,
+                "kind": str(kind),
+                "strategy_id": str(sid),
+                "param_hash": ph,
+                "data_fingerprint": str(data_fingerprint or ""),
+                "prev_hash": prev,
+            }
+            entry = {**body, "hash": _entry_hash(body)}
+            lines.append(_canonical(entry))
+            prev = entry["hash"]
+            seen.add(key)
+            added += 1
+        if lines:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+    return {"added": added, "skipped_existing": skipped}
+
+
 def summarize_trials(
     *,
     kind: str | None = None,

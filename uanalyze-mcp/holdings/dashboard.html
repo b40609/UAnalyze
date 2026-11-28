@@ -1558,8 +1558,11 @@ function init() {
   if (privBtn) privBtn.onclick = () => setPrivacyMode(document.documentElement.getAttribute('data-privacy') !== '1');
   if (!DATA) { document.body.innerHTML = '<p style="padding:24px">沒有資料：請先跑 python -X utf8 -m holdings.build</p>'; return; }
   $('#title').textContent = DATA.title || '持股總表'; document.title = DATA.title || '持股總表';
-  $('#nav').innerHTML = (DATA.nav || []).map(n => `<a href="${n.href}" style="color:var(--accent);margin-right:10px">${n.name}</a>`).join('');
-  $('#nav').hidden = !(DATA.nav && DATA.nav.length);
+  const navItems = (DATA.nav || []).slice();
+  // 分享版：同一把連結金鑰開同目錄下的 guide/ 使用說明（# 後面只允許 base64url 字元）
+  if (DATA.shared) navItems.push({name: '使用說明', href: 'guide/' + (/^#[A-Za-z0-9_-]+$/.test(location.hash) ? location.hash : '')});
+  $('#nav').innerHTML = navItems.map(n => `<a href="${esc(n.href)}" style="color:var(--accent);margin-right:10px;display:inline-flex;align-items:center;min-height:44px">${esc(n.name)}</a>`).join('');
+  $('#nav').hidden = !navItems.length;
   updateHeaderMeta();
   if (DATA.ua_notice) { $('#notice').textContent = DATA.ua_notice; $('#notice').hidden = false; }
   stats();

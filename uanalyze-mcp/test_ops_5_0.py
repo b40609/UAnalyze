@@ -272,6 +272,19 @@ def test_share_research_sanitize_encrypt_and_mobile_baseline():
                 decrypted = sh.decrypt_link_payload(json.loads(m.group(1)), lk).decode("utf-8")
                 assert '"shared":true' in decrypted and "公開研究分享版" in decrypted and "台積電" in decrypted
                 assert '"has_holdings":false' in decrypted
+                # 分享版頁首要有「使用說明」連結，指向同金鑰加密的 guide/
+                assert "使用說明" in decrypted and "guide/" in decrypted
+                g_text = Path(item["guide_file"]).read_text(encoding="utf-8")
+                assert Path(item["guide_file"]).parent.name == "guide" and "noindex" in g_text
+                gm = re.search(r"const BLOB = (\{.*?\});", g_text)
+                assert gm is not None
+                guide_plain = sh.decrypt_link_payload(json.loads(gm.group(1)), lk).decode("utf-8")
+                assert "報告卡三燈" in guide_plain and "免責聲明" in guide_plain and "台積電" not in guide_plain
+                from holdings.debate import BANNED_PHRASES, SYCOPHANCY_PHRASES
+                for w in BANNED_PHRASES + SYCOPHANCY_PHRASES:
+                    assert w not in guide_plain, f"使用說明含禁語：{w}"
+                for t in ("$$", "\\frac", "\\times", "\\("):
+                    assert t not in guide_plain, f"使用說明含 LaTeX：{t}"
 
                 # 重跑一次（模擬每日 auto_publish），research slug 不得被誤刪
                 res2 = sh.export_all(cfg_p, site_dir=site_d, files_dir=files_d, store=st)

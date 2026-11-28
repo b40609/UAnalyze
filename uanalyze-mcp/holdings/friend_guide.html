@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<link rel="icon" href="data:,">
+<title>使用說明</title>
+<style>
+:root{
+  --bg:#f6f6f4;--surface:#ffffff;--line:rgba(28,30,33,.10);--line2:rgba(28,30,33,.16);
+  --text:#1c1e21;--text2:#55595f;--muted:#80848a;--accent:#22477a;--accent-weak:rgba(34,71,122,.08);
+  --ok:#2f7a4f;--ok-weak:rgba(47,122,79,.10);--warn:#a8532a;--warn-weak:rgba(168,83,42,.10);
+  --neu:#6b6f76;--neu-weak:rgba(107,111,118,.10);
+  --sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif;
+  --safe-top:env(safe-area-inset-top,0px);
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#141517;--surface:#1b1c1f;--line:rgba(230,232,235,.09);--line2:rgba(230,232,235,.16);
+  --text:#e7e8ea;--text2:#a9adb3;--muted:#868a90;--accent:#8fb0dc;--accent-weak:rgba(143,176,220,.10);
+  --ok:#7cc29a;--ok-weak:rgba(124,194,154,.12);--warn:#e39a72;--warn-weak:rgba(227,154,114,.12);
+  --neu:#a3a7ad;--neu-weak:rgba(163,167,173,.12);
+}}
+:root[data-theme="dark"]{
+  --bg:#141517;--surface:#1b1c1f;--line:rgba(230,232,235,.09);--line2:rgba(230,232,235,.16);
+  --text:#e7e8ea;--text2:#a9adb3;--muted:#868a90;--accent:#8fb0dc;--accent-weak:rgba(143,176,220,.10);
+  --ok:#7cc29a;--ok-weak:rgba(124,194,154,.12);--warn:#e39a72;--warn-weak:rgba(227,154,114,.12);
+  --neu:#a3a7ad;--neu-weak:rgba(163,167,173,.12);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;min-height:100dvh;background:var(--bg);color:var(--text);font:15px/1.7 var(--sans);
+  overflow-x:hidden;overscroll-behavior:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch;-webkit-text-size-adjust:100%}
+@supports (-webkit-touch-callout:none){@media (display-mode:standalone){body{padding-top:var(--safe-top)}}}
+.wrap{max-width:760px;margin:0 auto;padding:20px 16px 48px}
+header{margin:4px 0 18px}
+.back{display:inline-flex;align-items:center;min-height:44px;color:var(--accent);text-decoration:none;font-size:14px}
+h1{font-size:22px;line-height:1.35;margin:6px 0 6px;font-weight:650;letter-spacing:.01em}
+.lead{margin:0;color:var(--text2);font-size:14.5px}
+nav.toc{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 6px}
+nav.toc a{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid var(--line2);border-radius:999px;
+  color:var(--text);text-decoration:none;font-size:13.5px;background:var(--surface)}
+nav.toc a:focus-visible,.back:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+section{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:18px 18px 14px;margin:14px 0;scroll-margin-top:12px}
+h2{font-size:17.5px;line-height:1.4;margin:0 0 10px;font-weight:650}
+h3{font-size:15px;margin:16px 0 6px;font-weight:650}
+p{margin:0 0 10px}
+ul,ol{margin:0 0 10px;padding-left:1.25em}
+li{margin:4px 0}
+.key{background:var(--accent-weak);border-radius:10px;padding:12px 14px;margin:0 0 4px}
+.key ol{margin:0}
+.muted{color:var(--muted);font-size:13.5px}
+b,strong{font-weight:650}
+.tag{display:inline-block;font-size:12.5px;line-height:1.5;padding:1px 9px;border-radius:999px;border:1px solid var(--line2);
+  color:var(--text2);white-space:nowrap;margin-right:4px}
+.light{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;align-items:start;padding:10px 0;border-top:1px solid var(--line)}
+.light:first-of-type{border-top:0}
+.badge{display:inline-block;font-size:12.5px;padding:2px 10px;border-radius:999px;white-space:nowrap;font-weight:600}
+.ok{color:var(--ok);background:var(--ok-weak)}.warn{color:var(--warn);background:var(--warn-weak)}.neu{color:var(--neu);background:var(--neu-weak)}
+.light p{margin:0}
+.lname{justify-self:start;font-size:13px;font-weight:650;padding:2px 10px;border-radius:6px;border:1px solid var(--line2);color:var(--text);background:var(--bg);white-space:nowrap}
+dl{margin:0}
+dt{font-weight:650;margin-top:10px}
+dd{margin:2px 0 0;color:var(--text2)}
+details{border-top:1px solid var(--line);padding:4px 0}
+details:first-of-type{border-top:0}
+summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-weight:600;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::before{content:"＋";color:var(--muted);margin-right:8px;font-weight:400}
+details[open] summary::before{content:"－"}
+.disclaimer{font-size:13px;color:var(--text2);border-left:3px solid var(--line2);padding:4px 0 4px 12px;margin:0}
+footer{margin-top:20px;color:var(--muted);font-size:12.5px}
+@media (max-width:420px){
+  h1{font-size:20px}
+  section{padding:16px 14px 12px}
+  .light{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="back" id="back" href="../">← 回到報告</a>
+    <h1>使用說明：持股健檢頁與研究工作檯</h1>
+    <p class="lead">寫給拿到連結、想看懂頁面的朋友。頁面是公開資料與固定規則算出來的研究紀錄，買賣由你自己決定。</p>
+    <nav class="toc" aria-label="目錄">
+      <a href="#first">先看這 3 點</a>
+      <a href="#link">你拿到的連結</a>
+      <a href="#portfolio">持股健檢頁</a>
+      <a href="#workbench">研究工作檯</a>
+      <a href="#lights">報告卡三燈</a>
+      <a href="#limits">限制</a>
+      <a href="#faq">常見問題</a>
+      <a href="#disclaimer">免責聲明</a>
+    </nav>
+  </header>
+
+  <section id="first">
+    <h2>先看這 3 點</h2>
+    <div class="key">
+      <ol>
+        <li><b>這不是買賣建議。</b>燈號、分數和清單都是「照固定規則檢查的結果」，不是叫你買或賣。</li>
+        <li><b>每個交易日晚上更新一次。</b>頁首有資料日期；日期停在前幾天，代表那幾天沒有更新成功，看到的是舊資料。</li>
+        <li><b>每個數字都有限制。</b>歷史回測不代表未來，第三方資料與 AI 寫的段落可能有錯（見「限制」）。</li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="link">
+    <h2>你拿到的連結</h2>
+    <ul>
+      <li><b>持股健檢頁</b>：一份持股清單的每日體檢，看每一檔的狀態、提醒與整體組合診斷。</li>
+      <li><b>研究工作檯</b>：不綁任何持股的全市場研究頁，用來選股、比同業、看歷史實證。</li>
+      <li>網址裡 <b>#</b> 後面那一串是解鎖金鑰，只在你的瀏覽器裡解開頁面，不會送到網站主機。請不要把整段網址轉貼給別人。</li>
+      <li>加入書籤或「加入主畫面」時，要保留完整網址（含 # 後面那段），不然會打不開。</li>
+      <li>頁面是靜態檔：沒有登入、不能下單，也沒有把你輸入的內容傳回去的功能。圖表會從公開的程式庫網站載入繪圖程式。</li>
+    </ul>
+  </section>
+
+  <section id="portfolio">
+    <h2>持股健檢頁怎麼看</h2>
+    <h3>頁首</h3>
+    <dl>
+      <dt>閱讀版本</dt>
+      <dd><span class="tag">白話重點</span>30 秒白話結論與名詞解釋；<span class="tag">標準散戶</span>10 項檢查、估值與核心籌碼；<span class="tag">專業操盤</span>全部指標、關鍵分點明細與「什麼情況代表看錯了」的條件。內容相同，只是詳略不同。</dd>
+      <dt>隱私遮蔽</dt>
+      <dd>一鍵遮住金額、成本與損益元，只留百分比，方便截圖分享。</dd>
+    </dl>
+    <h3>由上往下</h3>
+    <ol>
+      <li><b>統計列與組合診斷</b>：整份清單的概況，以及「看完這份報告能先檢查什麼」。</li>
+      <li><b>今天有變化的持股／持續狀態</b>：左邊是今天新出現的變化，右邊是已經持續一段時間的狀態。</li>
+      <li><b>清單</b>：可用名稱或代號搜尋，也可篩選「有提醒」「在年線下」「融資部位」「預估過舊或沒有」。</li>
+      <li><b>點任一檔</b>會打開個股細節：30 秒重點整理、行情與技術、籌碼、分點、優分析法人預估摘要（附讀取日期）、資料來源，以及依方法判定的體檢卡。</li>
+    </ol>
+    <p class="muted">看不懂的詞：頁面裡有「看不懂的詞？點開看白話解釋」，例如年線、毛利率、興櫃。</p>
+  </section>
+
+  <section id="workbench">
+    <h2>研究工作檯怎麼看</h2>
+    <p>頁首的分頁切換 7 個區塊：</p>
+    <dl>
+      <dt>全市場選股與遺珠</dt>
+      <dd>用指定的策略規則篩全市場。上方會列出每一層過濾後剩幾家，以及「只差一項就入選」的遺珠，讓你看到規則怎麼刷掉股票。</dd>
+      <dt>個股互動 7 圖</dt>
+      <dd>單一個股的 7 張互動圖：還原日 K 線與法人籌碼、本益比或股價淨值比河流圖、月營收與年增率、單季三率與費用率、存貨結構、合約負債，以及年度 EPS 與法人預估。</dd>
+      <dt>供應鏈 PK × 估值滑桿</dt>
+      <dd>16 條細分供應鏈的同業並排比較；估值滑桿讓你改成長率、毛利率等假設，看估值怎麼變。滑桿結果是假設試算，不是預測。</dd>
+      <dt>反討好思辨 × 論點時光機</dt>
+      <dd>同一檔股票的正反論點並陳。你在分享版新增的論點卡只存在自己的瀏覽器，不會傳給分享者。</dd>
+      <dt>全景體制與輪動</dt>
+      <dd>用五個面向判斷目前的市場狀態，以及各狀態下歷史上比較適用的選股劇本。</dd>
+      <dt>實證勝率實驗室</dt>
+      <dd>歷史回測與因子實驗：已扣手續費、證交稅與滑價，有漲跌停防呆，並和含息 0050 對照。下面的「報告卡三燈」就在這裡。</dd>
+      <dt>美股連動 × 開獎與治理</dt>
+      <dd>美國大客戶在 SEC 申報的資本支出、月營收與季報公布後的族群共振、董監質押與法說行事曆。</dd>
+    </dl>
+  </section>
+
+  <section id="lights">
+    <h2>報告卡三燈</h2>
+    <p>每個回測結果下方都有三盞燈。每盞只有 <span class="badge ok">通過</span> <span class="badge warn">未通過</span> <span class="badge neu">不適用</span> 三種狀態，並附上原因。</p>
+    <div class="light">
+      <span class="lname">誠實成本</span>
+      <p>成本假設不能低於台股現股實際（證交稅至少 0.3%，滑價要大於 0），而且把手續費和稅都加倍之後，年化報酬仍要是正的。賺的錢撐不住較高成本，這盞就不會通過。</p>
+    </div>
+    <div class="light">
+      <span class="lname">統計顯著</span>
+      <p>每月相對基準的超額報酬要通過統計檢定。門檻會依「到目前為止總共試了幾組設定」調嚴：門檻等於 0.05 除以試驗組數。試越多組，門檻越嚴，避免「試到剛好碰到好結果」。</p>
+    </div>
+    <div class="light">
+      <span class="lname">參數與時點穩健</span>
+      <p>前後期分開看、成交晚一天、以及每期只用過去資料重新挑參數之後的成績，都要撐得住。只在某一段時間或某一組參數有效，這盞就不會通過。</p>
+    </div>
+    <p style="margin-top:10px"><b>怎麼解讀：</b>沒有「總結綠燈」。三盞裡任何一盞是未通過或不適用，都不能當作策略已經驗證過。三盞全過，也只代表在歷史資料上檢查過關，不保證未來。</p>
+  </section>
+
+  <section id="limits">
+    <h2>限制（請一定要看）</h2>
+    <ul>
+      <li><b>更新時間</b>：每個交易日晚上更新一次，盤中不會變動。月營收、季報要等法定申報期限過後才會出現。</li>
+      <li><b>回測</b>：只用當時已公告的資料（不偷看未來），已扣交易成本；但下市股、長期停牌與大額交易的衝擊成本只能近似處理。歷史成績不代表未來。</li>
+      <li><b>第三方資料</b>：優分析的法人預估與分類來自第三方網站，頁面會標讀取日期，沒有逐筆核實；這類資料只有 2026 年 11 月起的紀錄，不能拿來回測。</li>
+      <li><b>AI 撰寫的段落</b>：思辨論點與分類說明有部分由 AI 整理，可能出錯，請對照原始數字。</li>
+      <li><b>興櫃股</b>：公開市場沒有三大法人、融資融券與本益比資料，相關欄位會是空的。</li>
+      <li><b>分點</b>：關鍵分點以過去一年逐日進出估算；當日動作只含當天前 15 大買賣超的分點。</li>
+      <li><b>估值滑桿與反推估值</b>：是「如果假設成立，估值會是多少」的試算，假設本身可能不會發生。</li>
+    </ul>
+  </section>
+
+  <section id="faq">
+    <h2>常見問題</h2>
+    <details>
+      <summary>打不開，或一直停在解鎖畫面</summary>
+      <p>確認網址 # 後面那段完整沒被截斷（有些通訊軟體會截掉）。再試一次用 Safari 或 Chrome 直接開。</p>
+    </details>
+    <details>
+      <summary>資料日期沒有更新</summary>
+      <p>非交易日不更新；交易日沒更新代表那天的自動更新失敗，頁面會維持上一版。</p>
+    </details>
+    <details>
+      <summary>出現紅燈或提醒，是不是代表該賣？</summary>
+      <p>不是。燈號與提醒只表示某項規則檢查沒過，例如跌破年線或預估資料過舊。要不要調整持股，需要你自己綜合判斷。</p>
+    </details>
+    <details>
+      <summary>回測報酬很高，可以照著做嗎？</summary>
+      <p>先看報告卡三燈與「限制」。回測是把規則套在過去資料上的結果；三燈沒全過，代表那個好成績很可能是運氣或成本低估。</p>
+    </details>
+  </section>
+
+  <section id="disclaimer">
+    <h2>免責聲明</h2>
+    <p class="disclaimer">本頁與相關報告只用公開市場資料、第三方網站摘要與量化規則客觀呈現歷史數據與檢查結果，不構成任何有價證券或 ETF 的投資建議，也不保證資料完整正確。歷史統計不代表未來表現。任何投資決策與盈虧由你自行判斷與承擔。</p>
+  </section>
+
+  <footer>使用說明會隨頁面功能更新。</footer>
+</div>
+<script>
+(function () {
+  var h = location.hash || '';
+  if (/^#[A-Za-z0-9_-]+$/.test(h)) {
+    document.getElementById('back').setAttribute('href', '../' + h);
+  }
+  // 目錄錨點：只捲動、不改網址（避免蓋掉 # 後面的解鎖金鑰）
+  document.querySelectorAll('nav.toc a').forEach(function (a) {
+    a.addEventListener('click', function (e) {
+      var t = document.querySelector(a.getAttribute('href'));
+      if (!t) return;
+      e.preventDefault();
+      t.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
+})();
+</script>
+</body>
+</html>

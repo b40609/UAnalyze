@@ -278,6 +278,92 @@ def parse_high_rankings(body: dict[str, Any], *, label: str = "120High", strict:
 
 # ── 免費隨頁附帶 3 件套解析（零額外動作） ──────────────────────────────────
 
+# ── 個股導航員分類（零額外請求：/api/guides/{code} 在切換股票時由頁面自己載入）──────────────
+# 「股票分類」步驟（metadata.single_type == "IndexRating"）的說明會寫出分類套件的評分，例如
+# 「被評為景氣循環股70分、轉機股62分」或「評分結果顯示長期成長屬性75分」；
+# 「循環週期」步驟（single_type == "KeyIndicator"）會寫「目前處於復甦中段」。
+# 只抽出分類名稱、分數與循環位置的短語，不轉存說明全文。
+_NAV_SCORE_RE = re.compile(r"([一-鿿]{2,6}?)(?:股|屬性|型)?\s*(\d{1,3})\s*分(?![位鐘之數])")
+_NAV_CLASS_ROOTS = ("成長", "循環", "轉機", "資產", "股息", "配息", "收息", "價值", "防禦", "穩定", "穩健", "定存")
+# 已知分類名稱（優分析分類套件與林區六類）；擷取到的字串以「結尾」比對，避免把「被評為」之類前綴算進名稱
+_NAV_KNOWN = ("長期成長", "景氣循環", "穩定成長", "緩慢成長", "快速成長", "高速成長", "穩健成長", "資產價值",
+              "高股息", "穩定配息", "轉機", "資產", "價值", "防禦", "定存")
+_NAV_FILLER = set("被評為是顯示屬於的與及和且或其列偏")
+
+
+def _nav_name(raw: str) -> str | None:
+    raw = re.sub(r"(股|屬性|型)$", "", raw)
+    for name in _NAV_KNOWN:
+        if raw.endswith(name):
+            return name
+    t = raw
+    while len(t) > 2 and (len(t) > 4 or t[0] in _NAV_FILLER):
+        t = t[1:]
+    return t if any(root in t for root in _NAV_CLASS_ROOTS) else None
+
+
+_NAV_CYCLE_RE = re.compile(r"處於([^，。,；;：:！!？?\s]{2,16})")
+NAV_SRC = "優分析個股導航員（隨頁已載入的 /api/guides 分類與循環週期步驟說明；第三方 AI 撰寫，未核實）"
+
+
+def _nav_steps(body: Any) -> tuple[str | None, str | None, str | None]:
+    """回傳 (分類步驟說明, 循環週期步驟說明, generated_at)。"""
+    if not isinstance(body, dict):
+        return None, None, None
+    data = body.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("stages"), list):
+        return None, None, None
+    rating = cycle = None
+    for st in data["stages"]:
+        if not isinstance(st, dict):
+            continue
+        for step in st.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            meta = step.get("metadata") if isinstance(step.get("metadata"), dict) else {}
+            typ = str(meta.get("single_type") or "")
+            name = str(step.get("name") or "")
+            desc = str(step.get("description") or "")
+            if not desc:
+                continue
+            if rating is None and (typ == "IndexRating" or "分類" in name or "股票類型" in name):
+                rating = desc
+            elif cycle is None and (typ == "KeyIndicator" or "循環週期" in name or "週期位" in name):
+                cycle = desc
+    return rating, cycle, _to_str(data.get("generated_at"))
+
+
+def parse_nav_classification(body: Any) -> dict[str, Any] | None:
+    """從 guides 原始回應解析導航員分類分數與循環位置；沒有可解析內容回 None。
+
+    回傳欄位與人工讀取時寫進每日快照的格式一致：
+    nav_class（例：「景氣循環 70、轉機 62」）、nav_scores、nav_primary、cycle_stage、nav_generated_at、nav_src。
+    """
+    rating, cycle, gen_at = _nav_steps(body)
+    scores: dict[str, int] = {}
+    for m in _NAV_SCORE_RE.finditer(rating or ""):
+        name, val = _nav_name(m.group(1)), int(m.group(2))
+        if name is None or not (0 <= val <= 100):
+            continue
+        scores.setdefault(name, val)
+    cyc = None
+    m_c = _NAV_CYCLE_RE.search(cycle or "")
+    if m_c:
+        cyc = m_c.group(1)
+    if not scores and not cyc:
+        return None
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    out: dict[str, Any] = {
+        "nav_class": "、".join(f"{k} {v}" for k, v in ranked) if ranked else None,
+        "nav_scores": dict(ranked),
+        "nav_primary": ranked[0][0] if ranked else None,
+        "cycle_stage": cyc,
+        "nav_generated_at": gen_at,
+        "nav_src": NAV_SRC,
+    }
+    return out
+
+
 def parse_guides(body: dict[str, Any], code: str) -> dict[str, Any] | None:
     """解析 `/api/guides/{code}`：萃取 3 階段 20 步結構標題與簡短重點（不轉載長篇原稿），標註第三方 AI 摘要。"""
     if not isinstance(body, dict):
@@ -318,6 +404,7 @@ def parse_guides(body: dict[str, Any], code: str) -> dict[str, Any] | None:
         "code": str(code),
         "total_steps": total_steps,
         "stages": stages_out,
+        "nav": parse_nav_classification(body),
     }, TIER_UA_AI)
 
 

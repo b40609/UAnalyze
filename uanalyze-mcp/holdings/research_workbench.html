@@ -2396,6 +2396,8 @@ function render() {
     ol.has_regime ? `<a class="link-pill" href="${ol.regime_href}">獨立體制頁</a>` : '',
     ol.has_crash ? `<a class="link-pill" href="${ol.crash_href}">崩盤選股頁</a>` : '',
     ol.has_holdings ? `<a class="link-pill" href="${ol.holdings_href}">我的持股組合</a>` : '',
+    // 分享版：同一把連結金鑰開同目錄下的 guide/ 使用說明（# 後面只允許 base64url 字元）
+    D.shared ? `<a class="link-pill" href="guide/${/^#[A-Za-z0-9_-]+$/.test(location.hash) ? location.hash : ''}">使用說明</a>` : '',
   ].filter(Boolean).join('');
 
   const flReady = D.factor_lab && D.factor_lab.ready;

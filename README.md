@@ -168,6 +168,7 @@ python -X utf8 -m holdings.build
 | 崩盤漲跌統計全市場更新、三條件排序與互動網頁 | `python -X utf8 -m holdings.crash --update --strict --html` |
 | 5.0 零持股同步全市場公開行情籌碼與 6～12 季財報＋多月營收 | `python -X utf8 -m holdings.update --market-only` ＋ `python -X utf8 -m holdings.fundamentals --sync --quarters 6 --months 13` |
 | 5.0 Point-in-Time 因子與策略勝率實驗室（斷點續抓＋多期消融回測） | `python -X utf8 -m holdings.factor_lab --sync --quarters 16 --run` |
+| 林區 10 組＋其他大師 11 組＋成長股參數 648 組實證（對含息 0050 與正 2，滾動前推；勝出候選進路線 C 紙上帳本） | `python -X utf8 -m holdings.strategy_lab --run` |
 | 5.0 建置免持股統一研究工作檯（`private/dashboard/research.html`） | `python -X utf8 -m holdings.workbench` |
 | 5.5 美股 7 大關鍵客戶 SEC EDGAR 同步與景氣報告（B1） | `python -X utf8 -m holdings.us_supply_chain --sync` |
 | 5.5 開獎夜 Z-Score 轉折榜／財報深剖／董監質押與法說行事曆（B2） | `python -X utf8 -m holdings.deep_events --sync-gov` / `--radar` / `--deep 2330 --fetch` / `--gov` |

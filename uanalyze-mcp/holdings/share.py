@@ -715,6 +715,26 @@ def build_share_data(name: str, holdings, store: Store, *, ua_dir: Path = UA_DIR
     return sanitize_for_share(raw, public_only=public_only)
 
 
+def render_guide_html() -> str:
+    """朋友版使用說明頁（靜態、不含任何持股或個人資料；匯出時用各頁同一把金鑰加密）。"""
+    return (HERE / "friend_guide.html").read_text(encoding="utf-8")
+
+
+def _write_guide(slug_dir: Path, auth_mode: str, info: dict, *, cfg: dict, context: str) -> Path:
+    """在 <slug>/guide/ 寫入使用說明；連結模式沿用同一把 # 金鑰，密碼模式沿用同一組密碼。"""
+    plain = render_guide_html()
+    if auth_mode == "link":
+        enc = encrypt_link_html(plain, info["link_key"])
+    else:
+        enc = encrypt_html(plain, info["password"], page_title="使用說明驗證")
+    assert_no_secret_leak(enc, cfg=cfg, context=f"{context}:guide")
+    gdir = slug_dir / "guide"
+    gdir.mkdir(parents=True, exist_ok=True)
+    path = gdir / "index.html"
+    path.write_text(enc, encoding="utf-8")
+    return path
+
+
 def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
                force_public_only: bool = False, site_dir: Path = SITE_DIR,
                files_dir: Path = FILES_DIR, store: Store | None = None,
@@ -775,6 +795,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
             slug_dir.mkdir(parents=True, exist_ok=True)
             enc_path = slug_dir / "index.html"
             enc_path.write_text(enc_html, encoding="utf-8")
+            guide_path = _write_guide(slug_dir, auth_mode, info, cfg=cfg, context=f"portfolio:{name}")
 
             base_link = f"{base_url}/{info['slug']}/" if base_url else f"/{info['slug']}/"
             url = f"{base_link}#{info['link_key']}" if auth_mode == "link" else base_link
@@ -788,6 +809,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
                 "plain_file": str(plain_path),
                 "encrypted_file": str(enc_path),
                 "encrypted_kb": round(enc_path.stat().st_size / 1024, 1),
+                "guide_file": str(guide_path),
             })
 
     # 匯出 5.0 免持股全市場研究工作檯（research.html）；多頁匯出時研究區段異常不阻斷朋友持股頁發佈
@@ -813,6 +835,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
             r_slug_dir.mkdir(parents=True, exist_ok=True)
             r_enc_path = r_slug_dir / "index.html"
             r_enc_path.write_text(r_enc_html, encoding="utf-8")
+            r_guide_path = _write_guide(r_slug_dir, r_auth, r_info, cfg=cfg, context="research")
 
             r_base = f"{base_url}/{r_info['slug']}/" if base_url else f"/{r_info['slug']}/"
             r_url = f"{r_base}#{r_info['link_key']}" if r_auth == "link" else r_base
@@ -826,6 +849,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
                 "plain_file": str(r_plain_path),
                 "encrypted_file": str(r_enc_path),
                 "encrypted_kb": round(r_enc_path.stat().st_size / 1024, 1),
+                "guide_file": str(r_guide_path),
             })
         except Exception as e:
             if research_only or only == "research":

@@ -37,6 +37,7 @@ from .ua_tables import (
     parse_eps_growth_rankings,
     parse_guides,
     parse_high_rankings,
+    parse_nav_classification,
     parse_order_visibility_rankings,
     parse_stock_pool,
     parse_stock_questions,
@@ -44,6 +45,8 @@ from .ua_tables import (
 )
 
 UA_DIR = PRIVATE / "ua_data"
+# 自動讀的導航員欄位（parse_nav_classification 產出）；同一天有人工讀的分類時不覆蓋
+NAV_AUTO_KEYS = ("nav_class", "nav_scores", "nav_primary", "cycle_stage", "nav_generated_at", "nav_src")
 
 PROFILE = PRIVATE / "ua_browser"
 STATE_F = PRIVATE / "data" / "ua_state.json"
@@ -495,7 +498,10 @@ def merge_snapshot(path: Path, asof: str, stocks: dict[str, dict]) -> dict:
     j["read_by"] = "ua_sync（瀏覽器內收頁面自己載入的資料）"
     for code, v in stocks.items():
         old = j["stocks"].get(code, {})
-        keep = {k: old[k] for k in ("nav_class", "cycle_stage") if k in old}
+        # 同一天人工讀的導航員分類（沒有 nav_src 標記）優先；自動讀的以最新一次為準
+        if "nav_class" in old and not old.get("nav_src"):
+            v = {k: x for k, x in v.items() if k not in NAV_AUTO_KEYS}
+        keep = {k: old[k] for k in ("nav_class", "cycle_stage") if k in old and k not in v}
         if old.get("note") and not v.get("note"):
             keep["note"] = old["note"]
         j["stocks"][code] = {**v, **keep}
@@ -543,6 +549,7 @@ def sync(
     res: dict[str, dict] = {}
     missing: list[str] = []
     extras_saved = 0
+    nav_read = 0
     tables_res: dict[str, Any] | None = None
     err = None
     try:
@@ -561,9 +568,14 @@ def sync(
                     res[c] = parse_consensus(found.get(ANNUAL), found.get(QUARTER), src)
                 else:
                     missing.append(c)
+                # 導航員分類與循環位置：解析同頁已載入的 guides，零額外請求（2026-11-28 起自動讀）
+                nav = parse_nav_classification((found.get("_extras") or {}).get("guides"))
+                if nav and c in res:
+                    res[c].update(nav)
+                    nav_read += 1
                 if _persist_captured_extras(c, found.get("_extras"), today, extras_dir=extras_dir):
                     extras_saved += 1
-                log(f"  {c}：{'完成' if c in res else '沒拿到'}")
+                log(f"  {c}：{'完成' if c in res else '沒拿到'}{('（導航員：' + nav['nav_class'] + '）') if nav and nav.get('nav_class') else ''}")
     except Blocked as e:
         err = str(e)
     except Exception as e:  # noqa: BLE001  UI 改版／彈窗逾時等例外同樣記進 ua_state.json，避免靜默殘留舊狀態
@@ -576,12 +588,13 @@ def sync(
         "ok": len(res),
         "missing": missing,
         "extras_saved": extras_saved,
+        "nav_read": nav_read,
         "tables": tables_res,
         "error": err,
     }
     save_state(st)
     log(
-        f"優分析同步：{len(res)} 檔完成（順收隨頁3件套 {extras_saved} 檔），{len(missing)} 檔沒拿到"
+        f"優分析同步：{len(res)} 檔完成（順收隨頁3件套 {extras_saved} 檔、導航員分類 {nav_read} 檔），{len(missing)} 檔沒拿到"
         f"{('：' + '、'.join(missing)) if missing else ''}{('；' + err) if err else ''}"
     )
     return st["last_sync"]

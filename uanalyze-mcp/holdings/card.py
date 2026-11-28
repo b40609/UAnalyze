@@ -469,6 +469,23 @@ def add_checks(c: dict, m: dict | None) -> dict:
 
 # ── 組卡 ───────────────────────────────────────────────────────────────
 
+# 優分析導航員分類名稱 → 本系統林區六類（只用來標示兩邊是否一致，不改本系統判定）
+NAV_TO_LYNCH = {"長期成長": ("快速成長", "穩健成長"), "景氣循環": ("景氣循環",), "轉機": ("轉機",),
+                "穩定成長": ("穩健成長",), "緩慢成長": ("緩慢成長",), "資產": ("資產",)}
+
+
+def nav_tag(ua: dict, own_class: str | None) -> str:
+    """體檢卡標籤：優分析導航員分類＋循環位置，並註明與本系統林區分類是否一致。"""
+    parts = [f"優分析導航員分類：{ua['nav_class']}" if ua.get("nav_class") else "優分析導航員"]
+    if ua.get("cycle_stage"):
+        parts.append(f"循環位置：{ua['cycle_stage']}")
+    prim = ua.get("nav_primary")
+    if prim and own_class and prim in NAV_TO_LYNCH:
+        same = own_class in NAV_TO_LYNCH[prim]
+        parts.append("與本系統林區分類一致" if same else f"與本系統林區分類（{own_class}）不同，兩邊依據並陳")
+    return "；".join(parts)
+
+
 def latest_ua(code: str, ua_dir: Path = UA_DIR) -> dict | None:
     for f in sorted(ua_dir.glob("*.json"), reverse=True):
         v = json.loads(f.read_text(encoding="utf-8"))["stocks"].get(code)
@@ -1316,10 +1333,12 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None, *, allo
         if age > 183:  # 超過半年沒更新的法人預估不拿來判定（跟提醒的 ua_stale 同一條線）
             stale, has_cons = age, False
     card["ua"] = {"asof": ua.get("_asof"), "est_date": ua.get("est_date"), "src": ua.get("src"), "eps": eps,
-                  "core_eps": ua.get("core_eps"), "nav_class": ua.get("nav_class"), "source_tier": TIER_UA_DATA}
+                  "core_eps": ua.get("core_eps"), "nav_class": ua.get("nav_class"),
+                  "nav_primary": ua.get("nav_primary"), "cycle_stage": ua.get("cycle_stage"),
+                  "nav_src": ua.get("nav_src"), "source_tier": TIER_UA_DATA}
     lyn = classify(eps, card["industry"], pb, code)
-    if ua.get("nav_class"):
-        lyn["tags"].insert(0, f"優分析導航員分類：{ua['nav_class']}")
+    if ua.get("nav_class") or ua.get("cycle_stage"):
+        lyn["tags"].insert(0, nav_tag(ua, lyn.get("class")))
     card["lynch"] = lyn
     cls = lyn["class"]
 
