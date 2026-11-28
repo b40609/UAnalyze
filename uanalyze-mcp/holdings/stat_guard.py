@@ -566,3 +566,513 @@ def build_negative_expectancy_alert(
             "excess_0050_mean_pct": round(ex_mean, 2),
         }
     return None
+
+
+# ── 七、固定部位前向報酬置換檢定（MCPT）與 2D 參數高原邊界檢查 ──────────────────
+# Clean-room 純標準庫實作（概念參考 Blave-TW/blave-agent Apache-2.0，零外部套件依賴）。
+
+def _lag1_autocorrelation(xs: Sequence[float]) -> float | None:
+    """純標準庫計算序列一階自相關係數 r_1（偵測波動叢聚與時間序列相依性）。"""
+    n = len(xs)
+    if n < 4:
+        return None
+    x0 = xs[:-1]
+    x1 = xs[1:]
+    m0 = sum(x0) / len(x0)
+    m1 = sum(x1) / len(x1)
+    cov = sum((a - m0) * (b - m1) for a, b in zip(x0, x1))
+    v0 = sum((a - m0) ** 2 for a in x0)
+    v1 = sum((b - m1) ** 2 for b in x1)
+    denom = math.sqrt(v0 * v1)
+    if denom <= 1e-12:
+        return 0.0
+    return max(-1.0, min(1.0, cov / denom))
+
+
+def mcpt_return_permutation(
+    forward_returns_pct: Sequence[float | int],
+    positions: Sequence[float | int],
+    *,
+    one_way_fee_pct: float | None = None,
+    initial_position: float = 0.0,
+    allow_zero_fee: bool = False,
+    annualize_per_year: float = 252.0,
+    metric: str = "sharpe",
+    block_size: int = 1,
+    n_perm: int = 1000,
+    alpha: float = 0.05,
+    min_periods: int = 10,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """固定部位、打亂前向報酬之蒙地卡羅置換檢定（Monte Carlo Permutation Test）。
+
+    核心數理防呆：
+    1. 固定部位序列 positions、僅置換前向報酬序列 forward_returns_pct：
+       若直接打亂部位序列，會人為製造大量假換手，導致隨機組手續費拖累暴增數十倍並產生假陽性；
+       固定部位可確保每次隨機置換皆承受與原策略完全相同的真實換手率與費率耗損。
+    2. 強制真實費率：one_way_fee_pct 預設不得為 None 或 0（除非顯式指定 allow_zero_fee=True）。
+    3. 嚴格限縮於「單一策略淨值／大盤擇時／單一標的事件時間序列」，嚴禁傳入跨股橫斷面二維矩陣獨立打亂。
+    4. 支援 block_size > 1 區塊置換（保留短期自相關與波動叢聚），並自動偵測一階自相關提出警訊。
+    """
+    if (
+        one_way_fee_pct is None
+        or isinstance(one_way_fee_pct, bool)
+        or not math.isfinite(float(one_way_fee_pct))
+        or float(one_way_fee_pct) < 0.0
+    ):
+        raise ValueError("MCPT 必須傳入非負之真實單邊費率百分比 one_way_fee_pct（禁止 None 或負值）。")
+    fee = float(one_way_fee_pct)
+    if fee == 0.0 and not allow_zero_fee:
+        raise ValueError(
+            "MCPT 預設禁止以 0 費率檢驗以免虛增顯著性；請傳入真實單邊費率百分比（如 0.15 代表 0.15%），"
+            "或顯式設定 allow_zero_fee=True。"
+        )
+    if isinstance(initial_position, bool) or not math.isfinite(float(initial_position)):
+        raise ValueError("initial_position 必須為有限數值。")
+    init_pos = float(initial_position)
+
+    if isinstance(forward_returns_pct, (str, bytes)) or isinstance(positions, (str, bytes)):
+        raise ValueError("forward_returns_pct 與 positions 必須為一維數值序列。")
+
+    raw_r = list(forward_returns_pct)
+    raw_p = list(positions)
+    for seq_name, seq in (("forward_returns_pct", raw_r), ("positions", raw_p)):
+        for item in seq:
+            if isinstance(item, (list, tuple, dict, set)):
+                raise ValueError(
+                    f"{seq_name} 含多維結構：mcpt_return_permutation 僅限單一策略或擇時時間序列，"
+                    "嚴禁將跨股橫斷面報酬獨立打亂。"
+                )
+    if len(raw_r) != len(raw_p):
+        raise ValueError(f"forward_returns_pct（{len(raw_r)}）與 positions（{len(raw_p)}）長度不一致。")
+
+    rets: list[float] = []
+    pos: list[float] = []
+    for idx, (rv, pv) in enumerate(zip(raw_r, raw_p)):
+        if rv is None or pv is None or isinstance(rv, bool) or isinstance(pv, bool):
+            raise ValueError(f"索引 {idx} 出現空值或布林值；為防部位與前向報酬錯位，請先對齊有效序列。")
+        fr = float(rv)
+        fp = float(pv)
+        if not (math.isfinite(fr) and math.isfinite(fp)):
+            raise ValueError(f"索引 {idx} 出現非有限數值（NaN/Inf）。")
+        rets.append(fr)
+        pos.append(fp)
+
+    n = len(rets)
+    min_req = max(4, int(min_periods))
+    metric_key = str(metric or "sharpe").lower()
+    if metric_key not in ("sharpe", "mean", "cum_log"):
+        raise ValueError(f"不支援的 metric：{metric!r}（僅支援 'sharpe'、'mean'、'cum_log'）。")
+
+    if n < min_req:
+        return {
+            "status": "insufficient_data",
+            "passed": False,
+            "n_periods": n,
+            "min_required_periods": min_req,
+            "n_perm": 0,
+            "block_size": max(1, int(block_size)),
+            "metric": metric_key,
+            "p_value": None,
+            "actual_metric": None,
+            "actual_sharpe": None,
+            "actual_mean_pct": None,
+            "perm_sharpe_p50": None,
+            "perm_sharpe_p95": None,
+            "one_way_fee_pct": round(fee, 4),
+            "total_turnover": None,
+            "total_fee_drag_pct": None,
+            "lag1_autocorr": None,
+            "warnings": [],
+            "scope_guard": "single_series_only_no_cross_sectional_shuffle",
+            "summary": f"時間序列僅 {n} 期（至少需 {min_req} 期才執行置換檢定），暫不判定通過。",
+        }
+
+    # 預先計算固定部位之每期換手與成本拖累（所有隨機置換完全共用此真實成本）
+    cost_drags: list[float] = []
+    turnovers: list[float] = []
+    prev_p = init_pos
+    for p in pos:
+        turn = abs(p - prev_p)
+        turnovers.append(turn)
+        cost_drags.append(turn * fee)
+        prev_p = p
+    total_turn = sum(turnovers)
+    total_fee_drag = sum(cost_drags)
+
+    ann_sqrt = math.sqrt(max(0.1, float(annualize_per_year)))
+
+    def _sharpe_of(net_seq: list[float]) -> float:
+        m = sum(net_seq) / n
+        var = sum((x - m) ** 2 for x in net_seq) / (n - 1)
+        sd = math.sqrt(max(0.0, var))
+        if sd <= 1e-12:
+            return 0.0
+        return (m / sd) * ann_sqrt
+
+    def _metric_of(net_seq: list[float]) -> float:
+        if metric_key == "mean":
+            return sum(net_seq) / n
+        if metric_key == "cum_log":
+            return sum(math.log(max(1e-9, 1.0 + x / 100.0)) for x in net_seq)
+        return _sharpe_of(net_seq)
+
+    actual_net = [pos[i] * rets[i] - cost_drags[i] for i in range(n)]
+    actual_mean = sum(actual_net) / n
+    actual_sharpe = _sharpe_of(actual_net)
+    actual_stat = _metric_of(actual_net)
+    lag1_ac = _lag1_autocorrelation(rets)
+
+    # 常數部位退化防呆：若部位全程無變化（如全 0 空手或全程 1.0 固定長抱），
+    # 排列報酬序列不會改變總和與標準差，無「擇時配置能力」可檢定，必須直接回傳 p=1.0 防浮點誤差假顯著。
+    pos_mean = sum(pos) / n
+    pos_std = math.sqrt(max(0.0, sum((p - pos_mean) ** 2 for p in pos) / (n - 1)))
+    if all(abs(p) <= 1e-12 for p in pos) or pos_std <= 1e-12:
+        return {
+            "status": "degenerate_constant_position",
+            "passed": False,
+            "n_periods": n,
+            "min_required_periods": min_req,
+            "n_perm": 0,
+            "block_size": max(1, int(block_size)),
+            "metric": metric_key,
+            "p_value": 1.0,
+            "actual_metric": round(actual_stat, 4),
+            "actual_sharpe": round(actual_sharpe, 3),
+            "actual_mean_pct": round(actual_mean, 4),
+            "perm_sharpe_p50": round(actual_sharpe, 3),
+            "perm_sharpe_p95": round(actual_sharpe, 3),
+            "one_way_fee_pct": round(fee, 4),
+            "total_turnover": round(total_turn, 4),
+            "total_fee_drag_pct": round(total_fee_drag, 4),
+            "lag1_autocorr": round(lag1_ac, 3) if lag1_ac is not None else None,
+            "warnings": ["部位序列全程無變化（常數持倉或全程空倉），置換報酬不改變均值與標準差，請改用 evaluate_return_series 檢定。"],
+            "scope_guard": "single_series_only_no_cross_sectional_shuffle",
+            "summary": "部位序列為常數（無擇時切換訊號），MCPT 退化為 p=1.0 不判定擇時顯著。",
+        }
+
+    warnings: list[str] = []
+    req_bsize = max(1, int(block_size))
+    eff_bsize = min(req_bsize, max(1, n // 3)) if req_bsize > 1 else 1
+    if req_bsize > 1 and eff_bsize != req_bsize:
+        warnings.append(f"樣本僅 {n} 期，block_size 由 {req_bsize} 自動調降為 {eff_bsize} 以確保至少 3 個可置換區塊。")
+    if lag1_ac is not None and abs(lag1_ac) >= 0.20 and eff_bsize == 1:
+        warnings.append(
+            f"前向報酬一階自相關達 {lag1_ac:+.2f}（>= 0.20），逐點獨立置換可能低估波動叢聚影響；建議搭配 block_size >= 3 複驗。"
+        )
+
+    iters = max(200, min(int(n_perm), 5000))
+    a_thr = max(1e-4, min(0.5, float(alpha)))
+    rng = random.Random(seed)
+    blocks = [rets[i : i + eff_bsize] for i in range(0, n, eff_bsize)] if eff_bsize > 1 else []
+
+    ge_cnt = 0
+    perm_sharpes: list[float] = []
+    for _ in range(iters):
+        if eff_bsize == 1:
+            perm_r = list(rets)
+            rng.shuffle(perm_r)
+        else:
+            b_order = list(range(len(blocks)))
+            rng.shuffle(b_order)
+            perm_r = [x for bi in b_order for x in blocks[bi]]
+        perm_net = [pos[i] * perm_r[i] - cost_drags[i] for i in range(n)]
+        p_stat = _metric_of(perm_net)
+        p_sh = _sharpe_of(perm_net) if metric_key != "sharpe" else p_stat
+        perm_sharpes.append(p_sh)
+        if p_stat >= actual_stat - 1e-12:
+            ge_cnt += 1
+
+    p_val = (ge_cnt + 1.0) / (iters + 1.0)
+    sh_p50 = quantile_r7(perm_sharpes, 0.50)
+    sh_p95 = quantile_r7(perm_sharpes, 0.95)
+
+    if actual_mean <= 0.0:
+        status = "negative_or_zero"
+        passed = False
+        summary = (
+            f"扣費後每期均報酬 {actual_mean:+.3f}%（總費率拖累 {total_fee_drag:.2f}%）未大於零，"
+            f"MCPT p={p_val:.4f}，無正向擇時優勢。"
+        )
+    elif p_val < a_thr:
+        status = "pass"
+        passed = True
+        summary = (
+            f"固定部位置換 {iters} 次檢定通過（實際年化夏普 {actual_sharpe:.2f} vs 隨機 P95 {sh_p95:.2f}，"
+            f"p={p_val:.4f} < {a_thr:.2f}，已扣總費率 {total_fee_drag:.2f}%）。"
+        )
+    else:
+        status = "not_significant"
+        passed = False
+        summary = (
+            f"固定部位置換 {iters} 次未達顯著（實際年化夏普 {actual_sharpe:.2f} vs 隨機中位 {sh_p50:.2f}／P95 {sh_p95:.2f}，"
+            f"p={p_val:.4f} >= {a_thr:.2f}），尚無法排除隨機巧合。"
+        )
+
+    return {
+        "status": status,
+        "passed": passed,
+        "n_periods": n,
+        "min_required_periods": min_req,
+        "n_perm": iters,
+        "block_size": eff_bsize,
+        "metric": metric_key,
+        "p_value": round(p_val, 4),
+        "actual_metric": round(actual_stat, 4),
+        "actual_sharpe": round(actual_sharpe, 3),
+        "actual_mean_pct": round(actual_mean, 4),
+        "perm_sharpe_p50": round(sh_p50, 3) if sh_p50 is not None else None,
+        "perm_sharpe_p95": round(sh_p95, 3) if sh_p95 is not None else None,
+        "one_way_fee_pct": round(fee, 4),
+        "total_turnover": round(total_turn, 4),
+        "total_fee_drag_pct": round(total_fee_drag, 4),
+        "lag1_autocorr": round(lag1_ac, 3) if lag1_ac is not None else None,
+        "warnings": warnings,
+        "scope_guard": "single_series_only_no_cross_sectional_shuffle",
+        "summary": summary,
+    }
+
+
+def evaluate_param_plateau_2d(
+    grid_scores: Sequence[Sequence[float | int | None]],
+    *,
+    row_values: Sequence[float | int | str],
+    col_values: Sequence[float | int | str],
+    row_name: str = "param_row",
+    col_name: str = "param_col",
+    min_valid_neighbors: int = 5,
+    spike_drop_ratio: float = 0.50,
+) -> dict[str, Any]:
+    """2D 參數高原（3x3 鄰域均值）選參與網格邊界觸邊警告檢驗（防單點尖峰過擬合與截斷邊界）。
+
+    判定規則（fail-closed）：
+    1. 網格長寬皆須 >= 3（否則不存在內部格點，無法區分穩健高原與截斷邊界）。
+    2. 不以單格最高分選參，改取「3x3 視窗鄰域均值」最高之有效格點為高原中心（plateau_center）。
+    3. 若高原中心落在四邊或四角（on_edge=True），回傳 status='on_edge_warning'（passed=False）並列出外擴方向。
+    4. 若高原中心周圍鄰居均值較中心原始分數驟降（低於 spike_drop_ratio），回傳 status='isolated_spike_warning'（passed=False）。
+    """
+    r_vals = list(row_values)
+    c_vals = list(col_values)
+    n_rows = len(grid_scores)
+    n_cols = len(c_vals)
+    if n_rows != len(r_vals):
+        raise ValueError(f"grid_scores 列數（{n_rows}）與 row_values 長度（{len(r_vals)}）不一致。")
+    for r_idx, row in enumerate(grid_scores):
+        if len(row) != n_cols:
+            raise ValueError(f"grid_scores 第 {r_idx} 列長度（{len(row)}）與 col_values 長度（{n_cols}）不一致。")
+
+    if n_rows < 3 or n_cols < 3:
+        return {
+            "status": "grid_too_small",
+            "passed": False,
+            "on_edge": True,
+            "shape": [n_rows, n_cols],
+            "plateau_center": None,
+            "raw_peak": None,
+            "isolated_spike_detected": False,
+            "boundary_axes": [],
+            "expand_directions": [],
+            "summary": f"參數網格尺寸僅 {n_rows}x{n_cols}（每軸至少需 3 格才具備內部高原格點），無法驗證高原穩健度。",
+        }
+
+    clean_grid: list[list[float | None]] = []
+    raw_best: tuple[float, int, int] | None = None
+    for r in range(n_rows):
+        crow: list[float | None] = []
+        for c in range(n_cols):
+            v = grid_scores[r][c]
+            if v is None or isinstance(v, bool):
+                crow.append(None)
+                continue
+            fv = float(v)
+            if not math.isfinite(fv):
+                crow.append(None)
+                continue
+            crow.append(fv)
+            if raw_best is None or fv > raw_best[0]:
+                raw_best = (fv, r, c)
+        clean_grid.append(crow)
+
+    if raw_best is None:
+        return {
+            "status": "no_valid_cells",
+            "passed": False,
+            "on_edge": False,
+            "shape": [n_rows, n_cols],
+            "plateau_center": None,
+            "raw_peak": None,
+            "isolated_spike_detected": False,
+            "boundary_axes": [],
+            "expand_directions": [],
+            "summary": "參數網格內無任何有效數值格點。",
+        }
+
+    def _window_stats(cr: int, cc: int) -> tuple[int, list[float], list[float]]:
+        possible = 0
+        nb: list[float] = []
+        ring: list[float] = []
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < n_rows and 0 <= nc < n_cols:
+                    possible += 1
+                    val = clean_grid[nr][nc]
+                    if val is not None:
+                        nb.append(val)
+                        if not (dr == 0 and dc == 0):
+                            ring.append(val)
+        return possible, nb, ring
+
+    mid_r = (n_rows - 1) / 2.0
+    mid_c = (n_cols - 1) / 2.0
+    min_nb_cfg = max(2, int(min_valid_neighbors))
+    drop_ratio = max(0.0, min(0.95, float(spike_drop_ratio)))
+
+    best_key: tuple[float, float, float] | None = None
+    best_coord: tuple[int, int] | None = None
+    best_nb_mean: float = 0.0
+    best_ring_mean: float | None = None
+    best_valid_cnt: int = 0
+    nb_grid: list[list[float | None]] = [[None] * n_cols for _ in range(n_rows)]
+
+    for r in range(n_rows):
+        for c in range(n_cols):
+            center_v = clean_grid[r][c]
+            if center_v is None:
+                continue
+            possible_cnt, nb_vals, ring_vals = _window_stats(r, c)
+            # 角落理論最多 4 格、邊緣最多 6 格、內部最多 9 格：以 min(possible_cnt, min_nb_cfg) 避免漏檢角落高原觸邊警告
+            req_cnt = min(possible_cnt, min_nb_cfg)
+            if len(nb_vals) < req_cnt or not ring_vals:
+                continue
+            nb_m = sum(nb_vals) / len(nb_vals)
+            nb_grid[r][c] = round(nb_m, 4)
+            # 防止邊角小視窗（2x2 或 2x3）憑藉鄰近單一尖峰拉高均值而誤選低分山腳格：
+            # 正值高原中心自身分數至少須達其鄰域均值之 70%（全域最大正數格恆滿足 M >= nb_m >= 0.7*nb_m，保證非空）
+            if nb_m > 0.0 and center_v < nb_m * 0.70:
+                continue
+            dist_center = abs(r - mid_r) + abs(c - mid_c)
+            cand_key = (round(nb_m, 9), round(center_v, 9), -dist_center)
+            if best_key is None or cand_key > best_key:
+                best_key = cand_key
+                best_coord = (r, c)
+                best_nb_mean = nb_m
+                best_ring_mean = sum(ring_vals) / len(ring_vals)
+                best_valid_cnt = len(nb_vals)
+
+    raw_score, raw_r, raw_c = raw_best
+    _, _, raw_ring = _window_stats(raw_r, raw_c)
+    raw_ring_mean = (sum(raw_ring) / len(raw_ring)) if raw_ring else None
+    raw_peak_info = {
+        "row_index": raw_r,
+        "col_index": raw_c,
+        "row_value": r_vals[raw_r],
+        "col_value": c_vals[raw_c],
+        "raw_score": round(raw_score, 4),
+        "ring_mean": round(raw_ring_mean, 4) if raw_ring_mean is not None else None,
+    }
+
+    if best_coord is None:
+        return {
+            "status": "insufficient_neighbors",
+            "passed": False,
+            "on_edge": False,
+            "shape": [n_rows, n_cols],
+            "plateau_center": None,
+            "raw_peak": raw_peak_info,
+            "isolated_spike_detected": True,
+            "boundary_axes": [],
+            "expand_directions": [],
+            "neighborhood_grid": nb_grid,
+            "summary": "有效格點過於稀疏，無任何格點滿足 3x3 鄰域最小有效格數門檻。",
+        }
+
+    pr, pc = best_coord
+    p_raw = float(clean_grid[pr][pc] or 0.0)
+    boundary_axes: list[str] = []
+    expand_dirs: list[str] = []
+    if pr == 0:
+        boundary_axes.append(f"{row_name}_min")
+        expand_dirs.append(f"{row_name} 往小於 {r_vals[0]} 方向外擴")
+    if pr == n_rows - 1:
+        boundary_axes.append(f"{row_name}_max")
+        expand_dirs.append(f"{row_name} 往大於 {r_vals[-1]} 方向外擴")
+    if pc == 0:
+        boundary_axes.append(f"{col_name}_min")
+        expand_dirs.append(f"{col_name} 往小於 {c_vals[0]} 方向外擴")
+    if pc == n_cols - 1:
+        boundary_axes.append(f"{col_name}_max")
+        expand_dirs.append(f"{col_name} 往大於 {c_vals[-1]} 方向外擴")
+    on_edge = len(boundary_axes) > 0
+
+    raw_is_spike = bool(
+        raw_score > 0.0
+        and raw_ring_mean is not None
+        and raw_ring_mean < raw_score * drop_ratio
+    )
+    center_is_spike = bool(
+        p_raw > 0.0
+        and (best_ring_mean is None or best_ring_mean <= 0.0 or best_ring_mean < p_raw * drop_ratio)
+    )
+    spike_detected = raw_is_spike or center_is_spike
+
+    center_info = {
+        "row_index": pr,
+        "col_index": pc,
+        "row_value": r_vals[pr],
+        "col_value": c_vals[pc],
+        "raw_score": round(p_raw, 4),
+        "neighborhood_mean": round(best_nb_mean, 4),
+        "ring_mean": round(best_ring_mean, 4) if best_ring_mean is not None else None,
+        "valid_window_cells": best_valid_cnt,
+    }
+
+    if best_nb_mean <= 0.0 or p_raw <= 0.0:
+        status = "non_positive_plateau"
+        passed = False
+        summary = (
+            f"最佳 3x3 鄰域均值為 {best_nb_mean:+.3f}（中心格 {row_name}={r_vals[pr]}, {col_name}={c_vals[pc]} "
+            f"原始值 {p_raw:+.3f}），未形成正報酬高原。"
+        )
+    elif on_edge:
+        status = "on_edge_warning"
+        passed = False
+        summary = (
+            f"【參數觸邊警告】最佳 3x3 高原中心（{row_name}={r_vals[pr]}, {col_name}={c_vals[pc]}，"
+            f"鄰域均值 {best_nb_mean:.3f}）落在掃描網格邊界（{'、'.join(boundary_axes)}），"
+            f"尚未看到完整高原全貌；建議{'、'.join(expand_dirs)}後重掃，勿直接採用截斷邊界值。"
+        )
+    elif center_is_spike:
+        status = "isolated_spike_warning"
+        passed = False
+        summary = (
+            f"【孤立尖峰警告】中心格（{row_name}={r_vals[pr]}, {col_name}={c_vals[pc]}）原始值 {p_raw:.3f}，"
+            f"但周圍鄰格均值驟降至 {(best_ring_mean or 0.0):.3f}（低於 {drop_ratio * 100:.0f}% 門檻），具過擬合風險。"
+        )
+    else:
+        status = "interior_plateau"
+        passed = True
+        relocated = ""
+        if (pr, pc) != (raw_r, raw_c):
+            relocated = (
+                f"（已避開單點最高分 {row_name}={r_vals[raw_r]}/{col_name}={c_vals[raw_c]} 之 {raw_score:.3f}，"
+                "改取鄰域更穩健之高原中心）"
+            )
+        summary = (
+            f"通過 2D 參數高原檢驗：高原中心（{row_name}={r_vals[pr]}, {col_name}={c_vals[pc]}）"
+            f"位於網格內部，3x3 鄰域均值 {best_nb_mean:.3f}（中心 {p_raw:.3f}、周圍鄰格 {best_ring_mean:.3f}）{relocated}。"
+        )
+
+    return {
+        "status": status,
+        "passed": passed,
+        "on_edge": on_edge,
+        "shape": [n_rows, n_cols],
+        "plateau_center": center_info,
+        "raw_peak": raw_peak_info,
+        "isolated_spike_detected": spike_detected,
+        "boundary_axes": boundary_axes,
+        "expand_directions": expand_dirs,
+        "neighborhood_grid": nb_grid,
+        "summary": summary,
+    }

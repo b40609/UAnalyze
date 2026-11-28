@@ -29,8 +29,10 @@ from holdings.share import assert_no_secret_leak
 from holdings.stat_guard import (
     build_negative_expectancy_alert,
     centered_bootstrap_test,
+    evaluate_param_plateau_2d,
     evaluate_return_series,
     exact_losing_streak_prob,
+    mcpt_return_permutation,
     monte_carlo_path_risk,
     multiple_testing_risk,
     quantile_r7,
@@ -368,7 +370,126 @@ def test_mobile_css_contract_and_mit_notices():
     assert notices.exists(), "缺少 THIRD_PARTY_NOTICES.md"
     ntxt = notices.read_text(encoding="utf-8")
     assert "anti-gambling-trader-tw" in ntxt and "jev-trading-command-center" in ntxt and "MIT License" in ntxt
+    assert "Blave-TW/blave-agent" in ntxt
     print("[PASS] 7. 行動端 WebKit CSS 契約與 MIT 第三方授權署名檔檢查通過")
+
+
+def test_mcpt_and_param_plateau_2d():
+    """驗證固定部位 MCPT（打亂前向報酬、強制費率、禁跨股二維、區塊置換）與 2D 參數高原邊界檢查。"""
+    # 1. 強制費率防呆：None、負值、未顯式允許之 0 費率皆須拋出 ValueError
+    for bad_fee in (None, -0.05, 0.0):
+        try:
+            mcpt_return_permutation([1.0] * 12, [1.0, 0.0] * 6, one_way_fee_pct=bad_fee)
+            raise AssertionError(f"應拒絕不合法費率：{bad_fee}")
+        except ValueError:
+            pass
+
+    # 2. 嚴禁傳入跨股二維矩陣獨立打亂
+    try:
+        mcpt_return_permutation([[1.0, 2.0]] * 12, [1.0] * 12, one_way_fee_pct=0.15)  # type: ignore[arg-type]
+        raise AssertionError("應拒絕跨股橫斷面二維矩陣")
+    except ValueError:
+        pass
+
+    # 3. 常數部位（如全程 1.0 Buy & Hold 或全程 0.0）無擇時變化，必須退化回傳 p=1.0、passed=False
+    deg_hold = mcpt_return_permutation([2.5, -1.0, 3.0, 1.8] * 5, [1.0] * 20, one_way_fee_pct=0.15, n_perm=300, seed=7)
+    assert deg_hold["status"] == "degenerate_constant_position"
+    assert deg_hold["passed"] is False and deg_hold["p_value"] == 1.0
+
+    # 4. 真實擇時訊號（上漲期滿倉、下跌期空手，扣真實單邊 0.15% 費率仍顯著優於隨機置換）
+    rets_skill = [2.4, -2.1, 2.8, -1.9, 2.2, -2.5, 3.1, -1.8, 2.6, -2.2] * 4  # 40 期
+    pos_skill = [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0] * 4
+    res_skill = mcpt_return_permutation(
+        rets_skill, pos_skill, one_way_fee_pct=0.15, annualize_per_year=12.0, n_perm=500, seed=42
+    )
+    assert res_skill["status"] == "pass" and res_skill["passed"] is True
+    assert res_skill["p_value"] < 0.02
+    # 40 期交替進出：第 0 期 0->1 (1) + 後續 39 次切換 (39) = 40 單位換手，總費率拖累 = 40 * 0.15% = 6.0%
+    assert abs(res_skill["total_turnover"] - 40.0) < 1e-6
+    assert abs(res_skill["total_fee_drag_pct"] - 6.0) < 1e-6
+
+    # 5. 隨機無擇時能力部位：即使標的本身平均上漲，高換手扣費後不應通過 MCPT 顯著性
+    pos_noise = [1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] * 4
+    res_noise = mcpt_return_permutation(
+        rets_skill, pos_noise, one_way_fee_pct=0.15, annualize_per_year=12.0, n_perm=500, seed=42
+    )
+    assert res_noise["passed"] is False and res_noise["p_value"] > 0.10
+
+    # 6. 自相關提醒與 block_size > 1 區塊置換支援
+    clustered_rets = [2.0, 2.2, 1.9, 2.1, 2.3, -2.0, -2.1, -1.8, -2.2, -1.9] * 3
+    clustered_pos = [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] * 3
+    res_ac_warn = mcpt_return_permutation(clustered_rets, clustered_pos, one_way_fee_pct=0.15, block_size=1, n_perm=300, seed=11)
+    assert res_ac_warn["lag1_autocorr"] is not None and res_ac_warn["lag1_autocorr"] >= 0.20
+    assert any("block_size" in w for w in res_ac_warn["warnings"])
+    res_block = mcpt_return_permutation(clustered_rets, clustered_pos, one_way_fee_pct=0.15, block_size=5, n_perm=400, seed=11)
+    assert res_block["block_size"] == 5 and res_block["n_perm"] == 400
+
+    # 7. 2D 參數高原：避開邊角孤立尖峰（2.50 但鄰格皆 -0.20），自動選中內部 3x3 穩健高原中心 (row=20, col=60)
+    grid_interior = [
+        [2.50, -0.20, 0.10, 0.20, 0.10],
+        [-0.20, 1.15, 1.25, 1.20, 0.30],
+        [0.10, 1.22, 1.35, 1.28, 0.35],
+        [0.15, 1.18, 1.26, 1.21, 0.25],
+        [0.05, 0.20, 0.30, 0.22, 0.10],
+    ]
+    p_int = evaluate_param_plateau_2d(
+        grid_interior,
+        row_values=[10, 15, 20, 25, 30],
+        col_values=[40, 50, 60, 70, 80],
+        row_name="fast_ma",
+        col_name="slow_ma",
+    )
+    assert p_int["status"] == "interior_plateau" and p_int["passed"] is True
+    assert p_int["on_edge"] is False
+    assert p_int["raw_peak"]["row_value"] == 10 and p_int["raw_peak"]["col_value"] == 40
+    assert p_int["plateau_center"]["row_value"] == 20 and p_int["plateau_center"]["col_value"] == 60
+    assert p_int["isolated_spike_detected"] is True
+
+    # 8. 2D 參數高原：高原落在最右／最下邊界（連角落 2x2 視窗都能抓出），必須觸發 on_edge_warning 並給外擴方向
+    grid_edge = [
+        [0.20, 0.30, 0.40, 0.50],
+        [0.25, 0.45, 0.70, 0.95],
+        [0.30, 0.60, 1.10, 1.45],
+        [0.35, 0.75, 1.40, 1.85],
+    ]
+    p_edge = evaluate_param_plateau_2d(
+        grid_edge,
+        row_values=[50, 100, 150, 200],
+        col_values=[20, 30, 40, 50],
+        row_name="entry_len",
+        col_name="exit_len",
+    )
+    assert p_edge["status"] == "on_edge_warning" and p_edge["passed"] is False and p_edge["on_edge"] is True
+    assert "entry_len_max" in p_edge["boundary_axes"] and "exit_len_max" in p_edge["boundary_axes"]
+    assert len(p_edge["expand_directions"]) == 2
+
+    # 9. 2D 參數高原：內部單點孤立尖峰（周圍全為負／零）必須攔截為 isolated_spike_warning
+    grid_spike = [
+        [-0.3, -0.2, -0.3],
+        [-0.2,  1.8, -0.2],
+        [-0.3, -0.2, -0.3],
+    ]
+    p_spk = evaluate_param_plateau_2d(grid_spike, row_values=[1, 2, 3], col_values=[10, 20, 30])
+    assert p_spk["status"] in ("non_positive_plateau", "isolated_spike_warning") and p_spk["passed"] is False
+    grid_spike2 = [
+        [0.10, 0.10, 0.10],
+        [0.10, 2.00, 0.10],
+        [0.10, 0.10, 0.10],
+    ]
+    p_spk2 = evaluate_param_plateau_2d(grid_spike2, row_values=[1, 2, 3], col_values=[10, 20, 30])
+    assert p_spk2["status"] == "isolated_spike_warning" and p_spk2["passed"] is False
+
+    # 10. 網格過小（2x3）無法驗證內部高原，必須回傳 grid_too_small
+    p_small = evaluate_param_plateau_2d([[1.0, 1.2, 1.1], [0.9, 1.1, 1.0]], row_values=[10, 20], col_values=[1, 2, 3])
+    assert p_small["status"] == "grid_too_small" and p_small["passed"] is False
+
+    # 合規零禁語零 LaTeX
+    for summary_txt in (res_skill["summary"], p_int["summary"], p_edge["summary"], p_spk2["summary"]):
+        for w in BANNED_PHRASES + SYCOPHANCY_PHRASES:
+            assert w not in summary_txt, f"stat_guard 摘要含禁語：{w}"
+        for tok in ("$$", "\\frac", "\\times", "\\sigma", "\\alpha"):
+            assert tok not in summary_txt, f"stat_guard 摘要含 LaTeX：{tok}"
+    print("[PASS] 8. 固定部位 MCPT 與 2D 參數高原邊界檢查全數通過")
 
 
 def main() -> int:
@@ -379,7 +500,8 @@ def main() -> int:
     test_debate_bidirectional_negation_window()
     test_paper_expectancy_alerts()
     test_mobile_css_contract_and_mit_notices()
-    print("\nALL 7 OPTION-C GUARD TESTS PASSED!")
+    test_mcpt_and_param_plateau_2d()
+    print("\nALL 8 OPTION-C GUARD TESTS PASSED!")
     return 0
 
 
