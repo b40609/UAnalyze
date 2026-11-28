@@ -40,7 +40,10 @@ USER_AGENT = (
 ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
                  "www.twse.com.tw", "doc.twse.com.tw", "opendata.tdcc.com.tw", "fubon-ebrokerdj.fbs.com.tw",
                  "data.gov.tw", "ws.ndc.gov.tw", "openapi.taifex.com.tw",
-                 "home.treasury.gov", "cdn.cboe.com", "data.sec.gov"}
+                 "home.treasury.gov", "cdn.cboe.com", "data.sec.gov",
+                 # 美股回測資料轉接層（holdings/us_universe.py）：全部免金鑰
+                 "indexes.nasdaqomx.com", "query1.finance.yahoo.com", "en.wikipedia.org",
+                 "raw.githubusercontent.com", "api.github.com", "www.sec.gov"}
 # www.twse.com.tw 常見說法是每 5 秒不超過 3 次【待驗證】，這裡取更保守的 3 秒一次。
 # doc.twse.com.tw：證交所電子書申報查詢。2026-11-28 實測 2.5 秒一次時第 13 次起回「查詢過量，請稍後再查詢!」，
 # 夜間批次呈「成功 12 次、被擋 12 次」交替（約每分鐘 12 次上限），改 6 秒一次（每分鐘 10 次）留餘裕。
@@ -49,7 +52,10 @@ ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
 HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "doc.twse.com.tw": 6.0,
                      "fubon-ebrokerdj.fbs.com.tw": 3.0,
                      "data.gov.tw": 1.0, "ws.ndc.gov.tw": 1.0, "openapi.taifex.com.tw": 1.5,
-                     "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5, "data.sec.gov": 0.25}
+                     "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5, "data.sec.gov": 0.25,
+                     # www.sec.gov 與 data.sec.gov 同屬 SEC Fair Access（上限 10 req/s）；Nasdaq 指數站個人低頻 1.5 秒一次
+                     "www.sec.gov": 0.25, "indexes.nasdaqomx.com": 1.5, "en.wikipedia.org": 1.0,
+                     "raw.githubusercontent.com": 1.0, "api.github.com": 1.0}
 DEFAULT_MIN_INTERVAL = 2.0
 SNAPSHOT_TTL = 12 * 3600
 # 單次讀取逾時、伺服器中途斷線與上游／Cloudflare 暫時性 5xx（如 525 SSL 握手失敗、502/503/504）的有限次退避重試。
@@ -169,13 +175,16 @@ class PublicHttp:
         ttl: float | None = SNAPSHOT_TTL,
         *,
         force_refresh: bool = False,
+        store_cache: bool = True,
     ) -> tuple[bytes, dict]:
-        """回傳 (原始位元組, meta)。ttl=None 代表永久快取（已結束的期別）；force_refresh=True 強制重抓並覆寫快取。"""
+        """回傳 (原始位元組, meta)。ttl=None 代表永久快取（已結束的期別）；force_refresh=True 強制重抓並覆寫快取。
+
+        store_cache=False：不讀也不寫本機快取（大檔一次性下載用，例如 SEC 季度索引，避免快取目錄堆到數百 MB）。"""
         host = self.check_host(url)
         body = urllib.parse.urlencode(data).encode("ascii") if data else None
         cf = self._cache_file(url, body)
         meta_f = cf.with_suffix(".json")
-        if not force_refresh and cf.exists() and meta_f.exists():
+        if store_cache and not force_refresh and cf.exists() and meta_f.exists():
             age = time.time() - cf.stat().st_mtime
             if ttl is None or age < ttl:
                 meta = json.loads(meta_f.read_text(encoding="utf-8"))
@@ -188,6 +197,9 @@ class PublicHttp:
         meta = {"url": url, "post": data or None, "fetched_at": _dt.datetime.now().isoformat(timespec="seconds")}
         if any("查詢過於頻繁".encode(enc) in raw for enc in ("utf-8", "cp950")):
             raise PublicDataError(f"MOPS 回應查詢過於頻繁，停止並稍後再試：{url}")
+        if not store_cache:
+            meta["from_cache"] = False
+            return raw, meta
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         cf.write_bytes(raw)
         meta_f.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")

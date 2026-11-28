@@ -1,0 +1,874 @@
+"""美股回測資料轉接層（第一步）：與價格來源無關、全部免金鑰的三塊資料，外加價格提供者介面。
+
+1. 四個指數的 PIT 歷史成分股（含後來被剔除的）
+   - 那斯達克 100（NDX）、費城半導體（SOX）：Nasdaq 官方權重端點 `indexes.nasdaqomx.com/Index/WeightingData`，
+     每月第一個交易日開盤前（SOD）的名單；NDX 2003-01 起、SOX 2004-10 起（更早回 0 筆，記在抓取紀錄）。
+   - 標普 500（SP500）：GitHub `fja05680/sp500`（MIT）的「S&P 500 Historical Components & Changes (Updated).csv」，
+     1996 起每個變動日一列完整名單；用 GitHub API 取該檔最新 commit 雜湊，下載網址釘在那個 commit。
+   - 道瓊 30（DJIA）：Wikipedia「Historical components of the Dow Jones Industrial Average」，經 MediaWiki API
+     取 wikitext（記 revid），程式解析每個變動日的 30 檔表格；表格只有公司名稱，代號用本檔 `DJIA_TICKERS` 對照
+     （對照表是名稱到代號，成分本身全部由程式從頁面解析，不手抄）。
+2. 四個基準的含息總報酬日序列：標普 `^SP500TR`（Yahoo）、那指 100 `XNDX`、綜合 `XCMP`、費半 `XSOX`（Nasdaq 官方
+   歷史端點）、道瓊用 `DIA` 還原價（Yahoo adjclose）；另存費半價格指數 `SOX`（2004 起）只當補充，標明是價格報酬。
+   SOXX 在 2021-06 改追 ICE 半導體指數，不拿來當費半基準。
+3. SEC 財報可用日表：EDGAR 季度索引 `full-index/<年>/QTR<n>/master.gz`，每家公司每份 10-K／10-Q（含 10-K405、
+   10-KT、10-QT、20-F、40-F 與修正版）的申報日；可用日取申報日的「下一個交易日」（保守，不看受理時間）。
+   為什麼不用 FSDS `sub.txt`：FSDS 每季 zip 綁著 num.txt，實測 2015q1 約 99 MB、2024q1 約 124 MB，而且只從 2009 年起、
+   只含 XBRL 申報；master.gz 每季約 4 MB、1993 年起涵蓋全部申報人。缺點是只有申報日沒有受理時間，所以一律取下一個交易日。
+4. 價格提供者介面 `PriceProvider` 與只讀本機 CSV 的 `CsvPriceProvider`；`survivorship_check` 檢查被剔除成分股在價格
+   面板裡找得到幾成（做法參考 finance-broski/backtest-bias 的「期間內死掉幾檔、應該死幾檔」，自寫）。
+
+資料存 `private/data/us_market.db`（不寫台股 market.db，避免跟夜間回補搶鎖）；每張表都有 source_url 與 fetched_at。
+交易日曆取 `^SP500TR` 的交易日。
+
+CLI（於 uanalyze-mcp/ 執行）：
+    python -X utf8 -m holdings.us_universe --sync              # 抓三塊資料（溫和限流，沿用 public_data 白名單）
+    python -X utf8 -m holdings.us_universe --sync --only benchmarks,constituents
+    python -X utf8 -m holdings.us_universe --status            # 各表筆數、起訖、最後抓取時間、道瓊每月 30 檔檢查
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import csv
+import datetime as dt
+import gzip
+import io
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.parse
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from public_data import PublicDataError, PublicHttp
+
+REPO = Path(__file__).resolve().parents[2]
+DEFAULT_DB = (Path(os.environ["UANALYZE_US_DB_PATH"]) if os.environ.get("UANALYZE_US_DB_PATH")
+              else REPO / "private" / "data" / "us_market.db")
+
+NASDAQ_WEIGHTING_URL = "https://indexes.nasdaqomx.com/Index/WeightingData"
+NASDAQ_HISTORY_URL = "https://indexes.nasdaqomx.com/Index/HistoryData"
+YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+SP500_REPO = "fja05680/sp500"
+SP500_FILE = "S&P 500 Historical Components & Changes (Updated).csv"
+WIKI_API = "https://en.wikipedia.org/w/api.php"
+DJIA_PAGE = "Historical_components_of_the_Dow_Jones_Industrial_Average"
+SEC_INDEX_URL = "https://www.sec.gov/Archives/edgar/full-index/{year}/QTR{q}/master.gz"
+
+# 抓 Nasdaq 成分股的起點：比實測第一個非空月份早幾個月，讓抓取紀錄能證明更早是 0 筆。
+NASDAQ_INDEX_START = {"NDX": (2002, 7), "SOX": (2004, 6)}
+INDEX_LABELS = {"SP500": "標普 500", "NDX": "那斯達克 100", "SOX": "費城半導體", "DJIA": "道瓊工業 30"}
+DJIA_CHECK_FROM = (2000, 1)
+SEC_FORMS = ("10-K", "10-K405", "10-KT", "10-Q", "10-QT", "20-F", "40-F")
+SEC_FORMS_ALL = frozenset(SEC_FORMS) | frozenset(f + "/A" for f in SEC_FORMS)
+
+# 基準序列：key → (說明, 種類, 來源)
+BENCHMARKS: dict[str, dict] = {
+    "SP500TR": {"label": "標普 500 總報酬指數 ^SP500TR", "kind": "total_return", "src": "yahoo", "sym": "^SP500TR",
+                "field": "close"},
+    "XNDX": {"label": "那斯達克 100 總報酬指數 XNDX", "kind": "total_return", "src": "nasdaq", "sym": "XNDX"},
+    "XCMP": {"label": "那斯達克綜合總報酬指數 XCMP", "kind": "total_return", "src": "nasdaq", "sym": "XCMP"},
+    "XSOX": {"label": "費城半導體總報酬指數 XSOX", "kind": "total_return", "src": "nasdaq", "sym": "XSOX"},
+    "DIA_ADJ": {"label": "道瓊工業：DIA 還原價（含息，含 ETF 費用拖累）", "kind": "etf_adj_close", "src": "yahoo",
+                "sym": "DIA", "field": "adjclose"},
+    "SOX_PR": {"label": "費城半導體價格指數 SOX（補充，不含息）", "kind": "price_return", "src": "nasdaq", "sym": "SOX"},
+}
+CORE_TR_SERIES = ("SP500TR", "XNDX", "XCMP", "XSOX", "DIA_ADJ")
+
+# 道瓊公司名稱 → 當時代號。(名稱正規化後的 regex, 代號, 生效起, 生效迄(不含))；同一名稱多段代號時用日期區分。
+# 只需涵蓋 1999-11-01 以後各表出現的名稱；對不到的會在 --status 列出，不會靜默略過。
+DJIA_TICKERS: list[tuple[str, str, str | None, str | None]] = [
+    (r"\b3m\b|minnesota mining", "MMM", None, None),
+    (r"american express", "AXP", None, None),
+    (r"american international group", "AIG", None, None),
+    (r"alcoa", "AA", None, None),
+    (r"altria|philip morris", "MO", None, None),
+    (r"alliedsignal|honeywell", "HON", None, None),
+    (r"\bamgen\b", "AMGN", None, None),
+    (r"\bamazon\b", "AMZN", None, None),
+    (r"\balphabet\b", "GOOGL", None, None),
+    (r"\bapple\b", "AAPL", None, None),
+    (r"at t corporation", "T", None, None),
+    (r"at t inc", "T", None, None),
+    (r"bank of america", "BAC", None, None),
+    (r"\bboeing\b", "BA", None, None),
+    (r"caterpillar", "CAT", None, None),
+    (r"chevron", "CVX", None, None),
+    (r"\bcisco\b", "CSCO", None, None),
+    (r"citigroup", "C", None, None),
+    (r"coca cola", "KO", None, None),
+    (r"dowdupont", "DWDP", None, None),
+    (r"\bdow inc\b|dow chemical", "DOW", None, None),
+    (r"du pont|dupont", "DD", None, None),
+    (r"eastman kodak|\bkodak\b", "EK", None, None),
+    (r"exxon", "XOM", None, None),
+    (r"general electric", "GE", None, None),
+    (r"general motors|motors liquidation", "GM", None, None),
+    (r"goldman sachs", "GS", None, None),
+    # HP 併 Compaq 後 2002-05-06 起改用 HPQ（之前 HWP）
+    (r"hewlett packard", "HWP", None, "2002-05-06"),
+    (r"hewlett packard", "HPQ", "2002-05-06", None),
+    (r"home depot", "HD", None, None),
+    (r"\bintel\b", "INTC", None, None),
+    (r"international business machines|\bibm\b", "IBM", None, None),
+    (r"international paper", "IP", None, None),
+    (r"johnson johnson", "JNJ", None, None),
+    (r"jpmorgan|j p morgan", "JPM", None, None),
+    (r"kraft", "KFT", None, None),
+    (r"mcdonald", "MCD", None, None),
+    (r"\bmerck\b", "MRK", None, None),
+    (r"microsoft", "MSFT", None, None),
+    (r"\bnike\b", "NKE", None, None),
+    (r"\bnvidia\b", "NVDA", None, None),
+    (r"\bpfizer\b", "PFE", None, None),
+    (r"procter", "PG", None, None),
+    (r"raytheon", "RTX", None, None),
+    (r"salesforce", "CRM", None, None),
+    (r"\bsbc\b", "SBC", None, None),
+    (r"sherwin", "SHW", None, None),
+    (r"travelers", "TRV", None, None),
+    (r"unitedhealth", "UNH", None, None),
+    (r"united technologies", "UTX", None, None),
+    (r"verizon", "VZ", None, None),
+    (r"\bvisa\b", "V", None, None),
+    (r"walgreens", "WBA", None, None),
+    (r"wal mart|walmart", "WMT", None, None),
+    (r"walt disney", "DIS", None, None),
+]
+DJIA_FROM = "1999-11-01"  # 2000-01 當時有效的那張表從這天起
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS us_trading_days (
+    d TEXT PRIMARY KEY, source_url TEXT NOT NULL, fetched_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS us_index_snapshots (
+    index_code TEXT NOT NULL, snap_date TEXT NOT NULL, n INTEGER NOT NULL,
+    symbols TEXT NOT NULL, names TEXT, source_url TEXT NOT NULL, fetched_at TEXT NOT NULL,
+    PRIMARY KEY (index_code, snap_date));
+CREATE TABLE IF NOT EXISTS us_index_members (
+    index_code TEXT NOT NULL, symbol TEXT NOT NULL, name TEXT, start_date TEXT NOT NULL, end_date TEXT,
+    source_url TEXT NOT NULL, fetched_at TEXT NOT NULL,
+    PRIMARY KEY (index_code, symbol, start_date));
+CREATE TABLE IF NOT EXISTS us_index_fetch_log (
+    index_code TEXT NOT NULL, request_date TEXT NOT NULL, n INTEGER NOT NULL,
+    source_url TEXT NOT NULL, fetched_at TEXT NOT NULL, PRIMARY KEY (index_code, request_date));
+CREATE TABLE IF NOT EXISTS us_benchmarks (
+    series TEXT NOT NULL, d TEXT NOT NULL, value REAL NOT NULL,
+    source_url TEXT NOT NULL, fetched_at TEXT NOT NULL, PRIMARY KEY (series, d));
+CREATE TABLE IF NOT EXISTS us_benchmark_meta (
+    series TEXT PRIMARY KEY, label TEXT, kind TEXT, first_date TEXT, last_date TEXT, n INTEGER,
+    source_url TEXT NOT NULL, fetched_at TEXT NOT NULL, note TEXT);
+CREATE TABLE IF NOT EXISTS us_sec_filings (
+    accession TEXT NOT NULL, cik INTEGER NOT NULL, form TEXT NOT NULL, filed TEXT NOT NULL,
+    avail_date TEXT, avail_basis TEXT, source_url TEXT NOT NULL, fetched_at TEXT NOT NULL,
+    PRIMARY KEY (accession, cik));
+CREATE INDEX IF NOT EXISTS ix_us_sec_filings_cik ON us_sec_filings (cik, filed);
+CREATE TABLE IF NOT EXISTS us_sec_companies (
+    cik INTEGER PRIMARY KEY, name TEXT, last_filed TEXT, source_url TEXT NOT NULL, fetched_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS us_sec_index_files (
+    quarter TEXT PRIMARY KEY, n_lines INTEGER, n_kept INTEGER, complete INTEGER,
+    source_url TEXT NOT NULL, fetched_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS us_sources (
+    item TEXT PRIMARY KEY, version TEXT, note TEXT, source_url TEXT NOT NULL, fetched_at TEXT NOT NULL);
+"""
+
+
+def connect(path: Path | str = DEFAULT_DB) -> sqlite3.Connection:
+    if str(path) != ":memory:":
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=30)
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def _now() -> str:
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def _log(msg: str) -> None:
+    print(f"[us_universe] {msg}", flush=True)
+
+
+# ── 交易日曆 ──────────────────────────────────────────────────────────
+
+def trading_days(conn: sqlite3.Connection) -> list[str]:
+    return [r[0] for r in conn.execute("SELECT d FROM us_trading_days ORDER BY d")]
+
+
+def first_trading_days_by_month(days: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for d in days:
+        out.setdefault(d[:7], d)
+    return out
+
+
+def next_trading_day(days: list[str], d: str) -> tuple[str, str]:
+    """回傳 (嚴格晚於 d 的下一個交易日, 依據)。超出日曆尾端時退回下一個平日並標記。"""
+    i = bisect.bisect_right(days, d)
+    if i < len(days):
+        return days[i], "next_trading_day"
+    x = dt.date.fromisoformat(d) + dt.timedelta(days=1)
+    while x.weekday() >= 5:
+        x += dt.timedelta(days=1)
+    return x.isoformat(), "next_weekday_fallback"
+
+
+# ── PIT 成分股查詢 ────────────────────────────────────────────────────
+
+def members_on(conn: sqlite3.Connection, index_code: str, date: str) -> list[str] | None:
+    """date 當天（開盤前）的成分股代號；早於第一份名單回 None。"""
+    row = conn.execute("SELECT symbols FROM us_index_snapshots WHERE index_code=? AND snap_date<=? "
+                       "ORDER BY snap_date DESC LIMIT 1", (index_code, date)).fetchone()
+    return None if row is None else json.loads(row[0])
+
+
+def removed_members(conn: sqlite3.Connection, index_code: str, start: str, end: str) -> list[dict]:
+    """在 [start, end] 之間被剔除（end_date 落在區間內）的成分股區間。"""
+    rows = conn.execute("SELECT symbol, name, start_date, end_date FROM us_index_members WHERE index_code=? "
+                        "AND end_date IS NOT NULL AND end_date>=? AND end_date<=? ORDER BY end_date, symbol",
+                        (index_code, start, end)).fetchall()
+    return [{"symbol": r[0], "name": r[1], "start_date": r[2], "end_date": r[3]} for r in rows]
+
+
+def build_intervals(snapshots: list[tuple[str, list[str], dict[str, str] | None]]) -> list[dict]:
+    """由依日期排序的完整名單推出成員區間：start 為第一次出現的名單日，end 為第一次消失的名單日（不含），仍在者 end=None。"""
+    out: list[dict] = []
+    open_: dict[str, dict] = {}
+    for snap_date, symbols, names in sorted(snapshots, key=lambda x: x[0]):
+        cur = set(symbols)
+        for sym in sorted(set(open_) - cur):
+            iv = open_.pop(sym)
+            iv["end_date"] = snap_date
+            out.append(iv)
+        for sym in sorted(cur - set(open_)):
+            open_[sym] = {"symbol": sym, "name": (names or {}).get(sym), "start_date": snap_date, "end_date": None}
+    out.extend(open_[s] for s in sorted(open_))
+    return sorted(out, key=lambda x: (x["symbol"], x["start_date"]))
+
+
+def store_index(conn: sqlite3.Connection, index_code: str,
+                snapshots: list[tuple[str, list[str], dict[str, str] | None, str, str]]) -> int:
+    """整批覆寫某指數的名單與區間。snapshots 每筆 (snap_date, symbols, names, source_url, fetched_at)。"""
+    conn.execute("DELETE FROM us_index_snapshots WHERE index_code=?", (index_code,))
+    conn.execute("DELETE FROM us_index_members WHERE index_code=?", (index_code,))
+    conn.executemany(
+        "INSERT INTO us_index_snapshots VALUES (?,?,?,?,?,?,?)",
+        [(index_code, d, len(syms), json.dumps(sorted(syms)), json.dumps(names, ensure_ascii=False) if names else None,
+          url, fat) for d, syms, names, url, fat in snapshots])
+    src = {d: (url, fat) for d, _s, _n, url, fat in snapshots}
+    ivs = build_intervals([(d, syms, names) for d, syms, names, _u, _f in snapshots])
+    conn.executemany("INSERT INTO us_index_members VALUES (?,?,?,?,?,?,?)",
+                     [(index_code, iv["symbol"], iv["name"], iv["start_date"], iv["end_date"],
+                       *src[iv["start_date"]]) for iv in ivs])
+    conn.commit()
+    return len(snapshots)
+
+
+# ── 解析（純函式，離線可測） ───────────────────────────────────────────
+
+def parse_nasdaq_weighting(raw: bytes) -> list[tuple[str, str]]:
+    data = json.loads(raw.decode("utf-8"))
+    out = []
+    for row in data.get("aaData") or []:
+        sym = (row.get("Symbol") or "").strip()
+        name = re.sub(r"\s+", " ", (row.get("Name") or "").replace("#", " ")).strip()
+        if sym:
+            out.append((sym, name))
+    return out
+
+
+def parse_nasdaq_history(raw: bytes) -> list[tuple[str, float]]:
+    data = json.loads(raw.decode("utf-8"))
+    out = {}
+    for row in data.get("aaData") or []:
+        ts, val = row.get("TimeStamp"), row.get("Value")
+        if ts and val is not None:
+            out[ts[:10]] = float(val)
+    return sorted(out.items())
+
+
+def parse_yahoo_chart(raw: bytes, field_name: str = "close") -> list[tuple[str, float]]:
+    data = json.loads(raw.decode("utf-8"))
+    res = (data.get("chart") or {}).get("result") or []
+    if not res:
+        raise PublicDataError(f"Yahoo chart 回傳空結果：{(data.get('chart') or {}).get('error')}")
+    r = res[0]
+    off = int((r.get("meta") or {}).get("gmtoffset") or 0)
+    ts = r.get("timestamp") or []
+    ind = r.get("indicators") or {}
+    vals = (ind.get("adjclose") or [{}])[0].get("adjclose") if field_name == "adjclose" else \
+        (ind.get("quote") or [{}])[0].get(field_name)
+    out = {}
+    for t, v in zip(ts, vals or []):
+        if v is None:
+            continue
+        d = dt.datetime.fromtimestamp(t + off, tz=dt.UTC).date().isoformat()
+        out[d] = float(v)
+    return sorted(out.items())
+
+
+def parse_sp500_csv(text: str) -> list[tuple[str, list[str]]]:
+    out = []
+    for row in csv.DictReader(io.StringIO(text)):
+        d = (row.get("date") or "").strip()
+        syms = sorted({s.strip() for s in (row.get("tickers") or "").split(",") if s.strip()})
+        if d and syms:
+            out.append((d, syms))
+    return sorted(out)
+
+
+def _strip_wiki(cell: str) -> str:
+    s = re.sub(r"<ref[^>]*/>|<ref[^>]*>.*?</ref>", "", cell, flags=re.DOTALL)
+    s = re.sub(r"\{\{small\|.*?\}\}", "", s, flags=re.DOTALL)
+    s = re.sub(r"<br\s*/?>", " ", s)
+    s = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", s)
+    s = re.sub(r"\{\{[^{}]*\}\}", "", s)
+    s = re.sub(r"<[^>]+>", "", s)
+    if "|" in s:  # 表格屬性（style=... | 名稱）或少了中括號的連結（Microsoft|Microsoft Corporation）
+        s = s.split("|")[-1]
+    s = s.replace("'''", "").replace("''", "")
+    s = re.sub(r"[↑↓†*]", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+_MONTHS = {m: i for i, m in enumerate(("january", "february", "march", "april", "may", "june", "july", "august",
+                                        "september", "october", "november", "december"), 1)}
+
+
+def _wiki_date(h: str) -> str | None:
+    m = re.match(r"\s*([A-Za-z]+)\s+(\d{1,2}),\s*(\d{4})\s*$", h)
+    if not m or m.group(1).lower() not in _MONTHS:
+        return None
+    return dt.date(int(m.group(3)), _MONTHS[m.group(1).lower()], int(m.group(2))).isoformat()
+
+
+def parse_djia_wikitext(text: str) -> list[tuple[str, list[str]]]:
+    """每個「== 日期 ==」段落的表格 → (生效日, 成分公司名稱)。不收 Dropped from Average 之後的列。"""
+    parts = re.split(r"^==\s*([^=\n]+?)\s*==\s*$", text, flags=re.MULTILINE)
+    out = []
+    for i in range(1, len(parts) - 1, 2):
+        d = _wiki_date(parts[i])
+        body = parts[i + 1]
+        if not d or "{|" not in body:
+            continue
+        table = body[body.index("{|"):]
+        table = table[:table.index("|}")] if "|}" in table else table
+        names: list[str] = []
+        for line in table.splitlines()[1:]:
+            ls = line.strip()
+            if "Dropped from Average" in ls:
+                break
+            if not ls.startswith("|") or ls.startswith(("|-", "|}", "|+", "{|")):
+                continue
+            for cell in ls[1:].split("||"):
+                name = _strip_wiki(cell)
+                if name:
+                    names.append(name)
+        out.append((d, names))
+    return sorted(out)
+
+
+def _norm_name(name: str) -> str:
+    s = name.lower().replace("&", " ").replace(".", " ").replace("-", " ").replace(",", " ")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def djia_ticker(name: str, on: str) -> str | None:
+    n = _norm_name(name)
+    for pat, sym, frm, to in DJIA_TICKERS:
+        if re.search(pat, n) and (frm is None or on >= frm) and (to is None or on < to):
+            return sym
+    return None
+
+
+def djia_snapshots(sections: list[tuple[str, list[str]]], *, from_date: str = DJIA_FROM
+                   ) -> tuple[list[tuple[str, list[str], dict[str, str]]], list[tuple[str, str]]]:
+    """把 Wikipedia 段落轉成代號名單；代號變更日（例如 HWP→HPQ）另外切一份名單。回傳 (名單, 對不到代號的 (日期, 名稱))。"""
+    secs = [s for s in sections if s[0] >= from_date]
+    prior = [s for s in sections if s[0] < from_date]
+    if prior:  # from_date 當天有效的那張表
+        secs = [(from_date, prior[-1][1])] + secs if not secs or secs[0][0] != from_date else secs
+    change_days = sorted({frm for _p, _s, frm, _t in DJIA_TICKERS if frm} | {to for _p, _s, _f, to in DJIA_TICKERS if to})
+    dates = sorted({d for d, _ in secs} | {c for c in change_days if secs and c > secs[0][0]})
+    out, unmapped = [], []
+    for d in dates:
+        names = [n for sd, n in secs if sd <= d][-1]
+        syms: dict[str, str] = {}
+        for nm in names:
+            sym = djia_ticker(nm, d)
+            if sym is None:
+                unmapped.append((d, nm))
+                sym = "UNMAPPED:" + nm
+            syms[sym] = nm
+        out.append((d, sorted(syms), syms))
+    return out, unmapped
+
+
+def parse_sec_master(raw_text: str) -> list[dict]:
+    """EDGAR master.idx：CIK|Company Name|Form Type|Date Filed|Filename，只留 SEC_FORMS_ALL。"""
+    out = []
+    started = False
+    for line in raw_text.splitlines():
+        if not started:
+            if line.startswith("-----"):
+                started = True
+            continue
+        parts = line.split("|")
+        if len(parts) != 5:
+            continue
+        cik, company, form, filed, fname = (p.strip() for p in parts)
+        if form not in SEC_FORMS_ALL:
+            continue
+        if re.fullmatch(r"\d{8}", filed):
+            filed = f"{filed[:4]}-{filed[4:6]}-{filed[6:]}"
+        acc = fname.rsplit("/", 1)[-1].removesuffix(".txt")
+        out.append({"cik": int(cik), "company": company, "form": form, "filed": filed, "accession": acc})
+    return out
+
+
+# ── 抓取 ──────────────────────────────────────────────────────────────
+
+def _yahoo_url(sym: str) -> str:
+    end = int(time.time()) + 86400
+    return (YAHOO_CHART_URL.format(sym=urllib.parse.quote(sym, safe="")) +
+            f"?period1=473385600&period2={end}&interval=1d&events=div%2Csplit")
+
+
+def _ts(d: str) -> str:
+    return f"{d}T00:00:00.000"
+
+
+def sync_benchmarks(conn: sqlite3.Connection, http: PublicHttp, *, today: str | None = None) -> dict:
+    today = today or dt.date.today().isoformat()
+    report = {}
+    for key, spec in BENCHMARKS.items():
+        if spec["src"] == "yahoo":
+            url = _yahoo_url(spec["sym"])
+            raw, meta = http.fetch(url, ttl=6 * 3600)
+            rows = parse_yahoo_chart(raw, spec["field"])
+            src = url
+        else:
+            form = {"id": spec["sym"], "startDate": _ts("1990-01-01"), "endDate": _ts(today), "timeOfDay": "EOD"}
+            raw, meta = http.fetch(NASDAQ_HISTORY_URL, data=form, ttl=6 * 3600)
+            rows = parse_nasdaq_history(raw)
+            src = f"{NASDAQ_HISTORY_URL} POST id={spec['sym']}&startDate=1990-01-01&endDate={today}&timeOfDay=EOD"
+        if not rows:
+            raise PublicDataError(f"基準 {key} 回 0 筆：{src}")
+        fat = meta["fetched_at"]
+        conn.execute("DELETE FROM us_benchmarks WHERE series=?", (key,))
+        conn.executemany("INSERT INTO us_benchmarks VALUES (?,?,?,?,?)", [(key, d, v, src, fat) for d, v in rows])
+        note = {"DIA_ADJ": "Yahoo adjclose 會隨新股利回頭改寫，每次重抓都以 fetched_at 為版本",
+                "SOX_PR": "價格報酬；XSOX 總報酬 2009-12 才開始，之前的費半只能用這條並註明不含息",
+                "XSOX": "SOXX 2021-06 起改追 ICE 半導體指數，不當費半基準"}.get(key)
+        conn.execute("INSERT OR REPLACE INTO us_benchmark_meta VALUES (?,?,?,?,?,?,?,?,?)",
+                     (key, spec["label"], spec["kind"], rows[0][0], rows[-1][0], len(rows), src, fat, note))
+        if key == "SP500TR":
+            conn.execute("DELETE FROM us_trading_days")
+            conn.executemany("INSERT INTO us_trading_days VALUES (?,?,?)", [(d, src, fat) for d, _ in rows])
+        conn.commit()
+        report[key] = {"first": rows[0][0], "last": rows[-1][0], "n": len(rows)}
+        _log(f"基準 {key}：{rows[0][0]} ～ {rows[-1][0]}，{len(rows)} 筆")
+    return report
+
+
+def _month_iter(start: tuple[int, int], end: str):
+    y, m = start
+    while f"{y:04d}-{m:02d}" <= end[:7]:
+        yield f"{y:04d}-{m:02d}"
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+
+def sync_nasdaq_index(conn: sqlite3.Connection, http: PublicHttp, index_code: str, *, today: str | None = None) -> dict:
+    today = today or dt.date.today().isoformat()
+    days = trading_days(conn)
+    if not days:
+        raise PublicDataError("交易日曆是空的：先跑 --sync --only benchmarks（交易日取 ^SP500TR）")
+    firsts = first_trading_days_by_month(days)
+    snaps = []
+    for ym in _month_iter(NASDAQ_INDEX_START[index_code], today):
+        d = firsts.get(ym)
+        if d is None or d > today:
+            continue
+        form = {"id": index_code, "tradeDate": _ts(d), "timeOfDay": "SOD"}
+        past = d < (dt.date.fromisoformat(today) - dt.timedelta(days=7)).isoformat()
+        raw, meta = http.fetch(NASDAQ_WEIGHTING_URL, data=form, ttl=None if past else 6 * 3600)
+        rows = parse_nasdaq_weighting(raw)
+        src = f"{NASDAQ_WEIGHTING_URL} POST id={index_code}&tradeDate={d}&timeOfDay=SOD"
+        conn.execute("INSERT OR REPLACE INTO us_index_fetch_log VALUES (?,?,?,?,?)",
+                     (index_code, d, len(rows), src, meta["fetched_at"]))
+        if rows:
+            names = {s: n for s, n in rows}
+            snaps.append((d, sorted(names), names, src, meta["fetched_at"]))
+    conn.commit()
+    store_index(conn, index_code, snaps)
+    rep = {"snapshots": len(snaps), "first": snaps[0][0] if snaps else None, "last": snaps[-1][0] if snaps else None}
+    _log(f"{index_code}：{rep}")
+    return rep
+
+
+def sync_sp500(conn: sqlite3.Connection, http: PublicHttp) -> dict:
+    api = (f"https://api.github.com/repos/{SP500_REPO}/commits?path={urllib.parse.quote(SP500_FILE)}&per_page=1")
+    raw, _meta = http.fetch(api, ttl=6 * 3600)
+    commits = json.loads(raw.decode("utf-8"))
+    if not commits:
+        raise PublicDataError(f"GitHub 查不到 {SP500_FILE} 的 commit")
+    sha = commits[0]["sha"]
+    commit_date = commits[0]["commit"]["committer"]["date"]
+    url = f"https://raw.githubusercontent.com/{SP500_REPO}/{sha}/{urllib.parse.quote(SP500_FILE)}"
+    raw, meta = http.fetch(url, ttl=None)  # 釘在 commit 上，內容不會變
+    rows = parse_sp500_csv(raw.decode("utf-8"))
+    fat = meta["fetched_at"]
+    store_index(conn, "SP500", [(d, syms, None, url, fat) for d, syms in rows])
+    conn.execute("INSERT OR REPLACE INTO us_sources VALUES (?,?,?,?,?)",
+                 ("SP500", sha, (f"{SP500_REPO}（MIT）；commit 日期 {commit_date}；最後一筆名單 {rows[-1][0]}，"
+                                 "之後的變動尚未納入"), url, fat))
+    conn.commit()
+    rep = {"snapshots": len(rows), "first": rows[0][0], "last": rows[-1][0], "commit": sha}
+    _log(f"SP500：{rep}")
+    return rep
+
+
+def sync_djia(conn: sqlite3.Connection, http: PublicHttp) -> dict:
+    q = {"action": "parse", "page": DJIA_PAGE, "prop": "wikitext|revid", "format": "json", "formatversion": "2"}
+    url = WIKI_API + "?" + urllib.parse.urlencode(q)
+    raw, meta = http.fetch(url, ttl=6 * 3600)
+    data = json.loads(raw.decode("utf-8"))["parse"]
+    revid = str(data.get("revid"))
+    snaps, unmapped = djia_snapshots(parse_djia_wikitext(data["wikitext"]))
+    page_url = f"https://en.wikipedia.org/w/index.php?title={DJIA_PAGE}&oldid={revid}"
+    fat = meta["fetched_at"]
+    store_index(conn, "DJIA", [(d, syms, names, page_url, fat) for d, syms, names in snaps])
+    conn.execute("INSERT OR REPLACE INTO us_sources VALUES (?,?,?,?,?)",
+                 ("DJIA", revid, (f"Wikipedia revid {revid}；經 MediaWiki API 解析 wikitext；代號由 us_universe.DJIA_TICKERS 對照；"
+                                  f"對不到代號 {len(unmapped)} 筆"), page_url, fat))
+    conn.commit()
+    rep = {"snapshots": len(snaps), "first": snaps[0][0], "last": snaps[-1][0], "revid": revid,
+           "unmapped": sorted({n for _d, n in unmapped})}
+    _log(f"DJIA：{rep}")
+    return rep
+
+
+def sync_constituents(conn: sqlite3.Connection, http: PublicHttp, *, today: str | None = None) -> dict:
+    return {"SP500": sync_sp500(conn, http), "DJIA": sync_djia(conn, http),
+            "NDX": sync_nasdaq_index(conn, http, "NDX", today=today),
+            "SOX": sync_nasdaq_index(conn, http, "SOX", today=today)}
+
+
+def _quarter_of(d: dt.date) -> tuple[int, int]:
+    return d.year, (d.month - 1) // 3 + 1
+
+
+def store_sec_quarter(conn: sqlite3.Connection, quarter: str, rows: list[dict], days: list[str], *,
+                      n_lines: int, complete: bool, source_url: str, fetched_at: str) -> int:
+    recs, comps = [], {}
+    for r in rows:
+        avail, basis = next_trading_day(days, r["filed"])
+        recs.append((r["accession"], r["cik"], r["form"], r["filed"], avail, basis, source_url, fetched_at))
+        c = comps.get(r["cik"])
+        if c is None or r["filed"] >= c[1]:
+            comps[r["cik"]] = (r["company"], r["filed"])
+    conn.executemany("INSERT OR REPLACE INTO us_sec_filings VALUES (?,?,?,?,?,?,?,?)", recs)
+    conn.executemany(
+        "INSERT INTO us_sec_companies VALUES (?,?,?,?,?) ON CONFLICT(cik) DO UPDATE SET "
+        "name=excluded.name, last_filed=excluded.last_filed, source_url=excluded.source_url, "
+        "fetched_at=excluded.fetched_at WHERE excluded.last_filed >= us_sec_companies.last_filed",
+        [(cik, nm, f, source_url, fetched_at) for cik, (nm, f) in comps.items()])
+    conn.execute("INSERT OR REPLACE INTO us_sec_index_files VALUES (?,?,?,?,?,?)",
+                 (quarter, n_lines, len(recs), int(complete), source_url, fetched_at))
+    conn.commit()
+    return len(recs)
+
+
+def refresh_avail_fallbacks(conn: sqlite3.Connection, days: list[str]) -> int:
+    """日曆延長後，把先前退回「下一個平日」的可用日改用真正的下一個交易日。"""
+    rows = conn.execute("SELECT accession, cik, filed FROM us_sec_filings WHERE avail_basis='next_weekday_fallback'"
+                        ).fetchall()
+    upd = []
+    for acc, cik, filed in rows:
+        avail, basis = next_trading_day(days, filed)
+        if basis == "next_trading_day":
+            upd.append((avail, basis, acc, cik))
+    conn.executemany("UPDATE us_sec_filings SET avail_date=?, avail_basis=? WHERE accession=? AND cik=?", upd)
+    conn.commit()
+    return len(upd)
+
+
+def sync_sec(conn: sqlite3.Connection, http: PublicHttp, *, from_year: int = 1999, today: str | None = None) -> dict:
+    today_d = dt.date.fromisoformat(today) if today else dt.date.today()
+    days = trading_days(conn)
+    if not days:
+        raise PublicDataError("交易日曆是空的：先跑 --sync --only benchmarks（交易日取 ^SP500TR）")
+    cur_y, cur_q = _quarter_of(today_d)
+    done = {r[0] for r in conn.execute("SELECT quarter FROM us_sec_index_files WHERE complete=1")}
+    loaded, skipped = 0, 0
+    for y in range(from_year, cur_y + 1):
+        for q in range(1, 5):
+            if (y, q) > (cur_y, cur_q):
+                break
+            key = f"{y}Q{q}"
+            if key in done:
+                skipped += 1
+                continue
+            url = SEC_INDEX_URL.format(year=y, q=q)
+            raw, meta = http.fetch(url, store_cache=False)
+            text = gzip.decompress(raw).decode("latin-1")
+            rows = parse_sec_master(text)
+            n = store_sec_quarter(conn, key, rows, days, n_lines=text.count("\n"), complete=(y, q) < (cur_y, cur_q),
+                                  source_url=url, fetched_at=meta["fetched_at"])
+            loaded += 1
+            _log(f"SEC {key}：{n} 筆 10-K／10-Q 類申報")
+    fixed = refresh_avail_fallbacks(conn, days)
+    return {"quarters_loaded": loaded, "quarters_skipped": skipped, "fallback_fixed": fixed}
+
+
+# ── 價格提供者介面 ────────────────────────────────────────────────────
+
+@dataclass
+class PricePanel:
+    """價格面板：symbol → [(date, close 原始價, adj_close 總報酬還原價)]；delistings：symbol → 下市資訊。"""
+    source: str
+    prices: dict[str, list[tuple[str, float | None, float | None]]] = field(default_factory=dict)
+    delistings: dict[str, dict] = field(default_factory=dict)
+
+    def dates(self, symbol: str) -> list[str]:
+        return [r[0] for r in self.prices.get(symbol, [])]
+
+    def span(self) -> tuple[str | None, str | None]:
+        ds = [r[0] for rows in self.prices.values() for r in rows]
+        return (min(ds), max(ds)) if ds else (None, None)
+
+
+class PriceProvider(Protocol):
+    """價格來源轉接介面：給代號清單與日期區間，回傳含還原價與下市日的 PricePanel。
+
+    之後接 QuantConnect 匯出、Norgate 或 Tiingo 時各寫一個實作；回測層只依賴這個介面。
+    約定：close 是當日原始收盤（股價門檻、市值用），adj_close 是含息總報酬還原價（算報酬用）；
+    下市股要出現在 delistings（delist_date、reason，有的話附 delist_return）。
+    """
+    name: str
+
+    def get_prices(self, symbols: Iterable[str], start: str, end: str) -> PricePanel: ...
+
+
+class CsvPriceProvider:
+    """只讀本機 CSV：root/prices.csv（symbol,date,close,adj_close）、root/delistings.csv（symbol,delist_date,reason,delist_return，可省略）。"""
+    name = "csv"
+
+    def __init__(self, root: Path | str):
+        self.root = Path(root)
+
+    @staticmethod
+    def _num(s: str | None) -> float | None:
+        s = (s or "").strip()
+        return float(s) if s else None
+
+    def get_prices(self, symbols: Iterable[str] | None, start: str, end: str) -> PricePanel:
+        want = None if symbols is None else set(symbols)
+        panel = PricePanel(source=f"csv:{self.root}")
+        with open(self.root / "prices.csv", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                sym, d = row["symbol"].strip(), row["date"].strip()
+                if (want is not None and sym not in want) or not (start <= d <= end):
+                    continue
+                panel.prices.setdefault(sym, []).append((d, self._num(row.get("close")), self._num(row.get("adj_close"))))
+        for rows in panel.prices.values():
+            rows.sort()
+        dl = self.root / "delistings.csv"
+        if dl.exists():
+            with open(dl, encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    sym = row["symbol"].strip()
+                    if want is None or sym in want:
+                        panel.delistings[sym] = {"delist_date": row.get("delist_date") or None,
+                                                 "reason": row.get("reason") or None,
+                                                 "delist_return": self._num(row.get("delist_return"))}
+        return panel
+
+
+def survivorship_check(conn: sqlite3.Connection, index_code: str, panel: PricePanel, start: str, end: str,
+                       *, tolerance_days: int = 10) -> dict:
+    """被剔除的成分股中，有幾成在價格面板裡找得到價格（剔除前 tolerance_days 天內有報價才算找得到）。
+
+    另外比照 backtest-bias 的思路回報面板裡「期間內死掉」（最後報價早於面板尾端）的檔數；
+    長區間內死掉 0 檔，幾乎可以斷定面板只有存活者。
+    """
+    removed = removed_members(conn, index_code, start, end)
+    found, missing, by_year = [], [], {}
+    for iv in removed:
+        ds = panel.dates(iv["symbol"])
+        lo = (dt.date.fromisoformat(iv["end_date"]) - dt.timedelta(days=tolerance_days)).isoformat()
+        ok = any(lo <= d < iv["end_date"] for d in ds)
+        (found if ok else missing).append(iv)
+        y = by_year.setdefault(iv["end_date"][:4], [0, 0])
+        y[0] += 1
+        y[1] += int(ok)
+    p_start, p_end = panel.span()
+    dead = []
+    if p_end:
+        cut = (dt.date.fromisoformat(p_end) - dt.timedelta(days=tolerance_days)).isoformat()
+        dead = sorted(s for s, rows in panel.prices.items() if rows and rows[-1][0] < cut)
+    n = len(removed)
+    ratio = (len(found) / n) if n else None
+    span_days = (dt.date.fromisoformat(p_end) - dt.date.fromisoformat(p_start)).days if p_start else 0
+    warnings = []
+    if ratio is not None and ratio < 0.9:
+        warnings.append(f"被剔除成分股只找得到 {ratio:.0%} 的價格，回測會有存活偏誤")
+    if span_days >= 365 and not dead:
+        warnings.append("面板超過一年卻沒有任何一檔中途消失，疑似只有存活者")
+    return {"index": index_code, "start": start, "end": end, "removed": n, "found": len(found), "ratio": ratio,
+            "by_year": {k: {"removed": v[0], "found": v[1], "ratio": v[1] / v[0]} for k, v in sorted(by_year.items())},
+            "missing": [m["symbol"] + "@" + m["end_date"] for m in missing],
+            "panel_span": [p_start, p_end], "panel_symbols": len(panel.prices), "panel_dead": len(dead),
+            "panel_delistings": len(panel.delistings), "warnings": warnings}
+
+
+# ── 狀態 ──────────────────────────────────────────────────────────────
+
+def djia_month_check(conn: sqlite3.Connection, *, from_ym: tuple[int, int] = DJIA_CHECK_FROM,
+                     today: str | None = None) -> dict:
+    today = today or dt.date.today().isoformat()
+    firsts = first_trading_days_by_month(trading_days(conn))
+    bad, n = [], 0
+    for ym in _month_iter(from_ym, today):
+        d = firsts.get(ym)
+        if d is None or d > today:
+            continue
+        n += 1
+        syms = members_on(conn, "DJIA", d)
+        cnt = len(syms) if syms is not None else 0
+        unm = [s for s in (syms or []) if s.startswith("UNMAPPED:")]
+        if cnt != 30 or unm:
+            bad.append({"month": ym, "date": d, "n": cnt, "unmapped": unm})
+    return {"months": n, "bad": bad}
+
+
+def status(conn: sqlite3.Connection, *, today: str | None = None) -> dict:
+    out: dict = {"db": None, "tables": {}}
+    for t in ("us_trading_days", "us_index_snapshots", "us_index_members", "us_index_fetch_log", "us_benchmarks",
+              "us_benchmark_meta", "us_sec_filings", "us_sec_companies", "us_sec_index_files", "us_sources"):
+        n, fat = conn.execute(f"SELECT COUNT(*), MAX(fetched_at) FROM {t}").fetchone()
+        out["tables"][t] = {"rows": n, "last_fetched": fat}
+    d0, d1 = conn.execute("SELECT MIN(d), MAX(d) FROM us_trading_days").fetchone()
+    out["tables"]["us_trading_days"].update(first=d0, last=d1)
+    idx = {}
+    for code in ("SP500", "NDX", "SOX", "DJIA"):
+        r = conn.execute("SELECT COUNT(*), MIN(snap_date), MAX(snap_date), MIN(n), MAX(n), MAX(fetched_at) "
+                         "FROM us_index_snapshots WHERE index_code=?", (code,)).fetchone()
+        rm = conn.execute("SELECT COUNT(*), COUNT(DISTINCT symbol) FROM us_index_members WHERE index_code=? "
+                          "AND end_date IS NOT NULL", (code,)).fetchone()
+        info = {"snapshots": r[0], "first": r[1], "last": r[2], "min_n": r[3], "max_n": r[4], "last_fetched": r[5],
+                "removed_intervals": rm[0], "removed_symbols": rm[1]}
+        if code in NASDAQ_INDEX_START:
+            empty = [x[0] for x in conn.execute("SELECT request_date FROM us_index_fetch_log WHERE index_code=? AND n=0 "
+                                                "ORDER BY request_date", (code,))]
+            info["empty_before_first"] = [d for d in empty if r[1] and d < r[1]]
+            info["gaps_after_first"] = [d for d in empty if r[1] and d > r[1]]
+        src = conn.execute("SELECT version, note, source_url FROM us_sources WHERE item=?", (code,)).fetchone()
+        if src:
+            info["source"] = {"version": src[0], "note": src[1], "url": src[2]}
+        idx[code] = info
+    out["indexes"] = idx
+    out["djia_month_check"] = djia_month_check(conn, today=today)
+    out["benchmarks"] = [dict(zip(("series", "label", "kind", "first", "last", "n", "source_url", "fetched_at", "note"), r))
+                         for r in conn.execute("SELECT * FROM us_benchmark_meta ORDER BY series")]
+    starts = [b["first"] for b in out["benchmarks"] if b["series"] in CORE_TR_SERIES]
+    out["common_start"] = max(starts) if len(starts) == len(CORE_TR_SERIES) else None
+    sec = conn.execute("SELECT COUNT(*), MIN(filed), MAX(filed), COUNT(DISTINCT cik), "
+                       "SUM(avail_basis='next_weekday_fallback') FROM us_sec_filings").fetchone()
+    q = conn.execute("SELECT MIN(quarter), MAX(quarter), COUNT(*), SUM(complete) FROM us_sec_index_files").fetchone()
+    forms = dict(conn.execute("SELECT form, COUNT(*) FROM us_sec_filings GROUP BY form ORDER BY 2 DESC").fetchall())
+    out["sec"] = {"filings": sec[0], "first_filed": sec[1], "last_filed": sec[2], "ciks": sec[3],
+                  "avail_fallback": sec[4] or 0, "quarters": {"first": q[0], "last": q[1], "n": q[2], "complete": q[3]},
+                  "forms": forms}
+    return out
+
+
+def print_status(st: dict) -> None:
+    print("# 美股回測資料（us_market.db）狀態")
+    if st.get("db"):
+        print(f"資料庫：{st['db']['path']}（{st['db']['mb']:.1f} MB）")
+    print("\n## 各表筆數與最後抓取時間")
+    for t, v in st["tables"].items():
+        extra = f"，{v['first']} ～ {v['last']}" if v.get("first") else ""
+        print(f"- {t}：{v['rows']:,} 列{extra}，最後抓取 {v['last_fetched'] or '無'}")
+    print("\n## 指數成分股（PIT 名單）")
+    for code, v in st["indexes"].items():
+        print(f"- {code} {INDEX_LABELS[code]}：名單 {v['snapshots']} 份，{v['first'] or '無'} ～ {v['last'] or '無'}，"
+              f"每份 {v['min_n']} ～ {v['max_n']} 檔；被剔除區間 {v['removed_intervals']} 段（{v['removed_symbols']} 個代號）；"
+              f"最後抓取 {v['last_fetched'] or '無'}")
+        if "empty_before_first" in v:
+            emp = v["empty_before_first"]
+            print(f"    第一份之前回 0 筆的月份：{', '.join(emp) if emp else '無'}"
+                  + ("（SOX 2004-09 以前缺）" if code == "SOX" else ""))
+            print(f"    第一份之後的空月份：{', '.join(v['gaps_after_first']) if v['gaps_after_first'] else '無'}")
+        if v.get("source"):
+            print(f"    來源：{v['source']['url']}（版本 {v['source']['version']}）；{v['source']['note']}")
+    dj = st["djia_month_check"]
+    print(f"\n## 道瓊每月 30 檔檢查（{DJIA_CHECK_FROM[0]}-{DJIA_CHECK_FROM[1]:02d} 起每月第一個交易日）")
+    if dj["bad"]:
+        print(f"- {dj['months']} 個月中 {len(dj['bad'])} 個月不是剛好 30 檔或有對不到代號：")
+        for b in dj["bad"][:40]:
+            print(f"    {b['month']}（{b['date']}）：{b['n']} 檔 {b['unmapped'] or ''}")
+    else:
+        print(f"- {dj['months']} 個月全部剛好 30 檔，代號全部對得到")
+    print("\n## 基準序列")
+    for b in st["benchmarks"]:
+        print(f"- {b['series']}（{b['label']}，{b['kind']}）：{b['first']} ～ {b['last']}，{b['n']:,} 筆；"
+              f"來源 {b['source_url']}；抓取 {b['fetched_at']}" + (f"；註：{b['note']}" if b["note"] else ""))
+    print(f"- 五條含息序列共同起點：{st['common_start'] or '尚未齊'}（受限於最晚起始的那條）")
+    s = st["sec"]
+    print("\n## SEC 財報可用日（EDGAR 季度索引 master.gz）")
+    print(f"- 季度索引 {s['quarters']['n']} 季（{s['quarters']['first']} ～ {s['quarters']['last']}，完整季 {s['quarters']['complete']}）；"
+          f"申報 {s['filings']:,} 筆、{s['ciks']:,} 家，申報日 {s['first_filed']} ～ {s['last_filed']}")
+    print(f"- 可用日 = 申報日的下一個交易日；超出交易日曆尾端暫用下一個平日的：{s['avail_fallback']} 筆")
+    if s["forms"]:
+        print("- 表單分布：" + "、".join(f"{k} {v:,}" for k, v in list(s["forms"].items())[:12]))
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="美股回測資料轉接層：PIT 成分股、基準總報酬、SEC 財報可用日")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--sync", action="store_true", help="抓取資料寫進 private/data/us_market.db（免金鑰，溫和限流）")
+    g.add_argument("--status", action="store_true", help="列出各表筆數、起訖、最後抓取時間與檢查結果")
+    ap.add_argument("--only", default="benchmarks,constituents,sec",
+                    help="--sync 時只抓哪幾塊（逗號分隔：benchmarks、constituents、sec）；constituents 與 sec 需要先有 benchmarks 的交易日曆")
+    ap.add_argument("--sec-from-year", type=int, default=1999, help="SEC 季度索引從哪一年開始（預設 1999）")
+    ap.add_argument("--db", default=None, help="資料庫路徑（預設 private/data/us_market.db）")
+    ap.add_argument("--json", action="store_true", help="--status 以 JSON 輸出")
+    a = ap.parse_args(argv)
+
+    db = Path(a.db) if a.db else DEFAULT_DB
+    conn = connect(db)
+    try:
+        if a.sync:
+            parts = {p.strip() for p in a.only.split(",") if p.strip()}
+            unknown = parts - {"benchmarks", "constituents", "sec"}
+            if unknown:
+                ap.error(f"--only 不認得：{', '.join(sorted(unknown))}")
+            http = PublicHttp()
+            if "benchmarks" in parts:
+                sync_benchmarks(conn, http)
+            if "constituents" in parts:
+                sync_constituents(conn, http)
+            if "sec" in parts:
+                _log(f"SEC：{sync_sec(conn, http, from_year=a.sec_from_year)}")
+            return 0
+        st = status(conn)
+        st["db"] = {"path": str(db), "mb": db.stat().st_size / 1e6 if db.exists() else 0.0}
+        if a.json:
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+        else:
+            print_status(st)
+        return 0
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
