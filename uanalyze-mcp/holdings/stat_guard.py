@@ -1076,3 +1076,413 @@ def evaluate_param_plateau_2d(
         "neighborhood_grid": nb_grid,
         "summary": summary,
     }
+
+
+# ── 滾動重選參數之樣本外效率（Walk-Forward Efficiency） ───────────────────────
+#
+# 借鏡 Blave-TW/blave-agent（Apache-2.0）lib/walk_forward.py 之三個設計思路（純標準庫自行重寫，未複製程式碼）：
+# 1. 每個訓練窗以「3x3 鄰域平均」挑參數，但效率分母報告「該格本身」的樣本內 Sharpe，避免效率被算得過於樂觀；
+# 2. 換參數的接縫不強制歸零部位，換手成本由計價自然計入（部位模式）；
+# 3. 樣本內 Sharpe 低於門檻即不計算效率，避免弱分母把診斷反轉。
+# 另補上 Blave 缺少的兩道關卡：樣本外交易筆數下限（Blave 實跑 8 筆仍報效率 0.59），
+# 以及把研究者的累計試驗次數接上 multiple_testing_risk（Bonferroni）判定樣本外顯著性。
+
+
+def _annualized_sharpe(xs: Sequence[float], ann_sqrt: float) -> float | None:
+    n = len(xs)
+    if n < 2:
+        return None
+    m = sum(xs) / n
+    var = sum((x - m) ** 2 for x in xs) / (n - 1)
+    sd = math.sqrt(max(0.0, var))
+    if sd <= 1e-12:
+        # 全程零報酬（如從不進場的參數格）視為 Sharpe 0 參與選參；非零常數報酬則無法定義
+        return 0.0 if abs(m) <= 1e-12 else None
+    return (m / sd) * ann_sqrt
+
+
+def _select_by_neighborhood(
+    scores: list[list[float | None]],
+    min_valid_neighbors: int,
+) -> tuple[int, int, float, bool] | None:
+    """以截斷 3x3 視窗鄰域均值挑選格點；回傳 (row, col, 鄰域均值, 是否觸邊)。
+
+    規則與 evaluate_param_plateau_2d 一致：正值鄰域時中心格自身至少須達鄰域均值 70%，
+    同分依序比中心分數、離網格中心距離。1 列或 1 欄網格自然退化為 1x3 視窗。
+    """
+    n_rows = len(scores)
+    n_cols = len(scores[0]) if n_rows else 0
+    mid_r = (n_rows - 1) / 2.0
+    mid_c = (n_cols - 1) / 2.0
+    best_key: tuple[float, float, float] | None = None
+    best: tuple[int, int, float, bool] | None = None
+    for r in range(n_rows):
+        for c in range(n_cols):
+            center_v = scores[r][c]
+            if center_v is None:
+                continue
+            possible = 0
+            nb: list[float] = []
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < n_rows and 0 <= nc < n_cols:
+                        possible += 1
+                        v = scores[nr][nc]
+                        if v is not None:
+                            nb.append(v)
+            if len(nb) < min(possible, max(1, min_valid_neighbors)):
+                continue
+            nb_m = sum(nb) / len(nb)
+            if nb_m > 0.0 and center_v < nb_m * 0.70:
+                continue
+            key = (round(nb_m, 9), round(center_v, 9), -(abs(r - mid_r) + abs(c - mid_c)))
+            if best_key is None or key > best_key:
+                best_key = key
+                on_edge = (n_rows >= 3 and r in (0, n_rows - 1)) or (n_cols >= 3 and c in (0, n_cols - 1))
+                best = (r, c, nb_m, on_edge)
+    return best
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _as_cell_grid(grid: Any, name: str) -> list[list[list[float]]]:
+    """把 1D（格點序列清單）或 2D（列 x 欄）參數網格正規化成 2D，並驗證每格為有限數值序列。"""
+    if isinstance(grid, (str, bytes)) or not isinstance(grid, Sequence) or len(grid) == 0:
+        raise ValueError(f"{name} 必須為非空的參數網格（1D 格點清單或 2D 列 x 欄）。")
+    first = grid[0]
+    if isinstance(first, Sequence) and len(first) > 0 and not _is_number(first[0]):
+        rows = [list(row) for row in grid]  # 2D：grid[r][c] 為一條序列
+    else:
+        rows = [list(grid)]  # 1D：grid[i] 為一條序列
+    n_cols = len(rows[0])
+    out: list[list[list[float]]] = []
+    for r_idx, row in enumerate(rows):
+        if len(row) != n_cols or n_cols == 0:
+            raise ValueError(f"{name} 第 {r_idx} 列格數與第 0 列（{n_cols}）不一致或為空。")
+        orow: list[list[float]] = []
+        for c_idx, cell in enumerate(row):
+            if isinstance(cell, (str, bytes)) or not isinstance(cell, Sequence):
+                raise TypeError(f"{name}[{r_idx}][{c_idx}] 必須為數值序列。")
+            seq: list[float] = []
+            for t, v in enumerate(cell):
+                if not _is_number(v):
+                    raise ValueError(f"{name}[{r_idx}][{c_idx}] 索引 {t} 為空值或非數值；請先對齊有效序列。")
+                fv = float(v)
+                if not math.isfinite(fv):
+                    raise ValueError(f"{name}[{r_idx}][{c_idx}] 索引 {t} 為非有限數值（NaN/Inf）。")
+                seq.append(fv)
+            orow.append(seq)
+        out.append(orow)
+    return out
+
+
+def walk_forward_efficiency(
+    *,
+    n_trials: int,
+    train_periods: int,
+    test_periods: int,
+    forward_returns_pct: Sequence[float | int] | None = None,
+    param_positions: Any = None,
+    one_way_fee_pct: float | None = None,
+    initial_position: float = 0.0,
+    param_net_returns_pct: Any = None,
+    param_trade_counts: Any = None,
+    seam_switch_cost_pct: float = 0.0,
+    row_values: Sequence[Any] | None = None,
+    col_values: Sequence[Any] | None = None,
+    row_name: str = "param_row",
+    col_name: str = "param_col",
+    anchored: bool = False,
+    annualize_per_year: float = 252.0,
+    min_is_sharpe: float = 0.25,
+    min_oos_trades: int = 30,
+    min_folds: int = 3,
+    min_efficiency: float = 0.5,
+    min_valid_neighbors: int = 5,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """滾動重選參數之樣本外效率（Walk-Forward Efficiency，WFE）檢驗（fail-closed）。
+
+    兩種輸入模式（擇一）：
+    A. 部位模式（單一標的擇時）：forward_returns_pct（長度 T）＋ param_positions（網格，每格為長度 T 部位序列）
+       ＋ one_way_fee_pct（必填真實單邊費率%）。換參數的接縫沿用前一折實際持有部位，換手成本自然計入；
+       樣本外交易筆數 = 樣本外部位有變動的期數。
+    B. 淨報酬模式（組合策略）：param_net_returns_pct（網格，每格為長度 T、已扣該格自身成本之每期淨報酬%）
+       ＋ param_trade_counts（同形網格，每期成交筆數；缺漏則無法驗證交易筆數下限，fail-closed 不判通過）
+       ＋ seam_switch_cost_pct（換參數當期額外扣除之接縫成本%）。
+
+    網格可為 1D（格點序列清單）或 2D（列 x 欄，每格一條序列）。
+
+    流程：每折以訓練窗（rolling 或 anchored 擴張）計算每格年化 Sharpe，以 3x3 鄰域均值挑參數，
+    將該格套用於緊接之測試窗，把各測試窗接成單一樣本外序列。
+    效率 = 樣本外年化 Sharpe ÷ 各折「所選格本身」樣本內 Sharpe 平均（不是鄰域均值）。
+
+    判定順序（任一未過即 passed=False）：
+    insufficient_folds → weak_is_denominator（樣本內 Sharpe < min_is_sharpe，不算效率）
+    → negative_oos → low_oos_trades（交易筆數不足，效率只列為不可靠原始值）→ trade_count_unknown
+    → low_efficiency → oos_not_significant（單尾 t 檢定須過 Bonferroni 門檻 alpha / n_trials）→ pass。
+
+    n_trials 為必填：研究者至今嘗試過的策略／設定組合總數（含本次；應取自試驗帳本），
+    禁止以預設 1 掩蓋多重比較。
+    """
+    if isinstance(n_trials, bool) or not isinstance(n_trials, int) or n_trials < 1:
+        raise ValueError("n_trials 必須為 >= 1 的整數（取自試驗帳本之累計嘗試次數，含本次）。")
+    tr = int(train_periods)
+    te = int(test_periods)
+    if tr < 4 or te < 1:
+        raise ValueError("train_periods 至少 4 期、test_periods 至少 1 期。")
+
+    pos_mode = param_positions is not None
+    net_mode = param_net_returns_pct is not None
+    if pos_mode == net_mode:
+        raise ValueError("請擇一提供部位模式（forward_returns_pct＋param_positions）或淨報酬模式（param_net_returns_pct）。")
+
+    rets: list[float] = []
+    fee = 0.0
+    trades_grid: list[list[list[float]]] | None = None
+    if pos_mode:
+        if forward_returns_pct is None or isinstance(forward_returns_pct, (str, bytes)):
+            raise ValueError("部位模式必須提供 forward_returns_pct。")
+        if (
+            one_way_fee_pct is None
+            or isinstance(one_way_fee_pct, bool)
+            or not math.isfinite(float(one_way_fee_pct))
+            or float(one_way_fee_pct) < 0.0
+        ):
+            raise ValueError("部位模式必須傳入非負之真實單邊費率百分比 one_way_fee_pct。")
+        fee = float(one_way_fee_pct)
+        rets = _as_cell_grid([list(forward_returns_pct)], "forward_returns_pct")[0][0]
+        cells = _as_cell_grid(param_positions, "param_positions")
+    else:
+        cells = _as_cell_grid(param_net_returns_pct, "param_net_returns_pct")
+        if param_trade_counts is not None:
+            trades_grid = _as_cell_grid(param_trade_counts, "param_trade_counts")
+            if len(trades_grid) != len(cells) or len(trades_grid[0]) != len(cells[0]):
+                raise ValueError("param_trade_counts 網格形狀須與 param_net_returns_pct 一致。")
+        if (
+            isinstance(seam_switch_cost_pct, bool)
+            or not math.isfinite(float(seam_switch_cost_pct))
+            or float(seam_switch_cost_pct) < 0.0
+        ):
+            raise ValueError("seam_switch_cost_pct 必須為非負有限數值。")
+
+    n_rows = len(cells)
+    n_cols = len(cells[0])
+    T = len(cells[0][0])
+    for r in range(n_rows):
+        for c in range(n_cols):
+            if len(cells[r][c]) != T or (trades_grid is not None and len(trades_grid[r][c]) != T):
+                raise ValueError("網格內每格序列長度必須一致。")
+    if pos_mode and len(rets) != T:
+        raise ValueError(f"forward_returns_pct（{len(rets)}）與部位序列（{T}）長度不一致。")
+
+    r_vals = list(row_values) if row_values is not None else list(range(n_rows))
+    c_vals = list(col_values) if col_values is not None else list(range(n_cols))
+    if len(r_vals) != n_rows or len(c_vals) != n_cols:
+        raise ValueError(f"row_values／col_values 長度須與網格形狀 {n_rows}x{n_cols} 一致。")
+
+    ann_sqrt = math.sqrt(max(0.1, float(annualize_per_year)))
+    init_pos = float(initial_position)
+
+    def _cell_net(r: int, c: int, start: int, end: int, prev_pos: float | None) -> tuple[list[float], int]:
+        """回傳 [start, end) 之每期淨報酬與交易筆數；prev_pos=None 代表沿用該格自身前一期部位。"""
+        if pos_mode:
+            seq = cells[r][c]
+            prev = prev_pos if prev_pos is not None else (seq[start - 1] if start > 0 else init_pos)
+            out: list[float] = []
+            n_tr = 0
+            for t in range(start, end):
+                turn = abs(seq[t] - prev)
+                if turn > 1e-12:
+                    n_tr += 1
+                out.append(seq[t] * rets[t] - turn * fee)
+                prev = seq[t]
+            return out, n_tr
+        out = list(cells[r][c][start:end])
+        n_tr = round(sum(trades_grid[r][c][start:end])) if trades_grid is not None else 0
+        return out, n_tr
+
+    folds: list[dict[str, Any]] = []
+    oos_series: list[float] = []
+    oos_trades = 0
+    is_sharpes: list[float] = []
+    prev_choice: tuple[int, int] | None = None
+    held_pos: float | None = None
+    switches = 0
+    edge_picks = 0
+    start = tr
+    while start < T:
+        end = min(start + te, T)
+        is_start = 0 if anchored else start - tr
+        grid_scores: list[list[float | None]] = []
+        for r in range(n_rows):
+            row_s: list[float | None] = []
+            for c in range(n_cols):
+                is_net, _ = _cell_net(r, c, is_start, start, None)
+                row_s.append(_annualized_sharpe(is_net, ann_sqrt))
+            grid_scores.append(row_s)
+        pick = _select_by_neighborhood(grid_scores, min_valid_neighbors)
+        if pick is None:
+            # 本折無法選參：不產生樣本外紀錄（不湊數），接縫部位沿用前一折
+            folds.append({
+                "fold": len(folds) + 1,
+                "is_range": [is_start, start],
+                "oos_range": [start, end],
+                "chosen": None,
+                "skipped": "樣本內無有效格點可選（Sharpe 無法計算）",
+            })
+            start = end
+            continue
+        pr, pc, nb_mean, on_edge = pick
+        chosen_is = float(grid_scores[pr][pc] or 0.0)
+        switched = prev_choice is not None and prev_choice != (pr, pc)
+        seam_prev = held_pos if (pos_mode and held_pos is not None) else None
+        oos_net, n_tr = _cell_net(pr, pc, start, end, seam_prev)
+        if not pos_mode and switched and oos_net:
+            oos_net[0] -= float(seam_switch_cost_pct)
+        if pos_mode:
+            held_pos = cells[pr][pc][end - 1]
+        switches += 1 if switched else 0
+        edge_picks += 1 if on_edge else 0
+        oos_series.extend(oos_net)
+        oos_trades += n_tr
+        is_sharpes.append(chosen_is)
+        fold_oos_sh = _annualized_sharpe(oos_net, ann_sqrt)
+        folds.append({
+            "fold": len(folds) + 1,
+            "is_range": [is_start, start],
+            "oos_range": [start, end],
+            "chosen": {row_name: r_vals[pr], col_name: c_vals[pc]},
+            "chosen_is_sharpe": round(chosen_is, 4),
+            "neighborhood_mean_is_sharpe": round(nb_mean, 4),
+            "on_edge": on_edge,
+            "param_switched": switched,
+            "oos_sharpe": round(fold_oos_sh, 4) if fold_oos_sh is not None else None,
+            "oos_return_pct": round(sum(oos_net), 4),
+            "oos_trades": n_tr if (pos_mode or trades_grid is not None) else None,
+        })
+        prev_choice = (pr, pc)
+        start = end
+
+    valid_folds = len(is_sharpes)
+    n_oos = len(oos_series)
+    is_mean = (sum(is_sharpes) / valid_folds) if valid_folds else None
+    oos_sharpe = _annualized_sharpe(oos_series, ann_sqrt)
+    oos_mean = (sum(oos_series) / n_oos) if n_oos else None
+    mt = multiple_testing_risk(n_trials, alpha)
+    bonf_alpha = float(mt["bonferroni_alpha_exact"])
+
+    p_value: float | None = None
+    if n_oos >= 3 and oos_mean is not None:
+        sd = math.sqrt(max(0.0, sum((x - oos_mean) ** 2 for x in oos_series) / (n_oos - 1)))
+        if sd > 1e-12:
+            p_value = student_t_one_sided_p(oos_mean / (sd / math.sqrt(n_oos)), n_oos - 1)
+        else:
+            p_value = 0.0 if oos_mean > 0.0 else 1.0
+
+    efficiency_raw: float | None = None
+    if is_mean is not None and is_mean >= float(min_is_sharpe) and is_mean > 0.0 and oos_sharpe is not None:
+        efficiency_raw = oos_sharpe / is_mean
+    trade_floor = max(1, int(min_oos_trades))
+    trades_known = pos_mode or trades_grid is not None
+    fold_floor = max(1, int(min_folds))
+
+    warnings: list[str] = []
+    skipped = sum(1 for f in folds if f.get("chosen") is None)
+    if skipped:
+        warnings.append(f"{skipped} 折樣本內無有效格點可選，已略過（不產生樣本外紀錄）。")
+    if valid_folds and edge_picks:
+        warnings.append(f"{edge_picks}/{valid_folds} 折所選參數落在網格邊界，建議外擴掃描範圍後重跑。")
+    if not pos_mode and switches and float(seam_switch_cost_pct) == 0.0:
+        warnings.append(f"共換參數 {switches} 次但 seam_switch_cost_pct=0，接縫換手成本未計入，樣本外結果可能偏樂觀。")
+    if valid_folds >= 3 and switches >= valid_folds - 1:
+        warnings.append(f"{valid_folds} 折中換參數 {switches} 次，最佳參數極不穩定。")
+    if not trades_known:
+        warnings.append("未提供 param_trade_counts，無法驗證樣本外交易筆數下限。")
+    lag1 = _lag1_autocorrelation(oos_series) if n_oos >= 4 else None
+    if lag1 is not None and abs(lag1) >= 0.20:
+        warnings.append(f"樣本外每期報酬一階自相關 {lag1:+.2f}，t 檢定標準誤可能被低估。")
+
+    efficiency: float | None = None
+    if valid_folds < fold_floor:
+        status = "insufficient_folds"
+        summary = f"有效滾動折數僅 {valid_folds}（至少需 {fold_floor} 折），樣本外效率不具判讀價值。"
+    elif efficiency_raw is None:
+        status = "weak_is_denominator"
+        is_txt = f"{is_mean:.2f}" if is_mean is not None else "無法計算"
+        summary = (
+            f"各折所選格本身之樣本內 Sharpe 平均 {is_txt} 低於門檻 {float(min_is_sharpe):.2f}"
+            "（或樣本外 Sharpe 無法計算），弱分母下不計算效率。"
+        )
+    elif oos_mean is None or oos_mean <= 0.0:
+        status = "negative_oos"
+        efficiency = efficiency_raw
+        summary = (
+            f"樣本外每期平均淨報酬 {(oos_mean or 0.0):+.3f}% 未大於零（樣本外 Sharpe {oos_sharpe:.2f}），"
+            "滾動重選參數後沒有正向優勢。"
+        )
+    elif trades_known and oos_trades < trade_floor:
+        status = "low_oos_trades"
+        summary = f"樣本外僅 {oos_trades} 筆交易（下限 {trade_floor} 筆），原始效率 {efficiency_raw:.2f} 不可靠，不列為判讀結果。"
+    elif not trades_known:
+        status = "trade_count_unknown"
+        efficiency = efficiency_raw
+        summary = f"樣本外效率 {efficiency_raw:.2f}，但未提供交易筆數無法驗證下限 {trade_floor} 筆，暫不判定通過。"
+    elif efficiency_raw < float(min_efficiency):
+        status = "low_efficiency"
+        efficiency = efficiency_raw
+        summary = (
+            f"樣本外效率 {efficiency_raw:.2f}（樣本外 Sharpe {oos_sharpe:.2f} ÷ 樣本內 {is_mean:.2f}）"
+            f"低於門檻 {float(min_efficiency):.2f}，樣本內績效大幅衰退。"
+        )
+    elif p_value is None or p_value > bonf_alpha:
+        status = "oos_not_significant"
+        efficiency = efficiency_raw
+        p_txt = f"{p_value:.4g}" if p_value is not None else "無法計算"
+        summary = (
+            f"樣本外效率 {efficiency_raw:.2f} 達標，但樣本外單尾 p={p_txt}"
+            f" 未過 Bonferroni 門檻 {bonf_alpha:.4g}（累計試驗 {n_trials} 次）。"
+        )
+    else:
+        status = "pass"
+        efficiency = efficiency_raw
+        summary = (
+            f"通過滾動樣本外檢驗：{valid_folds} 折、樣本外 {n_oos} 期 {oos_trades} 筆交易，"
+            f"效率 {efficiency_raw:.2f}（樣本外 Sharpe {oos_sharpe:.2f} ÷ 樣本內 {is_mean:.2f}），"
+            f"單尾 p={p_value:.4g} <= Bonferroni {bonf_alpha:.4g}（累計試驗 {n_trials} 次）。"
+        )
+
+    return {
+        "status": status,
+        "passed": status == "pass",
+        "mode": "positions" if pos_mode else "net_returns",
+        "anchored": bool(anchored),
+        "grid_shape": [n_rows, n_cols],
+        "n_folds": valid_folds,
+        "min_folds": fold_floor,
+        "n_oos_periods": n_oos,
+        "oos_trades": oos_trades if trades_known else None,
+        "min_oos_trades": trade_floor,
+        "is_sharpe_mean": round(is_mean, 4) if is_mean is not None else None,
+        "oos_sharpe": round(oos_sharpe, 4) if oos_sharpe is not None else None,
+        "oos_mean_pct": round(oos_mean, 4) if oos_mean is not None else None,
+        "efficiency": round(efficiency, 4) if efficiency is not None else None,
+        "efficiency_raw_unreliable": (
+            round(efficiency_raw, 4) if status == "low_oos_trades" and efficiency_raw is not None else None
+        ),
+        "min_is_sharpe": float(min_is_sharpe),
+        "min_efficiency": float(min_efficiency),
+        # 保留 4 位有效數字（不用固定小數位），避免極小 p 值被捨入成 0 而失去與 Bonferroni 門檻比較的意義
+        "p_value_one_sided": float(f"{p_value:.4g}") if p_value is not None else None,
+        "n_trials": n_trials,
+        "multiple_testing": mt,
+        "param_switches": switches,
+        "edge_picks": edge_picks,
+        "oos_lag1_autocorr": round(lag1, 3) if lag1 is not None else None,
+        "folds": folds,
+        "warnings": warnings,
+        "summary": summary,
+    }

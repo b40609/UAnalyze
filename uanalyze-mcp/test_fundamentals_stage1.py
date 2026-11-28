@@ -335,4 +335,5 @@ with tempfile.TemporaryDirectory() as tmp:
           res_upd["market_only"] is True and res_upd["codes"] == 0 and st_empty.latest_date("revenue") == "2026-10")
 
 print(f"\nStage 1 離線測試完成：{passed} passed, {fails} failed")
-sys.exit(1 if fails else 0)
+if __name__ == "__main__":
+    sys.exit(1 if fails else 0)

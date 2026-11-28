@@ -5,7 +5,10 @@
 """
 from __future__ import annotations
 
+import contextlib
+import math
 import os
+import random
 import re
 import sys
 import tempfile
@@ -39,6 +42,7 @@ from holdings.stat_guard import (
     student_t_one_sided_p,
     student_t_two_sided_p,
     temporal_holdout_check,
+    walk_forward_efficiency,
 )
 from holdings.store import Store
 from holdings.win_security import (
@@ -492,6 +496,175 @@ def test_mcpt_and_param_plateau_2d():
     print("[PASS] 8. 固定部位 MCPT 與 2D 參數高原邊界檢查全數通過")
 
 
+@contextlib.contextmanager
+def _expect_raises(exc_types):
+    """純標準庫替代 pytest.raises：區塊內必須拋出指定例外。"""
+    try:
+        yield
+    except exc_types:
+        return
+    raise AssertionError(f"預期拋出 {exc_types}，但沒有拋出例外")
+
+
+def test_walk_forward_efficiency():
+    rng = random.Random(20261128)
+
+    # 1. 輸入防呆：n_trials 必填且不得為 0／布林；兩種模式必須擇一；部位模式必填費率
+    base_pos = [[1.0, 0.0] * 20] * 3
+    base_ret = [0.5, -0.5] * 20
+    for bad_trials in (0, True, 1.5):
+        with _expect_raises((ValueError, TypeError)):
+            walk_forward_efficiency(
+                n_trials=bad_trials, train_periods=10, test_periods=5,  # type: ignore[arg-type]
+                forward_returns_pct=base_ret, param_positions=base_pos, one_way_fee_pct=0.1,
+            )
+    with _expect_raises((ValueError, TypeError)):
+        walk_forward_efficiency(n_trials=1, train_periods=10, test_periods=5)
+    with _expect_raises((ValueError, TypeError)):
+        walk_forward_efficiency(
+            n_trials=1, train_periods=10, test_periods=5,
+            forward_returns_pct=base_ret, param_positions=base_pos, param_net_returns_pct=base_pos,
+            one_way_fee_pct=0.1,
+        )
+    with _expect_raises((ValueError, TypeError)):
+        walk_forward_efficiency(
+            n_trials=1, train_periods=10, test_periods=5,
+            forward_returns_pct=base_ret, param_positions=base_pos, one_way_fee_pct=None,
+        )
+    with _expect_raises((ValueError, TypeError)):
+        walk_forward_efficiency(
+            n_trials=1, train_periods=10, test_periods=5,
+            forward_returns_pct=base_ret[:-1], param_positions=base_pos, one_way_fee_pct=0.1,
+        )
+
+    # 2. 真實擇時優勢（部位模式，1D 5 格，中間格訊號最乾淨）：應通過並選中內部格
+    T = 1000
+    sig = [1.0 if rng.random() < 0.5 else 0.0 for _ in range(T)]
+    rets = [(0.4 if s > 0 else -0.4) + rng.gauss(0.0, 1.0) for s in sig]
+    flip_p = [0.40, 0.20, 0.05, 0.20, 0.40]
+    cells = [[(1.0 - s) if rng.random() < fp else s for s in sig] for fp in flip_p]
+    res_ok = walk_forward_efficiency(
+        n_trials=5, train_periods=250, test_periods=50,
+        forward_returns_pct=rets, param_positions=cells, one_way_fee_pct=0.05,
+        row_name="unused", col_name="flip", col_values=flip_p,
+    )
+    assert res_ok["status"] == "pass" and res_ok["passed"] is True, res_ok["summary"]
+    assert res_ok["n_folds"] == 15 and res_ok["n_oos_periods"] == 750
+    assert res_ok["oos_trades"] >= 30 and res_ok["efficiency"] is not None and res_ok["efficiency"] >= 0.5
+    assert all(f["chosen"]["flip"] == 0.05 for f in res_ok["folds"]), [f["chosen"] for f in res_ok["folds"]]
+    assert res_ok["multiple_testing"]["strategies_compared"] == 5
+    # 報告用「該格本身」的樣本內 Sharpe，而不是鄰域均值（中間格最高，鄰域均值被兩側拉低）
+    f0 = res_ok["folds"][0]
+    assert f0["chosen_is_sharpe"] > f0["neighborhood_mean_is_sharpe"]
+
+    # 3. Bonferroni：同一份結果，累計試驗次數大到門檻低於 p 值時必須改判 oos_not_significant
+    p_ok = res_ok["p_value_one_sided"]
+    assert p_ok is not None and p_ok > 0.0
+    huge_trials = math.ceil(0.05 / p_ok) * 10
+    res_bonf = walk_forward_efficiency(
+        n_trials=huge_trials, train_periods=250, test_periods=50,
+        forward_returns_pct=rets, param_positions=cells, one_way_fee_pct=0.05,
+    )
+    assert res_bonf["status"] == "oos_not_significant" and res_bonf["passed"] is False, res_bonf["summary"]
+    assert res_bonf["efficiency"] == res_ok["efficiency"]
+
+    # 4. 純雜訊：部位與報酬無關，不得通過
+    noise_r = [rng.gauss(0.0, 1.0) for _ in range(T)]
+    noise_cells = [[1.0 if rng.random() < 0.5 else 0.0 for _ in range(T)] for _ in range(5)]
+    res_noise = walk_forward_efficiency(
+        n_trials=5, train_periods=250, test_periods=50,
+        forward_returns_pct=noise_r, param_positions=noise_cells, one_way_fee_pct=0.05,
+    )
+    assert res_noise["passed"] is False, res_noise["summary"]
+
+    # 5. 樣本外交易筆數下限（重現 Blave 8 筆仍報效率的缺陷）：部位每 60 期才換一次
+    T2 = 600
+    regime = [1.0 if (t // 60) % 2 == 0 else 0.0 for t in range(T2)]
+    r2 = [(0.3 if g > 0 else -0.3) + rng.gauss(0.0, 0.5) for g in regime]
+    lag_cells = [[regime[max(0, t - lag)] for t in range(T2)] for lag in (0, 1, 2)]
+    res_few = walk_forward_efficiency(
+        n_trials=1, train_periods=200, test_periods=100,
+        forward_returns_pct=r2, param_positions=lag_cells, one_way_fee_pct=0.05,
+    )
+    assert res_few["status"] == "low_oos_trades" and res_few["passed"] is False, res_few["summary"]
+    assert res_few["oos_trades"] < 30 and res_few["efficiency"] is None
+    assert res_few["efficiency_raw_unreliable"] is not None
+
+    # 6. 弱分母：所有格樣本內 Sharpe 低於 0.25 時不計算效率（確定性序列）
+    weak = [[1.0, -0.99] * 150, [1.0, -1.0] * 150, [1.0, -1.01] * 150]
+    res_weak = walk_forward_efficiency(
+        n_trials=1, train_periods=100, test_periods=50,
+        param_net_returns_pct=weak, param_trade_counts=[[5.0] * 300] * 3,
+    )
+    assert res_weak["status"] == "weak_is_denominator" and res_weak["efficiency"] is None, res_weak["summary"]
+
+    # 7. 折數不足：只能切出 1 折
+    res_short = walk_forward_efficiency(
+        n_trials=1, train_periods=250, test_periods=50,
+        forward_returns_pct=rets[:300], param_positions=[c[:300] for c in cells], one_way_fee_pct=0.05,
+    )
+    assert res_short["status"] == "insufficient_folds" and res_short["n_folds"] == 1
+
+    # 8. 淨報酬模式接縫成本：最佳格前後半段互換，換參數時扣接縫成本，且成本為 0 時必須警示
+    half = 300
+    good = [1.2, 0.8] * (half // 2)
+    bad = [-0.8, -1.2] * (half // 2)
+    seam_grid = [good + bad, [0.1, -0.1] * half, bad + good]
+    seam_trades = [[3.0] * (2 * half)] * 3
+    kw = {
+        "n_trials": 1, "train_periods": 100, "test_periods": 50,
+        "param_net_returns_pct": seam_grid, "param_trade_counts": seam_trades,
+    }
+    res_seam0 = walk_forward_efficiency(**kw)
+    res_seam1 = walk_forward_efficiency(**kw, seam_switch_cost_pct=0.5)
+    assert res_seam0["param_switches"] >= 1
+    assert any("seam_switch_cost_pct=0" in w for w in res_seam0["warnings"])
+    expect_drop = res_seam0["param_switches"] * 0.5 / res_seam0["n_oos_periods"]
+    assert abs((res_seam0["oos_mean_pct"] - res_seam1["oos_mean_pct"]) - expect_drop) < 1e-3
+    assert res_seam0["edge_picks"] >= 1 and any("網格邊界" in w for w in res_seam0["warnings"])
+
+    # 9. 部位模式接縫不歸零：換參數當期的換手成本依前一折實際持倉計入
+    #    格 0 全程持有 +1、格 2 全程持有 -1；前半段多頭、後半段空頭，換參數那一期換手 2 單位
+    up = [0.6, 0.4] * 100
+    dn = [-0.6, -0.4] * 100
+    pos_r = up + dn
+    pos_grid = [[1.0] * 400, [0.0] * 400, [-1.0] * 400]
+    res_pos = walk_forward_efficiency(
+        n_trials=1, train_periods=100, test_periods=50,
+        forward_returns_pct=pos_r, param_positions=pos_grid, one_way_fee_pct=0.3, min_oos_trades=1,
+    )
+    switched = [f for f in res_pos["folds"] if f.get("param_switched")]
+    assert switched and all(f["oos_trades"] == 1 for f in switched), res_pos["folds"]
+    assert res_pos["oos_trades"] == len(switched)
+
+    # 10. 2D 網格（3x3，中心最佳）＋ anchored 擴張窗：參數名稱帶入每折紀錄
+    T3 = 400
+    grid2d = []
+    for r in range(3):
+        row = []
+        for c in range(3):
+            edge = 0.3 - 0.1 * (abs(r - 1) + abs(c - 1))
+            row.append([edge + rng.gauss(0.0, 1.0) for _ in range(T3)])
+        grid2d.append(row)
+    res_2d = walk_forward_efficiency(
+        n_trials=9, train_periods=100, test_periods=50, anchored=True,
+        param_net_returns_pct=grid2d, param_trade_counts=[[[2.0] * T3] * 3] * 3, seam_switch_cost_pct=0.1,
+        row_values=[5, 10, 20], col_values=[0.5, 1.0, 2.0], row_name="lookback", col_name="z",
+    )
+    assert res_2d["grid_shape"] == [3, 3] and res_2d["anchored"] is True
+    assert all(f["is_range"][0] == 0 for f in res_2d["folds"])
+    assert all(set(f["chosen"]) == {"lookback", "z"} for f in res_2d["folds"])
+
+    # 合規零禁語零 LaTeX
+    for res in (res_ok, res_bonf, res_noise, res_few, res_weak, res_short, res_seam0, res_2d):
+        for txt in [res["summary"], *res["warnings"]]:
+            for w in BANNED_PHRASES + SYCOPHANCY_PHRASES:
+                assert w not in txt, f"walk_forward_efficiency 摘要含禁語：{w}"
+            for tok in ("$$", "\\frac", "\\times", "\\sigma", "\\alpha"):
+                assert tok not in txt, f"walk_forward_efficiency 摘要含 LaTeX：{tok}"
+    print("[PASS] 9. 滾動重選參數樣本外效率（鄰域選參、該格報告、弱分母、交易筆數下限、Bonferroni）全數通過")
+
+
 def main() -> int:
     test_stat_guard_mathematics()
     test_factor_lab_costs_0050_gates_and_actual_filing()
@@ -501,7 +674,8 @@ def main() -> int:
     test_paper_expectancy_alerts()
     test_mobile_css_contract_and_mit_notices()
     test_mcpt_and_param_plateau_2d()
-    print("\nALL 8 OPTION-C GUARD TESTS PASSED!")
+    test_walk_forward_efficiency()
+    print("\nALL 9 OPTION-C GUARD TESTS PASSED!")
     return 0
 
 
