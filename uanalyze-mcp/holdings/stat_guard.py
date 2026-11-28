@@ -1489,3 +1489,601 @@ def walk_forward_efficiency(
         "warnings": warnings,
         "summary": summary,
     }
+
+
+# ── 十、多重比較與回測過擬合控制（2026-11-29，純標準庫自寫） ─────────────────
+# 方法出處（只依論文與通行公式實作，未匯入也未照抄任何 GPL／AGPL 程式碼）：
+# - 平穩區塊自助法：Politis & Romano (1994) The Stationary Bootstrap。
+# - 逐步多重檢定 StepM：Romano & Wolf (2005) Stepwise Multiple Testing as Formalized Data Snooping；
+#   調整後 p 值算法依 Romano & Wolf (2016) Efficient computation of adjusted p-values for
+#   resampling-based stepdown multiple testing。
+# - 回測過擬合機率 PBO（CSCV）：Bailey, Borwein, López de Prado & Zhu (2017)
+#   The Probability of Backtest Overfitting。
+# - 機率夏普、最短績效紀錄長度 MinTRL：Bailey & López de Prado (2012) The Sharpe Ratio Efficient Frontier。
+# - Deflated Sharpe 與相依試驗的有效試驗數近似：Bailey & López de Prado (2014) The Deflated Sharpe Ratio。
+# - 打亂代號安慰劑：做法借鏡 homuchen.com 2026 台股 AI 選股實測文（把代號隨機打亂量假訊號放行率）。
+# 重要：這一組函式的輸入都是「非重疊期間的組合報酬（或對基準的超額報酬）序列」，不是同期多檔個股。
+
+_EULER_GAMMA = 0.5772156649015329
+
+
+def stationary_bootstrap_indices(n: int, mean_block: float, rng: random.Random) -> list[int]:
+    """平穩區塊自助法的一組重抽索引（長度 n）：區塊長度服從幾何分配（平均 mean_block），尾端環狀接回開頭。"""
+    if n <= 0:
+        return []
+    p = 1.0 / max(1.0, float(mean_block))
+    idx: list[int] = []
+    i = rng.randrange(n)
+    for _ in range(n):
+        idx.append(i)
+        i = rng.randrange(n) if rng.random() < p else (i + 1) % n
+    return idx
+
+
+def _split_leading_none(col: Sequence[float | int | None], name: str) -> tuple[int, list[float]]:
+    """回傳（開頭連續 None 的個數, 其後的有限數值序列）；中段出現 None 或非有限值就報錯。"""
+    start = 0
+    n = len(col)
+    while start < n and col[start] is None:
+        start += 1
+    vals: list[float] = []
+    for t in range(start, n):
+        v = col[t]
+        if v is None or isinstance(v, bool) or not math.isfinite(float(v)):
+            raise ValueError(f"{name} 第 {t} 期為空值或非有限數值；只允許開頭連續缺值（較晚才有資料）。")
+        vals.append(float(v))
+    return start, vals
+
+
+def romano_wolf_stepm(
+    columns: Sequence[Sequence[float | int | None]],
+    *,
+    labels: Sequence[str] | None = None,
+    alpha: float = 0.05,
+    n_boot: int = 2000,
+    mean_block: float | None = None,
+    min_obs: int = 8,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Romano-Wolf StepM：同時檢定 K 個策略「平均超額報酬 > 0」，控制整族錯誤率（FWER）並保留策略間相關性。
+
+    columns：K 條等長（T 期）的超額報酬序列（策略淨報酬 − 基準報酬，同一組期間對齊）。
+             允許開頭連續 None（該策略較晚才有資料）；統計量只用該策略可得的期數。
+    做法：
+    1. 以平穩區塊自助法對「期別」重抽（同一期的 K 個策略一起抽，保留橫斷面相關與短期自相關）。
+    2. 檢定統計量 t_k = 平均 ÷（標準差 ÷ √期數）；虛無分配在每次重抽內自行標準化：
+       t*_k = （自助平均 − 原始平均）÷（該次重抽的標準差 ÷ √該次可得期數）。
+       （不在重抽內重算標準差的版本，在 48 期 x 700 策略的全虛無模擬下整族錯誤率偏高，故採此版。）
+    3. 由 t 最大的策略往下逐步檢定：第 j 步只對「尚未被拒絕」的策略取每次自助的最大 t*，
+       調整後 p 值 = max(前一步的調整後 p, (1 + 該最大值 >= t_j 的次數) ÷ (B + 1))。
+    可得期數少於 min_obs 或序列無變異的策略不納入檢定（列在 excluded，不算通過）。
+    """
+    k_all = len(columns)
+    if k_all == 0:
+        raise ValueError("columns 不可為空。")
+    t_len = len(columns[0])
+    if any(len(c) != t_len for c in columns):
+        raise ValueError("columns 每條序列長度必須一致（以 None 補齊開頭缺值）。")
+    if not (0.0 < float(alpha) < 1.0):
+        raise ValueError("alpha 必須介於 0 與 1 之間。")
+    b_n = int(n_boot)
+    if b_n < 100:
+        raise ValueError("n_boot 至少 100。")
+    names = [str(x) for x in labels] if labels is not None else [str(i) for i in range(k_all)]
+    if len(names) != k_all:
+        raise ValueError("labels 長度須與 columns 相同。")
+
+    starts: list[int] = []
+    data: list[list[float]] = []
+    sq: list[list[float]] = []
+    means: list[float] = []
+    sds: list[float] = []
+    usable: list[int] = []
+    excluded: list[dict[str, Any]] = []
+    for k, col in enumerate(columns):
+        st, vals = _split_leading_none(col, f"columns[{k}]")
+        starts.append(st)
+        data.append([0.0] * st + vals)
+        sq.append([0.0] * st + [v * v for v in vals])
+        n = len(vals)
+        m = sum(vals) / n if n else 0.0
+        sd = math.sqrt(sum((v - m) ** 2 for v in vals) / (n - 1)) if n >= 2 else 0.0
+        means.append(m)
+        sds.append(sd)
+        if n < int(min_obs):
+            excluded.append({"label": names[k], "reason": f"可得期數 {n} 少於 {int(min_obs)}"})
+        elif sd <= 1e-12:
+            excluded.append({"label": names[k], "reason": "序列無變異，無法計算檢定統計量"})
+        else:
+            usable.append(k)
+    blk = float(mean_block) if mean_block is not None else max(1.0, t_len ** (1.0 / 3.0))
+    base: dict[str, Any] = {
+        "method": "romano_wolf_stepm_stationary_bootstrap",
+        "alpha": float(alpha), "n_boot": b_n, "mean_block": round(blk, 3), "n_periods": t_len,
+        "n_hypotheses": 0, "n_rejected": 0, "rejected": [], "results": [], "excluded": excluded,
+        "single_step_critical_t": None,
+    }
+    if not usable or t_len < int(min_obs):
+        base["summary"] = "沒有可得期數足夠的策略，未進行檢定。"
+        return base
+
+    t_stat = {k: means[k] / (sds[k] / math.sqrt(t_len - starts[k])) for k in usable}
+    order = sorted(usable, key=lambda k: (-t_stat[k], names[k]))
+    n_o = len(order)
+    o_x = [data[k] for k in order]
+    o_x2 = [sq[k] for k in order]
+    o_start = [starts[k] for k in order]
+    o_mean = [means[k] for k in order]
+    o_t = [t_stat[k] for k in order]
+    rng = random.Random(seed)
+    # 每次重抽先算各期被抽中的次數 c[t]；策略 k 的自助平均 = Σ c·x ÷ n*、自助變異數由 Σ c·x² 得出（n* 為可得期被抽中的總次數）。
+    # 再由排序最後一名往前取累積最大值（= 第 j 步「尚未拒絕」集合的最大 t*）。
+    exceed = [0] * n_o
+    max_all: list[float] = []
+    for _b in range(b_n):
+        counts = [0] * t_len
+        for i in stationary_bootstrap_indices(t_len, blk, rng):
+            counts[i] += 1
+        suffix = [0] * (t_len + 1)
+        for t in range(t_len - 1, -1, -1):
+            suffix[t] = suffix[t + 1] + counts[t]
+        nz = [(t, c) for t, c in enumerate(counts) if c]
+        run = -math.inf
+        for pos in range(n_o - 1, -1, -1):
+            st = o_start[pos]
+            n_av = suffix[st]
+            tb = 0.0  # 幾乎沒抽到可得期或重抽樣本無變異：該次 t* 以 0 計
+            if n_av >= 3:
+                xk, x2k = o_x[pos], o_x2[pos]
+                s1 = s2 = 0.0
+                if st:
+                    for t, c in nz:
+                        if t >= st:
+                            s1 += c * xk[t]
+                            s2 += c * x2k[t]
+                else:
+                    for t, c in nz:
+                        s1 += c * xk[t]
+                        s2 += c * x2k[t]
+                mb = s1 / n_av
+                var = (s2 - n_av * mb * mb) / (n_av - 1)
+                if var > 1e-18:
+                    tb = (mb - o_mean[pos]) / math.sqrt(var / n_av)
+            run = max(run, tb)
+            if run >= o_t[pos]:
+                exceed[pos] += 1
+        max_all.append(run)
+    results: list[dict[str, Any]] = []
+    p_prev = 0.0
+    for pos, k in enumerate(order):
+        p_raw = (1 + exceed[pos]) / (b_n + 1)
+        p_adj = max(p_prev, p_raw)
+        p_prev = p_adj
+        results.append({
+            "label": names[k], "n_obs": t_len - starts[k], "mean": round(means[k], 6),
+            "sd": round(sds[k], 6), "t_stat": round(t_stat[k], 4),
+            "p_adjusted": round(p_adj, 5), "rejected": bool(p_adj <= float(alpha)),
+        })
+    rejected = [r["label"] for r in results if r["rejected"]]
+    crit = quantile_r7(max_all, 1.0 - float(alpha))
+    base.update({
+        "n_hypotheses": n_o, "n_rejected": len(rejected), "rejected": rejected, "results": results,
+        "excluded": excluded, "single_step_critical_t": round(crit, 4) if crit is not None else None,
+        "summary": (
+            f"StepM（平穩區塊自助 {b_n} 次、平均區塊 {blk:.1f} 期）同時檢定 {n_o} 個策略，"
+            f"整族錯誤率 {float(alpha):g} 下拒絕「平均超額 <= 0」的有 {len(rejected)} 個。"
+        ),
+    })
+    return base
+
+
+def _rank_average(values: Sequence[float]) -> list[float]:
+    """由小到大的平均名次（1 起算；同分取平均）。"""
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    ranks = [0.0] * len(values)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and values[order[j + 1]] == values[order[i]]:
+            j += 1
+        r = (i + j) / 2.0 + 1.0
+        for q in range(i, j + 1):
+            ranks[order[q]] = r
+        i = j + 1
+    return ranks
+
+
+def pbo_cscv(
+    columns: Sequence[Sequence[float | int]],
+    *,
+    n_splits: int = 8,
+    metric: str = "sharpe",
+    labels: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """回測過擬合機率 PBO（組合對稱交叉驗證 CSCV）。
+
+    columns：K 條等長（T 期）的每期報酬（或對基準超額）序列，不可有缺值。
+    做法：把 T 期依時間切成 S 段（S 為偶數；除不盡時捨去最早的零頭），列舉所有「取 S/2 段當樣本內、其餘當樣本外」
+    的組合；每個組合在樣本內挑績效最好的策略，看它在樣本外的相對名次 w（0～1，1 為最好），
+    取 logit = ln(w ÷ (1 − w))。PBO = logit <= 0（樣本外落在後半）的組合比例。
+    metric："sharpe"（平均 ÷ 標準差）或 "mean"（平均）。
+    """
+    k_n = len(columns)
+    if k_n < 2:
+        raise ValueError("PBO 至少需要 2 個策略。")
+    t_len = len(columns[0])
+    s_n = int(n_splits)
+    if s_n < 2 or s_n % 2 != 0:
+        raise ValueError("n_splits 必須是 >= 2 的偶數。")
+    if metric not in ("sharpe", "mean"):
+        raise ValueError("metric 只支援 sharpe 或 mean。")
+    cols: list[list[float]] = []
+    for k, col in enumerate(columns):
+        if len(col) != t_len:
+            raise ValueError("columns 每條序列長度必須一致。")
+        st, vals = _split_leading_none(col, f"columns[{k}]")
+        if st:
+            raise ValueError("PBO 的矩陣不可有缺值；請先裁到所有策略都有資料的期間。")
+        cols.append(vals)
+    blk = t_len // s_n
+    if blk < 2:
+        raise ValueError(f"每段至少要 2 期：T={t_len}、S={s_n} 不足。")
+    drop = t_len - blk * s_n
+    # 每段每個策略的（和、平方和）
+    sums = [[0.0] * k_n for _ in range(s_n)]
+    sqs = [[0.0] * k_n for _ in range(s_n)]
+    for k in range(k_n):
+        xk = cols[k]
+        for s in range(s_n):
+            seg = xk[drop + s * blk: drop + (s + 1) * blk]
+            sums[s][k] = sum(seg)
+            sqs[s][k] = sum(v * v for v in seg)
+    half_n = blk * (s_n // 2)
+
+    def _perf(blocks: tuple[int, ...]) -> list[float]:
+        out: list[float] = []
+        for k in range(k_n):
+            sm = sum(sums[s][k] for s in blocks)
+            mean = sm / half_n
+            if metric == "mean":
+                out.append(mean)
+                continue
+            var = (sum(sqs[s][k] for s in blocks) - half_n * mean * mean) / (half_n - 1)
+            sd = math.sqrt(var) if var > 1e-18 else 0.0
+            out.append(mean / sd if sd > 0.0 else 0.0)
+        return out
+
+    import itertools as _it
+
+    all_blocks = tuple(range(s_n))
+    logits: list[float] = []
+    is_best: list[float] = []
+    oos_of_best: list[float] = []
+    chosen_count: dict[int, int] = {}
+    for combo in _it.combinations(all_blocks, s_n // 2):
+        rest = tuple(s for s in all_blocks if s not in combo)
+        p_is = _perf(combo)
+        p_oos = _perf(rest)
+        best = max(range(k_n), key=lambda k: (p_is[k], -k))
+        rank = _rank_average(p_oos)[best]
+        w = rank / (k_n + 1.0)
+        logits.append(math.log(w / (1.0 - w)))
+        is_best.append(p_is[best])
+        oos_of_best.append(p_oos[best])
+        chosen_count[best] = chosen_count.get(best, 0) + 1
+    n_c = len(logits)
+    pbo = sum(1 for v in logits if v <= 0.0) / n_c
+    # 績效衰退：樣本外績效對樣本內績效的最小平方法斜率
+    mx, my = sum(is_best) / n_c, sum(oos_of_best) / n_c
+    sxx = sum((x - mx) ** 2 for x in is_best)
+    slope = (sum((x - mx) * (y - my) for x, y in zip(is_best, oos_of_best, strict=True)) / sxx) if sxx > 1e-18 else None
+    names = [str(x) for x in labels] if labels is not None else [str(i) for i in range(k_n)]
+    top = sorted(chosen_count.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    loss_share = sum(1 for v in oos_of_best if v < 0.0) / n_c
+    return {
+        "method": "cscv_pbo",
+        "metric": metric,
+        "n_strategies": k_n,
+        "n_periods_used": blk * s_n,
+        "n_periods_dropped": drop,
+        "n_splits": s_n,
+        "n_combinations": n_c,
+        "pbo": round(pbo, 4),
+        "median_logit": round(quantile_r7(logits, 0.5) or 0.0, 4),
+        "prob_oos_loss": round(loss_share, 4),
+        "degradation_slope": round(slope, 4) if slope is not None else None,
+        "mean_is_best": round(mx, 4),
+        "mean_oos_of_is_best": round(my, 4),
+        "most_selected_in_sample": [{"label": names[k], "times": c} for k, c in top],
+        "summary": (
+            f"CSCV：{k_n} 個策略、{blk * s_n} 期切 {s_n} 段共 {n_c} 種組合；樣本內最佳者在樣本外落到後半的比例"
+            f"（PBO）為 {pbo:.1%}，其樣本外績效為負的比例 {loss_share:.1%}。"
+        ),
+    }
+
+
+def effective_number_of_trials(
+    columns: Sequence[Sequence[float | int | None]],
+    *,
+    min_overlap: int = 8,
+) -> dict[str, Any]:
+    """依報酬相關性估計「有效獨立試驗數」（供 Deflated Sharpe 使用），回傳兩種估計與保守值。
+
+    1. 平均相關法：N_eff = ρ̄ + (1 − ρ̄) × N（Bailey & López de Prado 2014；ρ̄ 為兩兩相關係數的平均，負值以 0 計）。
+    2. 參與比：N_eff = N² ÷ Σ_ij ρ_ij²（等於相關矩陣特徵值的 (Σλ)² ÷ Σλ²，不需做特徵分解）。
+    重疊期數少於 min_overlap 或其中一條無變異的配對，相關係數以 0 計（當成獨立，偏保守）。
+    conservative 取兩者較大者（試驗數估得多，Deflated Sharpe 的門檻就高）。
+    """
+    k_n = len(columns)
+    if k_n == 0:
+        raise ValueError("columns 不可為空。")
+    t_len = len(columns[0])
+    starts: list[int] = []
+    data: list[list[float]] = []
+    for k, col in enumerate(columns):
+        if len(col) != t_len:
+            raise ValueError("columns 每條序列長度必須一致。")
+        st, vals = _split_leading_none(col, f"columns[{k}]")
+        starts.append(st)
+        data.append([0.0] * st + vals)
+    if k_n == 1:
+        return {"n_trials": 1, "avg_corr": None, "n_eff_avg_corr": 1.0, "n_eff_participation": 1.0,
+                "conservative": 1.0, "pairs_low_overlap": 0}
+
+    # 同一個起點的欄位先各自標準化（整段），配對時直接內積；起點不同的配對在重疊期間重算
+    z: list[list[float] | None] = []
+    for k in range(k_n):
+        seg = data[k][starts[k]:]
+        n = len(seg)
+        if n < int(min_overlap):
+            z.append(None)
+            continue
+        m = sum(seg) / n
+        sd = math.sqrt(sum((v - m) ** 2 for v in seg) / (n - 1))
+        z.append([(v - m) / sd for v in seg] if sd > 1e-12 else None)
+    from operator import mul as _mul
+
+    sum_r = 0.0
+    sum_r2 = 0.0
+    low = 0
+    n_pairs = 0
+    for i in range(k_n):
+        zi = z[i]
+        for j in range(i + 1, k_n):
+            n_pairs += 1
+            zj = z[j]
+            r = 0.0
+            if zi is None or zj is None:
+                low += 1
+            elif starts[i] == starts[j]:
+                r = sum(map(_mul, zi, zj)) / (len(zi) - 1)
+            else:
+                st = max(starts[i], starts[j])
+                a, b = data[i][st:], data[j][st:]
+                n = len(a)
+                if n < int(min_overlap):
+                    low += 1
+                else:
+                    ma, mb = sum(a) / n, sum(b) / n
+                    va = sum((v - ma) ** 2 for v in a)
+                    vb = sum((v - mb) ** 2 for v in b)
+                    if va > 1e-18 and vb > 1e-18:
+                        r = sum((x - ma) * (y - mb) for x, y in zip(a, b, strict=True)) / math.sqrt(va * vb)
+                    else:
+                        low += 1
+            r = max(-1.0, min(1.0, r))
+            sum_r += r
+            sum_r2 += r * r
+    avg = sum_r / n_pairs
+    n_avg = max(1.0, min(float(k_n), max(0.0, avg) + (1.0 - max(0.0, avg)) * k_n))
+    n_part = max(1.0, min(float(k_n), (k_n * k_n) / (k_n + 2.0 * sum_r2)))
+    return {
+        "n_trials": k_n,
+        "avg_corr": round(avg, 4),
+        "n_eff_avg_corr": round(n_avg, 2),
+        "n_eff_participation": round(n_part, 2),
+        "conservative": round(max(n_avg, n_part), 2),
+        "pairs_low_overlap": low,
+    }
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * math.erfc(-x / math.sqrt(2.0))
+
+
+def _norm_inv(p: float) -> float:
+    from statistics import NormalDist
+
+    return NormalDist().inv_cdf(min(1.0 - 1e-12, max(1e-12, p)))
+
+
+def sample_moments(values: Sequence[float | int | None]) -> dict[str, Any]:
+    """樣本數、平均、標準差（n−1）、每期夏普、偏態與峰度（常態 = 3；母體動差估計）。"""
+    xs = _clean_finite(values)
+    n = len(xs)
+    if n < 2:
+        return {"n": n, "mean": xs[0] if xs else None, "sd": None, "sharpe": None, "skew": 0.0, "kurt": 3.0}
+    m = sum(xs) / n
+    var = sum((x - m) ** 2 for x in xs) / (n - 1)
+    sd = math.sqrt(var)
+    if sd <= 1e-12:
+        return {"n": n, "mean": m, "sd": 0.0, "sharpe": None, "skew": 0.0, "kurt": 3.0}
+    m2 = sum((x - m) ** 2 for x in xs) / n
+    m3 = sum((x - m) ** 3 for x in xs) / n
+    m4 = sum((x - m) ** 4 for x in xs) / n
+    return {"n": n, "mean": m, "sd": sd, "sharpe": m / sd, "skew": m3 / (m2 ** 1.5), "kurt": m4 / (m2 * m2)}
+
+
+def probabilistic_sharpe_ratio(
+    sharpe: float,
+    n_obs: int,
+    *,
+    sharpe_benchmark: float = 0.0,
+    skew: float = 0.0,
+    kurt: float = 3.0,
+) -> float | None:
+    """機率夏普 PSR：真實夏普高於 sharpe_benchmark 的機率（夏普皆為「每期」值，不年化；kurt 為非超額峰度）。"""
+    if n_obs < 2:
+        return None
+    denom = 1.0 - skew * sharpe + (kurt - 1.0) / 4.0 * sharpe * sharpe
+    if denom <= 0.0:
+        return None
+    return _norm_cdf((sharpe - sharpe_benchmark) * math.sqrt(n_obs - 1.0) / math.sqrt(denom))
+
+
+def expected_max_sharpe(n_trials: float, sharpe_std: float) -> float:
+    """N 個獨立試驗（真實夏普皆為 0）中最大樣本夏普的期望值；sharpe_std 為各試驗樣本夏普的標準差（同單位）。"""
+    n = float(n_trials)
+    if n <= 1.0 or sharpe_std <= 0.0:
+        return 0.0
+    return sharpe_std * (
+        (1.0 - _EULER_GAMMA) * _norm_inv(1.0 - 1.0 / n) + _EULER_GAMMA * _norm_inv(1.0 - 1.0 / (n * math.e))
+    )
+
+
+def deflated_sharpe_ratio(
+    returns: Sequence[float | int | None],
+    *,
+    n_trials: float,
+    sharpe_std: float,
+) -> dict[str, Any]:
+    """Deflated Sharpe：扣掉「試了 n_trials 組挑最好」的選擇偏誤後，真實每期夏普仍大於 0 的機率。
+
+    returns：單一策略的每期報酬（或對基準的超額報酬）；
+    n_trials：有效獨立試驗數（建議取 effective_number_of_trials 的 conservative）；
+    sharpe_std：所有試驗「每期夏普」的橫斷面標準差（單位須與 returns 的頻率一致）。
+    """
+    mo = sample_moments(returns)
+    if mo["sharpe"] is None or mo["n"] < 3:
+        return {"n_obs": mo["n"], "sharpe": None, "sharpe_threshold": None, "dsr": None, "psr_vs_zero": None,
+                "n_trials": float(n_trials), "note": "期數不足或序列無變異，無法計算。"}
+    sr0 = expected_max_sharpe(n_trials, sharpe_std)
+    dsr = probabilistic_sharpe_ratio(mo["sharpe"], mo["n"], sharpe_benchmark=sr0, skew=mo["skew"], kurt=mo["kurt"])
+    psr = probabilistic_sharpe_ratio(mo["sharpe"], mo["n"], sharpe_benchmark=0.0, skew=mo["skew"], kurt=mo["kurt"])
+    return {
+        "n_obs": mo["n"],
+        "sharpe": round(mo["sharpe"], 5),
+        "skew": round(mo["skew"], 4),
+        "kurt": round(mo["kurt"], 4),
+        "n_trials": round(float(n_trials), 2),
+        "sharpe_std_across_trials": round(float(sharpe_std), 5),
+        "sharpe_threshold": round(sr0, 5),
+        "dsr": round(dsr, 5) if dsr is not None else None,
+        "psr_vs_zero": round(psr, 5) if psr is not None else None,
+    }
+
+
+def min_track_record_length(
+    sharpe: float,
+    *,
+    sharpe_benchmark: float = 0.0,
+    skew: float = 0.0,
+    kurt: float = 3.0,
+    prob: float = 0.95,
+) -> float | None:
+    """最短績效紀錄長度 MinTRL（期數）：要以 prob 的信心宣稱真實每期夏普高於 sharpe_benchmark，至少需要幾期。
+
+    公式：MinTRL = 1 + (1 − skew × SR + (kurt − 1) ÷ 4 × SR²) × (Z_prob ÷ (SR − SR_benchmark))²。
+    觀察到的夏普不高於基準時無解，回傳 None。
+    """
+    if not (0.5 < float(prob) < 1.0):
+        raise ValueError("prob 必須介於 0.5 與 1 之間。")
+    diff = float(sharpe) - float(sharpe_benchmark)
+    if diff <= 1e-12:
+        return None
+    adj = 1.0 - skew * sharpe + (kurt - 1.0) / 4.0 * sharpe * sharpe
+    if adj <= 0.0:
+        return None
+    return 1.0 + adj * (_norm_inv(float(prob)) / diff) ** 2
+
+
+def shuffled_label_placebo(
+    picks_by_period: Sequence[Sequence[str]],
+    returns_by_period: Sequence[dict[str, float | None]],
+    *,
+    weights_by_period: Sequence[dict[str, float] | None] | None = None,
+    bench_by_period: Sequence[float | None] | None = None,
+    cost_pct_by_period: Sequence[float] | float = 0.0,
+    n_perm: int = 200,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """打亂代號的安慰劑檢查：選股名單不變，但把「代號 → 當期報酬」的對應在當期母體內隨機重排。
+
+    每一期：母體 = returns_by_period[i] 裡有報酬的代號；隨機重排後，原本選中的代號拿到的是另一檔的報酬
+    （等同從同一母體隨機抽同樣檔數、同樣權重的組合）。重複 n_perm 次，得到「沒有選股能力時」的平均淨報酬分配。
+    p 值 = (1 + 安慰劑平均 >= 真實平均 的次數) ÷ (n_perm + 1)。
+    另回傳每次安慰劑的每期序列（placebo_series），供呼叫端計算「隨機選股也能過關」的放行率。
+    選中但當期沒有報酬的代號略過（權重在其餘代號間重新分配）；沒有選股的期別報酬為 0、不扣成本。
+    bench_by_period 有值時統計量改用「對基準超額」，基準缺值的期別整期不計。
+    """
+    n_p = len(picks_by_period)
+    if len(returns_by_period) != n_p:
+        raise ValueError("picks_by_period 與 returns_by_period 期數必須相同。")
+    if int(n_perm) < 20:
+        raise ValueError("n_perm 至少 20。")
+    costs = ([float(cost_pct_by_period)] * n_p if isinstance(cost_pct_by_period, (int, float))
+             else [float(c) for c in cost_pct_by_period])
+    if len(costs) != n_p:
+        raise ValueError("cost_pct_by_period 長度須與期數相同。")
+    use = [i for i in range(n_p) if bench_by_period is None or bench_by_period[i] is not None]
+    if len(use) < 3:
+        return {"n_periods": len(use), "p_value": None, "note": "有效期數不足 3 期，未檢定。"}
+    uni_ret: dict[int, list[float]] = {}
+    held: dict[int, list[tuple[int, float]]] = {}   # 每期：(母體內位置, 權重)
+    for i in use:
+        codes = sorted(c for c, v in returns_by_period[i].items() if v is not None)
+        pos = {c: j for j, c in enumerate(codes)}
+        uni_ret[i] = [float(returns_by_period[i][c]) for c in codes]  # type: ignore[arg-type]
+        w_map = weights_by_period[i] if weights_by_period is not None else None
+        if w_map is None:
+            hh = [(pos[c], 1.0) for c in picks_by_period[i] if c in pos]
+            tot = float(len(hh))
+            held[i] = [(p, 1.0 / tot) for p, _w in hh] if tot > 0 else []
+        else:
+            orig_tot = sum(float(w_map[c]) for c in picks_by_period[i] if c in w_map and float(w_map[c]) > 0)
+            hh = [(pos[c], float(w_map[c])) for c in picks_by_period[i] if c in pos and c in w_map and float(w_map[c]) > 0]
+            tot = sum(w for _p, w in hh)
+            target = orig_tot if orig_tot <= 1.0 + 1e-9 else 1.0
+            held[i] = [(p, w * target / tot) for p, w in hh] if tot > 0 else []
+
+    def _series(shuffle: bool) -> list[float]:
+        out: list[float] = []
+        for i in use:
+            hh = held[i]
+            if not hh:
+                r = 0.0
+            else:
+                rr = uni_ret[i]
+                if shuffle:
+                    # 只需要被選中位置的新對應：從母體不重複抽出同樣個數的位置
+                    drawn = rng.sample(range(len(rr)), len(hh))
+                    r = sum(w * rr[d] for (_p, w), d in zip(hh, drawn, strict=True)) - costs[i]
+                else:
+                    r = sum(w * rr[p] for p, w in hh) - costs[i]
+            out.append(r - (float(bench_by_period[i]) if bench_by_period is not None else 0.0))  # type: ignore[arg-type]
+        return out
+
+    rng = random.Random(seed)
+    real = _series(False)
+    real_mean = sum(real) / len(real)
+    placebo_means: list[float] = []
+    placebo_series: list[list[float]] = []
+    ge = 0
+    for _ in range(int(n_perm)):
+        s = _series(True)
+        mval = sum(s) / len(s)
+        placebo_means.append(mval)
+        placebo_series.append(s)
+        if mval >= real_mean - 1e-12:
+            ge += 1
+    p = (1 + ge) / (int(n_perm) + 1)
+    return {
+        "n_periods": len(use),
+        "n_perm": int(n_perm),
+        "basis": "excess_vs_bench" if bench_by_period is not None else "absolute_net",
+        "real_mean_pct": round(real_mean, 4),
+        "placebo_mean_pct": round(sum(placebo_means) / len(placebo_means), 4),
+        "placebo_p95_pct": round(quantile_r7(placebo_means, 0.95) or 0.0, 4),
+        "p_value": round(p, 5),
+        "placebo_series": placebo_series,
+    }

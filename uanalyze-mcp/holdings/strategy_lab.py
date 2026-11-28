@@ -31,11 +31,19 @@
   所以成長率全部用「已公告的實際值」；用優分析預估的前瞻策略只能從現在開始記帳追蹤，不能回測。
 - 沒有全市場歷史的存貨、現金、有息負債、現金流與機構持股，相關條件改用近似或略過（見各策略說明）。
 - 52 週高低與大盤 200 日均線用未還原收盤價；除息造成的小幅落差未修正。
+- 已知缺陷（2026-11-29 第二輪查出，舊定義保留不改）：加權指數表 taiex 只有換股月份前後的資料（2025 年以前每年約 104 筆），
+  所以舊版 M1「大盤 200 日均線」實際上是「最近 200 筆稀疏樣本的平均」（約涵蓋兩年），不是 200 個交易日。
+  第二輪的 M1b 改用 0050 每日還原收盤（series_above_ma，資料不連續就回 None）。
 - 歷史統計不代表未來表現，不構成任何投資建議。
 
+第二輪（2026-11-29）
+- 對照原著修正的定義放在 NAMED_META_R2（新 ID；舊定義不動，路線 C v1 的規格雜湊引用舊說明文字）。
+- 第二輪的完整實證（修正版、年頻持有、月頻策略、StepM／PBO／Deflated Sharpe、事前登記）在 holdings/strategy_lab2.py。
+
 用法（在 uanalyze-mcp 資料夾）
-  python -X utf8 -m holdings.strategy_lab --run              跑完整實證，報告寫到 private/research/
+  python -X utf8 -m holdings.strategy_lab --run              跑首輪實證，報告寫到 private/research/
   python -X utf8 -m holdings.strategy_lab --run --no-ledger  不記試驗帳本（離線檢查用）
+  python -X utf8 -m holdings.strategy_lab2 --run             跑第二輪實證（含首輪 671 組，一起做多重比較）
 """
 from __future__ import annotations
 
@@ -68,7 +76,7 @@ from .factor_lab import (
 from .fundamentals import parse_quarter_label, quarter_label
 from .portfolio import PRIVATE
 from .stat_guard import student_t_one_sided_p
-from .store import Store
+from .store import Store, plausible_adj_factor
 from .trial_ledger import default_ledger_path, record_trials_once, summarize_trials
 
 LEDGER_KIND = "strategy_lab"
@@ -211,6 +219,62 @@ NAMED_META: dict[str, dict[str, Any]] = {
     },
 }
 NAMED_ORDER = tuple(NAMED_META)
+
+# ── 第二輪（2026-11-29）：對照原著修正的定義，一律用新 ID；上面的舊定義不動 ─────────────────
+# 為什麼不直接改舊定義：路線 C v1 紙上帳本的規格雜湊引用 NAMED_META 的說明文字，首輪報告也要能重現。
+# 逐項依據見 private/competitors/guru_oss_overfit_20261129.md 第 1.2 節；資料不足而略過的部分寫在各策略說明。
+# 資料限制（2026-11-29 實查 market.db）：全市場歷史季報（fin_market，2013Q1 起）只有流動／非流動的資產與負債合計，
+# 沒有現金、短期借款、不動產廠房設備、折舊攤銷與現金流量；fin／fin_detail 只有近 5 季約 60 檔，不能回測。
+SRC_AAII_NOTE = "AAII 原文頁面被機器人驗證擋下未能讀取，7 年與 3% 門檻取自搜尋摘要，待驗證"
+NAMED_META_R2: dict[str, dict[str, Any]] = {
+    "M1b_canslim_full": {
+        "family": "大師", "name": "歐尼爾 CAN SLIM（補營收與逐年成長）", "needs": "eps_cagr3", "hold": "1Q", "fixes": "M1_canslim",
+        "desc": "最近一季 EPS 年增 >= 25% 且單季營收年增 >= 25%、近 3 年每一年的近四季 EPS 年增皆 >= 25%、ROE >= 17%、"
+                "股價在 52 週高點 15% 以內、近 12 個月報酬排名前 20%、0050 還原收盤在 200 個交易日均線之上（否則持有現金）"
+                "（機構認同度、籌碼面略過；舊版用的加權指數表只有換股月份的資料，200 日線改用 0050 每日還原收盤計算）",
+        "source": "William O'Neil《笑傲股市》CAN SLIM；C 要求營收同步成長、A 要求每年成長，依調研報告 1.2 節補上",
+    },
+    "M2b_magic_formula_ev": {
+        "family": "大師", "name": "葛林布雷神奇公式（企業價值修正）", "needs": None, "hold": "1Q", "fixes": "M2_magic_formula",
+        "desc": "排除金融與油電燃氣、市值前 70%；依「營業利益 ÷（市值 + 非流動負債）」與「營業利益 ÷（淨營運資金 + 非流動資產）」"
+                "兩項排名相加，取前 30 檔。企業價值改用非流動負債近似有息負債，不再把應付帳款與合約負債算進去；"
+                "現金、短期借款與固定資產淨額沒有全市場歷史資料，所以沒有扣現金、沒有加短期借款，"
+                "投入資本也無法排除現金與商譽（淨營運資金 + 非流動資產 等於舊版的 總資產 − 流動負債）",
+        "source": "Joel Greenblatt《打敗大盤的獲利公式》：盈餘殖利率 = EBIT ÷ 企業價值、資本報酬率 = EBIT ÷（淨營運資金 + 淨固定資產）"
+                  "（定義引自 en.wikipedia.org/wiki/Magic_formula_investing；原書頁碼待驗證）",
+    },
+    "M3b_graham_defensive_7y": {
+        "family": "大師", "name": "葛拉漢防禦型（7 年版）", "needs": "eps7", "hold": "1Q", "fixes": "M3_graham_defensive",
+        "desc": "市值前 30%、流動比率 >= 2、非流動負債 <=（流動資產 − 流動負債）、近 7 年每年近四季 EPS 皆為正、"
+                "近 7 年每年都有除權息、6 年間 EPS 年化成長 >= 3%、股價 ÷ 近 3 年平均 EPS <= 15、"
+                "該本益比 x 股價淨值比 <= 22.5（長期負債以非流動負債近似；季報自 2013Q1 起，所以最早從 2019Q4 開始）",
+        "source": f"Benjamin Graham《智慧型股票投資人》防禦型投資人準則，年數採 AAII 放寬的 7 年版（{SRC_AAII_NOTE}）",
+    },
+    "M11b_trending_value_vc5": {
+        "family": "大師", "name": "歐夏尼西趨勢價值（五項價值）", "needs": None, "hold": "1Q", "fixes": "M11_trending_value",
+        "desc": "盈餘殖利率、淨值市值比、營收市值比、殖利率、營業利益 ÷ 企業價值五項百分位平均取母體前 10%，再依近 6 個月還原報酬取前 25 檔"
+                "（營業利益 ÷ 企業價值是 EV/EBITDA 的近似：沒有折舊攤銷資料、企業價值 = 市值 + 非流動負債；"
+                "股價現金流比沒有全市場歷史現金流量資料，略過；殖利率不含庫藏股）",
+        "source": "James O'Shaughnessy《What Works on Wall Street》Trending Value（VC2 六項；規則引自 validea.com/james-p-oshaughnessy）",
+    },
+    "M2c_magic_formula_ev_annual": {
+        "family": "大師", "name": "神奇公式（企業價值修正，年頻持有）", "needs": None, "hold": "1Y", "base": "M2b_magic_formula_ev",
+        "desc": "選股同「神奇公式（企業價值修正）」，但只在每年年報截止日（3/31）後首個交易日換股，買進持有 4 季",
+        "source": "Greenblatt 原著每檔持有約一年（magicformulainvesting.com 常見問答）",
+    },
+    "M7b_piotroski_annual": {
+        "family": "大師", "name": "Piotroski 高 F 分低淨值比（年頻持有）", "needs": None, "hold": "1Y", "base": "M7_piotroski",
+        "desc": "選股同「Piotroski 高 F 分低淨值比」，但只在每年年報截止日（3/31）後首個交易日換股，買進持有 4 季",
+        "source": "Joseph Piotroski（2000）：年報公告後進場、持有一年",
+    },
+    "M11c_trending_value_vc5_annual": {
+        "family": "大師", "name": "趨勢價值（五項價值，年頻持有）", "needs": None, "hold": "1Y", "base": "M11b_trending_value_vc5",
+        "desc": "選股同「歐夏尼西趨勢價值（五項價值）」，但只在每年年報截止日（3/31）後首個交易日換股，買進持有 4 季",
+        "source": "O'Shaughnessy 原著每年換股一次",
+    },
+}
+R2_QUARTERLY: tuple[str, ...] = tuple(s for s, m in NAMED_META_R2.items() if m["hold"] == "1Q")
+R2_ANNUAL: tuple[str, ...] = tuple(s for s, m in NAMED_META_R2.items() if m["hold"] == "1Y")
 
 # 成長股策略搜尋的 6 個維度（3 x 3 x 4 x 3 x 2 x 3 = 648 組）
 GRID_DIMS: dict[str, tuple[Any, ...]] = {
@@ -487,6 +551,34 @@ def stock_features(
     cap_emp = (float(ta) - float(cl)) if (ta and cl is not None) else None
     roc = round(op_ttm / cap_emp, 4) if (op_ttm is not None and cap_emp and cap_emp > 0) else None
     psr = round(mcap_k / rev_ttm, 3) if (mcap_k and rev_ttm and rev_ttm > 0) else None
+    # ── 第二輪新增特徵（舊策略不讀這些欄位） ──
+    # 企業價值近似：市值 + 非流動負債（有息負債的近似；不含應付帳款、合約負債等流動負債，現金無資料所以沒扣）
+    ncl = fm_row.get("non_current_liab")
+    ev_k = (mcap_k + max(0.0, float(ncl))) if (mcap_k and ncl is not None) else None
+    ey_ev = round(op_ttm / ev_k, 4) if (op_ttm is not None and ev_k and ev_k > 0) else None
+    ca_v = fm_row.get("current_assets")
+    lt_debt_ok = (float(ncl) <= float(ca_v) - float(cl)) if (ncl is not None and ca_v is not None and cl is not None) else None
+    q16, q20, q24 = _q_shift(q_sig, -16), _q_shift(q_sig, -20), _q_shift(q_sig, -24)
+    ttm16 = _ttm(eps_by_q, q16) if q16 else None
+    ttm20 = _ttm(eps_by_q, q20) if q20 else None
+    ttm24 = _ttm(eps_by_q, q24) if q24 else None
+    ttm_7y = (ttm0, ttm4, ttm8, ttm12, ttm16, ttm20, ttm24)
+    eps7_ready = all(v is not None for v in ttm_7y)
+    eps7_all_pos = eps7_ready and all(v > 0 for v in ttm_7y)  # type: ignore[operator]
+    eps_cagr6 = (
+        round(((ttm0 / ttm24) ** (1.0 / 6.0) - 1.0) * 100.0, 2)
+        if (ttm0 is not None and ttm24 is not None and ttm0 > 0 and ttm24 > 0) else None
+    )
+    avg3 = (ttm0 + ttm4 + ttm8) / 3.0 if all(v is not None for v in (ttm0, ttm4, ttm8)) else None  # type: ignore[operator]
+    pe_avg3 = round(price / avg3, 2) if (avg3 is not None and avg3 > 0) else None
+    d0_date = dt.date.fromisoformat(d0)
+    div_years7 = 0
+    for y in range(7):
+        hi_d = (d0_date - dt.timedelta(days=365 * y)).isoformat()
+        lo_d = (d0_date - dt.timedelta(days=365 * (y + 1))).isoformat()
+        if any(ev.get("kind") == "ex" and lo_d < (ev.get("date") or "") <= hi_d and ev.get("pre_close") and ev.get("ref_price")
+               and 0 < ev["ref_price"] < ev["pre_close"] for ev in adj_events):
+            div_years7 += 1
 
     def _mom(a_key: str, b_key: str | None) -> float | None:
         da, pa = px_hist.get(a_key, (None, None))
@@ -549,6 +641,16 @@ def stock_features(
         "pe_own_avg": pe_own_avg,
         "liq_k": liq_k,
         "cyclical": rec.get("business_model_id") == "commodity_cyclical" or industry in CYCLICAL_INDUSTRIES,
+        # 第二輪
+        "ey_ev": ey_ev,
+        "lt_debt_ok": lt_debt_ok,
+        "eps7": 1.0 if eps7_ready else None,  # 只當「7 年資料齊不齊」的旗標，供起算季判斷
+        "eps7_all_pos": eps7_all_pos,
+        "eps_cagr6": eps_cagr6,
+        "pe_avg3": pe_avg3,
+        "div_years7": div_years7,
+        "eps_g_y2": _pct(ttm4, ttm8),
+        "eps_g_y3": _pct(ttm8, ttm12),
     }
 
 
@@ -578,7 +680,9 @@ def _general(f: dict[str, Any]) -> bool:
     return f.get("sector_type") in (None, "general") and "金融" not in (f.get("industry") or "")
 
 
-def quarter_context(feats: list[dict[str, Any]], *, market_up: bool | None) -> dict[str, Any]:
+def quarter_context(feats: list[dict[str, Any]], *, market_up: bool | None,
+                    market_up_r2: bool | None = None) -> dict[str, Any]:
+    """market_up：舊版 M1 用的加權指數判斷（保留原樣）；market_up_r2：第二輪 M1b 用的 0050 還原收盤 200 日線判斷。"""
     mc = sorted(f["mcap_k"] for f in feats if f.get("mcap_k"))
     pbs = sorted(f["pb"] for f in feats if f.get("pb") and f["pb"] > 0)
     ylds = sorted(f["yld"] for f in feats if f.get("yld") is not None)
@@ -621,7 +725,27 @@ def quarter_context(feats: list[dict[str, Any]], *, market_up: bool | None) -> d
         top = vc_sorted[:max(1, int(len(vc_sorted) * frac))]
         return [c for c in sorted(top, key=lambda c: (-(mom6[c] if mom6[c] is not None else -1e9), c)) if mom6[c] is not None]
 
+    # ── 第二輪：神奇公式（企業價值修正）與趨勢價值（五項價值） ──
+    magic2_pool = [f for f in feats if _general(f) and f.get("industry") != "油電燃氣業" and f.get("ey_ev") is not None
+                   and f.get("roc") is not None and f["ey_ev"] > 0 and f["roc"] > 0 and f.get("mcap_k") and p30 is not None
+                   and f["mcap_k"] >= p30]
+    r_ey2 = _pct_rank(magic2_pool, "ey_ev")
+    r_roc2 = _pct_rank(magic2_pool, "roc")
+    magic2_order = sorted((f["code"] for f in magic2_pool), key=lambda c: (-(r_ey2[c] + r_roc2[c]), c))
+    tv5_feats = [dict(f, ebit_ev=f.get("ey_ev") if (_general(f) and f.get("ey_ev") is not None and f["ey_ev"] > 0) else None)
+                 for f in tv_feats]
+    ranks5 = [*ranks, _pct_rank(tv5_feats, "ebit_ev")]
+    vc5 = {f["code"]: sum(r.get(f["code"], 0.0) for r in ranks5) / 5.0 for f in tv5_feats}
+    vc5_sorted = sorted(vc5, key=lambda c: (-vc5[c], c))
+
+    def tv5_order(frac: float) -> list[str]:
+        top = vc5_sorted[:max(1, int(len(vc5_sorted) * frac))]
+        return [c for c in sorted(top, key=lambda c: (-(mom6[c] if mom6[c] is not None else -1e9), c)) if mom6[c] is not None]
+
     return {
+        "market_up_r2": market_up_r2,
+        "orders_r2": {"M2b_magic_formula_ev": magic2_order},
+        "tv5_order": tv5_order,
         "mcap_p30": p30,
         "mcap_p70": _quantile(mc, 0.7),
         "mcap_p80": _quantile(mc, 0.8),
@@ -769,6 +893,85 @@ def classify_named(
         ),
         "M11_trending_value": code in ts["M11_trending_value"],
     }
+
+
+def _top_sets_r2(ctx: dict[str, Any], sc: float) -> dict[str, set[str]]:
+    up = max(0.5, 2.0 - sc)
+    n = max(1, round(MASTER_TOP_N * up))
+    out = {k: set(v[:n]) for k, v in ctx["orders_r2"].items()}
+    out["M11b_trending_value_vc5"] = set(ctx["tv5_order"](0.10 * up)[:max(1, round(TV_TOP_N * up))])
+    return out
+
+
+def classify_named_r2(
+    f: dict[str, Any],
+    ctx: dict[str, Any],
+    *,
+    sc: float = 1.0,
+    top_sets: dict[str, set[str]] | None = None,
+) -> dict[str, bool]:
+    """第二輪 4 組季頻新定義是否命中（年頻持有的 3 組沿用對應的季頻規則，只在年報季選股）。sc 的意義同 classify_named。"""
+    sc = max(0.5, min(1.5, float(sc)))
+    up = max(0.5, 2.0 - sc)
+    ts = top_sets if top_sets is not None else _top_sets_r2(ctx, sc)
+    code = f["code"]
+    pb = f.get("pb")
+    pb_pos = pb is not None and pb > 0
+    pe3 = f.get("pe_avg3")
+    mom_pct = ctx["mom_pct"].get(code)
+    return {
+        "M1b_canslim_full": bool(
+            ctx.get("market_up_r2") is True and _ge(f.get("q_eps_yoy"), 25.0 * sc) and _ge(f.get("rev_q_yoy"), 25.0 * sc)
+            and all(_ge(f.get(k), 25.0 * sc) for k in ("eps_g1", "eps_g_y2", "eps_g_y3"))
+            and _ge(f.get("roe"), 17.0 * sc) and _ge(f.get("near_high"), 1.0 - 0.15 * up)
+            and mom_pct is not None and mom_pct >= min(99.0, 80.0 * sc)
+        ),
+        "M2b_magic_formula_ev": code in ts["M2b_magic_formula_ev"],
+        "M3b_graham_defensive_7y": bool(
+            _general(f) and ctx["mcap_p70"] is not None and _ge(f.get("mcap_k"), ctx["mcap_p70"])
+            and _ge(f.get("current_ratio"), 2.0 * sc) and f.get("lt_debt_ok") is True
+            and f.get("eps7_all_pos") and f.get("div_years7") == 7 and _ge(f.get("eps_cagr6"), 3.0 * sc)
+            and pe3 is not None and 0 < pe3 <= 15.0 * up and pb_pos and pe3 * pb <= 22.5 * up
+        ),
+        "M11b_trending_value_vc5": code in ts["M11b_trending_value_vc5"],
+    }
+
+
+def adjusted_close_series(rows: list[tuple[str, float]], adj_events: list[dict[str, Any]]) -> list[tuple[str, float]]:
+    """把未還原收盤價序列（日期遞增）換成向後還原價：每個日期的價格除以「之後發生的」除權息、減資、分割係數連乘。
+
+    任兩個日期的還原價比值，等於 adjusted_return 算出的還原報酬；所以用它算均線、新高、動能都不會被除權息缺口干擾，
+    也不會用到未來資訊（之後才發生的事件對兩個日期的影響相同，比值不變）。
+    """
+    evs = sorted(((ev.get("date") or "", float(ev["factor"])) for ev in adj_events if plausible_adj_factor(ev.get("factor"))),
+                 reverse=True)
+    out: list[tuple[str, float]] = []
+    f = 1.0
+    j = 0
+    for d, c in reversed(rows):
+        while j < len(evs) and evs[j][0] > d:
+            f *= evs[j][1]
+            j += 1
+        out.append((d, c / f))
+    out.reverse()
+    return out
+
+
+def series_above_ma(series: list[tuple[str, float]], d0: str, n: int = MA_DAYS, *, max_gap_days: int = 10) -> bool | None:
+    """序列在 d0（含）以前最近一筆是否高於它的 n 筆均線。
+
+    與 market_above_ma 的差別：要求這 n 筆是「連續的每日資料」——最後一筆離 d0 不超過 max_gap_days 天、
+    n 筆涵蓋的日曆天數不超過 n x 1.6 天；資料稀疏（例如只有部分月份）就回 None，不拿 n 筆稀疏樣本冒充 n 日均線。
+    """
+    dates = [d for d, _ in series]
+    i = bisect.bisect_right(dates, d0)
+    if i < n:
+        return None
+    win = series[i - n:i]
+    last_d, first_d = dt.date.fromisoformat(win[-1][0]), dt.date.fromisoformat(win[0][0])
+    if (dt.date.fromisoformat(d0) - last_d).days > max_gap_days or (last_d - first_d).days > n * 1.6:
+        return None
+    return win[-1][1] > sum(c for _, c in win) / n
 
 
 def grid_level_sets(feats: list[dict[str, Any]]) -> dict[tuple[str, Any], set[str]]:
@@ -1023,7 +1226,11 @@ def _load_base(store: Store, *, min_market_coverage: int) -> dict[str, Any]:
     rev_by_code: dict[str, list[tuple[str, float | None, float | None]]] = {}
     for r in store.db.execute("SELECT code, date, revenue, yoy FROM revenue ORDER BY code, date"):
         rev_by_code.setdefault(r[0], []).append((r[1], r[2], r[3]))
+    bench_rows = [(r[0], float(r[1])) for r in store.db.execute(
+        "SELECT date, close FROM market_quotes WHERE code = ? AND close > 0 ORDER BY date", (BENCHMARK_ETF_CODE,))]
     return {
+        # 0050 每日還原收盤（第二輪 M1b 的大盤 200 日線用；market_quotes 是每日完整資料）
+        "bench_daily_adj": adjusted_close_series(bench_rows, adj_by_code.get(BENCHMARK_ETF_CODE, [])),
         "fm_by_code": fm_by_code,
         "row_by_code_q": {c: {r["date"]: r for r in rows} for c, rows in fm_by_code.items()},
         "all_quarters": all_quarters,
@@ -1100,7 +1307,7 @@ def live_picks(
     目前這一季＝最新一個「法定截止日後首個交易日已到、當日行情家數達標、財報家數達前一季九成」的季；
     最新一季還沒到齊時退回前一季，並在 pending 說明原因（紙上帳本沿用上一季持股、不換股）。
     """
-    bad = [s for s in strategies if s in LIVE_UNSUPPORTED or s not in NAMED_META]
+    bad = [s for s in strategies if s in LIVE_UNSUPPORTED or (s not in NAMED_META and s not in R2_QUARTERLY)]
     if bad:
         raise ValueError(f"即時選股不支援：{bad}")
     store = store or Store(readonly=True)
@@ -1129,11 +1336,13 @@ def live_picks(
     hist = _hist_dates(base["trading_days"], d0)
     px, conflicts = _load_prices_for_dates(store, [d0] + [x for x in hist.values() if x])
     _snap, feats, avail = _feats_for_quarter(store, base, chosen, d0, px=px, hist=hist, pe_hist={}, liq_min_k=liq_min_k)
-    ctx = quarter_context(feats, market_up=market_above_ma(base["taiex"], d0))
+    ctx = quarter_context(feats, market_up=market_above_ma(base["taiex"], d0),
+                          market_up_r2=series_above_ma(base["bench_daily_adj"], d0))
     ts = _top_sets(ctx, 1.0)
+    ts2 = _top_sets_r2(ctx, 1.0)
     picks: dict[str, list[str]] = {s: [] for s in strategies}
     for f in feats:
-        hit = classify_named(f, ctx, sc=1.0, top_sets=ts)
+        hit = {**classify_named(f, ctx, sc=1.0, top_sets=ts), **classify_named_r2(f, ctx, sc=1.0, top_sets=ts2)}
         for s in strategies:
             if hit[s]:
                 picks[s].append(f["code"])
@@ -1159,8 +1368,13 @@ def run_strategy_lab(
     trial_ledger: Path | str | None = None,
     record: bool = True,
     log=print,
+    internals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """21 組具名策略＋648 組成長股參數＋2 種滾動挑選流程的全市場實證；store 預設唯讀開正式資料庫。"""
+    """21 組具名策略＋648 組成長股參數＋2 種滾動挑選流程的全市場實證；store 預設唯讀開正式資料庫。
+
+    internals 傳入字典時，會把逐季特徵、報酬、基準與各策略的每季淨報酬序列放進去（第二輪實證 strategy_lab2 接著用，
+    不必重算）；不影響回傳的結果。
+    """
     store = store or Store(readonly=True)
     cost = max(0.0, float(roundtrip_cost_pct))
     configs = grid_configs()
@@ -1223,7 +1437,8 @@ def run_strategy_lab(
         b, b2 = _bench_ret(BENCHMARK_ETF_CODE), _bench_ret(BENCH2_CODE)
         mkt_up = market_above_ma(taiex, d0)
         feats_by_q.append(feats)
-        ctx_by_q.append(quarter_context(feats, market_up=mkt_up))
+        ctx_by_q.append(quarter_context(feats, market_up=mkt_up,
+                                        market_up_r2=series_above_ma(base["bench_daily_adj"], d0)))
         ret_by_q.append(rets)
         bench.append(b)
         bench2.append(b2)
@@ -1388,6 +1603,16 @@ def run_strategy_lab(
         "disclaimer": DISCLAIMER,
     }
     res["conclusions"] = build_conclusions(res)
+    if internals is not None:
+        internals.update({
+            "base": base, "signal_qs": signal_qs, "entry_dates": entry_dates, "exit_dates": exit_dates, "px": px,
+            "feats_by_q": feats_by_q, "ctx_by_q": ctx_by_q, "ret_by_q": ret_by_q, "bench": bench, "bench2": bench2,
+            "cost": cost, "named_net": {s: named_net[s][1.0] for s in NAMED_ORDER},
+            "named_picks": {s: named_picks[s][1.0] for s in NAMED_ORDER}, "named_starts": starts,
+            "grid_net": net_by_cfg, "grid_picks": picks_by_cfg, "grid_start": grid_start, "grid_eligible": eligible,
+            "grid_ids": [config_id(c) for c in configs],
+            "wf_grid": wf_grid, "wf_rot": wf_rot, "liq_min_k": liq_min_k,
+        })
     return res
 
 
