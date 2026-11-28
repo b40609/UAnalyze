@@ -670,6 +670,121 @@ def test_8_store_busy_timeout() -> None:
     print("PASS test_8_store_busy_timeout")
 
 
+def test_9_trading_calendar_saturday_sessions() -> None:
+    """週六補行交易日：官方交易日曆列出的週六要回補、每日更新要抓；日曆確定休市的週六與平日假日都不抓。"""
+    from holdings import trading_calendar as tc_mod
+    from holdings import update as up_mod
+
+    def _fmtqik(days: list[str]) -> bytes:
+        rows = []
+        for d in days:
+            y, m, dd = d.split("-")
+            rows.append([f"{int(y) - 1911}/{m}/{dd}", "1,000,000", "200,000,000", "300", "20,000.00", "10.00"])
+        return json.dumps({"stat": "OK", "data": rows}).encode("utf-8")
+
+    class _FakeHttp:
+        def __init__(self, months: dict[str, list[str]], stale: dict[str, str] | None = None):
+            self.months, self.stale, self.calls, self.invalidated = months, dict(stale or {}), [], []
+
+        def fetch(self, url, ttl=None, *, force_refresh=False):
+            ym = re.search(r"date=(\d{4})(\d{2})01", url)
+            key = f"{ym.group(1)}-{ym.group(2)}"
+            self.calls.append((key, force_refresh))
+            if key in self.stale and not force_refresh:
+                return _fmtqik(self.months.get(key, [])[:2]), {"from_cache": True, "fetched_at": self.stale[key]}
+            return _fmtqik(self.months.get(key, [])), {"from_cache": False, "fetched_at": "2025-04-02T03:00:00"}
+
+        def invalidate(self, url, data=None):
+            self.invalidated.append(url)
+            return True
+
+    class _Src:
+        def __init__(self, http=None):
+            self.http = http
+            self.calls: list[tuple[str, str]] = []
+
+        def day(self, kind, mkt, d):
+            iso = d.isoformat()
+            self.calls.append((mkt, iso))
+            return [{"code": "1101" if mkt == "sii" else "6488", "name": "測試", "close": 10.0, "open": 10.0,
+                     "high": 10.0, "low": 10.0, "volume": 1.0, "src": "mock"}]
+
+    # 2025-03 的模擬官方日曆：含週六 03-08；03-12（週三）休市；03-15（週六）沒開市
+    mar = ["2025-03-03", "2025-03-04", "2025-03-05", "2025-03-06", "2025-03-07", "2025-03-08",
+           "2025-03-10", "2025-03-11", "2025-03-13", "2025-03-14", "2025-03-17"]
+    st = Store(":memory:")
+    try:
+        # 1) 同步：由新到舊、只有網路請求計入預算；已結束月份的快取若是月底前寫的要強制重抓
+        http = _FakeHttp({"2025-03": mar, "2025-02": ["2025-02-27", "2025-02-28"]}, stale={"2025-03": "2025-03-05T20:00:00"})
+        res = tc_mod.sync_trading_calendar(st, _Src(http), first_month="2025-02", today=dt.date(2025, 4, 2),
+                                           max_requests=10, log=lambda *_: None)
+        assert not res["errors"], res
+        assert ("2025-03", True) in http.calls, f"月底前寫的快取應強制重抓：{http.calls}"
+        assert res["status"]["weekend_trading_days"] == ["2025-03-08"], res["status"]
+        row = st.db.execute("SELECT src, fetched_at FROM trading_calendar WHERE date='2025-03-08'").fetchone()
+        assert "FMTQIK" in row[0] and row[1], f"日曆要記來源網址與抓取時間：{tuple(row)}"
+        # 再同步一次：已結束且月底後抓的月份不再請求
+        http2 = _FakeHttp({"2025-03": mar})
+        tc_mod.sync_trading_calendar(st, _Src(http2), first_month="2025-02", today=dt.date(2025, 4, 2),
+                                     max_requests=10, log=lambda *_: None)
+        assert [c[0] for c in http2.calls] == ["2025-04"], f"已定案月份不應重抓：{http2.calls}"
+        # 已結束月份回 0 個交易日：視為異常、清快取並停止，不寫入
+        st_bad = Store(":memory:")
+        http_bad = _FakeHttp({})
+        res_bad = tc_mod.sync_trading_calendar(st_bad, _Src(http_bad), first_month="2025-02", today=dt.date(2025, 4, 2),
+                                               max_requests=10, log=lambda *_: None)
+        assert res_bad["errors"] and http_bad.invalidated, res_bad
+        assert st_bad.db.execute("SELECT COUNT(*) FROM trading_calendar_months WHERE n_days > 0").fetchone()[0] == 0
+        st_bad.db.close()
+
+        cal = tc_mod.TradingCalendar.from_store(st)
+        assert cal.is_trading_day(dt.date(2025, 3, 8)) is True
+        assert cal.is_trading_day(dt.date(2025, 3, 15)) is False
+        assert cal.is_trading_day(dt.date(2025, 3, 12)) is False
+        assert cal.is_trading_day(dt.date(2025, 5, 2)) is None, "還沒抓的月份應回 None"
+        same_day = tc_mod.TradingCalendar({"2025-03-07"}, {"2025-03": "2025-03-08T10:00:00"})
+        assert same_day.is_trading_day("2025-03-08") is None, "當天收盤前抓的日曆沒列出，不能斷定休市"
+        assert same_day.is_trading_day("2025-03-06") is False
+
+        # 2) 回補：已涵蓋期間內缺的週六要補（上市與上櫃）；沒開市的週六、平日假日不抓
+        st.upsert("market_quotes", [{"code": "1101", "date": "2025-03-03", "market": "sii", "close": 10.0, "volume": 1.0, "src": "seed"}])
+        for d in mar:
+            if d != "2025-03-08":
+                st.mark("mquotes", "sii", d, 1)
+                st.mark("mquotes", "otc", d, 1)
+        src_bf = _Src()
+        out = hb_mod.backfill_quotes_online(st, earliest_date="2025-03-03", max_days=10, today=dt.date(2025, 3, 17),
+                                            src=src_bf, log=lambda *_: None)
+        assert ("sii", "2025-03-08") in src_bf.calls and ("otc", "2025-03-08") in src_bf.calls, f"週六交易日應排入回補：{src_bf.calls}"
+        for not_day in ("2025-03-15", "2025-03-16", "2025-03-12", "2025-03-09"):
+            assert all(c[1] != not_day for c in src_bf.calls), f"非交易日 {not_day} 不應排入：{src_bf.calls}"
+        got = {(r[0], r[1]) for r in st.db.execute("SELECT market, date FROM market_quotes WHERE date='2025-03-08'")}
+        assert got == {("sii", "2025-03-08"), ("otc", "2025-03-08")}, got
+        assert out["rows_written"] == 2 and not out["errors"], out
+        # 已補齊後再跑：不再重抓
+        src_again = _Src()
+        hb_mod.backfill_quotes_online(st, earliest_date="2025-03-03", max_days=10, today=dt.date(2025, 3, 17),
+                                      src=src_again, log=lambda *_: None)
+        assert src_again.calls == [], f"補齊後不應再抓：{src_again.calls}"
+
+        # 3) 每日更新：週六交易日當天執行要抓到週六；沒開市的週六跳過、直接用週五
+        src_sat = _Src()
+        last = up_mod.refresh_names(src_sat, st, dt.date(2025, 3, 8), log=lambda *_: None)
+        assert last == dt.date(2025, 3, 8) and ("sii", "2025-03-08") in src_sat.calls, (last, src_sat.calls)
+        src_off = _Src()
+        last_off = up_mod.refresh_names(src_off, st, dt.date(2025, 3, 15), log=lambda *_: None)
+        assert last_off == dt.date(2025, 3, 14) and all(c[1] != "2025-03-15" for c in src_off.calls), (last_off, src_off.calls)
+        # 日曆還不知道的週六（當月還沒抓）：今天是週六就試抓一次
+        st_empty = Store(":memory:")
+        src_unknown = _Src()
+        last_unknown = up_mod.refresh_names(src_unknown, st_empty, dt.date(2025, 5, 10), log=lambda *_: None)
+        assert last_unknown == dt.date(2025, 5, 10), (last_unknown, src_unknown.calls)
+        st_empty.db.close()
+    finally:
+        st.db.close()
+    print("PASS test_9_trading_calendar_saturday_sessions")
+
+
 if __name__ == "__main__":
     test_1_schema_migration_and_consensus_radar()
     test_2_sim_engine_pit_and_event_study()

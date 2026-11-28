@@ -15,6 +15,7 @@ import json
 from .portfolio import PRIVATE, load_optional, resolve_codes, universe
 from .sources import MarketSource, PublicDataError
 from .store import Store
+from .trading_calendar import TradingCalendar
 
 CHIP_KINDS = ("insti", "margin", "sbl", "per")
 RESEARCH_SYNC_STATE = PRIVATE / "data" / "research_sync_state.json"
@@ -38,11 +39,24 @@ def _is_stock_or_etf_code(code: str | None) -> bool:
     return False
 
 
+def _should_try_day(cal: TradingCalendar, d: dt.date, today: dt.date) -> bool:
+    """官方交易日曆說是交易日就抓（含週六補行交易日）、確定休市就跳過；日曆還不知道時：
+    平日照舊抓，今天剛好是週末也抓一次（週六補行交易日當天，日曆要收盤後才會列出），其餘週末跳過。"""
+    official = cal.is_trading_day(d)
+    if official is not None:
+        return official
+    return d.weekday() < 5 or d == today
+
+
 def refresh_names(src: MarketSource, store: Store, today: dt.date, log) -> dt.date | None:
-    """找最近一個有行情的交易日（往回最多 10 天），順便更新代號名稱表與當日完整 OHLCV 行情。"""
+    """找最近一個有行情的交易日（往回最多 10 天），順便更新代號名稱表與當日完整 OHLCV 行情。
+
+    交易日以本機官方交易日曆（`trading_calendar.py`）為準，週六補行交易日也會抓；日曆由夜間回補維護，這裡不連網補日曆。
+    """
+    cal = TradingCalendar.from_store(store)
     for back in range(0, 10):
         d = today - dt.timedelta(days=back)
-        if d.weekday() >= 5:
+        if not _should_try_day(cal, d, today):
             continue
         got = {}
         for mkt in ("sii", "otc"):

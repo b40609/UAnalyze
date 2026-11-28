@@ -39,6 +39,7 @@ from .portfolio import PRIVATE
 from .source_tier import TIER_UA_DATA, tag_record
 from .sources import MarketSource
 from .store import Store, plausible_adj_factor
+from .trading_calendar import TradingCalendar, sync_trading_calendar
 from .update import _is_stock_or_etf_code
 
 RESEARCH_DIR = PRIVATE / "research"
@@ -397,9 +398,16 @@ def backfill_quotes_online(
     max_days: int = 15,
     today: dt.date | None = None,
     src: MarketSource | None = None,
+    calendar: TradingCalendar | None = None,
     log=print,
 ) -> dict[str, Any]:
-    """向更早年份（上市 2004-02-11、上櫃 2007-04-23）或近期缺漏日執行官方日頻 OHLCV 斷點續傳。"""
+    """向更早年份（上市 2004-02-11、上櫃 2007-04-23）或近期缺漏日執行官方日頻 OHLCV 斷點續傳。
+
+    交易日以本機官方交易日曆（`trading_calendar.py`，證交所 FMTQIK，含週六補行交易日）為準，由今天往回掃：
+    - 日曆列出的交易日，只要上市或上櫃行情不完整就補（已涵蓋期間內缺的日子，例如 2011-10-27 以後缺的週六，也會補）；
+    - 日曆確定休市的日子不抓（平日國定假日也不再白打請求）；
+    - 日曆還不知道的日子：已涵蓋期間（現有最早日之後）不回頭猜，更早的照舊用週一到週五往回推。
+    """
     store = store or Store()
     today = today or dt.date.today()
     src = src or MarketSource(today=today)
@@ -416,19 +424,26 @@ def backfill_quotes_online(
         )
     }
     cur_min_row = store.db.execute("SELECT MIN(date) FROM market_quotes").fetchone()
-    # 從現有最早日「本身」起算（而非前一日）：若上次在該日只寫入上市、上櫃抓取失敗而中止，下次仍會補回該日上櫃；完整日會被下方檢查直接跳過
-    start_from = (
+    # 現有最早日「本身」也算在往回推的範圍（而非前一日）：若上次在該日只寫入上市、上櫃抓取失敗而中止，下次仍會補回該日上櫃
+    cur_min = (
         dt.date.fromisoformat(cur_min_row[0])
         if (cur_min_row and cur_min_row[0])
         else today
     )
+    cal = calendar if calendar is not None else TradingCalendar.from_store(store)
 
     days_done = 0
     rows_written = 0
     errors: list[str] = []
-    d = start_from
+    d = today
     while d >= target_min and days_done < max_days:
-        if d.weekday() >= 5:
+        official = cal.is_trading_day(d)
+        if official is None:
+            # 日曆還不知道：已涵蓋期間內不回頭猜（避免把每個平日假日都打一次），往更早推進時照舊用週一到週五
+            is_trading = d <= cur_min and d.weekday() < 5
+        else:
+            is_trading = official
+        if not is_trading:
             d -= dt.timedelta(days=1)
             continue
         iso = d.isoformat()
@@ -800,6 +815,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backfill-quotes", action="store_true", help="向更早年份（2004/2007）線上斷點續傳全市場日 OHLCV")
     ap.add_argument("--earliest-date", default="2004-02-11", help="日行情最早回溯目標日（預設 2004-02-11）")
     ap.add_argument("--max-days", type=int, default=15, help="單次線上日行情最多回補幾個交易日")
+    ap.add_argument("--calendar-max-requests", type=int, default=40,
+                    help="回補日行情前，官方交易日曆單次最多補抓幾個月（快取命中不計）")
     ap.add_argument("--backfill-revenue", action="store_true", help="向更早年份（2005-01）線上斷點續傳全市場月營收")
     ap.add_argument("--earliest-ym", default="2005-01", help="月營收最早回溯目標年月（預設 2005-01）")
     ap.add_argument("--backfill-filing-dates", action="store_true", help="批次續傳 TWSE 電子書實際財報上傳日")
@@ -822,7 +839,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res["status"], ensure_ascii=False, indent=2))
         return 0
     if args.backfill_quotes:
-        return _emit(backfill_quotes_online(st, earliest_date=args.earliest_date, max_days=args.max_days))
+        # 先補官方交易日曆（含週六補行交易日；每月 1 次請求、走同一套限流與快取，補齊後每晚只多 1～2 次）
+        cal_res = sync_trading_calendar(st, max_requests=args.calendar_max_requests)
+        res = backfill_quotes_online(st, earliest_date=args.earliest_date, max_days=args.max_days)
+        res["calendar"] = {k: cal_res[k] for k in ("months_saved", "requests", "errors")}
+        res["errors"] = [f"calendar {e}" for e in cal_res["errors"]] + list(res["errors"])
+        return _emit(res)
     if args.backfill_revenue:
         return _emit(backfill_revenue_online(st, earliest_ym=args.earliest_ym, max_requests=args.max_requests))
     if args.backfill_filing_dates:
