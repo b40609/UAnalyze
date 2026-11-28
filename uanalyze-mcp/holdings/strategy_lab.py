@@ -1609,6 +1609,8 @@ def run_strategy_lab(
             "feats_by_q": feats_by_q, "ctx_by_q": ctx_by_q, "ret_by_q": ret_by_q, "bench": bench, "bench2": bench2,
             "cost": cost, "named_net": {s: named_net[s][1.0] for s in NAMED_ORDER},
             "named_picks": {s: named_picks[s][1.0] for s in NAMED_ORDER}, "named_starts": starts,
+            # 三個擾動尺度（0.8、1.0、1.2）的完整序列：第 2.1 輪把 ±20% 變體補登進試驗帳本並算進有效試驗數（複審 P2-6）
+            "named_net_by_scale": named_net, "named_picks_by_scale": named_picks,
             "grid_net": net_by_cfg, "grid_picks": picks_by_cfg, "grid_start": grid_start, "grid_eligible": eligible,
             "grid_ids": [config_id(c) for c in configs],
             "wf_grid": wf_grid, "wf_rot": wf_rot, "liq_min_k": liq_min_k,

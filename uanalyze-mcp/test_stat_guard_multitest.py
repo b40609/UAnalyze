@@ -1,7 +1,8 @@
 """stat_guard 多重比較與回測過擬合控制的離線測試：平穩區塊自助、Romano-Wolf StepM、CSCV PBO、
 有效試驗數、PSR／Deflated Sharpe／MinTRL、打亂代號安慰劑。
 
-純標準函式庫、完全離線，不讀寫 private/。選配對拍：有裝 arch 才跑 StepM 對拍，沒裝就跳過（不算失敗）。
+純標準函式庫、完全離線，不讀寫 private/。選配對拍：有裝 arch 才跑 StepM 對拍，沒裝就跳過（不算失敗）；
+要實跑對拍：uv run --no-project --python 3.12 --with arch --with numpy python -X utf8 test_stat_guard_multitest.py
 執行：python -X utf8 test_stat_guard_multitest.py
 """
 from __future__ import annotations
@@ -255,32 +256,80 @@ def test_7_shuffled_label_placebo() -> None:
     print(f"[PASS] 7. 打亂代號安慰劑：有選股能力 p={p_best['p_value']}、隨機選 p={p_rand['p_value']}、部分現金權重與手算值相符")
 
 
+def _edge_case(seed: int, t: int = 120, k_noise: int = 20) -> tuple[list[list[float]], list[float], float]:
+    """邊界案例用的資料：k_noise 條純雜訊，加一條平均為 0 的序列與它的樣本標準差（之後平移成指定的 t 值）。"""
+    rng = random.Random(seed)
+    cols = _noise(rng, k_noise, t, sd=5.0)
+    x = [rng.gauss(0.0, 5.0) for _ in range(t)]
+    m = sum(x) / t
+    sd = math.sqrt(sum((v - m) ** 2 for v in x) / (t - 1))
+    return cols, [v - m for v in x], sd
+
+
+def _shift_to_t(base: list[float], sd: float, target_t: float) -> list[float]:
+    return [v + target_t * sd / math.sqrt(len(base)) for v in base]
+
+
 def test_8_optional_arch_crosscheck() -> None:
-    """選配：與 arch 套件的 StepM 對拍（只在有裝 arch 與 numpy 時執行；沒裝就跳過，不算失敗）。"""
+    """選配：與 arch 套件的 StepM 對拍（只在有裝 arch 與 numpy 時執行；沒裝就跳過，不算失敗）。
+
+    兩套的標準化方式不同：本檔的 t 值用樣本標準差、並在每次重抽內重算標準差；arch 用區塊自助估的變異數、重抽時固定不變。
+    所以兩邊的臨界值單位不同、不能直接比。這裡把兩邊都換成同一個單位：「邊界序列的樣本 t 值要多高才會被拒絕」。
+    2026-11-29 實測（8 組資料、各 21 條序列、120 期）：單組資料的門檻差距在 −0.44 到 +0.83 之間（arch 的變異數估計逐組波動大），
+    8 組平均差 +0.15。所以只斷言平均差距，不斷言單組相等；明顯有訊號的拒絕集合則要求完全相同。
+    """
     try:
         import numpy as np  # type: ignore[import-not-found]
         from arch.bootstrap import StepM  # type: ignore[import-not-found]
     except ImportError:
         print("[SKIP] 8. 沒有安裝 arch（選配相依），跳過 StepM 對拍")
         return
-    rng = random.Random(81)
     t = 120
+
+    def _arch_superior(cols: list[list[float]], reps: int) -> set[int]:
+        # arch 的 StepM 以「損失」表示：基準損失 0、模型損失 = −超額，損失顯著低於基準者即為較優
+        sm = StepM(np.zeros(t), -np.array(cols).T, size=0.05, block_size=round(t ** (1 / 3)), reps=reps,
+                   bootstrap="stationary", studentize=True, seed=20261129)
+        sm.compute()
+        return {int(i) for i in sm.superior_models}
+
+    # (1) 明顯有訊號：兩邊拒絕的策略相同
+    rng = random.Random(81)
     cols = _noise(rng, 20, t, sd=5.0)
     cols += [[rng.gauss(3.0, 5.0) for _ in range(t)], [rng.gauss(2.5, 5.0) for _ in range(t)]]
     labels = [f"n{i}" for i in range(20)] + ["a", "b"]
     mine = sg.romano_wolf_stepm(cols, labels=labels, alpha=0.05, n_boot=1000)
-    # arch 的 StepM 以「損失」表示：基準損失 0、模型損失 = −超額，損失顯著低於基準者即為較優
-    losses = -np.array(cols).T
-    sm = StepM(np.zeros(t), losses, size=0.05, block_size=round(t ** (1 / 3)), reps=1000, bootstrap="stationary",
-               studentize=True, seed=20261129)
-    sm.compute()
-    theirs = {labels[int(i)] for i in sm.superior_models}
+    theirs = {labels[i] for i in _arch_superior(cols, 1000)}
     assert set(mine["rejected"]) == theirs == {"a", "b"}, (mine["rejected"], theirs)
-    print("[PASS] 8. 與 arch.bootstrap.StepM 對拍：兩邊拒絕的策略相同")
+
+    # (2) 邊界案例：兩邊的拒絕門檻（同一個樣本 t 值單位）
+    diffs: list[float] = []
+    detail: list[str] = []
+    for seed in range(81, 89):
+        noise, base, sd = _edge_case(seed, t)
+        crit_mine = sg.romano_wolf_stepm([*noise, _shift_to_t(base, sd, 3.0)], alpha=0.05, n_boot=2000)["single_step_critical_t"]
+        lo, hi = 1.5, 5.0
+        k_edge = len(noise)
+        assert k_edge not in _arch_superior([*noise, _shift_to_t(base, sd, lo)], 2000)
+        assert k_edge in _arch_superior([*noise, _shift_to_t(base, sd, hi)], 2000)
+        for _ in range(9):
+            mid = (lo + hi) / 2.0
+            if k_edge in _arch_superior([*noise, _shift_to_t(base, sd, mid)], 2000):
+                hi = mid
+            else:
+                lo = mid
+        thr_arch = (lo + hi) / 2.0
+        diffs.append(thr_arch - crit_mine)
+        detail.append(f"{crit_mine:.2f}/{thr_arch:.2f}")
+    mean_diff = sum(diffs) / len(diffs)
+    assert abs(mean_diff) <= 0.35, (mean_diff, detail)
+    assert max(abs(d) for d in diffs) <= 1.2, detail
+    print(f"[PASS] 8. 與 arch.bootstrap.StepM 對拍：明顯訊號的拒絕集合相同；邊界門檻（本檔/arch，樣本 t 值）"
+          f"{'、'.join(detail)}，平均差 {mean_diff:+.3f}、單組最大差 {max(abs(d) for d in diffs):.3f}")
 
 
-def test_9_optional_ml4t_and_compliance() -> None:
-    """合規與無 LaTeX 檢查；若有安裝 ml4t-diagnostic 則一併對拍 DSR／PBO，沒裝就跳過對拍。"""
+def test_9_compliance() -> None:
+    """合規與無 LaTeX 檢查。（沒有和 ml4t-diagnostic 比對數值：2026-11-29 複審 P2-4 指出舊版只匯入就印出對拍字樣，已拿掉。）"""
     from holdings.debate import assert_clean_debate
 
     rng = random.Random(91)
@@ -292,13 +341,90 @@ def test_9_optional_ml4t_and_compliance() -> None:
     src = (HERE / "holdings" / "stat_guard.py").read_text(encoding="utf-8")
     for tok in ("$$", "\\frac", "\\times", "\\sigma"):
         assert tok not in src, f"stat_guard.py 含 LaTeX 記號：{tok}"
+    print("[PASS] 9. 合規與無 LaTeX 通過")
+
+
+def test_10_stepm_boundary_values() -> None:
+    """不靠外部套件的邊界數值檢查（複審 P2-4）：調整後 p 值與臨界值對得上理論值，拒絕與否正好在回報的臨界值翻轉。"""
+    t = 120
+    # (1) 只有一個策略時，StepM 的調整後 p 值應接近 Student t 的單尾 p 值。
+    #     區塊自助會把每組資料碰巧出現的自相關算進去，單組資料的 p 值會上下跳（實測 t 值 1.7 時 0.017 到 0.088），
+    #     所以比 12 組資料的平均：實測平均比 Student t 高 0.005 到 0.009（略偏保守）。
+    singles = [_edge_case(seed, t, k_noise=0) for seed in range(101, 113)]
+    mean_p: dict[float, float] = {}
+    for target in (1.7, 2.0, 2.4):
+        ps = []
+        for _n, base_s, sd_s in singles:
+            r = sg.romano_wolf_stepm([_shift_to_t(base_s, sd_s, target)], alpha=0.05, n_boot=2000)
+            assert abs(r["results"][0]["t_stat"] - target) < 1e-3
+            ps.append(r["results"][0]["p_adjusted"])
+        mean_p[target] = sum(ps) / len(ps)
+        p_t = sg.student_t_one_sided_p(target, t - 1)
+        assert -0.005 <= mean_p[target] - p_t <= 0.015, (target, mean_p[target], p_t)
+    # 單一策略、單尾 5% 的臨界 t 值（自由度 119）是 1.658
+    crit1 = [sg.romano_wolf_stepm([_shift_to_t(b, s, 2.0)], alpha=0.05, n_boot=2000)["single_step_critical_t"]
+             for _n, b, s in singles]
+    assert abs(sum(crit1) / len(crit1) - 1.658) <= 0.15, crit1
+    _n0, base, sd = singles[0]
+    one = sg.romano_wolf_stepm([_shift_to_t(base, sd, 2.0)], alpha=0.05, n_boot=4000)
+    # (2) 完全相同的兩條序列不該被多重比較加罰：調整後 p 值與單一策略相同
+    dup = sg.romano_wolf_stepm([_shift_to_t(base, sd, 2.0), _shift_to_t(base, sd, 2.0)], alpha=0.05, n_boot=4000)
+    assert abs(dup["results"][0]["p_adjusted"] - one["results"][0]["p_adjusted"]) < 1e-9
+    assert dup["results"][1]["p_adjusted"] == dup["results"][0]["p_adjusted"]
+    # (3) 21 條互相獨立的序列：單步臨界值應接近「21 個獨立常態取最大值」的 95% 分位數 2.815；
+    #     拒絕與否要正好在回報的臨界值翻轉（重抽的統計量對平移不變，所以門檻不隨邊界序列的 t 值改變）
+    crits: list[float] = []
+    for seed in (81, 82, 83, 84):
+        noise, base2, sd2 = _edge_case(seed, t)
+        r_mid = sg.romano_wolf_stepm([*noise, _shift_to_t(base2, sd2, 3.0)], alpha=0.05, n_boot=2000)
+        crit = r_mid["single_step_critical_t"]
+        crits.append(crit)
+        assert abs(crit - 2.815) <= 0.2, (seed, crit)
+        labels = [f"n{i}" for i in range(len(noise))] + ["edge"]
+        above = sg.romano_wolf_stepm([*noise, _shift_to_t(base2, sd2, crit + 0.08)], labels=labels, alpha=0.05, n_boot=2000)
+        below = sg.romano_wolf_stepm([*noise, _shift_to_t(base2, sd2, crit - 0.08)], labels=labels, alpha=0.05, n_boot=2000)
+        assert above["single_step_critical_t"] == crit == below["single_step_critical_t"]
+        assert "edge" in above["rejected"] and "edge" not in below["rejected"], (seed, crit)
+        p_hi = next(x["p_adjusted"] for x in above["results"] if x["label"] == "edge")
+        p_lo = next(x["p_adjusted"] for x in below["results"] if x["label"] == "edge")
+        assert p_hi <= 0.05 < p_lo and p_lo - p_hi < 0.04, (p_hi, p_lo)
+    print(f"[PASS] 10. StepM 邊界數值：單一策略 12 組平均 p 值 "
+          f"{'、'.join(f'{mean_p[x]:.4f}（t {x:g}，Student t {sg.student_t_one_sided_p(x, t - 1):.4f}）' for x in mean_p)}、"
+          f"重複序列不加罰、21 條獨立序列臨界值 "
+          f"{'、'.join(f'{c:.2f}' for c in crits)}（理論 2.815）且拒絕正好在臨界值翻轉")
+
+
+def test_11_pbo_tie_rules() -> None:
+    """PBO 等號處理（複審 P2-2）：策略數為奇數、樣本外名次正好在正中間時三種算法的手算值，與純雜訊下的期望值。"""
+    # 手算：3 個策略、4 期切 2 段、績效用平均。組合一樣本內最佳是 A（樣本外 A 排第 2）；組合二最佳是 B（樣本外 B 排第 2）。
+    # 兩個組合的相對名次都是 2 ÷ 4 = 0.5 → logit 0 → 算進後半 1.0、不算 0.0、算半次 0.5
+    cols = [[4.0, 6.0, 2.0, 4.0], [2.0, 4.0, 4.0, 6.0], [0.0, 2.0, 0.0, 2.0]]
+    by = {tie: sg.pbo_cscv(cols, n_splits=2, metric="mean", tie=tie) for tie in ("le", "lt", "half")}
+    assert by["le"]["pbo"] == 1.0 and by["lt"]["pbo"] == 0.0 and by["half"]["pbo"] == 0.5, by
+    for r in by.values():
+        assert (r["pbo_le"], r["pbo_lt"], r["pbo_half"], r["n_ties_at_median"]) == (1.0, 0.0, 0.5, 2), r
+    assert by["half"]["tie_rule"] == "half"
+    # 預設維持第二輪的寫法（算進後半），舊報告的數字可以重現
+    assert sg.pbo_cscv(cols, n_splits=2, metric="mean")["pbo"] == 1.0
     try:
-        from ml4t.diagnostic.evaluation.stats import deflated_sharpe_ratio as ml4t_dsr  # type: ignore[import-not-found]
-    except ImportError:
-        print("[PASS] 9. 合規與無 LaTeX 通過（未裝 ml4t-diagnostic，跳過選配對拍）")
-        return
-    _ = ml4t_dsr
-    print("[PASS] 9. 合規、無 LaTeX 與 ml4t-diagnostic 選配對拍通過")
+        sg.pbo_cscv(cols, n_splits=2, metric="mean", tie="round")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("不支援的 tie 應報錯")
+    # 純雜訊、7 個策略：算半次的平均應在 0.5 附近；算進後半與不算的差 = 正中間的比例，期望值 1 ÷ 7
+    rng = random.Random(111)
+    acc = {"le": 0.0, "lt": 0.0, "half": 0.0}
+    n_rep = 60
+    for _ in range(n_rep):
+        r = sg.pbo_cscv(_noise(rng, 7, 120), n_splits=10, metric="sharpe", tie="half")
+        for k in acc:
+            acc[k] += r[f"pbo_{k}"] / n_rep
+    assert abs(acc["half"] - 0.5) <= 0.06, acc
+    assert abs((acc["le"] - acc["lt"]) - 1.0 / 7.0) <= 0.04, acc
+    assert acc["le"] > 0.5 > acc["lt"], acc
+    print(f"[PASS] 11. PBO 等號處理：手算例 1.0／0.0／0.5；7 組純雜訊平均 算進後半 {acc['le']:.3f}、"
+          f"不算 {acc['lt']:.3f}、算半次 {acc['half']:.3f}（期望值 0.571／0.429／0.5）")
 
 
 def main() -> int:
@@ -310,8 +436,10 @@ def main() -> int:
     test_6_psr_dsr_mintrl()
     test_7_shuffled_label_placebo()
     test_8_optional_arch_crosscheck()
-    test_9_optional_ml4t_and_compliance()
-    print("ALL 9 STAT GUARD MULTITEST TESTS PASSED!")
+    test_9_compliance()
+    test_10_stepm_boundary_values()
+    test_11_pbo_tie_rules()
+    print("ALL 11 STAT GUARD MULTITEST TESTS PASSED!")
     return 0
 
 

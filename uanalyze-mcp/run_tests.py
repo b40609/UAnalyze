@@ -56,6 +56,7 @@ OFFLINE_TESTS: tuple[str, ...] = (
     "test_strategy_lab.py",
     "test_stat_guard_multitest.py",
     "test_strategy_lab2.py",
+    "test_strategy_lab21.py",
 )
 
 # 不在必跑清單的 test_*.py，以及原因（會連外或是早期手動腳本）。新增檔案必須登記在上面或這裡。

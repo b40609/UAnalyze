@@ -7,7 +7,7 @@
 - 這一輪做三件事，而且「先登記、後計算」：
   1. 新試驗 16 組（全部新 ID，舊定義不動）：
      季頻修正版 4 組（M1b、M2b、M3b、M11b）、年頻持有 3 組（M2c、M7b、M11c）、
-     月頻 7 組（M10 月頻版、調研報告第 4 節的 #1～#5、#7 正 2 對 200 日線擇時）、滾動挑選流程 2 組。
+     月頻 7 組（M10 月頻版、調研報告第 4 節的 #1～#5、#7 正 2 擇時：0050 還原收盤對自身 200 日線）、滾動挑選流程 2 組。
   2. 多重比較把首輪 671 組一起算進來：季頻族與月頻族各做一次 Romano-Wolf StepM（各用 2.5%，合計整族錯誤率 5%），
      另算 CSCV 的 PBO、依報酬相關性估有效試驗數的 Deflated Sharpe、最短績效紀錄長度與打亂代號安慰劑。
   3. 通過標準在看到結果前寫進試驗帳本與事前登記檔（見 PREREG_CRITERIA）；通過的策略才有資格另開路線 C v2 紙上帳本。
@@ -27,7 +27,10 @@
 限制
 - 全市場歷史季報沒有現金、有息負債、固定資產、折舊攤銷與現金流量，所以神奇公式的企業價值與趨勢價值的兩個因子只能近似
   （各策略說明寫明略過什麼）。
-- 漲跌停買不到、賣不掉沒有建模；月頻策略檔數少（10 檔上下）時單一個股影響大，沒有估算策略容量。
+- 本檔的月頻主流程（第二輪原口徑）沒有建模漲跌停買不到、賣不掉；月頻策略檔數少（10 檔上下）時單一個股影響大，沒有估算策略容量。
+  跨家複審（2026-11-29）指出這個假設把月頻報酬墊高很多，所以第 2.1 輪（holdings/strategy_lab21.py）改用「成交可行性口徑」
+  重新事前登記：成交日收盤漲停買不到、跌停賣不掉順延、停損隔日成交。相關引擎（feasible_period、simulate_monthly_feasible、
+  timing_series 的 feasible 參數、bench_series 的缺價回補）放在本檔，全部是選用參數，預設值就是第二輪原口徑，舊 ID 的結果不變。
 - 產業分類用目前的分類（與首輪相同），金融業排除有輕微的事後資訊。
 - 歷史統計不代表未來表現，不構成任何投資建議。
 
@@ -103,6 +106,11 @@ PBO_MAX = 0.5
 PLACEBO_P_MAX = 0.05
 WF_OK_STATUS = ("pass", "oos_not_significant")
 MA_TIMING = 200
+# 成交可行性口徑（第 2.1 輪）：收盤相對前一筆收盤（還原價，等同對除權息參考價）漲跌幅達門檻就視為鎖漲停／鎖跌停。
+# 台股漲跌幅上限 2015-06-01 起由 7% 放寬到 10%；因升降單位取整，鎖住時實際漲跌幅略低於上限，所以門檻取 9.5% 與 6.5%。
+LIMIT_SWITCH_DAY = "2015-06-01"
+LIMIT_PCT_NEW, LIMIT_PCT_OLD = 9.5, 6.5
+LEV2_LIMIT_MULT = 2.0                   # 正 2 的漲跌幅上限為標的指數的 2 倍（依本機還原日報酬極值 ±20% 推定，官方條文未逐字核對）
 DISCLAIMER = (
     "客觀免責聲明：本實證只用已公告的歷史財報、月營收與收盤價計算，報酬已扣交易成本；"
     "歷史統計不代表未來表現，不構成任何有價證券或 ETF 的投資建議。"
@@ -161,7 +169,7 @@ MONTHLY_META: dict[str, dict[str, Any]] = {
         "deviation": COMMON_DEV + "；來源用月底值、次月 14 日換股，這裡統一用月頻訊號日的值",
     },
     "T7_00631l_ma200_timing": {
-        "family": "月頻", "name": "正 2 對 200 日線擇時", "top_n": None, "stop_pct": None,
+        "family": "月頻", "name": "正 2 擇時（0050 還原收盤對自身 200 日線）", "top_n": None, "stop_pct": None,
         "desc": "0050 還原收盤高於自己的 200 個交易日均線時持有正 2（00631L），否則空手（報酬以 0 計）；"
                 "訊號隔一個交易日收盤成交，每次切換扣單邊 0.25%",
         "source": SRC_GAYED,
@@ -514,6 +522,24 @@ class DailyPanel:
         p = self.pos_le(code, day_i)
         return p if (p >= 0 and self.di[code][p] == day_i) else -1
 
+    def limit_state(self, code: str, day_i: int, *, mult: float = 1.0) -> str:
+        """該檔在 day_i 收盤的成交可行性：'none' 當天沒有成交、'up' 收盤漲停、'down' 收盤跌停、'ok' 其餘。
+
+        用還原價算「當天收盤 ÷ 該檔前一筆收盤 − 1」：還原價的前一筆已除以除權息／減資係數（係數 = 前收 ÷ 參考價），
+        所以這個比值就是「收盤 ÷ 漲跌停的計算基準價」，除權息日不會被誤判；用原始價會把除息缺口當成下跌、減資當成暴漲。
+        只有收盤價、沒有最高最低價與委買委賣，「收盤漲跌幅達門檻」是「收盤鎖住」的近似。
+        還原係數缺漏或不合理（被 plausible_adj_factor 擋下）的除權息日會被當成漲跌停，方向是多擋不少擋。
+        """
+        p = self.pos_eq(code, day_i)
+        if p < 0:
+            return "none"
+        if p == 0:
+            return "ok"
+        adj = self.adj[code]
+        chg = (adj[p] / adj[p - 1] - 1.0) * 100.0
+        lim = (LIMIT_PCT_OLD if self.days[day_i] < LIMIT_SWITCH_DAY else LIMIT_PCT_NEW) * mult
+        return "up" if chg >= lim - 1e-9 else ("down" if chg <= -lim + 1e-9 else "ok")  # 容許浮點誤差，正好等於門檻也算
+
 
 def monthly_schedule(days: list[str]) -> list[dict[str, Any]]:
     """每個月的（申報期限日、訊號日、成交日）：期限日 = 當月 10 日起第一個交易日；訊號日、成交日依序往後各一個交易日。"""
@@ -817,9 +843,226 @@ def simulate_monthly(panel: DailyPanel, sched: list[dict[str, Any]], weights_by_
             "weights": held_final, "stale_exits": stale, "stop_exits": stopped_n}
 
 
+# ── 四之二、成交可行性口徑（第 2.1 輪；複審 P1-1、P2-9） ─────────────────────
+
+def _lot_path(panel: DailyPanel, c: str, ei: int, xi: int, *, stop_pct: float | None, pending: bool, final: bool
+              ) -> dict[str, Any]:
+    """單一部位由 ei 收盤到 xi 收盤的結果（報酬為小數）。pending=True 代表 ei 當天想賣但賣不掉、等第一個可賣日。
+
+    回傳 ret、sold（期間內是否已賣出變現金）、why（stop 停損、deferred 順延賣出、stale 整期無行情結清）、
+    sold_day／trig_day（交易日索引）、stale（期末沒有當天收盤、沿用最後一筆）。
+    """
+    di, adj = panel.di[c], panel.adj[c]
+    p0, p1 = panel.pos_le(c, ei), panel.pos_le(c, xi)
+    a0 = adj[p0]
+    out: dict[str, Any] = {"ret": adj[p1] / a0 - 1.0, "sold": False, "why": None, "sold_day": None, "trig_day": None,
+                           "stale": di[p1] < xi}
+
+    def _first_sellable(start_p: int) -> int | None:
+        for t in range(start_p, p1 + 1):
+            if panel.limit_state(c, di[t]) != "down":
+                return t
+        return None
+
+    if pending:
+        if p1 == p0:  # ei 之後整期都沒有行情（下市、長期停牌）
+            if final:
+                out.update({"ret": 0.0, "sold": True, "why": "stale", "sold_day": xi, "stale": True})
+            return out
+        t = _first_sellable(p0 + 1)
+        if t is not None:
+            out.update({"ret": adj[t] / a0 - 1.0, "sold": True, "why": "deferred", "sold_day": di[t], "stale": False})
+        return out
+    if stop_pct is not None:
+        lim = 1.0 - stop_pct / 100.0
+        trig = next((t for t in range(p0 + 1, p1 + 1) if di[t] < xi and adj[t] / a0 <= lim), None)
+        if trig is not None:
+            out["trig_day"] = di[trig]
+            t = _first_sellable(trig + 1)
+            if t is not None:
+                out.update({"ret": adj[t] / a0 - 1.0, "sold": True, "why": "stop", "sold_day": di[t], "stale": False})
+    return out
+
+
+def feasible_period(panel: DailyPanel, ei: int, xi: int, prev_end: dict[str, float], targets: dict[str, float],
+                    *, stop_pct: float | None = None, final: bool = True) -> dict[str, Any]:
+    """成交可行性口徑下，一期（ei 收盤換股、持有到 xi 收盤）的組合結果。
+
+    prev_end：上一期留下來的持股，權重 = 市值 ÷ ei 收盤當下的淨值（其餘是現金）；targets：這一期的目標權重（總和 <= 1）。
+    規則（事前登記的執行規則就是這一段的白話版）：
+    1. 目標權重高於現有權重、要再買進的部分：ei 當天沒有成交或收盤漲停就買不到，那部分權重留現金（不順延、也不分給其他持股）；收盤跌停買得到。
+    2. 目標權重低於現有權重、要賣出（部分或全部）的部分：ei 當天沒有成交或收盤跌停就賣不掉，順延到之後第一個「有成交且收盤不是跌停」的交易日收盤賣出，
+       賣出後留現金到下一次換股；到 xi 還賣不掉就併入下一期的持股重新判斷；ei 之後整期都沒有行情的，在 xi 以最後一筆收盤結清並標記過期。
+       收盤漲停賣得掉。繼續持有的部分不需要成交。
+    3. 賣不掉佔住資金、現金不夠買齊時，各檔買進金額等比例縮小（不融資）。
+    4. 停損（stop_pct 有值）：以 ei 收盤為基準（繼續持有的每期重新起算），之後任一天（xi 當天除外，那天由換股處理）收盤跌幅達門檻就觸發，
+       下一個交易日收盤賣出；那天收盤跌停就再順延；到 xi 還沒賣掉的併入下一期。賣出後留現金。
+    成本：買進 BUY_COST_PCT、賣出 SELL_COST_PCT，依實際成交金額（佔期初淨值的比重）計算；期中賣出以賣出當時的市值計。
+    final=False 用於期中估值（紙上帳本每日市值）：整期無行情的待賣部位先不結清。
+    """
+    keep: dict[str, float] = {}
+    pend: dict[str, float] = {}
+    want: dict[str, float] = {}
+    blocked: list[tuple[str, float, str]] = []
+    deferred: list[tuple[str, float, str]] = []
+    sells_now = 0.0
+    for c in sorted(set(prev_end) | set(targets)):
+        held, tgt = float(prev_end.get(c, 0.0)), float(targets.get(c, 0.0))
+        st = panel.limit_state(c, ei)
+        if tgt >= held - 1e-12:
+            if held > 1e-12:
+                keep[c] = held
+            if tgt > held + 1e-12:
+                if st in ("ok", "down"):
+                    want[c] = tgt - held
+                else:
+                    blocked.append((c, tgt - held, st))
+        else:
+            if tgt > 1e-12:
+                keep[c] = tgt
+            if st in ("ok", "up"):
+                sells_now += held - tgt
+            else:
+                pend[c] = held - tgt
+                deferred.append((c, held - tgt, st))
+    cash = 1.0 - sum(keep.values()) - sum(pend.values())
+    need = sum(want.values())
+    scale = 1.0 if need <= cash + 1e-9 else max(0.0, cash) / need
+    buys = 0.0
+    for c, b in want.items():
+        keep[c] = keep.get(c, 0.0) + b * scale
+        buys += b * scale
+    lots: list[dict[str, Any]] = []
+    for c, w in keep.items():
+        if w > 1e-12:
+            lots.append({"code": c, "w": w, "pending": False,
+                         **_lot_path(panel, c, ei, xi, stop_pct=stop_pct, pending=False, final=final)})
+    for c, w in pend.items():
+        lots.append({"code": c, "w": w, "pending": True,
+                     **_lot_path(panel, c, ei, xi, stop_pct=None, pending=True, final=final)})
+    gross = sum(lt["w"] * lt["ret"] for lt in lots)
+    mid_sells = sum(lt["w"] * (1.0 + lt["ret"]) for lt in lots if lt["sold"])
+    c_pct = BUY_COST_PCT * buys + SELL_COST_PCT * (sells_now + mid_sells)
+    nav_end = 1.0 + gross
+    end_w: dict[str, float] = {}
+    if nav_end > 0:
+        for lt in lots:
+            if not lt["sold"]:
+                end_w[lt["code"]] = end_w.get(lt["code"], 0.0) + lt["w"] * (1.0 + lt["ret"]) / nav_end
+    start_w: dict[str, float] = {}
+    for lt in lots:
+        start_w[lt["code"]] = start_w.get(lt["code"], 0.0) + lt["w"]
+    return {
+        "gross_pct": gross * 100.0, "cost_pct": c_pct, "net_pct": gross * 100.0 - c_pct,
+        "cons_pct": gross * 100.0 - DEFAULT_ROUNDTRIP_COST_PCT * sum(start_w.values()),
+        "start_weights": start_w, "end_weights": end_w, "buys": buys, "sells_now": sells_now, "mid_sells": mid_sells,
+        "blocked": blocked, "deferred": deferred, "scaled": scale < 1.0, "lots": lots,
+        "n_buy_orders": len(want) + len(blocked),
+        "n_stop": sum(1 for lt in lots if lt["why"] == "stop"),
+        "n_stop_unsold": sum(1 for lt in lots if lt["trig_day"] is not None and not lt["sold"]),
+        "n_deferred_sold": sum(1 for lt in lots if lt["why"] == "deferred"),
+        "n_stale": sum(1 for lt in lots if lt["stale"]),
+    }
+
+
+def shift_schedule(sched: list[dict[str, Any]], shift: int, last_i: int) -> list[dict[str, Any]]:
+    """把每期成交日往後移 shift 個交易日（訊號日不變；超出資料尾端的截在最後一天）。延後成交的敏感度用。"""
+    return [{**pt, "ei": min(pt["ei"] + shift, last_i)} for pt in sched] if shift else sched
+
+
+def simulate_monthly_feasible(panel: DailyPanel, sched: list[dict[str, Any]],
+                              weights_by_i: list[list[tuple[str, float]] | None], *, stop_pct: float | None = None
+                              ) -> dict[str, Any]:
+    """成交可行性口徑的月頻模擬（每期呼叫 feasible_period，持股逐期接續）。輸出欄位與 simulate_monthly 相同，另加可行性統計。"""
+    n_p = len(sched) - 1
+    net: list[float | None] = [None] * n_p
+    cons: list[float | None] = [None] * n_p
+    gross: list[float | None] = [None] * n_p
+    cost_pct: list[float] = [0.0] * n_p
+    n_held: list[int] = [0] * n_p
+    turnover: list[float] = [0.0] * n_p
+    held_final: list[dict[str, float]] = [{} for _ in range(n_p)]
+    prev_end: dict[str, float] = {}
+    tot: dict[str, Any] = {"buy_orders": 0, "blocked_up": 0, "blocked_none": 0, "blocked_weight": 0.0, "target_weight": 0.0,
+                           "deferred_sells": 0, "deferred_sold": 0, "scaled_periods": 0, "stop_exits": 0, "stop_unsold": 0,
+                           "stale_exits": 0}
+    for i in range(n_p):
+        w_in = weights_by_i[i]
+        if w_in is None:
+            continue
+        r = feasible_period(panel, sched[i]["ei"], sched[i + 1]["ei"], prev_end, dict(w_in), stop_pct=stop_pct)
+        prev_end = r["end_weights"]
+        gross[i] = round(r["gross_pct"], 4)
+        net[i] = round(r["net_pct"], 4)
+        cons[i] = round(r["cons_pct"], 4)
+        cost_pct[i] = round(r["cost_pct"], 5)
+        n_held[i] = len(r["start_weights"])
+        turnover[i] = round(r["buys"], 4)
+        held_final[i] = r["start_weights"]
+        tot["buy_orders"] += r["n_buy_orders"]
+        tot["blocked_up"] += sum(1 for _c, _w, st in r["blocked"] if st == "up")
+        tot["blocked_none"] += sum(1 for _c, _w, st in r["blocked"] if st == "none")
+        tot["blocked_weight"] += sum(w for _c, w, _st in r["blocked"])
+        tot["target_weight"] += sum(w for _c, w in w_in)
+        tot["deferred_sells"] += len(r["deferred"])
+        tot["deferred_sold"] += r["n_deferred_sold"]
+        tot["scaled_periods"] += 1 if r["scaled"] else 0
+        tot["stop_exits"] += r["n_stop"]
+        tot["stop_unsold"] += r["n_stop_unsold"]
+        tot["stale_exits"] += r["n_stale"]
+    tot["blocked_weight"] = round(tot["blocked_weight"], 4)
+    tot["target_weight"] = round(tot["target_weight"], 4)
+    return {"net": net, "cons": cons, "gross": gross, "cost_pct": cost_pct, "n_held": n_held, "turnover": turnover,
+            "weights": held_final, "stale_exits": tot["stale_exits"], "stop_exits": tot["stop_exits"], "feasibility": tot}
+
+
+def fresh_entry_returns(panel: DailyPanel, codes: list[str], ei: int, xi: int, *, stop_pct: float | None = None
+                        ) -> dict[str, float]:
+    """成交可行性口徑下「這一期新買進」各檔的報酬（%）：ei 收盤漲停買不到 = 0（留現金）；當天沒有成交的不在回傳裡。安慰劑的母體報酬用。"""
+    out: dict[str, float] = {}
+    for c in codes:
+        st = panel.limit_state(c, ei)
+        if st == "none":
+            continue
+        if st == "up":
+            out[c] = 0.0
+            continue
+        out[c] = _lot_path(panel, c, ei, xi, stop_pct=stop_pct, pending=False, final=True)["ret"] * 100.0
+    return out
+
+
+def bench_series(panel: DailyPanel, sched: list[dict[str, Any]], code: str, *, fallback: bool = False
+                 ) -> tuple[list[float | None], list[int]]:
+    """基準在同一組成交日買進持有的每期還原報酬（%）。
+
+    fallback=False（第二輪原口徑）：成交日當天基準沒有成交，該期回 None（整期不進統計）。
+    fallback=True（複審 P2-3）：改用成交日以前最後一筆收盤，並把用到過期價的期別索引放進第二個回傳值；掛牌前仍回 None。
+    """
+    n_p = len(sched) - 1
+    out: list[float | None] = [None] * n_p
+    stale: list[int] = []
+    if code not in panel.adj:
+        return out, stale
+    adj, di = panel.adj[code], panel.di[code]
+    for i in range(n_p):
+        e, x = sched[i]["ei"], sched[i + 1]["ei"]
+        p0, p1 = (panel.pos_le(code, e), panel.pos_le(code, x)) if fallback else (panel.pos_eq(code, e), panel.pos_eq(code, x))
+        if p0 < 0 or p1 < 0:
+            continue
+        out[i] = round((adj[p1] / adj[p0] - 1.0) * 100.0, 4)
+        if di[p0] != e or di[p1] != x:
+            stale.append(i)
+    return out, stale
+
+
 def timing_series(panel: DailyPanel, sched: list[dict[str, Any]], *, ma_days: int = MA_TIMING,
-                  one_way_cost_pct: float = ETF_ONE_WAY_COST_PCT) -> dict[str, Any]:
-    """正 2 對 0050 還原收盤均線的擇時：每日訊號隔一個交易日收盤成交，回傳月頻格點上的扣費淨報酬與每日序列。"""
+                  one_way_cost_pct: float = ETF_ONE_WAY_COST_PCT, lag: int = 2, feasible: bool = False) -> dict[str, Any]:
+    """正 2 對 0050 還原收盤均線的擇時：每日訊號隔一個交易日收盤成交，回傳月頻格點上的扣費淨報酬與每日序列。
+
+    lag：第 u 天的報酬適用第 u − lag 天收盤的訊號（預設 2 = 訊號隔一個交易日收盤成交；3 = 再晚一天，延後成交的敏感度用）。
+    feasible=True（第 2.1 輪）：成交那天正 2 沒有成交、要買而收盤漲停、或要賣而收盤跌停，就維持原部位、隔天再試；
+    0050 當天沒有收盤（停牌）時訊號沿用前一天。預設 False 就是第二輪原口徑。
+    """
     n_p = len(sched) - 1
     b, lv = BENCHMARK_ETF_CODE, sl.BENCH2_CODE
     empty = {"net": [None] * n_p, "switches": [0] * n_p, "daily_ret": [], "daily_pos": [], "daily_index": [],
@@ -836,6 +1079,13 @@ def timing_series(panel: DailyPanel, sched: list[dict[str, Any]], *, ma_days: in
             run -= ba[k - ma_days]
         if k >= ma_days - 1 and bd[k] - bd[k - ma_days + 1] <= ma_days * 1.2:
             sig[bd[k]] = 1 if ba[k] > run / ma_days else 0
+    if feasible:  # 0050 沒有收盤的日子沒有新資訊，訊號沿用前一天
+        last_sig: int | None = None
+        for u in range(n_d):
+            if sig[u] is None:
+                sig[u] = last_sig
+            else:
+                last_sig = sig[u]
     lpx: list[float | None] = [None] * n_d          # 正 2 還原收盤（缺的日子沿用前值）
     ld, la = panel.di[lv], panel.adj[lv]
     for k in range(len(la)):
@@ -846,16 +1096,24 @@ def timing_series(panel: DailyPanel, sched: list[dict[str, Any]], *, ma_days: in
             lpx[u] = last
         else:
             last = lpx[u]
-    # 第 u 天的報酬（u−1 收盤到 u 收盤）適用的部位 = 第 u−2 天收盤的訊號（第 u−1 天收盤成交）
+    # 第 u 天的報酬（u−1 收盤到 u 收盤）適用的部位 = 第 u−lag 天收盤的訊號（第 u−1 天收盤成交；lag 預設 2）
     day_ret: list[float | None] = [None] * n_d
     day_pos: list[int | None] = [None] * n_d
     day_sw: list[int] = [0] * n_d
+    day_fwd: list[float | None] = [None] * n_d
     prev_pos = 0
-    for u in range(2, n_d):
-        if sig[u - 2] is None or lpx[u - 1] is None or lpx[u] is None:
+    blocked_sw = 0
+    for u in range(lag, n_d):
+        if sig[u - lag] is None or lpx[u - 1] is None or lpx[u] is None:
             continue
-        pos = int(sig[u - 2])  # type: ignore[arg-type]
+        pos = int(sig[u - lag])  # type: ignore[arg-type]
+        if feasible and pos != prev_pos:
+            st = panel.limit_state(lv, u - 1, mult=LEV2_LIMIT_MULT)
+            if st == "none" or (pos > prev_pos and st == "up") or (pos < prev_pos and st == "down"):
+                pos = prev_pos
+                blocked_sw += 1
         sw = abs(pos - prev_pos)
+        day_fwd[u] = (lpx[u] / lpx[u - 1] - 1.0) * 100.0  # type: ignore[operator]
         day_ret[u] = pos * (lpx[u] / lpx[u - 1] - 1.0) * 100.0 - sw * one_way_cost_pct  # type: ignore[operator]
         day_pos[u] = pos
         day_sw[u] = sw
@@ -877,11 +1135,39 @@ def timing_series(panel: DailyPanel, sched: list[dict[str, Any]], *, ma_days: in
     pos_l = [float(day_pos[u]) for u in valid]  # type: ignore[arg-type]
     return {"net": net, "switches": switches, "daily_ret": fwd, "daily_pos": pos_l, "daily_index": valid,
             "in_market_share": round(sum(pos_l) / len(pos_l), 3) if pos_l else None,
-            "latest_signal": next((sig[u] for u in range(n_d - 1, -1, -1) if sig[u] is not None), None)}
+            "latest_signal": next((sig[u] for u in range(n_d - 1, -1, -1) if sig[u] is not None), None),
+            "pos_by_day": day_pos, "sw_by_day": day_sw, "fwd_by_day": day_fwd, "blocked_switches": blocked_sw,
+            "one_way_cost_pct": one_way_cost_pct}
 
 
-def eval_monthly(store: Store, base: dict[str, Any], *, liq_min_k: float, log=print) -> dict[str, Any]:
-    """月頻 7 組（含 ±20% 擾動）在全期間的每月淨報酬、基準與安慰劑要用的母體報酬。"""
+def timing_window_pct(tm: dict[str, Any], start_i: int, end_i: int, *, enter_flat_at: int | None = None) -> float | None:
+    """擇時部位由 start_i 收盤到 end_i 收盤的扣費累積報酬（%）；紙上帳本用（與回測共用同一組每日部位）。
+
+    enter_flat_at：帳本是在這一天收盤才從空手進場（建帳日）；隔天那一筆的切換成本改用「空手 → 當天部位」計算。
+    期間內有任何一天資料不足回 None。
+    """
+    pos, sw, fwd, cost = tm["pos_by_day"], tm["sw_by_day"], tm["fwd_by_day"], tm["one_way_cost_pct"]
+    g = 1.0
+    for u in range(start_i + 1, end_i + 1):
+        if pos[u] is None or fwd[u] is None:
+            return None
+        k = pos[u] if (enter_flat_at is not None and u == enter_flat_at + 1) else sw[u]
+        g *= 1.0 + (pos[u] * fwd[u] - k * cost) / 100.0
+    return (g - 1.0) * 100.0
+
+
+def is_etf_code(code: str) -> bool:
+    """4 碼代號裡 00 開頭的是 ETF（例如 0050、0056）；月頻選股母體在第 2.1 輪排除（複審 P2-8）。"""
+    return code.startswith("00")
+
+
+def monthly_prepare(store: Store, base: dict[str, Any], *, liq_min_k: float, log=print) -> dict[str, Any]:
+    """月頻共用的前置：載入每日面板、排程，逐月算特徵並存下 6 組選股策略在三個擾動尺度的目標權重。
+
+    兩個母體各存一份：all（第二輪原口徑，4 碼數字代號全收）與 no_etf（排除 00 開頭的 ETF）。
+    特徵是逐檔獨立計算的，所以 no_etf 等於把 all 的特徵表濾掉 ETF 再選股。起算月份兩個母體共用（沿用原口徑的判定），
+    這樣新舊口徑的期間完全相同、可以逐期對照。
+    """
     panel = DailyPanel.load(store, base["adj_by_code"])
     sched = monthly_schedule(panel.days)
     n_p = len(sched) - 1
@@ -890,38 +1176,53 @@ def eval_monthly(store: Store, base: dict[str, Any], *, liq_min_k: float, log=pr
     md = MonthlyData(base)
     labels = [pt["ym"] for pt in sched[:n_p]]
     log(f"strategy_lab2：月頻 {n_p} 期（{labels[0]}～{labels[-1]}），開始逐月建構特徵")
-
-    def _bh(code: str, i: int) -> float | None:
-        p0, p1 = panel.pos_eq(code, sched[i]["ei"]), panel.pos_eq(code, sched[i + 1]["ei"])
-        return round((panel.adj[code][p1] / panel.adj[code][p0] - 1.0) * 100.0, 4) if (p0 >= 0 and p1 >= 0) else None
-
-    bench = [_bh(BENCHMARK_ETF_CODE, i) for i in range(n_p)]
-    bench2 = [_bh(sl.BENCH2_CODE, i) for i in range(n_p)]
-    weights: dict[str, dict[float, list[list[tuple[str, float]] | None]]] = {
-        s: {sc: [None] * n_p for sc in WF_PARAM_SCALES} for s in MONTHLY_STOCK}
-    uni_ret: list[dict[str, float | None]] = [{} for _ in range(n_p)]
-    uni_ret_stop: list[dict[str, float | None]] = [{} for _ in range(n_p)]
-    universe_n: list[int] = [0] * n_p
+    unis = ("all", "no_etf")
+    weights: dict[str, dict[str, dict[float, list[list[tuple[str, float]] | None]]]] = {
+        u: {s: {sc: [None] * n_p for sc in WF_PARAM_SCALES} for s in MONTHLY_STOCK} for u in unis}
+    codes: dict[str, list[list[str]]] = {u: [[] for _ in range(n_p)] for u in unis}
+    universe_n: dict[str, list[int]] = {u: [0] * n_p for u in unis}
     start = None
     need = ("near_hi", "surge", "ttm_eps", "above_ma")
     for i in range(n_p):
         feats = month_features(panel, md, sched[i], liq_min_k=liq_min_k)
-        universe_n[i] = len(feats)
+        by_u = {"all": feats, "no_etf": [f for f in feats if not is_etf_code(f["code"])]}
+        for u in unis:
+            universe_n[u][i] = len(by_u[u])
         if start is None:
             ok = feats and all(sum(1 for f in feats if f.get(k) is not None) / len(feats) >= sl.FEATURE_COVERAGE_MIN
                                for k in need)
             if not ok:
                 continue
             start = i
-        for s in MONTHLY_STOCK:
-            for sc in WF_PARAM_SCALES:
-                weights[s][sc][i] = monthly_picks(s, feats, sc=sc)
-        codes = [f["code"] for f in feats]
+        for u in unis:
+            codes[u][i] = [f["code"] for f in by_u[u]]
+            for s in MONTHLY_STOCK:
+                for sc in WF_PARAM_SCALES:
+                    weights[u][s][sc][i] = monthly_picks(s, by_u[u], sc=sc)
+    if start is None:
+        return {"ready": False, "error": "月頻特徵的資料覆蓋不足，找不到起算月份。"}
+    return {"ready": True, "panel": panel, "sched": sched, "labels": labels, "md": md, "start": start,
+            "weights": weights, "codes": codes, "universe_n": universe_n}
+
+
+def eval_monthly(store: Store, base: dict[str, Any], *, liq_min_k: float, log=print,
+                 prep: dict[str, Any] | None = None) -> dict[str, Any]:
+    """月頻 7 組（含 ±20% 擾動）在全期間的每月淨報酬、基準與安慰劑要用的母體報酬（第二輪原口徑）。"""
+    prep = prep or monthly_prepare(store, base, liq_min_k=liq_min_k, log=log)
+    if not prep.get("ready"):
+        return prep
+    panel, sched, labels, start = prep["panel"], prep["sched"], prep["labels"], prep["start"]
+    n_p = len(sched) - 1
+    bench, _stale = bench_series(panel, sched, BENCHMARK_ETF_CODE)
+    bench2, _stale2 = bench_series(panel, sched, sl.BENCH2_CODE)
+    weights = prep["weights"]["all"]
+    uni_ret: list[dict[str, float | None]] = [{} for _ in range(n_p)]
+    uni_ret_stop: list[dict[str, float | None]] = [{} for _ in range(n_p)]
+    for i in range(start, n_p):
+        codes = prep["codes"]["all"][i]
         ei, xi = sched[i]["ei"], sched[i + 1]["ei"]
         uni_ret[i] = {c: v[0] for c, v in period_returns(panel, codes, ei, xi).items()}
         uni_ret_stop[i] = {c: v[0] for c, v in period_returns(panel, codes, ei, xi, stop_pct=10.0).items()}
-    if start is None:
-        return {"ready": False, "error": "月頻特徵的資料覆蓋不足，找不到起算月份。"}
     sims: dict[str, dict[float, dict[str, Any]]] = {}
     for s in MONTHLY_STOCK:
         sims[s] = {sc: simulate_monthly(panel, sched, weights[s][sc], stop_pct=MONTHLY_META[s]["stop_pct"])
@@ -929,38 +1230,57 @@ def eval_monthly(store: Store, base: dict[str, Any], *, liq_min_k: float, log=pr
     timing = {sc: timing_series(panel, sched, ma_days=round(MA_TIMING * sc)) for sc in WF_PARAM_SCALES}
     return {"ready": True, "panel": panel, "sched": sched, "labels": labels, "bench": bench, "bench2": bench2,
             "start": start, "sims": sims, "timing": timing, "uni_ret": uni_ret, "uni_ret_stop": uni_ret_stop,
-            "universe_n": universe_n, "md": md}
+            "universe_n": prep["universe_n"]["all"], "md": prep["md"], "prep": prep}
 
 
-def live_picks_monthly(store: Store | None = None, *, strategies: tuple[str, ...] = MONTHLY_STOCK,
-                       liq_min_k: float = sl.LIQ_MIN_VALUE_K, lookback_days: int = 520) -> dict[str, Any]:
-    """最新一個月頻訊號日依凍結規則的選股與權重（供紙上帳本月頻換股；只載入最近一段日價）。"""
-    bad = [s for s in strategies if s not in MONTHLY_META]
-    if bad:
-        raise ValueError(f"不是月頻策略：{bad}")
-    store = store or Store(readonly=True)
+def live_context_monthly(store: Store, *, lookback_days: int = 520) -> dict[str, Any]:
+    """最新一段日價面板與月頻排程（唯讀；紙上帳本月頻估值與選股共用同一份）。"""
     base = sl._load_base(store, min_market_coverage=0)
     hi = store.db.execute("SELECT MAX(date) FROM market_quotes WHERE close > 0").fetchone()[0]
     if not hi:
-        return {"ready": False, "error": "沒有任何行情資料", "disclaimer": DISCLAIMER}
+        return {"ready": False, "error": "沒有任何行情資料"}
     date_from = (dt.date.fromisoformat(hi) - dt.timedelta(days=lookback_days)).isoformat()
     panel = DailyPanel.load(store, base["adj_by_code"], date_from=date_from)
     sched = monthly_schedule(panel.days)
     # monthly_schedule 只收「成交日已經有行情」的月份，所以最後一筆就是目前該持有的那一期
     if not sched:
-        return {"ready": False, "error": "找不到已到成交日的月頻訊號", "disclaimer": DISCLAIMER}
+        return {"ready": False, "error": "找不到已到成交日的月頻訊號"}
+    return {"ready": True, "panel": panel, "sched": sched, "md": MonthlyData(base)}
+
+
+def live_picks_monthly(store: Store | None = None, *, strategies: tuple[str, ...] = MONTHLY_STOCK,
+                       liq_min_k: float = sl.LIQ_MIN_VALUE_K, lookback_days: int = 520, exclude_etf: bool = False,
+                       feasible_timing: bool = False, context: dict[str, Any] | None = None,
+                       with_context: bool = False) -> dict[str, Any]:
+    """最新一個月頻訊號日依凍結規則的選股與權重（供紙上帳本月頻換股；只載入最近一段日價）。
+
+    exclude_etf、feasible_timing 是第 2.1 輪成交可行性口徑用的（預設 False = 第二輪原口徑）；
+    context 可傳入 live_context_monthly 的結果避免重複載入；with_context=True 時回傳值多一個 context 欄位
+    （面板與排程，只給程式用，不能序列化）。
+    """
+    bad = [s for s in strategies if s not in MONTHLY_META]
+    if bad:
+        raise ValueError(f"不是月頻策略：{bad}")
+    store = store or Store(readonly=True)
+    ctx = context or live_context_monthly(store, lookback_days=lookback_days)
+    if not ctx.get("ready"):
+        return {"ready": False, "error": ctx.get("error"), "disclaimer": DISCLAIMER}
+    panel, sched, md = ctx["panel"], ctx["sched"], ctx["md"]
     pt = sched[-1]
-    md = MonthlyData(base)
     out: dict[str, Any] = {"ready": True, "ym": pt["ym"], "signal_day": pt["signal_day"], "entry_day": pt["entry_day"],
                            "revenue_month_used": pt["rev_month"], "picks": {}, "disclaimer": DISCLAIMER}
+    if with_context:
+        out["context"] = ctx
     stock = [s for s in strategies if s != TIMING_ID]
     if stock:
         feats = month_features(panel, md, pt, liq_min_k=liq_min_k)
+        if exclude_etf:
+            feats = [f for f in feats if not is_etf_code(f["code"])]
         out["universe"] = len(feats)
         for s in stock:
             out["picks"][s] = [[c, round(w, 6)] for c, w in monthly_picks(s, feats)]
     if TIMING_ID in strategies:
-        out["timing_hold_00631l"] = timing_series(panel, sched).get("latest_signal")
+        out["timing_hold_00631l"] = timing_series(panel, sched, feasible=feasible_timing).get("latest_signal")
     return out
 
 
@@ -1004,38 +1324,13 @@ def _placebo_brief(pl: dict[str, Any]) -> dict[str, Any]:
     return pl
 
 
-def run_round2(
-    store: Store | None = None,
-    *,
-    liq_min_k: float = sl.LIQ_MIN_VALUE_K,
-    min_market_coverage: int = sl.MIN_MARKET_COVERAGE,
-    trial_ledger: Path | str | None = None,
-    record: bool = True,
-    prereg_dir: Path | None = None,
-    n_boot: int = STEPM_BOOT,
-    n_perm: int = PLACEBO_PERM,
-    log=print,
-) -> dict[str, Any]:
-    """第二輪實證。先登記（record=True 時）再計算；首輪 671 組在同一次執行裡重算，一起進多重比較。"""
-    store = store or Store(readonly=True)
-    reg: dict[str, Any] = {"recorded": False}
-    if record and trial_ledger is not None:
-        reg = {"recorded": True, **register_round2(trial_ledger=trial_ledger, data_fingerprint=sl._fingerprint(store),
-                                                   prereg_dir=prereg_dir)}
-    it: dict[str, Any] = {}
-    res1 = sl.run_strategy_lab(store, liq_min_k=liq_min_k, min_market_coverage=min_market_coverage,
-                               trial_ledger=trial_ledger, record=record and trial_ledger is not None, log=log, internals=it)
-    if not res1.get("ready"):
-        return {"ready": False, "error": res1.get("error"), "disclaimer": DISCLAIMER}
-    if reg.get("recorded"):  # 首輪 671 組也記完之後再彙總（新帳本時首輪是這一步才寫進去的）
-        reg["summary"] = summarize_trials(kind=sl.LEDGER_KIND, path=trial_ledger)
-    n_trials_total = (reg.get("summary") or {}).get("n_trials_for_correction") or (
-        len(sl.ledger_items()) + len(ledger_items_r2()))
-    signal_qs, bench_q, bench2_q = it["signal_qs"], it["bench"], it["bench2"]
-    n_q = len(signal_qs)
-    q2 = eval_quarterly_r2(it)
+def quarterly_family(it: dict[str, Any], q2: dict[str, Any]) -> dict[str, Any]:
+    """季頻族對 0050 的超額序列（首輪 21 組具名 + 本輪季頻 7 組 + 648 組網格 + 3 組滾動流程，共 679 條）。
 
-    # ── 季頻族 ──
+    由 run_round2 抽出來讓第 2.1 輪共用（有效試驗數與 Deflated Sharpe 要用同一組季頻序列）；內容與第二輪相同。
+    """
+    signal_qs, bench_q = it["signal_qs"], it["bench"]
+    n_q = len(signal_qs)
     keep_q = [i for i in range(n_q) if bench_q[i] is not None]
     q_ids: list[str] = []
     q_cols: list[list[float | None]] = []
@@ -1069,6 +1364,43 @@ def run_round2(
         q_net[fid] = _wf_series(wf)
         q_ids.append(fid)
         q_cols.append(_fill_after_start(_excess_col(q_net[fid], bench_q, keep_q)))
+    return {"keep_q": keep_q, "q_ids": q_ids, "q_cols": q_cols, "q_net": q_net, "wf_rot2": wf_rot2, "rot_ids": rot_ids}
+
+
+def run_round2(
+    store: Store | None = None,
+    *,
+    liq_min_k: float = sl.LIQ_MIN_VALUE_K,
+    min_market_coverage: int = sl.MIN_MARKET_COVERAGE,
+    trial_ledger: Path | str | None = None,
+    record: bool = True,
+    prereg_dir: Path | None = None,
+    n_boot: int = STEPM_BOOT,
+    n_perm: int = PLACEBO_PERM,
+    log=print,
+) -> dict[str, Any]:
+    """第二輪實證。先登記（record=True 時）再計算；首輪 671 組在同一次執行裡重算，一起進多重比較。"""
+    store = store or Store(readonly=True)
+    reg: dict[str, Any] = {"recorded": False}
+    if record and trial_ledger is not None:
+        reg = {"recorded": True, **register_round2(trial_ledger=trial_ledger, data_fingerprint=sl._fingerprint(store),
+                                                   prereg_dir=prereg_dir)}
+    it: dict[str, Any] = {}
+    res1 = sl.run_strategy_lab(store, liq_min_k=liq_min_k, min_market_coverage=min_market_coverage,
+                               trial_ledger=trial_ledger, record=record and trial_ledger is not None, log=log, internals=it)
+    if not res1.get("ready"):
+        return {"ready": False, "error": res1.get("error"), "disclaimer": DISCLAIMER}
+    if reg.get("recorded"):  # 首輪 671 組也記完之後再彙總（新帳本時首輪是這一步才寫進去的）
+        reg["summary"] = summarize_trials(kind=sl.LEDGER_KIND, path=trial_ledger)
+    n_trials_total = (reg.get("summary") or {}).get("n_trials_for_correction") or (
+        len(sl.ledger_items()) + len(ledger_items_r2()))
+    signal_qs, bench_q, bench2_q = it["signal_qs"], it["bench"], it["bench2"]
+    n_q = len(signal_qs)
+    q2 = eval_quarterly_r2(it)
+
+    # ── 季頻族 ──
+    qf = quarterly_family(it, q2)
+    keep_q, q_ids, q_cols, q_net, wf_rot2, rot_ids = (qf[k] for k in ("keep_q", "q_ids", "q_cols", "q_net", "wf_rot2", "rot_ids"))
     log(f"strategy_lab2：季頻族 {len(q_ids)} 組 x {len(keep_q)} 季，開始 StepM")
     stepm_q = romano_wolf_stepm(q_cols, labels=q_ids, alpha=ALPHA_PER_FAMILY, n_boot=n_boot)
     neff_q = effective_number_of_trials(q_cols)
@@ -1495,7 +1827,9 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["MONTHLY_META", "PREREG_CRITERIA", "live_picks_monthly", "params_hash", "register_round2", "run_round2"]
+__all__ = ["MONTHLY_META", "PREREG_CRITERIA", "bench_series", "feasible_period", "live_context_monthly",
+           "live_picks_monthly", "monthly_prepare", "params_hash", "register_round2", "run_round2",
+           "simulate_monthly_feasible", "timing_window_pct"]
 
 if __name__ == "__main__":
     sys.exit(main())

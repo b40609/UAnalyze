@@ -7,16 +7,22 @@
   回測再好也可能是運氣，所以從 2026-11-28 起照凍結規則往前記帳，用「事前寫死、事後才看到」的成績驗證。
 - 第二輪補強（借鏡 arXiv 2603.09219 與 Bailey & López de Prado MinTRL，且對既有 v1 帳本 100% 向後相容）：
   1. 凍結封存紀錄（freeze_manifest）：新建帳本時把規格雜湊、選股與帳本程式檔雜湊（LF 正規化 SHA-256）及資料指紋一起寫進紀錄；
-     既有 v1 帳本維持原 rules_hash 不改寫，後續推進若偵測到選股程式雜湊變動會記入偏離日誌。
+     之後推進時程式雜湊變了就記入偏離日誌。既有 v1 帳本建帳時沒有這份紀錄，所以第一次用新版程式推進時補記一次
+     code_baseline（只新增這個欄位，既有欄位與 rules_hash 都不動），之後的程式變動以它為基準記偏離；
+     建帳到補記之間的程式變動沒有紀錄（2026-11-29 複審 P2-7）。
   2. 只增不改的偏離日誌（deviation_log）：以 SHA-256 雜湊鏈永久記錄中途加入、缺價略過、沿用上期持股、停牌過期與程式雜湊變動；
      同日重跑冪等不重複，若歷史偏離紀錄被竄改或刪除則立即阻擋寫入。
   3. 最短績效紀錄長度（MinTRL）：每次結算與狀態摘要時，依已結算期數對 0050 的超額報酬序列計算 MinTRL，
      客觀標示「還要幾季（或幾個月）才能以 95% 信心宣稱贏 0050」。
-  4. 支援月頻結算（hold='1M'）：若有月頻新策略通過事前登記標準，可另開路線 C v2 帳本按月結算並依實際換手扣買賣成本，v1 照常運作。
+  4. 支援月頻結算（hold='1M'）：若有月頻新策略通過事前登記標準，可另開路線 C v2 帳本按月結算，v1 照常運作。
+     月頻帳本的估值與結算直接呼叫回測的同一組函式（strategy_lab2.feasible_period 與 timing_window_pct），所以成交日收盤漲停買不到、
+     跌停賣不掉順延、停損隔日成交、正 2 擇時每日判斷隔日成交都和回測一致；每天由當期成交日重新算到估值日，
+     只用到估值日以前的收盤，同一天重跑結果不變。排程漏跑的日子、比排定成交日晚換股，每次都記進偏離日誌（2026-11-29 複審 P2-7）。
 
 規則（凍結，改任何一項都要換 spec_id 重新起算）
 - 季頻（v1）：holdings.strategy_lab.live_picks，法定財報截止日後首個交易日換股，等權買進持有一季，每次換股扣完整進出成本 0.685%。
-- 月頻（v2 選用）：holdings.strategy_lab2.live_picks_monthly，每月營收截止日後訊號日隔一個交易日換股，依實際買賣換手計費。
+- 月頻（v2 選用）：holdings.strategy_lab21.live_picks_fx（成交可行性口徑），每月營收截止日後訊號日隔一個交易日換股，
+  依實際成交金額計買賣成本；執行規則見 strategy_lab21.EXEC_RULE。
 - 對照：含息 0050 與正 2（00631L）在同一段期間買進持有，不扣成本（與回測口徑相同）。
 - 第一次建帳是在換股日之後（中途加入），進場價用建帳當天收盤，帳上標 joined_mid_cycle。
 
@@ -55,12 +61,12 @@ STRATEGIES: tuple[str, ...] = ("M10_tw_revenue_high", "M11_trending_value")
 BENCHES: tuple[str, ...] = ("0050", "00631L")
 NAV_START = 1_000_000.0
 MAX_STALE_DAYS = 10  # 進場價最多往前找幾天（停牌等）；出場價缺太久的標記 stale
-MONTHLY_BUY_COST_PCT = 0.1925
-MONTHLY_SELL_COST_PCT = 0.4925
-ETF_SWITCH_ONE_WAY_PCT = 0.25
+# 月頻買賣成本與正 2 切換成本不在這裡另存一份：月頻帳本直接呼叫 strategy_lab2 的模擬函式，成本常數用它的
+# （BUY_COST_PCT、SELL_COST_PCT、ETF_ONE_WAY_COST_PCT），帳本與回測不會各寫一套。
 # MinTRL 判定前的最低結算期數（季頻 3 年、月頻 3 年）；未滿只給估計、不宣告「已達門檻」（2026-11-29 複審 P1-2）
 MINTRL_MIN_SAMPLE: dict[str, int] = {"1Q": 12, "1M": 36}
 TIMING_STRATEGY_ID = "T7_00631l_ma200_timing"
+TIMING_STRATEGY_IDS: tuple[str, ...] = (TIMING_STRATEGY_ID, TIMING_STRATEGY_ID + "_fx")
 
 # 注意：v1 規格與 rules_hash 嚴禁改動（現有 route_c_strategy_lab.json 已寫入此雜湊）
 SPEC: dict[str, Any] = {
@@ -101,9 +107,9 @@ def _file_lf_sha256(path: Path) -> str:
 def _default_code_files(spec: dict[str, Any]) -> tuple[Path, ...]:
     files = [HERE / "strategy_lab.py", HERE / "strategy_paper.py"]
     if spec.get("hold") == "1M" or any(s not in NAMED_META and s not in NAMED_META_R2 for s in spec.get("strategies", ())):
-        p2 = HERE / "strategy_lab2.py"
-        if p2.exists():
-            files.append(p2)
+        for name in ("strategy_lab2.py", "strategy_lab21.py"):
+            if (HERE / name).exists():
+                files.append(HERE / name)
     return tuple(files)
 
 
@@ -269,9 +275,12 @@ def _strategy_name(sid: str) -> str:
         return str(NAMED_META_R2[sid]["name"])
     try:
         from .strategy_lab2 import MONTHLY_META
+        from .strategy_lab21 import META_FX
 
         if sid in MONTHLY_META:
             return str(MONTHLY_META[sid]["name"])
+        if sid in META_FX:
+            return str(META_FX[sid]["name"])
     except ImportError:
         pass
     return sid
@@ -397,16 +406,12 @@ def _new_cycle(
     positions: dict[str, dict[str, dict[str, Any]]] = {}
     skipped: dict[str, list[str]] = {}
     for s in strats:
-        if s == TIMING_STRATEGY_ID:
-            raw = [["00631L", 1.0]] if live.get("timing_hold_00631l") == 1 else []
-        else:
-            raw = live["picks"].get(s, [])
-        positions[s], skipped[s] = _open_positions(store, raw, as_of)
+        positions[s], skipped[s] = _open_positions(store, live["picks"].get(s, []), as_of)
     for b in benches:
         positions[b], skipped[b] = _open_positions(store, [b], as_of)
     ck = _cycle_key(live, hold)
     reb = _rebalance_date_of(live, hold)
-    cyc: dict[str, Any] = {
+    return {
         "q_sig": ck,
         "rebalance_date": reb,
         "revenue_month_used": live.get("revenue_month_used"),
@@ -416,32 +421,202 @@ def _new_cycle(
         "positions": positions,
         "skipped_no_price": {k: v for k, v in skipped.items() if v},
     }
-    if hold == "1M":
-        cyc["ym"] = ck
-        cyc["signal_day"] = live.get("signal_day")
-    return cyc
 
 
 def _books_for(spec: dict[str, Any]) -> list[str]:
     return list(spec.get("strategies") or STRATEGIES) + list(spec.get("benchmarks") or BENCHES)
 
 
-def _monthly_turnover_cost(
-    strategy_id: str,
-    prev_end_weights: dict[str, float],
-    new_positions: dict[str, dict[str, Any]],
-) -> float:
-    """月頻換股成本：依新舊部位權重差額計算買進與賣出成本；正 2 擇時按單邊 0.25% 計。"""
-    n_new = len(new_positions)
-    has_w = any("w" in p for p in new_positions.values())
-    new_w = {c: (float(p["w"]) if has_w and "w" in p else 1.0 / n_new) for c, p in new_positions.items()} if n_new else {}
-    if strategy_id == TIMING_STRATEGY_ID:
-        prev_exp = sum(prev_end_weights.values())
-        new_exp = sum(new_w.values())
-        return round(abs(new_exp - prev_exp) * ETF_SWITCH_ONE_WAY_PCT, 5)
-    buys = sum(max(0.0, wt - prev_end_weights.get(c, 0.0)) for c, wt in new_w.items())
-    sells = sum(max(0.0, pw - new_w.get(c, 0.0)) for c, pw in prev_end_weights.items())
-    return round(MONTHLY_BUY_COST_PCT * buys + MONTHLY_SELL_COST_PCT * sells, 5)
+def _picks_fn_for(spec: dict[str, Any]) -> Callable[..., dict[str, Any]]:
+    """月頻規格的選股函式：規格裡的 picks_module（模組:函式）優先，沒寫就用第二輪原口徑的 live_picks_monthly。"""
+    ref = str(spec.get("picks_module") or "")
+    if ":" in ref:
+        import importlib
+
+        mod, fn = ref.split(":", 1)
+        return getattr(importlib.import_module(mod), fn)
+    from .strategy_lab2 import live_picks_monthly
+
+    return live_picks_monthly
+
+
+def _monthly_cycle(store: Store, live: dict[str, Any], as_of: str, *, spec: dict[str, Any],
+                   prev_end: dict[str, dict[str, float]], joined_mid_cycle: bool, timing_enter_flat_at: str | None
+                   ) -> dict[str, Any]:
+    """月頻的一期：只存目標權重與上一期留下來的持股；實際買到多少、哪些賣不掉，估值時由回測的同一組函式算出。"""
+    strats = tuple(spec.get("strategies") or ())
+    benches = tuple(spec.get("benchmarks") or BENCHES)
+    timing_ids = set(spec.get("timing_ids") or [s for s in strats if s in TIMING_STRATEGY_IDS])
+    positions: dict[str, dict[str, dict[str, Any]]] = {}
+    skipped: dict[str, list[str]] = {}
+    for b in benches:
+        positions[b], skipped[b] = _open_positions(store, [b], as_of)
+    reb = str(live["entry_day"])
+    return {
+        "q_sig": str(live["ym"]), "ym": str(live["ym"]), "rebalance_date": reb, "signal_day": live.get("signal_day"),
+        "revenue_month_used": live.get("revenue_month_used"), "universe": live.get("universe"),
+        "entry_date": as_of, "joined_mid_cycle": joined_mid_cycle, "late_rebalance": as_of > reb,
+        "targets": {s: {str(c): round(float(w), 8) for c, w in (live.get("picks") or {}).get(s, [])}
+                    for s in strats if s not in timing_ids},
+        "prev_end": {s: {c: round(float(w), 8) for c, w in (prev_end.get(s) or {}).items()}
+                     for s in strats if s not in timing_ids},
+        "timing_enter_flat_at": timing_enter_flat_at,
+        "positions": positions,
+        "skipped_no_price": {k: v for k, v in skipped.items() if v},
+    }
+
+
+def _step_monthly(
+    store: Store,
+    ledger: dict[str, Any] | None,
+    *,
+    as_of: str,
+    spec: dict[str, Any],
+    picks_fn: Callable[..., dict[str, Any]] | None,
+    code_files: Sequence[Path] | None,
+    log=print,
+) -> dict[str, Any]:
+    """月頻帳本的每日一步（成交可行性口徑）。估值與結算都呼叫 strategy_lab2 的回測函式，帳本不另寫一套成交規則。"""
+    from . import strategy_lab2 as sl2
+
+    strats = tuple(spec.get("strategies") or ())
+    benches = tuple(spec.get("benchmarks") or BENCHES)
+    books = [*strats, *benches]
+    timing_ids = set(spec.get("timing_ids") or [s for s in strats if s in TIMING_STRATEGY_IDS])
+    stop_map = {str(k): float(v) for k, v in (spec.get("stop_pct") or {}).items()}
+    picks_fn = picks_fn or _picks_fn_for(spec)
+    cur_manifest = compute_freeze_manifest(store, spec, code_files=code_files)
+    live = picks_fn(store, strategies=strats)
+    ctx = live.get("context") or sl2.live_context_monthly(store)
+    if not ctx.get("ready"):
+        raise RuntimeError(f"路線 C 月頻帳本無法載入行情面板：{ctx.get('error')}")
+    panel, sched = ctx["panel"], ctx["sched"]
+    day_i = {d: i for i, d in enumerate(panel.days)}
+    if as_of not in day_i:
+        raise RuntimeError(f"路線 C 月頻帳本：估值日 {as_of} 不在行情面板裡")
+    xi = day_i[as_of]
+    tm = sl2.timing_series(panel, sched, feasible=True) if timing_ids else None
+
+    def _book(cyc: dict[str, Any], s: str, *, final: bool) -> dict[str, Any]:
+        ei = day_i.get(cyc["entry_date"])
+        if ei is None:
+            raise RuntimeError(f"路線 C 月頻帳本：當期成交日 {cyc['entry_date']} 已超出行情面板範圍")
+        if s in timing_ids:
+            enter = cyc.get("timing_enter_flat_at")
+            r = sl2.timing_window_pct(tm, ei, xi, enter_flat_at=day_i.get(enter) if enter else None)  # type: ignore[arg-type]
+            if r is None:
+                raise RuntimeError(f"路線 C 月頻帳本：{s} 在 {cyc['entry_date']}～{as_of} 的每日部位資料不足")
+            pos = tm["pos_by_day"][xi] if tm else None  # type: ignore[index]
+            return {"net_pct": round(r, 4), "gross_pct": None, "cost_pct": None, "n": int(pos or 0), "n_stale": 0,
+                    "end_weights": {}, "exec": {"note": "正 2 擇時：每日訊號隔一個交易日收盤成交，切換成本已含在淨報酬內"}}
+        fr = sl2.feasible_period(panel, ei, xi, cyc["prev_end"].get(s) or {}, cyc["targets"].get(s) or {},
+                                 stop_pct=stop_map.get(s), final=final)
+        days = panel.days
+        return {
+            "net_pct": round(fr["net_pct"], 4), "gross_pct": round(fr["gross_pct"], 4), "cost_pct": round(fr["cost_pct"], 5),
+            "n": len(fr["start_weights"]), "n_stale": fr["n_stale"], "end_weights": fr["end_weights"],
+            "exec": {
+                "blocked_buys": [[c, round(w, 6), "收盤漲停" if st == "up" else "當天沒有成交"] for c, w, st in fr["blocked"]],
+                "deferred_sells": [[c, round(w, 6), "收盤跌停" if st == "down" else "當天沒有成交"] for c, w, st in fr["deferred"]],
+                "mid_period_sales": [[lt["code"], days[lt["sold_day"]], {"stop": "停損", "deferred": "順延賣出",
+                                                                        "stale": "過期價結清"}[lt["why"]]]
+                                     for lt in fr["lots"] if lt["sold"]],
+                "stop_triggered_unsold": [lt["code"] for lt in fr["lots"] if lt["trig_day"] is not None and not lt["sold"]],
+                "buys_scaled_down": fr["scaled"],
+            },
+        }
+
+    if ledger is None:
+        if not live.get("ready"):
+            raise RuntimeError(f"路線 C 尚無可用訊號期：{live.get('error')}")
+        ck, reb = str(live["ym"]), str(live["entry_day"])
+        mid = as_of > reb
+        cyc = _monthly_cycle(store, live, as_of, spec=spec, prev_end={}, joined_mid_cycle=mid, timing_enter_flat_at=as_of)
+        ledger = {
+            "mode": "PAPER_MOCK_ONLY",
+            "spec": spec,
+            "freeze_manifest": cur_manifest,
+            "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "nav": dict.fromkeys(books, NAV_START),
+            "cycle": cyc,
+            "history": [],
+            "deviation_log": [],
+            "events": [f"{as_of} 建帳：{ck} 排定成交日 {reb}，" + ("中途加入，以建帳日收盤判斷能不能成交" if mid else "於排定成交日進場")],
+        }
+        if mid:
+            append_deviation(ledger, date=as_of, kind="joined_mid_cycle",
+                             detail=f"{ck} 排定成交日為 {reb}，於 {as_of} 中途建帳並以當日收盤進場", dedupe_key=f"mid|{ck}")
+        log(f"[路線 C 紙上追蹤] 建帳 {as_of}｜{ck}｜" + "、".join(
+            f"{_strategy_name(s)} 目標 {len(cyc['targets'].get(s) or {})} 檔" for s in strats if s not in timing_ids))
+    else:
+        fz = ledger.get("freeze_manifest")
+        if isinstance(fz, dict) and fz.get("code_sha256") and fz["code_sha256"] != cur_manifest["code_sha256"]:
+            append_deviation(
+                ledger, date=as_of, kind="code_hash_changed",
+                detail=f"程式檔雜湊由 {fz['code_sha256'][:12]} 變為 {cur_manifest['code_sha256'][:12]}（rules_hash 未變）",
+                dedupe_key=f"code|{fz['code_sha256'][:16]}->{cur_manifest['code_sha256'][:16]}")
+        cyc = ledger["cycle"]
+        last = (ledger.get("last_mark") or {}).get("date")
+        if last in day_i and xi - day_i[last] > 1:
+            append_deviation(
+                ledger, date=as_of, kind="missed_daily_run",
+                detail=(f"{last} 之後到 {as_of} 之間有 {xi - day_i[last] - 1} 個交易日沒有執行；"
+                        "這幾天的停損與擇時切換是事後依當天收盤補算的"),
+                dedupe_key=f"missed|{last}|{as_of}")
+        cur_ck = str(live["ym"]) if live.get("ready") else None
+        if cur_ck and cur_ck > cyc["q_sig"] and as_of > cyc["entry_date"]:
+            reb = str(live["entry_day"])
+            rec: dict[str, Any] = {"q_sig": cyc["q_sig"], "entry_date": cyc["entry_date"], "exit_date": as_of,
+                                   "joined_mid_cycle": cyc.get("joined_mid_cycle", False),
+                                   "late_rebalance": cyc.get("late_rebalance", False), "books": {}}
+            new_prev: dict[str, dict[str, float]] = {}
+            for s in strats:
+                r = _book(cyc, s, final=True)
+                new_prev[s] = r["end_weights"]
+                ledger["nav"][s] = round(ledger["nav"][s] * (1.0 + r["net_pct"] / 100.0), 2)
+                rec["books"][s] = {"gross_pct": r["gross_pct"], "cost_pct": r["cost_pct"], "net_pct": r["net_pct"],
+                                   "n": r["n"], "n_stale": r["n_stale"], "nav": ledger["nav"][s], "exec": r["exec"]}
+            for b in benches:
+                m = mark_book(store, cyc["positions"].get(b, {}), as_of)
+                ledger["nav"][b] = round(ledger["nav"][b] * (1.0 + m["ret_pct"] / 100.0), 2)
+                rec["books"][b] = {"gross_pct": m["ret_pct"], "cost_pct": 0.0, "net_pct": m["ret_pct"], "n": m["n"],
+                                   "n_stale": m["n_stale"], "nav": ledger["nav"][b]}
+                if m["stale"]:
+                    append_deviation(ledger, date=as_of, kind="stale_price",
+                                     detail=f"結算 {cyc['q_sig']} 時 {b} 的收盤價過期",
+                                     dedupe_key=f"stale_settle|{cyc['q_sig']}|{b}")
+            rec["min_trl_vs_0050"] = {s: compute_book_mintrl([*ledger["history"], rec], s, hold="1M") for s in strats}
+            ledger["history"].append(rec)
+            ledger["cycle"] = _monthly_cycle(store, live, as_of, spec=spec, prev_end=new_prev, joined_mid_cycle=False,
+                                             timing_enter_flat_at=None)
+            if as_of > reb:  # 每一次比排定成交日晚換股都記（不只建帳那一次）
+                append_deviation(ledger, date=as_of, kind="late_rebalance",
+                                 detail=f"{cur_ck} 排定成交日為 {reb}，實際在 {as_of} 收盤才換股", dedupe_key=f"late|{cur_ck}")
+            ledger["events"].append(f"{as_of} 結算 {cyc['q_sig']} 並換成 {cur_ck}（排定成交日 {reb}）")
+            log(f"[路線 C 紙上追蹤] 結算 {cyc['q_sig']}：" + "；".join(f"{b} {rec['books'][b]['net_pct']}%" for b in books))
+        elif not live.get("ready") or live.get("pending"):
+            note = live.get("pending") or live.get("error")
+            if note:
+                if not ledger["events"] or note not in ledger["events"][-1]:
+                    ledger["events"].append(f"{as_of} 沿用上一期持股：{note}")
+                append_deviation(ledger, date=as_of, kind="carry_over_pending", detail=f"沿用 {cyc['q_sig']} 持股：{note}",
+                                 dedupe_key=f"pending|{cyc['q_sig']}|{note}")
+
+    cyc = ledger["cycle"]
+    marks: dict[str, Any] = {}
+    exec_now: dict[str, Any] = {}
+    for s in strats:
+        r = _book(cyc, s, final=False)
+        marks[s] = {"ret_pct": r["net_pct"], "n": r["n"], "n_stale": r["n_stale"],
+                    "nav_est": round(ledger["nav"][s] * (1.0 + r["net_pct"] / 100.0), 2)}
+        exec_now[s] = r["exec"]
+    for b in benches:
+        m = mark_book(store, cyc["positions"].get(b, {}), as_of)
+        marks[b] = {"ret_pct": m["ret_pct"], "n": m["n"], "n_stale": m["n_stale"],
+                    "nav_est": round(ledger["nav"][b] * (1.0 + m["ret_pct"] / 100.0), 2)}
+    ledger["last_mark"] = {"date": as_of, "books": marks, "exec": exec_now}
+    ledger["events"] = ledger["events"][-50:]
+    return ledger
 
 
 def step_route_c(
@@ -466,15 +641,12 @@ def step_route_c(
             raise RuntimeError("路線 C 帳本的偏離日誌雜湊鏈損毀（只增不改）：" + "；".join(dev_chk["problems"]))
 
     hold = str(spec.get("hold") or "1Q")
+    if hold == "1M":
+        return _step_monthly(store, ledger, as_of=as_of, spec=spec, picks_fn=picks_fn, code_files=code_files, log=log)
     strats = tuple(spec.get("strategies") or STRATEGIES)
     books = _books_for(spec)
     if picks_fn is None:
-        if hold == "1M":
-            from .strategy_lab2 import live_picks_monthly
-
-            picks_fn = live_picks_monthly
-        else:
-            picks_fn = live_picks
+        picks_fn = live_picks
 
     cur_manifest = compute_freeze_manifest(store, spec, code_files=code_files)
     live = picks_fn(store, strategies=strats)
@@ -486,13 +658,7 @@ def step_route_c(
         ck = _cycle_key(live, hold)
         mid = as_of > reb
         cyc = _new_cycle(store, live, as_of, joined_mid_cycle=mid, spec=spec)
-        # 月頻首次建倉扣除初始買進成本
         init_nav = dict.fromkeys(books, NAV_START)
-        if hold == "1M":
-            for s in strats:
-                c0 = _monthly_turnover_cost(s, {}, cyc["positions"].get(s, {}))
-                if c0 > 0:
-                    init_nav[s] = round(NAV_START * (1.0 - c0 / 100.0), 2)
         ledger = {
             "mode": "PAPER_MOCK_ONLY",
             "spec": spec,
@@ -521,6 +687,18 @@ def step_route_c(
             + "、".join(f"{_strategy_name(s)} {len(ledger['cycle']['positions'][s])} 檔" for s in strats))
     else:
         fz = ledger.get("freeze_manifest")
+        if not isinstance(fz, dict):
+            # 建帳時沒有凍結紀錄的舊帳本（v1）：第一次用新版程式推進時補記一次程式雜湊當基準。
+            # 只新增 code_baseline 這個欄位，既有欄位與 rules_hash 都不動；之後以它為基準偵測程式變動。
+            if not isinstance(ledger.get("code_baseline"), dict):
+                ledger["code_baseline"] = {
+                    "recorded_at": today.isoformat(),
+                    "as_of": as_of,
+                    "code_files": cur_manifest["code_files"],
+                    "code_sha256": cur_manifest["code_sha256"],
+                    "note": "建帳時沒有記錄程式雜湊，這是事後補記的基準；建帳到補記之間的程式變動沒有紀錄",
+                }
+            fz = ledger["code_baseline"]
         if isinstance(fz, dict) and fz.get("code_sha256") and fz["code_sha256"] != cur_manifest["code_sha256"]:
             append_deviation(
                 ledger, date=as_of, kind="code_hash_changed",
@@ -548,8 +726,6 @@ def step_route_c(
                 m = mark_book(store, cyc["positions"].get(b, {}), as_of)
                 if b not in strats:
                     cost = 0.0
-                elif hold == "1M":
-                    cost = _monthly_turnover_cost(b, m["end_weights"], next_cyc["positions"].get(b, {}))
                 else:
                     cost = float(spec.get("roundtrip_cost_pct", DEFAULT_ROUNDTRIP_COST_PCT)) if m["n"] > 0 else 0.0
                 net = round(m["ret_pct"] - cost, 4)

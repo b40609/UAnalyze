@@ -1699,6 +1699,7 @@ def pbo_cscv(
     n_splits: int = 8,
     metric: str = "sharpe",
     labels: Sequence[str] | None = None,
+    tie: str = "le",
 ) -> dict[str, Any]:
     """回測過擬合機率 PBO（組合對稱交叉驗證 CSCV）。
 
@@ -1707,6 +1708,10 @@ def pbo_cscv(
     的組合；每個組合在樣本內挑績效最好的策略，看它在樣本外的相對名次 w（0～1，1 為最好），
     取 logit = ln(w ÷ (1 − w))。PBO = logit <= 0（樣本外落在後半）的組合比例。
     metric："sharpe"（平均 ÷ 標準差）或 "mean"（平均）。
+    tie：logit 剛好等於 0（樣本外名次正好在正中間，策略數為奇數時才會發生）怎麼算，決定回傳的 pbo 欄位：
+         "le" 算進後半（預設，第二輪的寫法；純雜訊下期望值是 (K+1) ÷ 2K，高於 0.5）、
+         "lt" 不算（期望值 (K−1) ÷ 2K，低於 0.5）、"half" 算半次（期望值正好 0.5，與策略數奇偶無關）。
+         三種算法一律同時回傳（pbo_le、pbo_lt、pbo_half）與正中間的組合數 n_ties_at_median。
     """
     k_n = len(columns)
     if k_n < 2:
@@ -1717,6 +1722,8 @@ def pbo_cscv(
         raise ValueError("n_splits 必須是 >= 2 的偶數。")
     if metric not in ("sharpe", "mean"):
         raise ValueError("metric 只支援 sharpe 或 mean。")
+    if tie not in ("le", "lt", "half"):
+        raise ValueError("tie 只支援 le、lt 或 half。")
     cols: list[list[float]] = []
     for k, col in enumerate(columns):
         if len(col) != t_len:
@@ -1772,7 +1779,10 @@ def pbo_cscv(
         oos_of_best.append(p_oos[best])
         chosen_count[best] = chosen_count.get(best, 0) + 1
     n_c = len(logits)
-    pbo = sum(1 for v in logits if v <= 0.0) / n_c
+    n_tie = sum(1 for v in logits if abs(v) <= 1e-12)
+    n_neg = sum(1 for v in logits if v < -1e-12)
+    pbo_le, pbo_lt, pbo_half = (n_neg + n_tie) / n_c, n_neg / n_c, (n_neg + 0.5 * n_tie) / n_c
+    pbo = {"le": pbo_le, "lt": pbo_lt, "half": pbo_half}[tie]
     # 績效衰退：樣本外績效對樣本內績效的最小平方法斜率
     mx, my = sum(is_best) / n_c, sum(oos_of_best) / n_c
     sxx = sum((x - mx) ** 2 for x in is_best)
@@ -1789,6 +1799,11 @@ def pbo_cscv(
         "n_splits": s_n,
         "n_combinations": n_c,
         "pbo": round(pbo, 4),
+        "tie_rule": tie,
+        "pbo_le": round(pbo_le, 4),
+        "pbo_lt": round(pbo_lt, 4),
+        "pbo_half": round(pbo_half, 4),
+        "n_ties_at_median": n_tie,
         "median_logit": round(quantile_r7(logits, 0.5) or 0.0, 4),
         "prob_oos_loss": round(loss_share, 4),
         "degradation_slope": round(slope, 4) if slope is not None else None,
@@ -2006,6 +2021,7 @@ def shuffled_label_placebo(
     cost_pct_by_period: Sequence[float] | float = 0.0,
     n_perm: int = 200,
     seed: int = DEFAULT_SEED,
+    real_net_by_period: Sequence[float | None] | None = None,
 ) -> dict[str, Any]:
     """打亂代號的安慰劑檢查：選股名單不變，但把「代號 → 當期報酬」的對應在當期母體內隨機重排。
 
@@ -2015,6 +2031,8 @@ def shuffled_label_placebo(
     另回傳每次安慰劑的每期序列（placebo_series），供呼叫端計算「隨機選股也能過關」的放行率。
     選中但當期沒有報酬的代號略過（權重在其餘代號間重新分配）；沒有選股的期別報酬為 0、不扣成本。
     bench_by_period 有值時統計量改用「對基準超額」，基準缺值的期別整期不計。
+    real_net_by_period 有值時，「真實」那一邊改用呼叫端給的每期扣費淨報酬（例如成交可行性模擬的實際結果：
+    繼續持有的不必買、賣不掉順延，無法由「權重 x 當期報酬」重建），安慰劑那一邊照舊由權重與母體報酬計算；缺值的期別以 0 計。
     """
     n_p = len(picks_by_period)
     if len(returns_by_period) != n_p:
@@ -2025,6 +2043,8 @@ def shuffled_label_placebo(
              else [float(c) for c in cost_pct_by_period])
     if len(costs) != n_p:
         raise ValueError("cost_pct_by_period 長度須與期數相同。")
+    if real_net_by_period is not None and len(real_net_by_period) != n_p:
+        raise ValueError("real_net_by_period 長度須與期數相同。")
     use = [i for i in range(n_p) if bench_by_period is None or bench_by_period[i] is not None]
     if len(use) < 3:
         return {"n_periods": len(use), "p_value": None, "note": "有效期數不足 3 期，未檢定。"}
@@ -2065,6 +2085,10 @@ def shuffled_label_placebo(
 
     rng = random.Random(seed)
     real = _series(False)
+    if real_net_by_period is not None:
+        real = [(float(real_net_by_period[i]) if real_net_by_period[i] is not None else 0.0)
+                - (float(bench_by_period[i]) if bench_by_period is not None else 0.0)  # type: ignore[arg-type]
+                for i in use]
     real_mean = sum(real) / len(real)
     placebo_means: list[float] = []
     placebo_series: list[list[float]] = []

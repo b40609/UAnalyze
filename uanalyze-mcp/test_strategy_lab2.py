@@ -1,8 +1,9 @@
 """strategy_lab2 與 strategy_paper 第二輪補強離線測試：
 1. 4 組偏離原著規則修正回歸測試（M1b、M2b、M3b、M11b）＋年頻持有（M2c、M7b、M11c）
-2. 月頻引擎排程、特徵防前視、6 組選股（含停損與部分留現金權重）與正 2 對 200 日線擇時
+2. 月頻引擎排程、特徵防前視、6 組選股（含停損與部分留現金權重）與正 2 擇時（0050 還原收盤對自身 200 日線）
 3. 事前登記（先記帳後計算、雜湊不可變）與第二輪端到端合成實證（StepM／DSR／PBO／安慰劑）
-4. 紙上帳本補強：凍結雜湊清單、只增不改偏離日誌雜湊鏈、v1 向後相容、MinTRL 手算對照、月頻結算扣換手成本
+4. 紙上帳本補強：凍結雜湊清單、只增不改偏離日誌雜湊鏈、v1 向後相容與補記程式雜湊基準、MinTRL 手算對照、月頻帳本
+   （月頻帳本的成交可行性、停損隔日、延遲換股偏離等完整測試在 test_strategy_lab21.py）
 5. 合規禁語與零 LaTeX 掃描
 
 完全離線（:memory: SQLite 與暫存目錄），絕不連外、絕不寫入 private/。
@@ -436,11 +437,31 @@ def test_4_strategy_paper_hardening_and_monthly() -> None:
             "events": ["2024-09-02 建帳"],
         }
         state["q"] = "2024Q2"
+        assert sp.SPEC["rules_hash"] == "940fd9c7b4e71b27", "v1 規格雜湊不可變（正式帳本已寫入這個值）"
+        legacy_before = json.loads(json.dumps(legacy_v1))
         legacy_next = sp.step_route_c(st, legacy_v1, today=dt.date(2024, 9, 10), picks_fn=picks_q, log=lambda *_a: None)
         sm_leg = sp.summarize_route_c(legacy_next)
         assert sm_leg and sm_leg["deviations"] == {"count": 0, "chain_ok": True}
+        # 建帳時沒有凍結紀錄的舊帳本：第一次推進時補記一次目前程式雜湊當基準（複審 P2-7）。
+        # 只能新增欄位：既有欄位與規格雜湊一個字都不能動，也不可以回頭補一份 freeze_manifest 假裝建帳時就有
+        base_rec = legacy_next["code_baseline"]
+        assert base_rec["code_sha256"] == sp.compute_freeze_manifest(st, sp.SPEC)["code_sha256"] and base_rec["recorded_at"] == "2024-09-10"
+        assert "freeze_manifest" not in legacy_next and "deviation_log" not in legacy_next
+        for k in ("mode", "spec", "created_at", "nav", "cycle", "history"):
+            assert legacy_next[k] == legacy_before[k], f"v1 帳本既有欄位 {k} 被改動"
+        assert set(legacy_next) - set(legacy_before) == {"code_baseline", "last_mark"}
+        assert legacy_next["spec"]["rules_hash"] == "940fd9c7b4e71b27"
+        # 之後程式檔變了：以補記的基準偵測並記偏離；基準本身不再改寫，重跑不重複記
+        base_snap = json.dumps(base_rec, sort_keys=True)
+        legacy_3 = sp.step_route_c(st, legacy_next, today=dt.date(2024, 9, 11), picks_fn=picks_q, code_files=(fake_code,),
+                                   log=lambda *_a: None)
+        assert [x["kind"] for x in legacy_3["deviation_log"]] == ["code_hash_changed"]
+        assert json.dumps(legacy_3["code_baseline"], sort_keys=True) == base_snap
+        legacy_4 = sp.step_route_c(st, legacy_3, today=dt.date(2024, 9, 11), picks_fn=picks_q, code_files=(fake_code,),
+                                   log=lambda *_a: None)
+        assert len(legacy_4["deviation_log"]) == 1 and sp.verify_deviation_log(legacy_4)["ok"] is True
 
-        # 6) 月頻紙上帳本（hold='1M'）：支援加權部位與換月實際換手扣費
+        # 6) 月頻紙上帳本（hold='1M'，第二輪原 ID 也走同一套機制）：估值與結算直接呼叫回測函式，成本算在當期
         spec_m = {
             "spec_id": "C_strategy_lab_v2_test",
             "frozen_at": "2026-11-29",
@@ -450,7 +471,7 @@ def test_4_strategy_paper_hardening_and_monthly() -> None:
             "hold": "1M",
             "rules_hash": "test_m_hash",
         }
-        m_state = {"ym": "2025-01", "hold631": 1, "picks": [["1201", 0.12], ["1202", 0.12]]}
+        m_state = {"ym": "2025-01", "picks": [["1201", 0.12], ["1202", 0.12]]}
 
         def picks_m(_store, *, strategies):
             _ = strategies
@@ -458,20 +479,27 @@ def test_4_strategy_paper_hardening_and_monthly() -> None:
                 "ready": True, "ym": m_state["ym"], "signal_day": f"{m_state['ym']}-13",
                 "entry_day": f"{m_state['ym']}-14", "revenue_month_used": "2024-12", "universe": 8,
                 "picks": {"N2_price_newhigh_rev_confirm": m_state["picks"]},
-                "timing_hold_00631l": m_state["hold631"],
+                "timing_hold_00631l": 1,
             }
 
         m_led = sp.step_route_c(st, None, today=dt.date(2025, 1, 15), spec=spec_m, picks_fn=picks_m, log=lambda *_a: None)
-        # 初始建倉：N2 買進 24% 倉位 → 扣 0.24 x 0.1925% 買進成本；正 2 買進 100% → 扣 0.25%
-        assert abs(m_led["nav"]["N2_price_newhigh_rev_confirm"] - sp.NAV_START * (1 - 0.24 * sp.MONTHLY_BUY_COST_PCT / 100)) < 0.05
-        assert abs(m_led["nav"][sl2.TIMING_ID] - sp.NAV_START * (1 - sp.ETF_SWITCH_ONE_WAY_PCT / 100)) < 0.05
-        # 換月：1201 留著、1202 換成 1203，正 2 轉空手 → 結算 2025-01 並扣換手成本
-        m_state.update({"ym": "2025-02", "hold631": 0, "picks": [["1201", 0.12], ["1203", 0.12]]})
+        # 建帳：淨值不先扣成本；買進 24% 部位的成本 0.24 x 0.1925% 算在當期報酬裡
+        assert all(v == sp.NAV_START for v in m_led["nav"].values())
+        assert abs(m_led["last_mark"]["books"]["N2_price_newhigh_rev_confirm"]["ret_pct"] - (-0.24 * sl2.BUY_COST_PCT)) < 1e-4
+        assert [x["kind"] for x in m_led["deviation_log"]] == ["joined_mid_cycle"]
+        # 換月（比排定成交日晚、中間也沒有每天跑）：1201 留著、1202 換成 1203 → 結算 2025-01 並依實際成交金額扣成本
+        m_state.update({"ym": "2025-02", "picks": [["1201", 0.12], ["1203", 0.12]]})
         m_led2 = sp.step_route_c(st, m_led, today=dt.date(2025, 2, 17), spec=spec_m, picks_fn=picks_m, log=lambda *_a: None)
         assert len(m_led2["history"]) == 1 and m_led2["cycle"]["q_sig"] == "2025-02"
-        assert m_led2["history"][0]["books"]["N2_price_newhigh_rev_confirm"]["cost_pct"] > 0
-        assert abs(m_led2["history"][0]["books"][sl2.TIMING_ID]["cost_pct"] - sp.ETF_SWITCH_ONE_WAY_PCT) < 1e-4
-    print("[PASS] 4. 紙上帳本補強：凍結雜湊、偏離日誌防竄改、v1 向後相容、MinTRL 與月頻換手結算")
+        h_n2 = m_led2["history"][0]["books"]["N2_price_newhigh_rev_confirm"]
+        assert abs(h_n2["cost_pct"] - 0.24 * sl2.BUY_COST_PCT) < 1e-4, h_n2   # 2025-01 這一期只有建帳的買進
+        assert set(m_led2["cycle"]["prev_end"]["N2_price_newhigh_rev_confirm"]) == {"1201", "1202"}
+        assert isinstance(m_led2["history"][0]["books"][sl2.TIMING_ID]["net_pct"], float)
+        assert sorted(x["kind"] for x in m_led2["deviation_log"]) == ["joined_mid_cycle", "late_rebalance", "missed_daily_run"]
+        # 新的一期在換股當天：賣 1202、買 1203 的成本已經算進當期估值
+        mk2 = m_led2["last_mark"]["books"]["N2_price_newhigh_rev_confirm"]["ret_pct"]
+        assert mk2 < -0.12 * sl2.BUY_COST_PCT - 0.11 * sl2.SELL_COST_PCT + 1e-6, mk2
+    print("[PASS] 4. 紙上帳本補強：凍結雜湊、偏離日誌防竄改、v1 向後相容與補記程式雜湊基準、MinTRL 與月頻結算")
 
 
 def main() -> int:
