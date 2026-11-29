@@ -794,4 +794,5 @@ if __name__ == "__main__":
     test_6_review_p2_regressions()
     test_7_filing_backfill_throttle_and_budget()
     test_8_store_busy_timeout()
-    print("\nALL 8/8 UANALYZE 6.0 FULL SUITE TESTS PASSED!")
+    test_9_trading_calendar_saturday_sessions()
+    print("\nALL 9/9 UANALYZE 6.0 FULL SUITE TESTS PASSED!")
