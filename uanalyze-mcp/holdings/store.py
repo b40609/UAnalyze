@@ -166,10 +166,11 @@ class Store:
         return self.db.execute("SELECT 1 FROM fetch_log WHERE kind=? AND market=? AND date=?",
                                (kind, market, date)).fetchone() is not None
 
-    def mark(self, kind: str, market: str, date: str, rows: int):
+    def mark(self, kind: str, market: str, date: str, rows: int, fetched_at: str | None = None):
+        """fetched_at 預設為現在時間；呼叫端注入 today 做時間比較時要一併傳入，兩邊才用同一個時鐘。"""
         import datetime as dt
         self.db.execute("INSERT OR REPLACE INTO fetch_log VALUES (?,?,?,?,?)",
-                        (kind, market, date, rows, dt.datetime.now().isoformat(timespec="seconds")))
+                        (kind, market, date, rows, fetched_at or dt.datetime.now().isoformat(timespec="seconds")))
         self.db.commit()
 
     def series(self, table: str, code: str, limit: int = 400) -> list[dict]:
