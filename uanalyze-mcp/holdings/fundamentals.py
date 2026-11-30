@@ -462,7 +462,9 @@ def sync_fin_filing_dates(
                 continue
             n = store.upsert("fin_filing_dates", rows) if rows else 0
             total_rows += n
-            store.mark("filing_y" if is_settled_year else "filing_recent", code, ry_key, n)
+            # 抓取日用注入的 today 記錄，與 _recently_fetched 的比較基準一致（不混用真實時鐘）
+            store.mark("filing_y" if is_settled_year else "filing_recent", code, ry_key, n,
+                       fetched_at=dt.datetime.combine(today, dt.datetime.now().time()).isoformat(timespec="seconds"))
             if rows:
                 log(f"[filing_dates] {code} 民國 {ry}：寫入 {n} 季實際上傳日（最新 {rows[-1]['date']} -> {rows[-1]['filed_date']}）")
 
