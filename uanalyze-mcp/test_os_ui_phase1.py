@@ -210,6 +210,19 @@ class TestMonthlyReturns(unittest.TestCase):
         self.assertTrue(running["rows"][0]["months"][10]["incomplete"])
         self.assertIn("還沒走完", running["rows"][0]["months"][10]["incomplete_reason"])
 
+    def test_interior_gap_month_is_incomplete(self):
+        """中間整月沒資料時，缺口後那一格的報酬跨越多月，要標不完整、不進底部統計。"""
+        curve = [("2026-01-02", 100), ("2026-01-30", 110), ("2026-02-02", 111), ("2026-02-27", 121),
+                 ("2026-05-04", 130), ("2026-05-29", 133.1), ("2026-06-01", 134), ("2026-06-30", 146.41)]
+        res = compute_monthly_returns(curve, as_of="2026-12-31")
+        months = res["rows"][0]["months"]
+        self.assertFalse(months[1]["incomplete"])
+        self.assertTrue(months[4]["incomplete"])
+        self.assertIn("跨越 3 個月", months[4]["incomplete_reason"])
+        self.assertFalse(months[5]["incomplete"])
+        self.assertEqual(res["summary"][4]["sample_count"], 0)
+        self.assertEqual(res["total_incomplete_months"], 1)
+
     def test_empty_and_bad_input(self):
         res = compute_monthly_returns([])
         self.assertFalse(res["ready"])

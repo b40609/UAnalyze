@@ -5,7 +5,8 @@
 - 不完整月份（畫面用虛線）：
   1. 首月第一筆晚於該月 `first_day_max` 號（預設 3 號）；
   2. 末月最後一筆早於該月 `last_day_min` 號（預設 26 號）；
-  3. 末月與 `as_of`（例如今天）同一個月：月份還沒走完，一律視為不完整。
+  3. 末月與 `as_of`（例如今天）同一個月：月份還沒走完，一律視為不完整；
+  4. 中間有整月沒資料（例如回補缺口）：缺口後第一個月的報酬其實跨越多個月，也標為不完整。
 - 不完整月份照樣顯示數字，但不計入底部「平均／中位數／上漲比例」列與整體統計。
 - 全年欄 = 該年第一個有資料月份的起點 → 該年最後一個有資料月份的終點。
 
@@ -22,7 +23,8 @@ from typing import Any
 METHOD_NOTE = (
     "每月報酬 = 本月最後一個交易日數值 ÷ 上月最後一個交易日數值 - 1；序列第一個月改用該月第一筆當起點。"
     "全年 = 當年最後一個有資料月份的終點 ÷ 當年第一個有資料月份的起點 - 1。"
-    "首月起點晚於 3 號、末月終點早於 26 號，或末月就是資料截止當月（月份還沒走完），標為不完整月份（虛線框），"
+    "首月起點晚於 3 號、末月終點早於 26 號、末月就是資料截止當月（月份還沒走完），"
+    "或前面有整月沒資料（這格報酬跨越多月），標為不完整月份（虛線框），"
     "照樣顯示數字但不計入底部平均、中位數與上漲比例。"
 )
 
@@ -103,6 +105,7 @@ def compute_monthly_returns(
     first_key, last_key = order[0], order[-1]
     cells: dict[tuple[int, int], dict[str, Any]] = {}
     prev_end: float | None = None
+    prev_key: tuple[int, int] | None = None
     n_complete = n_incomplete = 0
     for key in order:
         b = buckets[key]
@@ -110,6 +113,10 @@ def compute_monthly_returns(
         end = b["last_val"]
         ret = (end / start - 1.0) * 100.0 if start > 0 else None
         reasons: list[str] = []
+        if prev_key is not None:
+            gap = (key[0] - prev_key[0]) * 12 + (key[1] - prev_key[1]) - 1
+            if gap > 0:
+                reasons.append(f"前 {gap} 個月沒有資料，這格報酬跨越 {gap + 1} 個月")
         if key == first_key and b["first_date"].day > first_day_max:
             reasons.append(f"起點 {b['first_date'].isoformat()} 晚於 {first_day_max} 號")
         if key == last_key and b["last_date"].day < last_day_min:
@@ -133,6 +140,7 @@ def compute_monthly_returns(
             "incomplete_reason": "；".join(reasons) or None,
         }
         prev_end = end
+        prev_key = key
 
     years = sorted({k[0] for k in order}, reverse=True)
     rows: list[dict[str, Any]] = []
