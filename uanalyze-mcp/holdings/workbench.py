@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,8 @@ from .charts import build_workbench_chart_packs, load_echarts_vendor_js, load_lw
 from .data_integrity import build_data_health_card, check_table_freshness
 from .factor_lab import run_factor_lab
 from .fundamentals import STRATEGIES, compute_market_fundamentals, screen_market_fundamentals
+from .monthly_returns import benchmark_monthly_matrix
+from .os_ui import inject_os_ui
 from .peers import COMMODITY_SENSITIVITY_PROFILES, load_supply_chains
 from .portfolio import PRIVATE, has_holdings_csv
 from .regime import compute_regime_snapshot
@@ -510,6 +513,14 @@ def build_research_payload(
     except Exception as e:
         sim_lab = {"ready": False, "presets": {}, "note": f"回測預跑略過：{e}"}
 
+    # 共用月／年報酬熱力矩陣：含息 0050 與正 2（00631L）基準（純公開表 market_quotes＋crash_adj，分享版也能放）
+    benchmark_monthly: dict[str, Any] = {}
+    for bm_code in ("0050", "00631L"):
+        try:
+            benchmark_monthly[bm_code] = benchmark_monthly_matrix(store, bm_code, as_of=today)
+        except sqlite3.Error as e:
+            benchmark_monthly[bm_code] = {"ready": False, "code": bm_code, "note": f"讀取失敗：{e}"}
+
     # 6.0 本機限定：優分析法人共識修正軌跡與導航員細產業景氣廣度雷達（public_only=True 嚴格為 None）
     consensus_radar = None
     if not public_only:
@@ -544,6 +555,7 @@ def build_research_payload(
         "ledger": ledger_audit,
         "factor_lab": factor_lab,
         "sim_lab": sim_lab,
+        "benchmark_monthly": benchmark_monthly,
         "event_studies": event_studies,
         "ic_scorecard": ic_scorecard,
         "chart_packs": chart_packs,
@@ -573,11 +585,12 @@ def build_research_workbench(
         if isinstance(pk, dict):
             pk.pop("_public_kline_chip", None)
             pk.pop("_public_river", None)
+            pk.pop("_public_brief", None)
     if isinstance(payload.get("freshness"), dict):
         payload["freshness"].pop("_public_daily_price", None)
     out_dir.mkdir(parents=True, exist_ok=True)
     tpl_path = HERE / "research_workbench.html"
-    tpl = tpl_path.read_text(encoding="utf-8")
+    tpl = inject_os_ui(tpl_path.read_text(encoding="utf-8"))
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
     echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
     lwc_js = load_lwc_vendor_js().replace("</script>", "<\\/script>")

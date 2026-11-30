@@ -34,6 +34,8 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from .build import HERE, UA_DIR, build
 from .debate import build_data_draft
+from .os_ui import inject_os_ui
+from .stock_brief import build_stock_brief
 from .portfolio import PRIVATE, other_portfolios
 from .source_tier import PUBLIC_ONLY_TIERS, TIER_PUBLIC, TIER_UA_DATA, assert_no_private_leak, strip_non_public
 from .store import Store
@@ -186,7 +188,7 @@ def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
 
 def render_html(data: dict) -> str:
     """將資料 dict 塞入 dashboard.html 模板，回傳完整單檔 HTML。"""
-    tpl = (HERE / "dashboard.html").read_text(encoding="utf-8")
+    tpl = inject_os_ui((HERE / "dashboard.html").read_text(encoding="utf-8"))
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace("</", "<\\/")
     return tpl.replace("/*__DATA__*/null", payload)
 
@@ -243,6 +245,13 @@ def sanitize_research_for_share(
                 pack["river"] = pack.pop("_public_river")
             elif store is not None:
                 pack["river"] = _build_river(store, str(code_k), max_points=100, public_only=True)
+            # 四問簡報同樣換成純公開序列版（不讀個人持股日 K）
+            if "_public_brief" in pack:
+                pack["brief"] = pack.pop("_public_brief")
+            elif store is not None:
+                pack["brief"] = build_stock_brief(store, str(code_k), public_only=True, name=str(pack.get("name") or code_k))
+            else:
+                pack.pop("brief", None)
 
             kc = pack.get("kline_chip")
             if isinstance(kc, dict):
@@ -318,7 +327,7 @@ def sanitize_research_for_share(
 def render_research_html(payload: dict) -> str:
     """將清理後之 5.0 研究工作檯載荷塞入 research_workbench.html 模板，回傳完整單檔 HTML。"""
     from .charts import load_echarts_vendor_js, load_lwc_vendor_js
-    tpl = (HERE / "research_workbench.html").read_text(encoding="utf-8")
+    tpl = inject_os_ui((HERE / "research_workbench.html").read_text(encoding="utf-8"))
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
     echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
     lwc_js = load_lwc_vendor_js().replace("</script>", "<\\/script>")
@@ -717,7 +726,7 @@ def build_share_data(name: str, holdings, store: Store, *, ua_dir: Path = UA_DIR
 
 def render_guide_html() -> str:
     """朋友版使用說明頁（靜態、不含任何持股或個人資料；匯出時用各頁同一把金鑰加密）。"""
-    return (HERE / "friend_guide.html").read_text(encoding="utf-8")
+    return inject_os_ui((HERE / "friend_guide.html").read_text(encoding="utf-8"))
 
 
 def _write_guide(slug_dir: Path, auth_mode: str, info: dict, *, cfg: dict, context: str) -> Path:

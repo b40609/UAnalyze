@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .crash import compute_market_status
+from .os_ui import inject_os_ui
 from .portfolio import PRIVATE
 from .sources import MarketSource
 from .store import Store, plausible_adj_factor
@@ -1524,7 +1525,7 @@ def build_regime_html(
         "routes": all_playbooks,
         "backtest": bt,
     }
-    tpl = (HERE / "regime_dashboard.html").read_text(encoding="utf-8")
+    tpl = inject_os_ui((HERE / "regime_dashboard.html").read_text(encoding="utf-8"))
     payload = json.dumps(bundle, ensure_ascii=False).replace("</", "<\\/")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(tpl.replace("/*__DATA__*/null", payload), encoding="utf-8")

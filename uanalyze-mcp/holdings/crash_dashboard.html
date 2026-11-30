@@ -11,6 +11,7 @@
   --bg:#f6f6f4;--surface:#ffffff;--raised:#fbfbfa;--line:rgba(28,30,33,.09);--line2:rgba(28,30,33,.16);
   --text:#1c1e21;--text2:#55595f;--muted:#8a8e94;--accent:#22477a;--accent-weak:rgba(34,71,122,.08);
   --up:#b8382a;--down:#2c7650;--warn:#9a6412;--warn-weak:rgba(154,100,18,.10);
+  --good:#2c7650;--bad:#b8382a;--good-weak:rgba(44,118,80,.08);--bad-weak:rgba(184,56,42,.08);
   --mono:ui-monospace,"Cascadia Mono","Consolas",monospace;
   --sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif;
   --ease:cubic-bezier(.2,.7,.2,1);
@@ -18,7 +19,8 @@
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
   --bg:#141517;--surface:#1b1c1f;--raised:#212226;--line:rgba(230,232,235,.08);--line2:rgba(230,232,235,.15);
   --text:#e7e8ea;--text2:#a9adb3;--muted:#767a80;--accent:#8fb0dc;--accent-weak:rgba(143,176,220,.10);
-  --up:#e06a5a;--down:#5fb487;--warn:#d6a24a;--warn-weak:rgba(214,162,74,.12);}}
+  --up:#e06a5a;--down:#5fb487;--warn:#d6a24a;--warn-weak:rgba(214,162,74,.12);
+  --good:#5fb487;--bad:#e06a5a;--good-weak:rgba(95,180,135,.12);--bad-weak:rgba(224,106,90,.12);}}
 @supports (-webkit-touch-callout: none){
   @media (display-mode: standalone){
     body{padding-top:var(--safe-top);background:var(--bg)}
@@ -72,11 +74,11 @@ tbody tr:hover{background:var(--raised)}
 tbody tr.sel{background:var(--accent-weak)}
 .code{color:var(--muted);font:12px var(--mono);margin-right:6px}
 .badge{display:inline-flex;align-items:center;font-size:11px;padding:2px 7px;border-radius:6px;border:1px solid var(--line2);background:var(--raised);color:var(--text2)}
-.badge.core{color:var(--down);border-color:rgba(44,118,80,.35);background:rgba(44,118,80,.08);font-weight:500}
-.badge.warn{color:var(--warn);border-color:rgba(154,100,18,.35);background:var(--warn-weak)}
-.badge.high{color:var(--up);border-color:rgba(184,56,42,.35);background:rgba(184,56,42,.08)}
+.badge.core{color:var(--good);border-color:color-mix(in srgb,var(--good) 35%,transparent);background:var(--good-weak);font-weight:500}
+.badge.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 35%,transparent);background:var(--warn-weak)}
+.badge.high{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 35%,transparent);background:var(--bad-weak)}
 .marks{font-family:var(--mono);letter-spacing:1px;font-size:12px}
-.m-ok{color:var(--down)}.m-no{color:var(--muted)}
+.m-ok{color:var(--good)}.m-no{color:var(--muted)}
 .star{color:var(--warn);margin-left:4px}
 .detail{position:fixed;top:0;right:0;bottom:0;width:min(680px,100%);background:var(--surface);border-left:1px solid var(--line2);overflow:auto;padding:24px;transform:translateX(100%);transition:transform .2s var(--ease);z-index:20;box-shadow:-8px 0 24px rgba(0,0,0,.08);-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
 .detail.open{transform:none}
@@ -92,7 +94,7 @@ tbody tr.sel{background:var(--accent-weak)}
 .pager{display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:12px;color:var(--text2);flex-wrap:wrap;gap:8px}
 .pager button{height:28px;padding:0 10px;border:1px solid var(--line2);border-radius:6px;background:var(--surface);color:var(--text);cursor:pointer}
 .pager button:disabled{opacity:.45;cursor:default}
-.track-note{background:var(--accent-weak);border:1px solid rgba(34,71,122,.25);border-radius:8px;padding:8px 12px;margin-bottom:10px;font-size:12px;color:var(--text2)}
+.track-note{background:var(--accent-weak);border:1px solid color-mix(in srgb,var(--accent) 25%,transparent);border-radius:8px;padding:8px 12px;margin-bottom:10px;font-size:12px;color:var(--text2)}
 @media (max-width:767px){
   .wrap{padding:12px 12px 44px}
   .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -112,6 +114,7 @@ tbody tr.sel{background:var(--accent-weak)}
   <header>
     <h1>崩盤漲跌統計與全市場排序（M3・分齡雙軌）</h1>
     <span class="meta" id="metaLine"></span>
+    <span data-ua-os-slot></span>
   </header>
 
   <div class="grid-top">

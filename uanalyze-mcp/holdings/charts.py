@@ -28,8 +28,10 @@ from pathlib import Path
 from typing import Any
 
 from .card import latest_ua
+from .os_ui import inject_os_ui
 from .portfolio import PRIVATE
 from .source_tier import TIER_UA_DATA, tag_record
+from .stock_brief import build_stock_brief
 from .store import DEFAULT_DB, Store
 from .ua_tables import MARKET_TABLES_DIR, compute_eps_growth_cagr, load_market_tables
 
@@ -682,12 +684,15 @@ def build_stock_chart_pack(
         "eps_bridge": _build_eps_bridge(
             store, code, include_ua=eff_include_ua, ua_dir=ua_dir, tables_dir=tables_dir
         ),
+        # 個股四問決策總覽＋垂直關鍵價位梯（holdings/stock_brief.py 純函式算數值，前端只畫）
+        "brief": build_stock_brief(store, code, public_only=public_only, name=name),
     }
     if not public_only:
         has_priv_px = store.db.execute("SELECT 1 FROM prices WHERE code=? LIMIT 1", (code,)).fetchone() is not None
         if has_priv_px:
             out_pack["_public_kline_chip"] = _build_kline_chip_chart(store, code, days=kline_days, public_only=True)
             out_pack["_public_river"] = _build_river(store, code, max_points=river_points, public_only=True)
+            out_pack["_public_brief"] = build_stock_brief(store, code, public_only=True, name=name)
     return out_pack
 
 
@@ -752,6 +757,7 @@ def render_standalone_chart_html(
     pack = build_stock_chart_pack(store, code, include_ua=include_ua, river_points=180, kline_days=180)
     pack.pop("_public_kline_chip", None)
     pack.pop("_public_river", None)
+    pack.pop("_public_brief", None)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = (out_dir / f"chart_{pack['code']}.html").resolve()
@@ -802,8 +808,8 @@ html[data-privacy="1"] .priv-mask::after{{content:"••••";color:var(--mut
 .empty{{height:200px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:13px;background:var(--raised);border-radius:8px}}
 footer{{margin-top:20px;font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:10px}}
 </style>
-<script>{echarts_js}</script>
-<script>{lwc_js}</script>
+<script>/*__ECHARTS_VENDOR__*/</script>
+<script>/*__LWC_VENDOR__*/</script>
 </head>
 <body>
 <div class="wrap">
@@ -816,16 +822,17 @@ footer{{margin-top:20px;font-size:12px;color:var(--muted);border-top:1px solid v
       <button class="btn" id="btnRiverMode">切換 PE／PB 河流</button>
       <button class="btn" id="btnChart6Mode">圖 7：切 CAPEX／FCF</button>
       <button class="btn" id="btnPrivacy" aria-pressed="false">隱私遮蔽</button>
-      <button class="btn" id="btnTheme">切換明暗</button>
+      <span data-ua-os-slot></span>
     </div>
   </div>
   <div class="grid">
+    <section class="card wide" id="briefCard" aria-label="個股四問決策總覽"></section>
     <div class="card wide">
       <h2><span>1. 還原日 K 線＋MA20／MA60／MA240＋外資／投信籌碼副圖聯動</span><span class="tag" id="tKline"></span></h2>
       <div class="lwc-legend">
-        <span><i class="lwc-dot" style="background:#d97706"></i>MA20</span>
-        <span><i class="lwc-dot" style="background:#2563eb"></i>MA60</span>
-        <span><i class="lwc-dot" style="background:#7c3aed"></i>MA240</span>
+        <span><i class="lwc-dot" style="background:var(--chart-ma20,#d97706)"></i>MA20</span>
+        <span><i class="lwc-dot" style="background:var(--chart-ma60,#2563eb)"></i>MA60</span>
+        <span><i class="lwc-dot" style="background:var(--chart-ma240,#7c3aed)"></i>MA240</span>
         <span>副圖 1：外資日買賣超（張）</span>
         <span>副圖 2：投信日買賣超（張）</span>
       </div>
@@ -842,12 +849,12 @@ footer{{margin-top:20px;font-size:12px;color:var(--muted);border-top:1px solid v
   <footer>※ 本圖表資料完全取自本機公開官方資料與選配個人紀錄（圖 1 採用 Apache-2.0 TradingView Lightweight Charts v5，圖 2～7 採用 Apache ECharts），僅供客觀量化研究參考，不構成任何個別有價證券之評價建議或交易指示。</footer>
 </div>
 <script>
-const P = {pack_json};
+const P = /*__CHART_PACK__*/null;
 let riverMode = 'pe';
 let chart6Mode = 'eps';
 let charts = [];
 let lwcChart = null;
-function css(v){{return getComputedStyle(document.documentElement).getPropertyValue(v).trim();}}
+function css(v, fb){{return (window.UAOS && window.UAOS.color(v, fb)) || getComputedStyle(document.documentElement).getPropertyValue(v).trim() || fb || '';}}
 function drawKline(){{
   if (lwcChart) {{ try{{lwcChart.remove();}}catch{{}} lwcChart = null; }}
   const el = document.getElementById('cKline');
@@ -865,7 +872,7 @@ function drawKline(){{
     return;
   }}
   el.innerHTML = '';
-  const bg = css('--surface'), tc = css('--text'), mc = css('--muted'), lc = css('--line'), up = css('--bad'), dn = css('--good');
+  const bg = css('--surface'), tc = css('--text'), mc = css('--muted'), lc = css('--line'), up = css('--up', '#ef4444'), dn = css('--down', '#10b981');
   const tEl = document.getElementById('tKline');
   if (tEl) {{
     const f20 = kc.foreign_20d != null ? ('外資20D ' + (kc.foreign_20d > 0 ? '+' : '') + Math.round(kc.foreign_20d).toLocaleString() + '張') : '無外資日資料';
@@ -894,9 +901,9 @@ function drawKline(){{
     upColor: up, downColor: dn, borderUpColor: up, borderDownColor: dn, wickUpColor: up, wickDownColor: dn,
   }}, 0);
   candle.setData(kc.bars);
-  if (kc.ma20 && kc.ma20.length) lwcChart.addSeries(LightweightCharts.LineSeries, {{ color: '#d97706', lineWidth: 1.4, priceLineVisible: false, lastValueVisible: false }}, 0).setData(kc.ma20);
-  if (kc.ma60 && kc.ma60.length) lwcChart.addSeries(LightweightCharts.LineSeries, {{ color: '#2563eb', lineWidth: 1.6, priceLineVisible: false, lastValueVisible: false }}, 0).setData(kc.ma60);
-  if (kc.ma240 && kc.ma240.length) lwcChart.addSeries(LightweightCharts.LineSeries, {{ color: '#7c3aed', lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }}, 0).setData(kc.ma240);
+  if (kc.ma20 && kc.ma20.length) lwcChart.addSeries(LightweightCharts.LineSeries, {{ color: css('--chart-ma20', '#d97706'), lineWidth: 1.4, priceLineVisible: false, lastValueVisible: false }}, 0).setData(kc.ma20);
+  if (kc.ma60 && kc.ma60.length) lwcChart.addSeries(LightweightCharts.LineSeries, {{ color: css('--chart-ma60', '#2563eb'), lineWidth: 1.6, priceLineVisible: false, lastValueVisible: false }}, 0).setData(kc.ma60);
+  if (kc.ma240 && kc.ma240.length) lwcChart.addSeries(LightweightCharts.LineSeries, {{ color: css('--chart-ma240', '#7c3aed'), lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }}, 0).setData(kc.ma240);
   let paneIdx = 1;
   if (kc.foreign && kc.foreign.length) {{
     const fSer = lwcChart.addSeries(LightweightCharts.HistogramSeries, {{ priceLineVisible: false, title: '外資(張)' }}, paneIdx);
@@ -905,7 +912,7 @@ function drawKline(){{
   }}
   if (kc.trust && kc.trust.length) {{
     const tSer = lwcChart.addSeries(LightweightCharts.HistogramSeries, {{ priceLineVisible: false, title: '投信(張)' }}, paneIdx);
-    tSer.setData(kc.trust.map(x => ({{ time: x.time, value: x.value, color: x.value >= 0 ? '#d97706' : '#64748b' }})));
+    tSer.setData(kc.trust.map(x => ({{ time: x.time, value: x.value, color: x.value >= 0 ? up : dn }})));
     paneIdx += 1;
   }}
   try {{
@@ -1112,11 +1119,14 @@ try{{ if (localStorage.getItem('ua_privacy_mode') === '1') setPrivacy(true); }}c
 document.getElementById('btnPrivacy').onclick = () => setPrivacy(document.documentElement.getAttribute('data-privacy') !== '1');
 document.getElementById('btnRiverMode').onclick = () => {{ riverMode = riverMode === 'pe' ? 'pb' : 'pe'; drawAll(); }};
 document.getElementById('btnChart6Mode').onclick = () => {{ chart6Mode = chart6Mode === 'eps' ? 'cf' : 'eps'; drawAll(); }};
-document.getElementById('btnTheme').onclick = () => {{
-  const cur = document.documentElement.getAttribute('data-theme');
-  document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
-  drawAll();
-}};
+// 切換底色／輔色／漲跌慣例時，canvas 圖表從 CSS 變數重新取色重畫（DOM 元件走 CSS 變數不必重畫）
+window.addEventListener('ua-os-change', () => drawAll());
+(function () {{
+  const el = document.getElementById('briefCard');
+  if (!el) return;
+  if (window.UAOS && window.UAOS.renderBrief) el.innerHTML = window.UAOS.renderBrief(P.brief);
+  else el.hidden = true;
+}})();
 window.addEventListener('resize', () => {{
   charts.forEach(c => c.resize());
   const el = document.getElementById('cKline');
@@ -1127,6 +1137,13 @@ drawAll();
 </body>
 </html>
 """
+    # 先嵌 OS 個人化層，再塞 vendor 與資料（避免 payload 內的標籤字串干擾插入位置）
+    html = (
+        inject_os_ui(html)
+        .replace("/*__ECHARTS_VENDOR__*/", echarts_js)
+        .replace("/*__LWC_VENDOR__*/", lwc_js)
+        .replace("/*__CHART_PACK__*/null", pack_json)
+    )
     out_path.write_text(html, encoding="utf-8")
     return out_path
 

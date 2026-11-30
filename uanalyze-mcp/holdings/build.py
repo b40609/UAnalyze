@@ -20,6 +20,7 @@ from .analytics import build_action_playbook, compute_portfolio_analytics
 from .debate import attach_debates, load_debates
 from .metrics import PRICE_DAYS, branch_metrics, chip_metrics, price_metrics, ua_metrics
 from .card import build_card
+from .os_ui import inject_os_ui
 from .portfolio import PRIVATE, has_holdings_csv, load, other_portfolios, resolve_codes
 from .portfolio_review import build_portfolio_review
 from .store import Store
@@ -190,7 +191,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     }
     out.mkdir(parents=True, exist_ok=True)
     (out / "data.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tpl = (HERE / "dashboard.html").read_text(encoding="utf-8")
+    tpl = inject_os_ui((HERE / "dashboard.html").read_text(encoding="utf-8"))
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     (out / "index.html").write_text(tpl.replace("/*__DATA__*/null", payload), encoding="utf-8")
     state_f.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")

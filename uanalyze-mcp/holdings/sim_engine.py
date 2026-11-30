@@ -32,7 +32,9 @@ from typing import Any
 
 import numpy as np
 
+from .monthly_returns import compute_monthly_returns
 from .ontology import CYCLICAL_CODES_MAP
+from .os_ui import inject_os_ui
 
 _CONSTRUCTION_KWS = ("營建", "營造")
 from .portfolio import PRIVATE
@@ -1388,6 +1390,9 @@ def _compute_perf_metrics(dates: list[str], eq: np.ndarray, bm: np.ndarray) -> d
         "excess_monthly_pvalue": round(float(p_val_excess), 4) if p_val_excess is not None else None,
         "holdout_check": holdout,
         "monthly_heatmap": monthly_table,
+        # 共用月／年報酬熱力矩陣（holdings/monthly_returns.py；含不完整月份標記與只用完整月份的底部統計）
+        "monthly_matrix": compute_monthly_returns(zip(dates, (float(x) for x in eq)), as_of=dt.date.today()),
+        "bm_monthly_matrix": compute_monthly_returns(zip(dates, (float(x) for x in bm)), as_of=dt.date.today()),
         "chart_series": {
             "dates": [dates[i] for i in idx_plot],
             "strategy_eq": [round(float(eq[i]) * 100.0, 2) for i in idx_plot],
@@ -2036,14 +2041,18 @@ def render_backtest_html(res: dict[str, Any]) -> str:
         )
 
     payload_json = json.dumps(cs, ensure_ascii=False).replace("<", "\\u003c").replace("</", "<\\/")
-    return f"""<!DOCTYPE html>
+    mm_json = json.dumps(
+        {"strategy": m.get("monthly_matrix"), "benchmark": m.get("bm_monthly_matrix"), "bm_label": bm_lbl},
+        ensure_ascii=False,
+    ).replace("<", "\\u003c")
+    return inject_os_ui(f"""<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(str(res.get("title") or "UAnalyze 量化回測報告"))}</title>
 <style>
-:root {{ --bg:#0c1017; --surface:#141a24; --line:#242e3e; --text:#e6edf5; --muted:#8c9bb0; --accent:#4da3ff; --up:#ef5350; --down:#26a69a; }}
+:root {{ --bg:#0c1017; --surface:#141a24; --line:#242e3e; --text:#e6edf5; --muted:#8c9bb0; --accent:#4da3ff; --up:#ef5350; --down:#26a69a; --good:#5ce0a8; --warn:#ffca63; }}
 * {{ box-sizing:border-box; }}
 html, body {{ margin:0; padding:0; min-height:100dvh; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,"Segoe UI","Microsoft JhengHei",sans-serif; overscroll-behavior:contain; touch-action:pan-y; -webkit-overflow-scrolling:touch; }}
 .wrap {{ max-width:1180px; margin:0 auto; padding:20px 16px 48px; }}
@@ -2062,14 +2071,15 @@ th, td {{ padding:7px 8px; border-bottom:1px solid var(--line); text-align:left;
 .num {{ text-align:right; }}
 .pos {{ color:var(--up); }} .neg {{ color:var(--down); }} .mut {{ color:var(--muted); }}
 .badge {{ display:inline-block; padding:3px 8px; border-radius:6px; font-size:12px; margin-right:6px; border:1px solid var(--line); }}
-.ok {{ color:#5ce0a8; border-color:#266b50; }} .warn {{ color:#ffca63; border-color:#75571e; }} .na {{ color:var(--muted); }}
+.ok {{ color:var(--good); border-color:color-mix(in srgb,var(--good) 45%,transparent); }} .warn {{ color:var(--warn); border-color:color-mix(in srgb,var(--warn) 45%,transparent); }} .na {{ color:var(--muted); }}
+.topbar {{ display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; }}
 .light {{ margin-bottom:10px; }}
 .lsum {{ font-size:13px; color:var(--muted); margin-top:4px; line-height:1.55; overflow-wrap:anywhere; }}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>{esc(str(res.get("title") or "UAnalyze 量化回測報告"))}</h1>
+  <div class="topbar"><h1>{esc(str(res.get("title") or "UAnalyze 量化回測報告"))}</h1><span data-ua-os-slot></span></div>
   <p class="sub">區間 {esc(str(m.get("from_date")))} ～ {esc(str(m.get("to_date")))}（{m.get("trading_days", 0)} 交易日）｜基準：{esc(bm_lbl)}｜已計入台股手續費、證交稅與滑價</p>
   <div style="margin-bottom:14px">
     <span class="badge {'ok' if gates.get('beats_benchmark') else 'warn'}">對基準超額：{'通過' if gates.get('beats_benchmark') else '未贏基準'}（{m.get('excess_cagr_pp', 0):+.2f} pp/年）</span>
@@ -2086,13 +2096,25 @@ th, td {{ padding:7px 8px; border-bottom:1px solid var(--line); text-align:left;
     <div class="kpi"><div class="k">單邊換手 / 現金水位</div><div class="v">{ts.get('avg_one_way_turnover_pct', 0):.1f}%</div><div class="d">期末現金 {ts.get('cash_weight_pct', 0):.1f}%</div></div>
   </div>
   <div class="sec"><h2>淨值曲線（起點 100）與水下回撤對照</h2><div id="chartSvg"></div></div>
-  <div class="sec"><h2>月度與年度報酬熱力表（%）</h2><div class="table-scroll"><table><thead><tr><th>年度</th>{''.join(f'<th class="num">{c}</th>' for c in months_cols)}</tr></thead><tbody>{''.join(hm_rows_html)}</tbody></table></div></div>
+  <div class="sec" id="uaHmSec"><h2>月度與年度報酬熱力表（%）</h2><div class="table-scroll"><table><thead><tr><th>年度</th>{''.join(f'<th class="num">{c}</th>' for c in months_cols)}</tr></thead><tbody>{''.join(hm_rows_html)}</tbody></table></div></div>
   <div class="sec"><h2>最近已平倉交易明細（附 MAE / MFE）</h2><div class="table-scroll"><table><thead><tr><th>標的</th><th class="num">進場日</th><th class="num">出場日</th><th class="num">含息淨報酬</th><th class="num">MAE / MFE</th><th>出場原因</th></tr></thead><tbody>{''.join(tr_rows_html) or '<tr><td colspan="6" class="mut">無已平倉交易</td></tr>'}</tbody></table></div></div>
   <p class="sub">{esc(str(res.get("disclaimer") or ""))}</p>
 </div>
 <script>
 const CS = {payload_json};
-(function draw() {{
+const MM = {mm_json};
+(function heat() {{
+  const sec = document.getElementById('uaHmSec');
+  if (!sec || !window.UAOS || !window.UAOS.renderHeatmap || !MM.strategy || !MM.strategy.ready) return;
+  sec.innerHTML = window.UAOS.renderHeatmap(MM.strategy, {{ title: '策略月／年扣費淨報酬', sub: '逐日淨值換算（已扣手續費、證交稅與滑價）' }})
+    + (MM.benchmark && MM.benchmark.ready
+      ? '<details style="margin-top:10px"><summary>對照：' + String(MM.bm_label).replace(/[&<>]/g, '') + ' 同期月／年報酬</summary>'
+        + window.UAOS.renderHeatmap(MM.benchmark, {{ title: String(MM.bm_label).replace(/[&<>]/g, '') + ' 同期月／年報酬' }}) + '</details>'
+      : '');
+}})();
+function cssv(n, fb) {{ return window.UAOS && window.UAOS.color ? window.UAOS.color(n, fb) : fb; }}
+window.addEventListener('ua-os-change', () => draw());
+function draw() {{
   const el = document.getElementById('chartSvg');
   const ds = CS.dates || [], eq = CS.strategy_eq || [], bm = CS.benchmark_eq || [], dd = CS.strategy_dd || [];
   if (ds.length < 2) {{ el.textContent = '資料點不足'; return; }}
@@ -2105,19 +2127,21 @@ const CS = {payload_json};
   const minDd = Math.min(-5, ...dd, ...(CS.benchmark_dd || []));
   const py2 = v => T2 + (v / minDd) * H2;
   const path = (arr, fn) => arr.map((v, i) => (i ? 'L' : 'M') + px(i).toFixed(1) + ',' + fn(v).toFixed(1)).join('');
+  const mu = cssv('--muted', '#8c9bb0'), ac = cssv('--accent', '#4da3ff'), dn = cssv('--down', '#26a69a');
   el.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block">'
-    + '<text x="' + L + '" y="12" font-size="11" fill="#8c9bb0">藍實線＝策略淨值｜灰虛線＝基準淨值（起點 100）</text>'
-    + '<path d="' + path(bm, py1) + '" fill="none" stroke="#8c9bb0" stroke-width="1.5" stroke-dasharray="4 3"/>'
-    + '<path d="' + path(eq, py1) + '" fill="none" stroke="#4da3ff" stroke-width="2.2"/>'
-    + '<text x="' + L + '" y="' + (T2 - 6) + '" font-size="11" fill="#8c9bb0">水下回撤（Drawdown %，最低 ' + minDd.toFixed(1) + '%）</text>'
-    + '<path d="' + path(dd, py2) + '" fill="none" stroke="#ef5350" stroke-width="1.6"/>'
-    + '<text x="' + L + '" y="' + (H - 4) + '" font-size="11" fill="#8c9bb0">' + ds[0] + '</text>'
-    + '<text x="' + (W - R) + '" y="' + (H - 4) + '" text-anchor="end" font-size="11" fill="#8c9bb0">' + ds[ds.length - 1] + '</text>'
+    + '<text x="' + L + '" y="12" font-size="11" fill="' + mu + '">實線＝策略淨值｜灰虛線＝基準淨值（起點 100）</text>'
+    + '<path d="' + path(bm, py1) + '" fill="none" stroke="' + mu + '" stroke-width="1.5" stroke-dasharray="4 3"/>'
+    + '<path d="' + path(eq, py1) + '" fill="none" stroke="' + ac + '" stroke-width="2.2"/>'
+    + '<text x="' + L + '" y="' + (T2 - 6) + '" font-size="11" fill="' + mu + '">水下回撤（Drawdown %，最低 ' + minDd.toFixed(1) + '%）</text>'
+    + '<path d="' + path(dd, py2) + '" fill="none" stroke="' + dn + '" stroke-width="1.6"/>'
+    + '<text x="' + L + '" y="' + (H - 4) + '" font-size="11" fill="' + mu + '">' + ds[0] + '</text>'
+    + '<text x="' + (W - R) + '" y="' + (H - 4) + '" text-anchor="end" font-size="11" fill="' + mu + '">' + ds[ds.length - 1] + '</text>'
     + '</svg>';
-}})();
+}}
+draw();
 </script>
 </body>
-</html>"""
+</html>""")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2173,7 +2197,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已輸出互動回測報表：{out_p}")
     summary_out = {
         "title": res["title"],
-        "metrics": {k: v for k, v in res["metrics"].items() if k not in ("chart_series", "monthly_heatmap")},
+        "metrics": {k: v for k, v in res["metrics"].items()
+                    if k not in ("chart_series", "monthly_heatmap", "monthly_matrix", "bm_monthly_matrix")},
         "three_gates": res["three_gates"],
         "report_card": {k: v for k, v in res["report_card"].items() if k != "trial_ledger"},
         "trade_summary": res["trade_summary"],

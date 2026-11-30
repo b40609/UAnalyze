@@ -7,9 +7,10 @@
 <style>
   :root {
     --safe-top: env(safe-area-inset-top, 0px);
-    --bg: #0f1216; --panel: #161b22; --panel-2: #1c222b; --border: #2a323d;
+    --bg: #0f1216; --panel: #161b22; --panel-2: var(--raised, #1c222b); --border: #2a323d;
     --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
-    --good: #3fb950; --warn: #d29922; --bad: #f85149; --mono: "JetBrains Mono", Consolas, monospace;
+    --good: #3fb950; --warn: #d29922; --bad: #f85149; --up: #f85149; --down: #3fb950;
+    --good-weak: rgba(63,185,80,0.08); --bad-weak: rgba(248,81,73,0.08); --mono: "JetBrains Mono", Consolas, monospace;
   }
   @supports (-webkit-touch-callout: none) {
     @media (display-mode: standalone) {
@@ -37,18 +38,19 @@
   .kv .k { color: var(--muted); }
   .kv .v { font-family: var(--mono); font-weight: 600; text-align: right; }
   .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .up { color: var(--up); } .down { color: var(--down); }
   .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
   .tab { background: var(--panel); border: 1px solid var(--border); color: var(--text);
          padding: 6px 12px; border-radius: 5px; cursor: pointer; font-size: 12px; }
   .tab:hover { border-color: var(--accent); }
-  .tab.active { background: #1f334d; border-color: var(--accent); color: #fff; font-weight: 600; }
-  .tab .badge { font-size: 10px; background: var(--bad); color: #fff; padding: 1px 5px; border-radius: 3px; margin-left: 4px; }
+  .tab.active { background: var(--accent-weak, #1f334d); border-color: var(--accent); color: var(--text); font-weight: 600; }
+  .tab .badge { font-size: 10px; background: var(--accent); color: var(--accent-fg, #0f1216); padding: 1px 5px; border-radius: 3px; margin-left: 4px; }
   .split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; }
   @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
   .list { margin: 0; padding-left: 18px; }
   .list li { margin: 4px 0; }
-  .trap-box { background: rgba(248,81,73,0.08); border: 1px solid rgba(248,81,73,0.35); border-radius: 6px; padding: 10px 14px; }
-  .ok-box { background: rgba(63,185,80,0.08); border: 1px solid rgba(63,185,80,0.35); border-radius: 6px; padding: 10px 14px; }
+  .trap-box { background: var(--bad-weak); border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); border-radius: 6px; padding: 10px 14px; }
+  .ok-box { background: var(--good-weak); border: 1px solid color-mix(in srgb, var(--good) 35%, transparent); border-radius: 6px; padding: 10px 14px; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
   th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
   th { color: var(--muted); font-weight: 600; background: var(--panel-2); position: sticky; top: 0; }
@@ -76,7 +78,7 @@
 const DATA = /*__DATA__*/null;
 function esc(s) { return String(s ?? '—').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function fmt(v, suf='') { return (v === null || v === undefined) ? '—' : `${v}${suf}`; }
-function clsNum(v) { if (v === null || v === undefined) return ''; return v > 0 ? 'good' : (v < 0 ? 'bad' : ''); }
+function clsNum(v) { if (v === null || v === undefined) return ''; return v > 0 ? 'up' : (v < 0 ? 'down' : ''); }
 
 let activePid = DATA ? DATA.auto_primary_id : 'P1';
 
@@ -152,6 +154,7 @@ function render() {
     <header>
       <h1>UAnalyze 4.0 全景體制雷達 × 動態策略路由工作台</h1>
       <div class="meta">基準日 ${esc(snap.asof_date)} ｜ 生成 ${esc(snap.generated_at)} ｜ 全市場 ${curRoute.universe_meta.universe_size} 檔</div>
+      ${window.UAOS && window.UAOS.gearHtml ? window.UAOS.gearHtml() : ''}
     </header>
 
     <div class="banner ${stressCls}">

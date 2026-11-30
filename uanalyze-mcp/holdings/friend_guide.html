@@ -27,12 +27,15 @@
   --ok:#7cc29a;--ok-weak:rgba(124,194,154,.12);--warn:#e39a72;--warn-weak:rgba(227,154,114,.12);
   --neu:#a3a7ad;--neu-weak:rgba(163,167,173,.12);
 }
+/* OS 個人化層（深色底）啟用時，補上它沒有覆蓋到的本頁變數 */
+html:root[data-ua-os]{--ok-weak:var(--good-weak);--neu:var(--text2);--neu-weak:rgba(255,255,255,.07)}
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;min-height:100dvh;background:var(--bg);color:var(--text);font:15px/1.7 var(--sans);
   overflow-x:hidden;overscroll-behavior:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch;-webkit-text-size-adjust:100%}
 @supports (-webkit-touch-callout:none){@media (display-mode:standalone){body{padding-top:var(--safe-top)}}}
 .wrap{max-width:760px;margin:0 auto;padding:20px 16px 48px}
 header{margin:4px 0 18px}
+.topbar{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .back{display:inline-flex;align-items:center;min-height:44px;color:var(--accent);text-decoration:none;font-size:14px}
 h1{font-size:22px;line-height:1.35;margin:6px 0 6px;font-weight:650;letter-spacing:.01em}
 .lead{margin:0;color:var(--text2);font-size:14.5px}
@@ -79,7 +82,7 @@ footer{margin-top:20px;color:var(--muted);font-size:12.5px}
 <body>
 <div class="wrap">
   <header>
-    <a class="back" id="back" href="../">← 回到報告</a>
+    <div class="topbar"><a class="back" id="back" href="../">← 回到報告</a><span data-ua-os-slot></span></div>
     <h1>使用說明：持股健檢頁與研究工作檯</h1>
     <p class="lead">寫給拿到連結、想看懂頁面的朋友。頁面是公開資料與固定規則算出來的研究紀錄，買賣由你自己決定。</p>
     <nav class="toc" aria-label="目錄">

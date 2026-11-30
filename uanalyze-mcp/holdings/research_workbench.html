@@ -13,6 +13,7 @@
   --good:#236c48;--good-weak:rgba(35,108,72,.10);
   --bad:#b2372a;--bad-weak:rgba(178,55,42,.10);
   --warn:#966010;--warn-weak:rgba(150,96,16,.11);
+  --up:#b8382a;--down:#2c7650;
   --mono:ui-monospace,"Cascadia Mono","JetBrains Mono","Consolas",monospace;
   --sans:"Noto Sans TC","Microsoft JhengHei UI","PingFang TC",system-ui,sans-serif;
 }
@@ -22,6 +23,7 @@
   --good:#56b886;--good-weak:rgba(86,184,134,.14);
   --bad:#e06b5d;--bad-weak:rgba(224,107,93,.14);
   --warn:#d8a44c;--warn-weak:rgba(216,164,76,.14);
+  --up:#e06a5a;--down:#5fb487;
 }}
 :root[data-theme="dark"]{
   --bg:#121417;--surface:#191c21;--raised:#20242b;--line:rgba(230,234,240,.09);--line2:rgba(230,234,240,.16);
@@ -29,6 +31,7 @@
   --good:#56b886;--good-weak:rgba(86,184,134,.14);
   --bad:#e06b5d;--bad-weak:rgba(224,107,93,.14);
   --warn:#d8a44c;--warn-weak:rgba(216,164,76,.14);
+  --up:#e06a5a;--down:#5fb487;
 }
 @supports (-webkit-touch-callout: none){
   @media (display-mode: standalone){
@@ -41,6 +44,8 @@ html,body{margin:0;padding:0;min-height:100dvh;background:var(--bg);color:var(--
 .wrap{max-width:1540px;margin:0 auto;padding:16px 22px 48px;min-width:0}
 .num{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}.muted{color:var(--muted)}
+/* 漲跌方向色（價格、報酬正負）跟著漲跌慣例切換；.good／.bad 是固定的好壞判斷色 */
+.up{color:var(--up)}.down{color:var(--down)}
 
 /* Header & Nav */
 .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--line);margin-bottom:14px}
@@ -49,15 +54,15 @@ html,body{margin:0;padding:0;min-height:100dvh;background:var(--bg);color:var(--
 .top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .link-pill,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 12px;min-height:36px;border-radius:8px;border:1px solid var(--line2);background:var(--surface);color:var(--text);text-decoration:none;font:500 13px/1 var(--sans);cursor:pointer}
 .link-pill:hover,.btn:hover{border-color:var(--accent);color:var(--accent)}
-.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-.btn.primary:hover{opacity:.92;color:#fff}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-fg,#fff)}
+.btn.primary:hover{opacity:.92;color:var(--accent-fg,#fff)}
 .btn.sm{padding:4px 9px;min-height:30px;font-size:12px}
 
 .nav-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
 .nav-tab{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;min-height:40px;border-radius:9px;border:1px solid var(--line2);background:var(--surface);color:var(--text2);font:600 13px/1 var(--sans);cursor:pointer}
 .nav-tab.active{background:var(--accent-weak);border-color:var(--accent);color:var(--accent)}
 .nav-tab .cnt{font-family:var(--mono);font-size:11px;padding:2px 6px;border-radius:99px;background:var(--raised);color:var(--muted)}
-.nav-tab.active .cnt{background:var(--accent);color:#fff}
+.nav-tab.active .cnt{background:var(--accent);color:var(--accent-fg,#fff)}
 
 /* Layout Cards & Controls */
 .panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:14px;min-width:0}
@@ -212,7 +217,8 @@ footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--line);font-si
 const D = /*__WORKBENCH_DATA__*/null;
 
 const state = {
-  tab: 'screen', // screen | pk_dcf | debate | regime | factor
+  tab: 'screen', // screen | charts | pk_dcf | debate | regime | factor | us_events | tools
+  bmHeat: '0050',
   strategy: 'three_margins_up',
   flHorizon: '1Q',
   flStrat: 'S2_pure_roic_moat',
@@ -313,7 +319,13 @@ function fmt(v, suf = '', sign = false) {
   const s = sign && v > 0 ? `+${v}` : `${v}`;
   return `${s}${suf}`;
 }
+// 漲跌方向（報酬、年增、漲跌幅的正負）：跟著漲跌色慣例切換
 function clsNum(v) {
+  if (v === null || v === undefined) return '';
+  return v > 0 ? 'up' : (v < 0 ? 'down' : '');
+}
+// 好壞判斷（例如估值高於現價、IC 為正）：固定判斷色，不隨漲跌慣例改變
+function clsJudge(v) {
   if (v === null || v === undefined) return '';
   return v > 0 ? 'good' : (v < 0 ? 'bad' : '');
 }
@@ -930,12 +942,12 @@ function renderPkDcfTab() {
             <div class="grid-2" style="margin-bottom:10px">
               <div class="kpi">
                 <div class="k-l">軌道 A（優分析教學版・100% EPS 折現）</div>
-                <div class="k-v ${clsNum(vsP)}"><span class="priv-mask">${bd ? bd.total : '—'}</span> 元</div>
+                <div class="k-v ${clsJudge(vsP)}"><span class="priv-mask">${bd ? bd.total : '—'}</span> 元</div>
                 <div class="k-s">相對現價 ${fmt(vsP, '%', true)} ｜ 第 5 年 EPS ${bd ? bd.eps5 : '—'} ｜ 隱含成長 ${fmt(impBase, '%')} → ${fmt(impAdj, '%')}</div>
               </div>
               <div class="kpi">
                 <div class="k-l">軌道 B（機構版・ROIC 校準 FCF 折現 ＋ 淨現金）</div>
-                <div class="k-v ${clsNum(vsPFcf)}"><span class="priv-mask">${bdFcf ? bdFcf.total : '—'}</span> 元 <span class="muted" style="font-size:12px">(${fmt(trackGap, '% vs A', true)})</span></div>
+                <div class="k-v ${clsJudge(vsPFcf)}"><span class="priv-mask">${bdFcf ? bdFcf.total : '—'}</span> 元 <span class="muted" style="font-size:12px">(${fmt(trackGap, '% vs A', true)})</span></div>
                 <div class="k-s">相對現價 ${fmt(vsPFcf, '%', true)} ｜ 再投資率 ${bdFcf ? bdFcf.reinv15Pct : '—'}%（${bdFcf ? esc(bdFcf.roicSource) : '—'}）｜ 隱含成長 ${fmt(impFcf, '%')}</div>
               </div>
             </div>
@@ -1358,7 +1370,7 @@ function renderSimLabPanel() {
       <path d="${pathOf(bme, py1)}" fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="4 3"/>
       <path d="${pathOf(eq, py1)}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>
       <text x="${L}" y="${T2 - 5}" font-size="10.5" fill="var(--muted)">水下回撤（Drawdown %，最深 ${fmt(m.max_drawdown_pct, '%')}）</text>
-      <path d="${pathOf(dd, py2)}" fill="none" stroke="var(--bad)" stroke-width="1.5"/>
+      <path d="${pathOf(dd, py2)}" fill="none" stroke="var(--down)" stroke-width="1.5"/>
       <text x="${L}" y="${H - 4}" font-size="10" font-family="var(--mono)" fill="var(--muted)">${esc(ds[0])}</text>
       <text x="${W - R}" y="${H - 4}" text-anchor="end" font-size="10" font-family="var(--mono)" fill="var(--muted)">${esc(ds[ds.length - 1])}</text>
     </svg>`;
@@ -1414,17 +1426,40 @@ function renderSimLabPanel() {
       ${rcHtml}
       ${svgHtml}
       ${curHoldHtml ? `<div style="margin:8px 0 12px;font-size:12px"><b>最新一期訊號部位（期末現金 ${fmt(ts.cash_weight_pct, '%')}）</b>：<div style="margin-top:5px;display:flex;gap:5px;flex-wrap:wrap">${curHoldHtml}</div></div>` : ''}
-      <details class="prov"><summary>展開歷年月度與年度扣費淨報酬熱力表（${esc(m.from_date)} ～ ${esc(m.to_date)}）</summary>
+      ${(m.monthly_matrix && window.UAOS && window.UAOS.renderHeatmap) ? `
+      <div class="ua-hm-pair" style="margin-top:12px">
+        ${window.UAOS.renderHeatmap(m.monthly_matrix, { title: '策略月／年扣費淨報酬', sub: '逐日淨值換算（已扣手續費、證交稅與滑價）', maxYears: 14 })}
+        <details class="prov"><summary>對照：${esc(bm)} 同期月／年報酬</summary><div style="margin-top:8px">${window.UAOS.renderHeatmap(m.bm_monthly_matrix, { title: esc(bm) + ' 同期月／年報酬', maxYears: 14 })}</div></details>
+      </div>` : `<details class="prov"><summary>展開歷年月度與年度扣費淨報酬熱力表（${esc(m.from_date)} ～ ${esc(m.to_date)}）</summary>
         <div class="table-scroll" style="margin-top:8px">
           <table><thead><tr><th class="left nosort">年度</th>${mCols.map(c => `<th class="nosort">${c}</th>`).join('')}</tr></thead><tbody>${hmRows}</tbody></table>
         </div>
-      </details>
+      </details>`}
       ${((curRes.data_quality || {}).notes || []).length ? `<details class="prov"><summary>資料品質與限制（${(curRes.data_quality.notes || []).length} 項）</summary><div class="muted" style="font-size:12px;margin-top:6px">${curRes.data_quality.notes.map(n => `<div>・${esc(n)}</div>`).join('')}</div></details>` : ''}
     </div>`;
 }
 
+function renderBenchmarkHeatPanel() {
+  const bmm = D.benchmark_monthly || {};
+  if (!window.UAOS || !window.UAOS.renderHeatmap || !Object.keys(bmm).length) return '';
+  const cur = bmm[state.bmHeat] ? state.bmHeat : (bmm['0050'] ? '0050' : Object.keys(bmm)[0]);
+  const btns = Object.keys(bmm).map(k => `<button type="button" class="btn sm" data-act="bmHeat" data-arg="${esc(k)}" aria-pressed="${k === cur ? 'true' : 'false'}">${esc((bmm[k] && bmm[k].label) || k)}</button>`).join('');
+  return `<div class="panel" id="benchHeatPanel">
+      <div class="panel-head"><h2>基準月／年報酬熱力矩陣（含息還原）</h2><div style="display:flex;gap:6px;flex-wrap:wrap" role="group" aria-label="切換基準">${btns}</div></div>
+      ${window.UAOS.renderHeatmap(bmm[cur], { title: (bmm[cur] && bmm[cur].label) || cur, maxYears: 17 })}
+    </div>`;
+}
+
+function renderToolsTab() {
+  const calc = (window.UAOS && window.UAOS.renderRiskCalc) ? window.UAOS.renderRiskCalc() : '<div class="muted">計算器模組沒有載入。</div>';
+  return `<div class="panel" id="riskCalcPanel">
+      <div class="panel-head"><h2>五合一風險與凱利計算器（台股現股成本）</h2><span class="badge neu">純前端算術 · 不連網 · 不送出任何資料</span></div>
+      ${calc}
+    </div>`;
+}
+
 function renderFactorLabTab() {
-  const simHtml = renderSimLabPanel();
+  const simHtml = renderSimLabPanel() + renderBenchmarkHeatPanel();
   const fl = D.factor_lab;
   if (!fl || !fl.ready) {
     return simHtml + `<div class="panel">
@@ -1613,7 +1648,7 @@ function renderFactorLabTab() {
           <tr>
             <td class="left"><b>${esc(r.label)}</b></td>
             <td class="num">${r.periods}</td>
-            <td class="num ${clsNum(r.mean_ic)}"><b>${r.mean_ic != null ? r.mean_ic.toFixed(4) : '—'}</b></td>
+            <td class="num ${clsJudge(r.mean_ic)}"><b>${r.mean_ic != null ? r.mean_ic.toFixed(4) : '—'}</b></td>
             <td class="num">${r.icir != null ? r.icir.toFixed(3) : '—'}</td>
             <td class="num">${r.t_stat != null ? r.t_stat.toFixed(2) : '—'}</td>
             <td class="num">${r.p_value != null ? r.p_value.toFixed(4) : '—'}</td>
@@ -2083,14 +2118,16 @@ function renderChartsTab() {
     ? `<details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(rvPv.formula)} ｜ 來源表：${esc((rvPv.source_tables || []).join(', '))} ｜ 月頻樣本：${rvPv.sample_months} 月（有效 PE ${rvPv.pe_valid_months} 月／PB ${rvPv.pb_valid_months} 月；${esc(rvPv.date_from)} ～ ${esc(rvPv.date_to)}）。</div></details>`
     : '';
 
-  return headHtml + `
+  const briefHtml = (pack.brief && window.UAOS && window.UAOS.renderBrief)
+    ? `<div class="panel" id="stockBrief">${window.UAOS.renderBrief(pack.brief)}</div>` : '';
+  return headHtml + briefHtml + `
     <div class="grid-2" id="chartStudioGrid" data-code="${esc(curCode)}" data-rmode="${esc(state.chartRiverMode)}">
       <div class="panel span-2">
         <div class="panel-head"><h3>1. 還原日 K 線＋MA20／MA60／MA240＋外資／投信籌碼副圖聯動</h3><span class="badge neu" id="csTagKline">—</span></div>
         <div class="lwc-legend">
-          <span><i class="lwc-dot" style="background:#d97706"></i>MA20</span>
-          <span><i class="lwc-dot" style="background:#2563eb"></i>MA60</span>
-          <span><i class="lwc-dot" style="background:#7c3aed"></i>MA240</span>
+          <span><i class="lwc-dot" style="background:var(--chart-ma20,#d97706)"></i>MA20</span>
+          <span><i class="lwc-dot" style="background:var(--chart-ma60,#2563eb)"></i>MA60</span>
+          <span><i class="lwc-dot" style="background:var(--chart-ma240,#7c3aed)"></i>MA240</span>
           <span>副圖 1：外資日買賣超（張）</span>
           <span>副圖 2：投信日買賣超（張）</span>
         </div>
@@ -2131,8 +2168,9 @@ function mountChartStudio() {
   if (state.tab !== 'charts') return;
   const pack = (D.chart_packs || {})[state.chartCode];
   if (!pack) return;
-  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  const css = (v, fb) => (window.UAOS && window.UAOS.color(v, fb)) || getComputedStyle(document.documentElement).getPropertyValue(v).trim() || fb || '';
   const bg = css('--surface'), tc = css('--text'), mc = css('--muted'), lc = css('--line'), ac = css('--accent'), gc = css('--good'), bc = css('--bad'), wc = css('--warn');
+  const upC = css('--up', '#ef4444'), dnC = css('--down', '#10b981');
   const setTag = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
   const empty = (id, msg) => {
     const el = document.getElementById(id);
@@ -2161,21 +2199,21 @@ function mountChartStudio() {
         handleScale: { mouseWheel: false, pinch: true, axisPressedMouseMove: true },
       });
       const candle = lwc.addSeries(window.LightweightCharts.CandlestickSeries, {
-        upColor: bc, downColor: gc, borderUpColor: bc, borderDownColor: gc, wickUpColor: bc, wickDownColor: gc,
+        upColor: upC, downColor: dnC, borderUpColor: upC, borderDownColor: dnC, wickUpColor: upC, wickDownColor: dnC,
       }, 0);
       candle.setData(kc.bars);
-      if (kc.ma20 && kc.ma20.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: '#d97706', lineWidth: 1.4, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma20);
-      if (kc.ma60 && kc.ma60.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: '#2563eb', lineWidth: 1.6, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma60);
-      if (kc.ma240 && kc.ma240.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: '#7c3aed', lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma240);
+      if (kc.ma20 && kc.ma20.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: css('--chart-ma20', '#d97706'), lineWidth: 1.4, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma20);
+      if (kc.ma60 && kc.ma60.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: css('--chart-ma60', '#2563eb'), lineWidth: 1.6, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma60);
+      if (kc.ma240 && kc.ma240.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: css('--chart-ma240', '#7c3aed'), lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma240);
       let paneIdx = 1;
       if (kc.foreign && kc.foreign.length) {
         const fSer = lwc.addSeries(window.LightweightCharts.HistogramSeries, { priceLineVisible: false, title: '外資(張)' }, paneIdx);
-        fSer.setData(kc.foreign.map(x => ({ time: x.time, value: x.value, color: x.value >= 0 ? bc : gc })));
+        fSer.setData(kc.foreign.map(x => ({ time: x.time, value: x.value, color: x.value >= 0 ? upC : dnC })));
         paneIdx += 1;
       }
       if (kc.trust && kc.trust.length) {
         const tSer = lwc.addSeries(window.LightweightCharts.HistogramSeries, { priceLineVisible: false, title: '投信(張)' }, paneIdx);
-        tSer.setData(kc.trust.map(x => ({ time: x.time, value: x.value, color: x.value >= 0 ? '#d97706' : '#64748b' })));
+        tSer.setData(kc.trust.map(x => ({ time: x.time, value: x.value, color: x.value >= 0 ? upC : dnC })));
         paneIdx += 1;
       }
       try {
@@ -2413,6 +2451,7 @@ function render() {
     ['regime', '全景體制與輪動', D.routing ? D.routing.primary_id : '—'],
     ['factor', '實證勝率實驗室', flCnt],
     ['us_events', '美股連動 × 開獎與治理', usCnt],
+    ['tools', '風險與凱利計算器', '工具'],
   ].map(([k, lbl, cnt]) =>
     `<button class="nav-tab ${state.tab === k ? 'active' : ''}" data-tab="${esc(k)}" data-act="tab" data-arg="${esc(k)}">${lbl}<span class="cnt">${cnt}</span></button>`
   ).join('');
@@ -2423,6 +2462,7 @@ function render() {
     : state.tab === 'debate' ? renderDebateTab()
     : state.tab === 'factor' ? renderFactorLabTab()
     : state.tab === 'us_events' ? renderUsEventsTab()
+    : state.tab === 'tools' ? renderToolsTab()
     : renderRegimeTab();
 
   const privOn = document.documentElement.getAttribute('data-privacy') === '1';
@@ -2440,7 +2480,7 @@ function render() {
         ${navLinks}
         <button type="button" class="btn sm" id="btnCmdOpen" data-act="openCmd" title="全域快搜指令列（Ctrl+K / ⌘K）">快搜 <kbd class="kbd-hint">Ctrl+K</kbd></button>
         <button type="button" class="btn sm" id="btnPrivacy" data-act="togglePrivacy" aria-pressed="${privOn ? 'true' : 'false'}" title="一鍵遮蔽價格、金額與張數（保留百分比與倍數）">隱私遮蔽</button>
-        <button type="button" class="btn sm" onclick="toggleTheme()">切換明暗</button>
+        ${window.UAOS && window.UAOS.gearHtml ? window.UAOS.gearHtml() : ''}
       </div>
     </header>
     ${renderFreshnessBar()}
@@ -3023,11 +3063,8 @@ function initCmdPalette() {
   });
 }
 
-function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme');
-  document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
-  mountChartStudio();
-}
+// 切換底色／輔色／漲跌慣例：canvas 圖表要從 CSS 變數重新取色重畫；DOM 元件走 CSS 變數不必重畫
+window.addEventListener('ua-os-change', () => { if (state.tab === 'charts') mountChartStudio(); });
 window.addEventListener('resize', () => {
   for (const c of __uaCharts) { try { c.resize(); } catch {} }
   const kEl = document.getElementById('csChartKline');
@@ -3061,6 +3098,7 @@ document.getElementById('root').addEventListener('click', (ev) => {
   else if (act === 'runLiveSim') runLiveSim(false);
   else if (act === 'exportSimHtml') runLiveSim(true);
   else if (act === 'runSampleTradeReview') runSampleTradeReview();
+  else if (act === 'bmHeat') { state.bmHeat = arg; render(); }
 });
 
 try { if (localStorage.getItem('ua_privacy_mode') === '1') setPrivacyMode(true); } catch {}

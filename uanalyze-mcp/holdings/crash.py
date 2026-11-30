@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from .portfolio import PRIVATE, load as load_holdings, resolve_codes
+from .os_ui import inject_os_ui
 from .sources import MarketSource, PublicDataError
 from .store import Store, plausible_adj_factor
 
@@ -1070,7 +1071,7 @@ def build_crash_html(store: Store | None = None, *, out_path: Path = OUT_HTML) -
             "all6": _slim(rep6),
         },
     }
-    tpl = (HERE / "crash_dashboard.html").read_text(encoding="utf-8")
+    tpl = inject_os_ui((HERE / "crash_dashboard.html").read_text(encoding="utf-8"))
     payload = json.dumps(bundle, ensure_ascii=False).replace("</", "<\\/")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(tpl.replace("/*__DATA__*/null", payload), encoding="utf-8")
