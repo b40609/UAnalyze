@@ -290,7 +290,8 @@ def test_share_research_sanitize_encrypt_and_mobile_baseline():
                 res2 = sh.export_all(cfg_p, site_dir=site_d, files_dir=files_d, store=st)
                 assert len(res2) == 1 and (site_d / cfg_saved["research"]["slug"] / "index.html").exists()
 
-                # P1-2 回歸：研究工作檯拋例外時，朋友持股頁仍可正常匯出發佈（不退化中斷）
+                # P1-2 回歸：研究工作檯拋例外時，已顯式核准啟用的朋友持股頁仍可正常匯出發佈（不退化中斷）；
+                # 同時驗證未顯式啟用的新組合預設 Fail-Closed（enabled=False, public_only=True）不會誤外發。
                 fake_holding_item = {"title": "朋友A", "rows": [], "changes": [], "watch": [], "nav": [], "pending": []}
                 with (
                     patch("holdings.share.other_portfolios", return_value=[("朋友A", [])]),
@@ -298,6 +299,14 @@ def test_share_research_sanitize_encrypt_and_mobile_baseline():
                     patch("holdings.share.render_html", return_value="<!doctype html><html><body>OK_A</body></html>"),
                     patch("holdings.share.build_research_payload", side_effect=RuntimeError("模擬研究表異常")),
                 ):
+                    res_unenabled = sh.export_all(cfg_p, site_dir=site_d, files_dir=files_d, store=st)
+                    cfg_after_new = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    assert cfg_after_new["portfolios"]["朋友A"]["enabled"] is False
+                    assert cfg_after_new["portfolios"]["朋友A"]["public_only"] is True
+                    assert [r["name"] for r in res_unenabled if not r.get("error")] == []
+
+                    cfg_after_new["portfolios"]["朋友A"]["enabled"] = True
+                    cfg_p.write_text(json.dumps(cfg_after_new, ensure_ascii=False, indent=2), encoding="utf-8")
                     res_fault = sh.export_all(cfg_p, site_dir=site_d, files_dir=files_d, store=st)
                     ok_items = [r for r in res_fault if not r.get("error")]
                     assert len(ok_items) == 1 and ok_items[0]["name"] == "朋友A"
@@ -379,18 +388,37 @@ def test_workbench_highlights_and_notify_5_0():
         r_path = tmp / "research_data.json"
         s_path = tmp / "notify_state.json"
         r_path.write_text(json.dumps(res_hit, ensure_ascii=False), encoding="utf-8")
-        rc = nf.main(["--data", str(tmp / "no_data.json"), "--research", str(r_path), "--state", str(s_path), "--dry-run"])
+        rc = nf.main([
+            "--data", str(tmp / "no_data.json"),
+            "--research", str(r_path),
+            "--sync-state", str(tmp / "no_sync.json"),
+            "--freshness-state", str(tmp / "no_fresh.json"),
+            "--state", str(s_path),
+            "--dry-run",
+        ])
         assert rc == 0 and not s_path.exists()
 
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_CHAT_ID": ""}, clear=False):
-            rc2 = nf.main(["--data", str(tmp / "no_data.json"), "--research", str(r_path), "--state", str(s_path)])
+            rc2 = nf.main([
+                "--data", str(tmp / "no_data.json"),
+                "--research", str(r_path),
+                "--sync-state", str(tmp / "no_sync.json"),
+                "--freshness-state", str(tmp / "no_fresh.json"),
+                "--state", str(s_path),
+            ])
             assert rc2 == nf.EXIT_NO_CHANNEL and rc2 != 0 and not s_path.exists()
 
         # P1-3 回歸：證偽解除且無其他訊息時應同步清除舊指紋，之後同一條件再觸發須重新推播
         s_path.write_text(json.dumps(st1, ensure_ascii=False), encoding="utf-8")
         r_clear = tmp / "research_clear.json"
         r_clear.write_text(json.dumps(res_base, ensure_ascii=False), encoding="utf-8")
-        rc3 = nf.main(["--data", str(tmp / "no_data.json"), "--research", str(r_clear), "--sync-state", str(tmp / "no_sync.json"), "--state", str(s_path)])
+        rc3 = nf.main([
+            "--data", str(tmp / "no_data.json"),
+            "--research", str(r_clear),
+            "--sync-state", str(tmp / "no_sync.json"),
+            "--freshness-state", str(tmp / "no_fresh.json"),
+            "--state", str(s_path),
+        ])
         assert rc3 == 0
         st_after_clear = json.loads(s_path.read_text(encoding="utf-8"))
         assert st_after_clear["falsified_keys"] == []

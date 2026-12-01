@@ -138,7 +138,10 @@ def resolve_codes(holdings: list[Holding], names: dict[str, dict]) -> list[str]:
     """names：{code: {code, market, name}}。回傳對不到的名稱。"""
     by_name = {}
     for c, r in names.items():
-        if len(c) == 4 and c.isdigit():  # 只對普通股
+        if len(c) == 4 and c.isdigit():  # 普通股優先佔位，避免被同名衍生商品覆蓋
+            by_name.setdefault(r["name"].rstrip("*"), r)
+    for c, r in names.items():
+        if r.get("name"):  # 補入 ETF、特別股、興櫃等獨有名稱
             by_name.setdefault(r["name"].rstrip("*"), r)
     missing = []
     for h in holdings:
@@ -155,10 +158,12 @@ def resolve_codes(holdings: list[Holding], names: dict[str, dict]) -> list[str]:
     return missing
 
 
-# ── 其他人的持股（只有比重）與觀察清單 ─────────────────────────────────
-# private/portfolios/<名稱>.csv，欄位：名稱,比重（比重可空白，空白就平均分配）。名稱也可以直接寫代號。
+# ── 其他人的持股（只有比重）、本機完整庫存組合（含股數成本損益，絕不外發）與觀察清單 ──
+# private/portfolios/<名稱>.csv，欄位：名稱,比重（比重可空白，空白就平均分配）。
+# private/portfolios_local/<名稱>.csv，欄位同主持股 CSV（帳戶,名稱,類別,市價,均價,股數,損益,報酬率%），僅存本機不進 share.py。
 # private/watchlist.csv，欄位：名稱（想體檢、但沒持有的股票）。都在 private/，不進 git。
 PORTFOLIO_DIR = PRIVATE / "portfolios"
+LOCAL_PORTFOLIO_DIR = PRIVATE / "portfolios_local"
 WATCHLIST = PRIVATE / "watchlist.csv"
 
 
@@ -181,14 +186,25 @@ def other_portfolios(d: Path = PORTFOLIO_DIR) -> list[tuple[str, list[Holding]]]
     return [(f.stem, load_weights(f)[0]) for f in sorted(d.glob("*.csv"))] if d.exists() else []
 
 
+def local_portfolios(d: Path = LOCAL_PORTFOLIO_DIR) -> list[tuple[str, Path]]:
+    """本機專屬親友／分帳戶完整庫存組合（含股數、買進均價、損益；與 share.py 物理隔離絕不對外發佈）。"""
+    return [(f.stem, f) for f in sorted(d.glob("*.csv"))] if d.exists() else []
+
+
 def watchlist(path: Path = WATCHLIST) -> list[Holding]:
     return load_weights(path)[0] if path.exists() else []
 
 
 def universe(names: dict[str, dict], holdings_csv: Path | None = None) -> list[Holding]:
-    """每日要抓個股細項資料的清單：主持股（若存在）＋其他比重組合＋觀察清單（依代號去重）。"""
+    """每日要抓個股細項資料的清單：主持股（若存在）＋本機完整組合＋其他比重組合＋觀察清單（依代號去重）。"""
     main_hs, _ = load_optional(holdings_csv)
-    groups = [main_hs] + [hs for _, hs in other_portfolios()] + [watchlist()]
+    local_groups = []
+    for _, lp in local_portfolios():
+        try:
+            local_groups.append(load(lp)[0])
+        except Exception:
+            pass
+    groups = [main_hs] + local_groups + [hs for _, hs in other_portfolios()] + [watchlist()]
     out: dict[str, Holding] = {}
     for hs in groups:
         resolve_codes(hs, names)

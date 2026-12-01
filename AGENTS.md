@@ -14,7 +14,7 @@
 
 ---
 
-## 二、終結「對話黑盒」三大執行鐵律
+## 二、終結「對話黑盒」四大執行鐵律
 
 1. **嚴禁臨場手湊 SQLite 查詢私加隱藏條件**：
    - 當使用者詢問「近期有什麼推薦／值得研究的股票？」、「哪個族群轉強？」、「幫我看某檔股票」時，**必須優先呼叫下方第三節的標準確定性引擎（CLI 或 `uanalyze-mcp` 工具）**。
@@ -26,6 +26,10 @@
 3. **以「反推 DCF 隱含 5 年成長率 ＋ 雙軌 FCF 對照」取代靜態 PE 一刀切**：
    - 預設選股不設靜態 PE 硬上限與外資 20 日絕對張數門檻（除非使用者明確指定 `max_pe` 或 `min_foreign_20d`）。
    - 估值分析統一並陳 **軌道 A（優分析教學版 100% 會計 EPS 折現）** 與 **軌道 B（機構版 ROIC 再投資率校準 FCF 折現 `1 - g÷ROIC` ＋ 淨現金調整）**。
+4. **嚴禁於 `scratch/` 臨場手刻淺層分析腳本或空洞拒絕**：
+   - 遇到單股投委會深度檔案、外部庫存截圖、親友或客製多檔組合診斷與現金釋放／風險收斂試算需求，**強制先將庫存轉為標準 CSV（存於本機 `private/portfolios_local/`，與對外匯出 `share.py` 物理隔離且新發現組合一律預設 `enabled=False`），呼叫複合編譯器 `holdings.dossier`（MCP `uanalyze_full_dossier`）**，單一入口組裝全 8 大模組並通過正面機構專業度閘門（`holdings/quality_gate.py`）與負面合規閘門。
+   - **雙視角分權**：使用者本機自用軍師檢視預設載入本機優分析共識層並計算預期差 Gap；若需產出給外部親友閱覽之純公開版則加 `--no-ua`（`include_ua=False`）。
+   - **合規決策輔助標準輸出**：當使用者詢問「如何釋放 X% 現金／降低波動或回撤」時，嚴禁拿合規當擋箭牌空手拒絕，亦嚴禁給予個人化買賣喊單；一律輸出確定性 **「多目標函數 × 條件式現金釋放有效前緣對照表」**（並陳風險貢獻收斂、基本面證偽／盲區清理、零碎部位熵減三組正交目標函數之反事實數學試算）並附上本機離線互動滑桿工作檯（`hub.html` ＋ `index.html`）。
 
 ---
 
@@ -40,11 +44,12 @@
 | **3. 大跌／崩盤時誰歷史反彈最猛（含 2012 後新掛牌分齡雙軌）？** | `python -X utf8 -m holdings.crash --strict --limit 30` | `uanalyze_crash_screen` | `private/dashboard/crash.html` |
 | **4. 月營收／季報剛開獎，哪個細族群集體共振爆發？** | `python -X utf8 -m holdings.deep_events --radar` | `uanalyze_earnings_radar` | 對話即時去季節性 Z-Score 排行＋16 條供應鏈共振 |
 | **5. 同業與細分供應鏈並排 PK**（如 `水冷`、`CoWoS`、`CCL` 或多檔代號並排） | `python -X utf8 -m holdings.peers --query 水冷` | `uanalyze_peer_pk` +<br/>`uanalyze_us_customers` | `private/dashboard/research.html`（分頁 2） |
-| **6. 單一個股深度體檢、雙軌反推 DCF 沙盒、紅藍軍思辨或雙股二選一 PK** | `python -X utf8 -m holdings.card 6187 --mode pro`<br/>`python -X utf8 -m holdings.valuation --code 6187`<br/>`python -X utf8 -m holdings.deep_events --deep 6187`<br/>`python -X utf8 -m holdings.research_lab debate 6187` | `uanalyze_stock_card` +<br/>`uanalyze_valuation_sandbox` +<br/>`uanalyze_deep_structure` +<br/>`uanalyze_stock_debate` / `uanalyze_head_to_head` | 體檢卡：`private/cards/<代號>.pro.md`<br/>網頁：`private/dashboard/research.html`（分頁 3～4） |
+| **6. 單一個股深度體檢、雙軌反推 DCF 沙盒、紅藍軍思辨或雙股二選一 PK** | `python -X utf8 -m holdings.dossier stock 6187`<br/>`python -X utf8 -m holdings.card 6187 --mode pro`<br/>`python -X utf8 -m holdings.valuation --code 6187`<br/>`python -X utf8 -m holdings.deep_events --deep 6187`<br/>`python -X utf8 -m holdings.research_lab debate 6187` | `uanalyze_full_dossier` +<br/>`uanalyze_stock_card` +<br/>`uanalyze_valuation_sandbox` +<br/>`uanalyze_deep_structure` +<br/>`uanalyze_stock_debate` / `uanalyze_head_to_head` | 體檢卡：`private/cards/<代號>.pro.md`<br/>7 圖：`private/dashboard/chart_<代號>.html`<br/>網頁：`private/dashboard/research.html`（分頁 3～4） |
 | **7. 驗證選股因子、通用 13 年跨頻策略回測、單股歷史事件勝率或崩盤勝率（無前視偏差）** | `python -X utf8 -m holdings.sim_engine --preset monthly_rev_quality`<br/>`python -X utf8 -m holdings.sim_engine --event-study 3017`<br/>`python -X utf8 -m holdings.factor_lab --run`<br/>`python -X utf8 -m holdings.strategy_lab --run`<br/>`python -X utf8 -m holdings.strategy_lab2 --run`<br/>`python -X utf8 -m holdings.strategy_lab21 --run`<br/>`python -X utf8 -m holdings.strategy_lab3 --run`<br/>`python -X utf8 -m holdings.strategy_lab3 --holdout`<br/>`python -X utf8 -m holdings.backtest` | `uanalyze_sim_backtest` +<br/>`uanalyze_event_study` +<br/>`uanalyze_factor_lab` +<br/>`uanalyze_regime_backtest` | `private/dashboard/research.html`（實證實驗室分頁）<br/>雙擊 `start-workbench.cmd` 解鎖即時隨查與自訂回測 |
 | **8. 個人持股組合 6 構面診斷、共振 X 光**（唯讀：讀已建好的總表） | `python -X utf8 -m holdings.build`（不加 `--update`：只用本機資料重建總表，不連網、不發佈） | `uanalyze_portfolio_review` +<br/>`uanalyze_key_branches` +<br/>`uanalyze_governance_events` | `private/dashboard/index.html`（個人持股主頁） |
 | **9. 個人券商對帳單 CSV 唯讀覆盤、優分析共識修正雷達與全歷史無限回補** | `python -X utf8 -m holdings.trade_review --sample-demo`<br/>`python -X utf8 -m holdings.history_backfill --revision-radar`<br/>`python -X utf8 -m holdings.history_backfill --status` | `uanalyze_trade_review` +<br/>`uanalyze_consensus_radar` | `private/dashboard/research.html`（分頁 6 本機私有區） |
 | **10. 美股回測資料底座**（四指數 PIT 歷史成分股含被剔除者、四基準含息總報酬、SEC 10-K／10-Q 財報可用日；免金鑰，存 `private/data/us_market.db`） | `python -X utf8 -m holdings.us_universe --status`<br/>`python -X utf8 -m holdings.us_universe --sync`（連網抓取，溫和限流） | 無（CLI） | 對話直接列 `--status` 輸出 |
+| **11. 整包持股／外部庫存截圖滿血投委會檔案 × 條件式現金釋放有效前緣 × 專屬互動工作檯** | `python -X utf8 -m holdings.dossier portfolio --cash-target 20` | `uanalyze_full_dossier` | `private/dashboard/dossier_main/hub.html` + `index.html` + `chart_<代號>.html` |
 
 > **第 8 列只讀**：使用者只是問「幫我看組合」時，用 MCP `uanalyze_portfolio_review` 或上面那條不加 `--update` 的指令。`uanalyze-mcp/holdings/run_daily.ps1` 僅供平日 18:30 排程使用：它會連網同步全市場、對外發佈朋友持股頁並推播，**不要為了回答問題手動執行**；真的要手動補跑每日全量更新，先向使用者確認（對外發佈屬於先確認才做）。
 >

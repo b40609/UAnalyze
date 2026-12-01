@@ -1,6 +1,8 @@
 import sys
 import json
+import math
 import traceback
+from pathlib import Path
 
 def _parse_bool(val, default: bool = False) -> bool:
     """安全解析布林參數，避免字串 'false' 被 Python bool('false') 誤判為 True。"""
@@ -146,7 +148,6 @@ def handle_request():
                 print(to_markdown(card, mode=mode))
 
         elif tool_name == "uanalyze_portfolio_review":
-            from pathlib import Path
             from holdings.build import OUT
             portfolio_name = str(args.get("portfolio", "default")).strip() or "default"
             fmt = str(args.get("format", "markdown")).strip()
@@ -343,6 +344,75 @@ def handle_request():
                 print(json.dumps(res, ensure_ascii=False))
             else:
                 print(format_debate_markdown(res))
+
+        elif tool_name == "uanalyze_full_dossier":
+            from holdings.dossier import _sanitize_slug, compile_portfolio_dossier, compile_stock_dossier
+            from holdings.store import Store
+            mode = str(args.get("mode", "stock")).strip().lower()
+            fmt = str(args.get("format", "markdown")).strip().lower()
+            include_ua = _parse_bool(args.get("include_ua"), True)
+            hydrate = _parse_bool(args.get("hydrate"), False)
+            render_html = _parse_bool(args.get("render_html"), True)
+            if mode == "portfolio":
+                raw_csv_path = str(args.get("csv_path") or "").strip()
+                csv_p = None
+                if raw_csv_path:
+                    cand = Path(raw_csv_path)
+                    if cand.is_symlink() or cand.suffix.lower() != ".csv" or ".env" in cand.name.lower() or not cand.is_file():
+                        raise ValueError("csv_path 僅允許讀取既有之標準實體 .csv 檔案")
+                    csv_p = cand
+                raw_port_name = str(args.get("portfolio_name") or "").strip() or None
+                if raw_port_name is not None:
+                    _sanitize_slug(raw_port_name)
+                top_n = _parse_int(args.get("top_n"), 10, 1, 25)
+                raw_cash = args.get("cash_target_pct", 20.0)
+                try:
+                    cash_target_pct = float(20.0 if raw_cash is None else raw_cash)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("cash_target_pct 必須為有效數值") from exc
+                if not math.isfinite(cash_target_pct):
+                    raise ValueError("cash_target_pct 必須為有限數值")
+                cash_target_pct = max(0.0, min(95.0, cash_target_pct))
+                store = Store(readonly=not hydrate)
+                try:
+                    res = compile_portfolio_dossier(
+                        holdings_csv=csv_p,
+                        csv_text=str(args.get("csv_text") or "").strip() or None,
+                        portfolio_name=raw_port_name,
+                        cash_target_pct=cash_target_pct,
+                        top_n=top_n,
+                        store=store,
+                        include_ua=include_ua,
+                        hydrate=hydrate,
+                        render_html=render_html,
+                    )
+                finally:
+                    store.db.close()
+                if fmt == "json":
+                    slim = {k: v for k, v in res.items() if k not in ("rows", "top_dossiers", "markdown")}
+                    print(json.dumps(slim, ensure_ascii=False))
+                else:
+                    print(res["markdown"])
+            else:
+                code = str(args.get("stock_code", "")).strip()
+                if not code:
+                    raise ValueError("mode='stock' 時必須提供 stock_code")
+                store = Store(readonly=not hydrate)
+                try:
+                    res = compile_stock_dossier(
+                        code,
+                        store=store,
+                        include_ua=include_ua,
+                        hydrate=hydrate,
+                        render_html=render_html,
+                    )
+                finally:
+                    store.db.close()
+                if fmt == "json":
+                    slim = {k: v for k, v in res.items() if k != "markdown"}
+                    print(json.dumps(slim, ensure_ascii=False))
+                else:
+                    print(res["markdown"])
 
         elif tool_name == "uanalyze_head_to_head":
             from holdings.research_lab import format_h2h_markdown, head_to_head_debate
@@ -749,7 +819,6 @@ def handle_request():
                     print(json.dumps(pack, ensure_ascii=False))
 
         elif tool_name == "uanalyze_sim_backtest":
-            from pathlib import Path
             from holdings.portfolio import PRIVATE
             from holdings.sim_engine import render_backtest_html, run_backtest, verify_no_lookahead
             from holdings.store import Store
@@ -800,7 +869,6 @@ def handle_request():
             print(json.dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_trade_review":
-            from pathlib import Path
             from holdings.store import Store
             from holdings.trade_review import SAMPLE_DEMO_CSV, analyze_trade_records, parse_broker_csv_text, review_csv_files
             csv_path = str(args.get("csv_path") or "").strip()

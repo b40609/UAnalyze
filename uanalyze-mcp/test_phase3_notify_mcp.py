@@ -207,6 +207,7 @@ class TestPhase3NotifyAndMcp(unittest.TestCase):
         # 確認主力清單收斂（移除 10 支舊 v1-v3 冗餘工具，5.5 版 26 支 ＋ 6.0 版新增 4 支實證／覆盤工具，合計 <= 30 支）
         self.assertLessEqual(len(names), 30)
         for tool_name in (
+            "uanalyze_full_dossier",
             "uanalyze_stock_charts",
             "uanalyze_market_screen",
             "uanalyze_stock_card",
@@ -216,7 +217,7 @@ class TestPhase3NotifyAndMcp(unittest.TestCase):
             "uanalyze_trade_review",
         ):
             self.assertIn(tool_name, names)
-        for legacy in ("uanalyze_get_valuation_metrics", "uanalyze_screener", "uanalyze_peer_matrix", "uanalyze_generate_decision_report"):
+        for legacy in ("uanalyze_get_valuation_metrics", "uanalyze_screener", "uanalyze_peer_matrix", "uanalyze_generate_decision_report", "uanalyze_causal_dcf"):
             self.assertNotIn(legacy, names, f"舊冗餘工具 {legacy} 應自 tools/list 下架")
 
         # 驗證下架舊工具仍可經 LEGACY_BRIDGE_TOOLS 正常呼叫（非 -32601 Tool not found）

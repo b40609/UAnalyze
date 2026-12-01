@@ -16,10 +16,13 @@ import datetime as _dt
 import hashlib
 import http.client
 import html as _html
+import io
 import json
 import os
 import re
+import shutil
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -94,8 +97,17 @@ class PublicHttp:
         self.cache_dir = Path(cache_dir)
         self.ctx = ssl.create_default_context()
         # TWSE 憑證缺 Subject Key Identifier，Python 3.13+ 預設的 X509 嚴格模式會拒絕。
-        # 只關嚴格旗標；憑證鏈與主機名稱驗證仍然開啟（不要改成 _create_unverified_context）。
+        # OpenSSL 3.5+ 預設 SECLEVEL=2 拒絕 mopsov.twse.com.tw 的 TLSv1.2 靜態 RSA（AES256-GCM-SHA384），
+        # 且舊式 HTTP/1.1 Connection: close 未送 TLS close_notify 會觸發 UNEXPECTED_EOF。
+        # 以下僅放寬嚴格擴充、允許 TLS 1.2 RSA cipher 與忽略無 close_notify 斷線；憑證鏈與主機名驗證 100% 維持開啟。
         self.ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+        self.ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+        try:
+            self.ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+        except ssl.SSLError:
+            pass
+        self._custom_opener = opener is not None
+        self._mops_via_curl = False
         self._urlopen = opener or urllib.request.urlopen
         self.retry_delays = RETRY_DELAYS
 
@@ -135,8 +147,50 @@ class PublicHttp:
             return False
         return True
 
+    @staticmethod
+    def _is_mops_tls_eof_glitch(err: BaseException, host: str) -> bool:
+        """Python 3.14 + OpenSSL 3.5 on Windows 讀取 mopsov.twse.com.tw 無 close_notify 之 TCP FIN 時，
+        底層 _sslobj.read() 會拋出 FileNotFoundError(Errno 2) 或 SSLError(UNEXPECTED_EOF)。
+        注意：HANDSHAKE_FAILURE 與連線重設視為伺服器限流或網路阻擋，依停手紅線直接 raise，不觸發回退。"""
+        if host != "mopsov.twse.com.tw" or os.name != "nt":
+            return False
+        raw = err.reason if isinstance(err, urllib.error.URLError) and isinstance(err.reason, BaseException) else err
+        if isinstance(raw, FileNotFoundError) and getattr(raw, "errno", None) == 2:
+            return True
+        if isinstance(raw, ssl.SSLError):
+            msg = str(raw).upper()
+            if "UNEXPECTED_EOF" in msg:
+                return True
+        return False
+
+    @staticmethod
+    def _schannel_curl_read(url: str, body: bytes | None, timeout: int = 30) -> bytes:
+        """以 Windows 內建 curl.exe（原生 Schannel TLS，強制驗證系統憑證鏈與主機名，絕不加 --insecure 且禁止跨站轉址）安全讀取。"""
+        curl_bin = shutil.which("curl.exe")
+        if not curl_bin:
+            raise PublicDataError("找不到 Windows curl.exe 執行 MOPS Schannel TLS 相容讀取")
+        cmd = [
+            curl_bin, "--silent", "--show-error", "--fail",
+            "--proto", "=https", "--max-redirs", "0",
+            "--max-time", str(int(timeout)), "-A", USER_AGENT,
+        ]
+        if body is not None:
+            cmd += ["-X", "POST", "--data-raw", body.decode("ascii")]
+        cmd.append(url)
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout + 5, check=False)
+        if r.returncode != 0:
+            detail = r.stderr.decode("utf-8", errors="replace").strip()
+            raise urllib.error.URLError(f"curl.exe Schannel 讀取失敗 (exit {r.returncode}): {detail}")
+        return r.stdout
+
     def _request(self, url: str, host: str, body: bytes | None) -> bytes:
         """送出一次請求；暫時性網路與 5xx 錯誤依 retry_delays 退避重試，每次重試仍經過同主機節流。"""
+        # 若本實例已確認 Windows OpenSSL 3.5 讀 MOPS 會發生無 close_notify EOF 異常，
+        # 後續 mopsov 請求直接單次走 Schannel curl.exe，絕不重複對 MOPS 送雙倍請求。
+        if (not self._custom_opener) and self._mops_via_curl and host == "mopsov.twse.com.tw":
+            self._throttle(host)
+            return self._schannel_curl_read(url, body, timeout=30)
+
         attempt = 0
         while True:
             self._throttle(host)
@@ -145,7 +199,11 @@ class PublicHttp:
             try:
                 with self._urlopen(req, context=self.ctx, timeout=30) as resp:
                     return resp.read()
-            except (urllib.error.URLError, *RETRYABLE_ERRORS) as e:
+            except (urllib.error.URLError, FileNotFoundError, ssl.SSLError, *RETRYABLE_ERRORS) as e:
+                if (not self._custom_opener) and self._is_mops_tls_eof_glitch(e, host):
+                    self._mops_via_curl = True
+                    self._throttle(host)
+                    return self._schannel_curl_read(url, body, timeout=30)
                 if attempt >= len(self.retry_delays) or not self._retryable(e, host):
                     raise
                 if isinstance(e, urllib.error.HTTPError):

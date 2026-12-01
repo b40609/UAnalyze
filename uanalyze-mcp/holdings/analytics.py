@@ -20,9 +20,14 @@ from .store import Store
 
 
 def _load_close_maps(store: Store, codes: list[str], limit: int = 500) -> dict[str, dict[str, float]]:
+    """載入各股收盤價時序（優先使用 unified_prices 合併全市場 market_quotes，消除非主持股價格孤島）。"""
     out: dict[str, dict[str, float]] = {}
     for code in codes:
-        px = store.series("prices", code, limit)
+        px = (
+            store.unified_prices(code, limit, include_crash_prices=False)
+            if hasattr(store, "unified_prices")
+            else store.series("prices", code, limit)
+        )
         cmap = {r["date"]: float(r["close"]) for r in px if r.get("close") and r["close"] > 0}
         if len(cmap) >= 40:
             out[code] = cmap

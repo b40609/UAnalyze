@@ -615,8 +615,12 @@ _ROOT_INDEX_HTML = """<!doctype html>
 
 def load_or_init_config(config_path: Path = CONFIG_PATH, portfolio_names: list[str] | None = None,
                         *, repo: str | None = None, enable_auto: bool = False,
-                        auth: str | None = None, with_research: bool = False) -> dict:
-    """讀取或初始化本機 private/share_config.json（自動為新清單與研究工作檯補隨機 slug 與金鑰）。"""
+                        auth: str | None = None, with_research: bool = False,
+                        enable_new: bool = False) -> dict:
+    """讀取或初始化本機 private/share_config.json（自動為新清單與研究工作檯補隨機 slug 與金鑰）。
+    安全預設（Fail-Closed）：新出現在 portfolios/ 的未登記組合預設 enabled=False 且 public_only=True，
+    防止私下代看組合或優分析個人訂閱資料未經顯式核准即隨排程外發。
+    """
     if config_path.exists():
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
     else:
@@ -647,9 +651,15 @@ def load_or_init_config(config_path: Path = CONFIG_PATH, portfolio_names: list[s
                 "auth": auth or "link",
                 "link_key": generate_link_key(),
                 "password": generate_password(),
-                "public_only": False,
-                "enabled": True,
+                "public_only": True,
+                "enabled": bool(enable_new),
             }
+            if not enable_new:
+                print(
+                    f"[share] 偵測到新組合「{n}」，已依安全預設登記為 enabled=False / public_only=True（不對外發佈）；"
+                    "若確認要公開分享請以 --init --enable-new 或編輯 share_config.json 啟用。",
+                    file=sys.stderr,
+                )
             changed = True
         else:
             p = ports[n]
@@ -967,6 +977,7 @@ def main(argv=None):
     ap.add_argument("--repo", help="指定 GitHub Pages repo（如 b40609/r-brief）")
     ap.add_argument("--auth", choices=("link", "password"), help="存取方式：link（免密碼專屬連結）或 password（密碼輸入）")
     ap.add_argument("--enable-auto", action="store_true", help="開啟 18:30 排程自動更新（auto_publish=true）")
+    ap.add_argument("--enable-new", action="store_true", help="配合 --init 使用：讓本次新發現之 portfolios/ 組合立即啟用對外分享（預設停用）")
     ap.add_argument("--export", action="store_true", help="匯出加密站與乾淨單檔到 private/share/")
     ap.add_argument("--publish", action="store_true", help="匯出並推送到 GitHub Pages repo")
     ap.add_argument("--publish-if-auto", action="store_true", help="僅在 share_config.json auto_publish=true 時推送")
@@ -997,17 +1008,18 @@ def main(argv=None):
                 print(f"[auto-publish] {r['name']} ({r['auth']}) -> slug={r['slug']} ({r['encrypted_kb']} KB)")
         return EXIT_PARTIAL_PUBLISH if failed else 0
 
-    if a.init or a.repo or a.enable_auto or a.auth or ((a.with_research or a.research_only) and not (a.export or a.publish)):
+    if a.init or a.repo or a.enable_auto or a.enable_new or a.auth or ((a.with_research or a.research_only) and not (a.export or a.publish)):
         cfg = load_or_init_config(
             CONFIG_PATH, repo=a.repo, enable_auto=a.enable_auto, auth=a.auth,
             with_research=(a.with_research or a.research_only),
+            enable_new=a.enable_new,
         )
         print(f"設定檔已就緒：{CONFIG_PATH}")
         base = (cfg.get("base_url") or "").rstrip("/")
         for n, info in cfg.get("portfolios", {}).items():
             am = info.get("auth") or "password"
             link = f"{base}/{info['slug']}/#{info['link_key']}" if am == "link" else f"{base}/{info['slug']}/"
-            print(f"  - {n} ({am}): {link} (public_only={info.get('public_only', False)})")
+            print(f"  - {n} ({am}): {link} (enabled={info.get('enabled', True)}, public_only={info.get('public_only', False)})")
         if isinstance(cfg.get("research"), dict):
             ri = cfg["research"]
             ram = ri.get("auth") or "link"

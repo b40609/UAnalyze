@@ -1,0 +1,1288 @@
+"""UAnalyze 6.0 單一確定性複合檔案編譯器（Coarse-Grained Dossier Megatool）。
+
+核心定位（對應 Anthropic Coarse-Grained Workflow Tools 與 Amplitude Outcome-Based Tool Consolidation）：
+- 終結 Agent 在面對「單股深度研報」或「外部持股截圖／客製組合診斷」時，繞過深層引擎跑去 `scratch/` 臨場手寫淺層腳本、
+  猜錯無型別字典鍵名與漏調 80% 獨門模組的結構性退化。
+- 單一確定性入口同時支援：
+  1. `compile_stock_dossier(code, ...)`：串接 `card(pro)` + `ua_tables` 預期差 Gap + `deep_events` Stage B 三表勾稽與治理 +
+     `peers` 細分供應鏈市占 PK 與 `us_supply_chain` 美股 SEC 錨點 + `sim_engine` 13 年事件勝率 + `research_lab` 紅藍軍 The Crux
+     + 選配產出優分析同款 7 大離線互動圖表 `chart_<代號>.html`，最後強制通過 `quality_gate` 雙重守門。
+  2. `compile_portfolio_dossier(...)`：直接吃任意含股數／均價／損益之庫存 CSV（或記憶體驗證列），一次產出：
+     - 本機專屬 3 模式切換互動儀表板 `index.html`（含 PCA 共振網路圖＋滑桿調倉沙盒）
+     - 戰情總控台 `hub.html`（符合 WebKit 行動端無橫向溢位與 44px 觸控底線）
+     - 核心重倉股 7 圖 Studio `chart_<代號>.html`
+     - 通用確定性「三目標函數 × 條件式現金釋放有效前緣對照表」與投委會級 Markdown 深度報告，強制通過 `quality_gate` 雙重守門。
+
+用法（在 uanalyze-mcp 資料夾）：
+  python -X utf8 -m holdings.dossier stock 6187 [--hydrate] [--no-ua] [--no-html]
+  python -X utf8 -m holdings.dossier portfolio [--csv ../private/portfolios_local/aunt_holdings_2026-12-01.csv] [--cash-target 20] [--top-n 10]
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import html as html_lib
+import io
+import json
+import math
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import build as build_mod
+from .card import build_card, ensure_stock_daily_k, market_metrics
+from .charts import render_standalone_chart_html
+from .data_integrity import adjusted_daily_returns, load_ev_factors
+from .deep_events import analyze_stock_deep_structure, query_governance_and_events, sync_stock_deep_fin
+from .os_ui import inject_os_ui
+from .peers import compare_peers, resolve_supply_chain
+from .portfolio import Holding, Lot, PRIVATE, _cb_underlying, _f, latest_holdings_csv, local_portfolios
+from .quality_gate import (
+    FINANCIAL_OR_LEASING_CODES,
+    _is_financial_model,
+    assert_dossier_quality,
+    validate_portfolio_dossier,
+    validate_stock_dossier,
+)
+from .research_lab import stock_debate
+from .sim_engine import run_stock_event_study
+from .store import DEFAULT_DB, Store
+from .us_supply_chain import compute_us_customer_snapshot, get_us_anchor_for_chain
+
+OUT_ROOT = PRIVATE / "dashboard"
+REPORTS_ROOT = PRIVATE / "reports"
+
+
+def fmt_num(v: Any, digits: int = 1, suffix: str = "", signed: bool = False) -> str:
+    if v is None:
+        return "—"
+    try:
+        fv = float(v)
+        if not math.isfinite(fv):
+            return "—"
+        s = f"{fv:+,.{digits}f}" if signed else f"{fv:,.{digits}f}"
+        return f"{s}{suffix}"
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _sanitize_doc_text(txt: str) -> str:
+    """清除外部字串可能帶入之錢號（防誤觸 LaTeX 規則）。"""
+    return str(txt or "").replace("$", "USD ")
+
+
+def _sanitize_slug(raw: str | None, default: str = "custom") -> str:
+    """清理組合名稱 slug，禁止路徑遍歷（.. / \\）或空白檔名。"""
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    if ".." in s or "/" in s or "\\" in s or ":" in s:
+        raise ValueError(f"portfolio_name 包含不允許之路徑字元：{raw}")
+    cleaned = re.sub(r"[^\w\-\u4e00-\u9fff]+", "_", s).strip("._")
+    return cleaned or default
+
+
+def parse_holdings_csv_text(csv_text: str) -> list[Holding]:
+    """從標準庫存 CSV 純文字（帳戶,名稱,類別,市價,均價,股數,損益,報酬率%）解析 Holding 清單。"""
+    by_name: dict[str, Holding] = {}
+    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+    for r in reader:
+        raw = (r.get("名稱") or "").strip()
+        if not raw:
+            continue
+        name = raw.rstrip("*")
+        kind = (r.get("類別") or "現股").strip() or "現股"
+        under = _cb_underlying(name, kind)
+        key = under or name
+        h = by_name.setdefault(key, Holding(name=key, underlying_of=name if under else None))
+        h.lots.append(Lot(
+            account=(r.get("帳戶") or "主帳戶").strip(),
+            kind=kind,
+            price=_f(r.get("市價")) or 0.0,
+            avg=_f(r.get("均價")),
+            shares=_f(r.get("股數")) or 0.0,
+            pnl=_f(r.get("損益")) or 0.0,
+        ))
+    return list(by_name.values())
+
+
+def hydrate_public_gaps(store: Store, codes: list[str], *, log=print) -> dict[str, Any]:
+    """按需連公開端點（TWSE/TPEx/MOPS，零優分析端點）補齊缺 240 日還原日 K 或缺 5 季 Stage B 細項財報之上市櫃普通股。"""
+    names = store.names()
+    px_added = 0
+    deep_synced = 0
+    errors: list[str] = []
+    for raw_c in codes:
+        c = str(raw_c or "").strip()
+        info = names.get(c) or {}
+        mkt = info.get("market")
+        if mkt not in ("sii", "otc") or not c.isdigit() or c.startswith("00"):
+            continue
+        if len(store.unified_prices(c, 260, include_crash_prices=False)) < 240:
+            try:
+                px_added += ensure_stock_daily_k(store, c, months=14, log=log)
+            except Exception as e:
+                errors.append(f"ensure_k({c}): {e}")
+        if not _is_financial_model(c, None, None):
+            f_cnt = store.db.execute("SELECT COUNT(*) FROM fin WHERE code=?", (c,)).fetchone()[0]
+            d_cnt = store.db.execute("SELECT COUNT(*) FROM fin_detail WHERE code=?", (c,)).fetchone()[0]
+            if f_cnt < 5 or d_cnt < 5:
+                res = sync_stock_deep_fin(store, [c], quarters=5, log=log)
+                deep_synced += int(res.get("synced_codes") or 0)
+                errors.extend(res.get("errors") or [])
+    return {"px_added": px_added, "deep_synced": deep_synced, "errors": errors}
+
+
+def _extract_stock_dossier_from_card(
+    code: str,
+    store: Store,
+    *,
+    card: dict[str, Any],
+    m: dict[str, Any],
+    weight: float | None = None,
+    mv: float | None = None,
+    pnl: float | None = None,
+    pnl_pct: float | None = None,
+    shares: float | None = None,
+    risk_contrib_pct: float | None = None,
+    vol_ann_pct: float | None = None,
+    bucket: str | None = None,
+) -> dict[str, Any]:
+    """從確定性引擎產出之強結構組裝單股全模組 Dossier（嚴格對齊真實 schema，零猜鍵名）。"""
+    names = store.names()
+    nm_info = names.get(code) or {}
+    um = card.get("ua_market") or {}
+    ue = card.get("ua_extras") or {}
+    ov = um.get("order_visibility") or {}
+    fm = card.get("fin_market") or {}
+    fn = card.get("fin") or {}
+    dcf = card.get("dcf") or {}
+    dc = card.get("dcf_causal") or {}
+    dt_dcf = (dc.get("dual_track_dcf") or {}).get("fcf_roic_track") or {}
+    tv_bd = dc.get("tv_breakdown") or {}
+    pe_pos = card.get("pe_pos") or {}
+    pb_pos = card.get("pb_pos") or {}
+    bm = card.get("business_model") or {}
+    ff = card.get("football") or {}
+
+    g_est = um.get("eps_growth_est") or {}
+    ua_cagr = um.get("eps_growth_cagr_est")
+    if ua_cagr is None:
+        ua_cagr = dcf.get("consensus_cagr")
+    imp_a = dcf.get("implied") if dcf.get("implied") is not None else dc.get("implied_growth_pct")
+    imp_b = dt_dcf.get("implied_g1_pct")
+    gap_vs_a = round(float(ua_cagr) - float(imp_a), 1) if (ua_cagr is not None and imp_a is not None) else None
+    gap_vs_b = round(float(ua_cagr) - float(imp_b), 1) if (ua_cagr is not None and imp_b is not None) else None
+
+    deep = analyze_stock_deep_structure(store, code)
+    gov = query_governance_and_events(store, code=code)
+    pk = compare_peers(store, query=code, max_peers=6)
+    chain_info = resolve_supply_chain(code)
+    cid = (chain_info.get("id") or chain_info.get("chain_id")) if isinstance(chain_info, dict) else None
+    us_anchor = pk.get("us_anchor") or (get_us_anchor_for_chain(store, cid) if cid else None)
+    ev_study = run_stock_event_study(store, code=code, public_only=not bool(um))
+    deb = stock_debate(store, code)
+
+    inv_sec = (deep.get("inventory_section") or {}) if deep.get("ok") else {}
+    cap_sec = (deep.get("capex_depreciation_section") or {}) if deep.get("ok") else {}
+    deep_ok = bool(
+        deep.get("ok")
+        and (inv_sec.get("inventory_k") is not None or cap_sec.get("dep_amort_ttm_k") is not None)
+    )
+
+    rev_box = (m.get("revenue") or {}) if isinstance(m.get("revenue"), dict) else (card.get("revenue") or {})
+    close_val = ((m.get("close") or {}).get("v") if isinstance(m.get("close"), dict) else None) or card.get("close")
+
+    return {
+        "code": code,
+        "name": card.get("name") or nm_info.get("name") or code,
+        "market": nm_info.get("market") or card.get("market") or "sii",
+        "industry": card.get("industry") or rev_box.get("industry"),
+        "shares": shares,
+        "mv": mv,
+        "weight": weight,
+        "pnl": pnl,
+        "pnl_pct": pnl_pct,
+        "close": close_val,
+        "risk_contrib_pct": risk_contrib_pct,
+        "vol_ann_pct": vol_ann_pct,
+        "bucket": bucket,
+        "lynch_class": (card.get("lynch") or {}).get("class"),
+        "bm_id": bm.get("id"),
+        "bm_label": bm.get("label"),
+        "bm_core_metrics": bm.get("core_metrics") or [],
+        "bm_inverse": bm.get("invalid_or_inverse_metrics") or [],
+        "pe": pe_pos.get("pe") or ((m.get("pe") or {}).get("v") if isinstance(m.get("pe"), dict) else None),
+        "pe_pct": pe_pos.get("pct"),
+        "pe_zone": pe_pos.get("zone"),
+        "pb": pb_pos.get("pb") or ((m.get("pb") or {}).get("v") if isinstance(m.get("pb"), dict) else None),
+        "pb_pct": pb_pos.get("pct"),
+        "pb_zone": pb_pos.get("zone"),
+        "ttm_eps": card.get("ttm_eps"),
+        "gm_q": fm.get("gross_margin_q"),
+        "gm_yoy": fm.get("gm_yoy_pp"),
+        "om_q": fm.get("op_margin_q"),
+        "om_yoy": fm.get("om_yoy_pp"),
+        "roic": fm.get("roic_approx_pct"),
+        "roe": fm.get("roe_ttm_pct"),
+        "core_purity": fm.get("core_purity_pct"),
+        "non_op_trap": bool(fm.get("non_op_trap")),
+        "f_score_num": fm.get("f_score"),
+        "f_score": f"{fm['f_score']}/{fm['f_score_max']}" if fm.get("f_score") is not None else "—",
+        "rev_month": rev_box.get("date") or rev_box.get("month"),
+        "rev_yoy": rev_box.get("yoy"),
+        "cum_yoy": rev_box.get("cum_yoy"),
+        "ua_market": um if um else None,
+        "ua_extras": ue if ue else None,
+        "eps_g_2026": g_est.get("2026"),
+        "eps_g_2027": g_est.get("2027"),
+        "eps_g_2028": g_est.get("2028"),
+        "eps_g_2029": g_est.get("2029"),
+        "ua_cagr_27_29": ua_cagr,
+        "ua_ov": ov,
+        "implied_a": imp_a,
+        "implied_b": imp_b,
+        "tv_share_pct": tv_bd.get("tv_share_pct"),
+        "reinv_rate_pct": dt_dcf.get("reinv_rate_1_5_pct"),
+        "gap_vs_a": gap_vs_a,
+        "gap_vs_b": gap_vs_b,
+        "football_bars": ff.get("bars") or [],
+        "deep_ok": deep_ok,
+        "deep": deep,
+        "fin_card": fn,
+        "gov": gov,
+        "peers": pk,
+        "chain_info": chain_info,
+        "us_anchor": us_anchor,
+        "event_study_ready": bool(ev_study.get("ready")),
+        "event_study": ev_study,
+        "debate": deb,
+        "the_crux": deb.get("the_crux"),
+        "kill_switches": card.get("kill_switches") or [],
+    }
+
+
+def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None = None) -> str:
+    """將單一個股全模組 Dossier 渲染為買方投委會級深度 Markdown。"""
+    c = d["code"]
+    g_curve = " / ".join(fmt_num(d[k], 1, "%", True) for k in ("eps_g_2026", "eps_g_2027", "eps_g_2028", "eps_g_2029"))
+    inv_s = (d["deep"].get("inventory_section") or {}) if d["deep"].get("ok") else {}
+    cap_s = (d["deep"].get("capex_depreciation_section") or {}) if d["deep"].get("ok") else {}
+    pk = d["peers"] or {}
+    es = d["event_study"] or {}
+    deb = d["debate"] or {}
+    ks_hits = [k for k in d["kill_switches"] if k.get("hit")]
+
+    L = [
+        f"# {c} {d['name']}｜UAnalyze 6.0 單股全模組投委會深度檔案",
+        "",
+        f"- **商業模式本體論**：`{d.get('bm_label') or '—'}`｜**林區分類**：`{d.get('lynch_class') or '—'}`｜**最新收盤**：`{fmt_num(d.get('close'), 2)}` 元",
+    ]
+    if chart_path is not None:
+        L.append(f"- **離線 7 大互動圖表 Studio**：[{chart_path.name}](file:///{chart_path.resolve().as_posix()})")
+    L += [
+        "",
+        "## 一、預期差定錨（法人預估成長曲線 vs 雙軌反推 DCF）",
+        f"- **估值分位**：PE `{fmt_num(d.get('pe'), 1)}x`（5Y 第 `{d.get('pe_pct') if d.get('pe_pct') is not None else '—'}` 百分位）｜PB `{fmt_num(d.get('pb'), 2)}x`（5Y 第 `{d.get('pb_pct') if d.get('pb_pct') is not None else '—'}` 百分位）",
+        f"- **年度預估 EPS 成長軌跡（2026E～2029E）**：`{g_curve}`｜**中期預估複合**：**`{fmt_num(d.get('ua_cagr_27_29'), 1, '%', True)}`**",
+        f"- **現價反推 5 年隱含成長率**：軌道 A（100% 會計 EPS 折現）`{fmt_num(d.get('implied_a'), 1, '%', True)}`（終值佔 `{fmt_num(d.get('tv_share_pct'), 1, '%')}`）｜軌道 B（ROIC 校準 FCF 折現）`{fmt_num(d.get('implied_b'), 1, '%', True)}`",
+        f"- **定價預期差 Gap（法人預估 − 軌道 B 隱含門檻）**：**`{fmt_num(d.get('gap_vs_b'), 1, ' pp', True)}`**",
+        "",
+        "## 二、Stage B 三表勾稽與訂單能見度深剖",
+        f"- **獲利體質**：單季毛利率 `{fmt_num(d.get('gm_q'), 1, '%')}`（YoY `{fmt_num(d.get('gm_yoy'), 1, 'pp', True)}`）｜營益率 `{fmt_num(d.get('om_q'), 1, '%')}`（YoY `{fmt_num(d.get('om_yoy'), 1, 'pp', True)}`）｜ROIC `{fmt_num(d.get('roic'), 1, '%')}`｜本業純度 `{fmt_num(d.get('core_purity'), 1, '%')}`｜F-Score `{d.get('f_score')}`",
+    ]
+    if _is_financial_model(c, d.get("bm_id"), d.get("industry")):
+        L.append(f"- **金融／租賃資本指標**：TTM ROE `{fmt_num(d.get('roe'), 1, '%')}`（不適用製造業存貨與合約負債表）")
+    else:
+        L += [
+            f"- **存貨與合約負債**：存貨 QoQ `{fmt_num(inv_s.get('inv_qoq_pct'), 1, '%', True)}`｜存銷比 `{fmt_num(inv_s.get('inv_to_sales'), 2)}`（DOIH `{fmt_num(inv_s.get('doih_days'), 0, '天')}`）｜合約負債佔單季營收 `{fmt_num(inv_s.get('contract_liab_to_rev_pct'), 2, '%')}`（QoQ `{fmt_num(inv_s.get('cl_qoq_pct'), 1, '%', True)}`）",
+            f"- **收款品質與擴產時滯**：應收 DSO `{fmt_num(inv_s.get('dso_days'), 1, '天')}`｜CAPEX÷折舊 `{fmt_num(cap_s.get('capex_to_dep_ratio'), 2)}x`（折舊佔毛利 `{fmt_num(cap_s.get('dep_to_gross_pct'), 1, '%')}`）｜近四季 FCF `{fmt_num(cap_s.get('fcf_ttm_k'), 0)}` 仟元",
+            f"- **結構判讀**：{inv_s.get('verdict') or '—'}；{cap_s.get('phase') or '—'}",
+        ]
+
+    L += ["", "## 三、細分供應鏈橫向市占 PK 與美股客戶錨點"]
+    if pk.get("ok"):
+        me = next((x for x in (pk.get("rows") or []) if x["code"] == c), {})
+        L.append(f"- **所屬同業池**：{pk.get('title')}（共 {pk.get('peer_count')} 家）｜池內營收份額 `{fmt_num(me.get('share_now_pct'), 2, '%')}`（年變動 `{fmt_num(me.get('share_delta_pp'), 2, 'pp', True)}`）｜定位：{me.get('quadrant') or '—'}")
+        for hl in (pk.get("highlights") or [])[:3]:
+            L.append(f"- {_sanitize_doc_text(hl)}")
+    if d.get("us_anchor") and d["us_anchor"].get("linked_customers"):
+        cust_s = "、".join(
+            f"{u['ticker']}({u['latest_fiscal_label']} 營收YoY {fmt_num(u.get('rev_yoy_pct'), 1, '%', True)})"
+            for u in d["us_anchor"]["linked_customers"][:4]
+        )
+        L.append(f"- **美股 SEC EDGAR 連動客戶**：{cust_s}（CSP 體制：{d['us_anchor'].get('csp_regime')}）")
+
+    L += ["", "## 四、13 年無前視歷史事件勝率研究"]
+    if es.get("ready"):
+        for st_item in (es.get("studies") or []):
+            h60 = (st_item.get("horizons") or {}).get("60d") or {}
+            trig_tag = "【當前觸發】" if st_item.get("currently_triggered") else "【未觸發】"
+            L.append(
+                f"- {trig_tag} **{st_item['label']}**（歷史 {st_item['total_triggers']} 次）：60 日勝率 `{fmt_num(h60.get('win_rate_pct'), 1, '%')}`｜平均報酬 `{fmt_num(h60.get('avg_ret_pct'), 2, '%', True)}`｜對含息 0050 超額 `{fmt_num(h60.get('avg_excess_0050_pct'), 2, '%', True)}`"
+            )
+
+    L += [
+        "",
+        "## 五、反討好紅藍軍交鋒與唯一關鍵勝負手（The Crux）",
+        f"- **唯一關鍵勝負手（The Crux）**：{deb.get('the_crux') or '—'}",
+        "- **多方硬數據（Bull Case）**：" + "；".join(f"`[{b.get('id')}]` {b['point']}" for b in (deb.get("bull_case") or [])[:3]),
+        "- **空方硬數據反證（Bear Case）**：" + "；".join(f"`[{b.get('id')}]` {b['point']}" for b in (deb.get("bear_case") or [])[:3]),
+        f"- **證偽警戒線（已觸發 `{len(ks_hits)}/{len(d['kill_switches'])}` 項）**："
+        + ("；".join(f"**【已觸發】{k['name']}**（{k['current']}）" for k in ks_hits) if ks_hits else "目前零項目觸發") + "。",
+        "",
+        "※ 客觀免責聲明：本檔案由確定性程式依官方公開財報、除權息還原行情與選配本機訂閱資料自動彙整，旨在提供客觀風險結構與假設檢驗參考，絕不構成任何個別證券之買進、賣出、部位增減指示或單一價位預測。",
+    ]
+    return "\n".join(L)
+
+
+def compile_stock_dossier(
+    code: str,
+    *,
+    store: Store | None = None,
+    include_ua: bool = True,
+    hydrate: bool = False,
+    render_html: bool = True,
+    out_dir: Path | None = None,
+    ua_tables_dir: Path | None = None,
+    ua_extras_dir: Path | None = None,
+    strict_quality: bool = True,
+) -> dict[str, Any]:
+    """單股全模組確定性檔案編譯入口。"""
+    store = store or Store()
+    code = str(code).strip()
+    if hydrate:
+        hydrate_public_gaps(store, [code])
+
+    is_isolated_db = (str(store.path) == ":memory:") or (Path(store.path).resolve() != DEFAULT_DB.resolve())
+    empty_ua_ctx = None
+    temp_out_ctx = None
+    try:
+        eff_ua_tables = ua_tables_dir
+        eff_ua_extras = ua_extras_dir
+        if (not include_ua) or (is_isolated_db and ua_tables_dir is None):
+            empty_ua_ctx = tempfile.TemporaryDirectory()
+            eff_ua_tables = Path(empty_ua_ctx.name)
+            eff_ua_extras = Path(empty_ua_ctx.name)
+
+        m = market_metrics(store, code)
+        card = build_card(
+            code,
+            store,
+            m=m,
+            allow_ua=include_ua,
+            ua_tables_dir=eff_ua_tables,
+            ua_extras_dir=eff_ua_extras,
+        )
+        dossier = _extract_stock_dossier_from_card(code, store, card=card, m=m)
+
+        chart_path = None
+        if render_html:
+            if out_dir is not None:
+                target_dir = Path(out_dir)
+            elif is_isolated_db:
+                temp_out_ctx = tempfile.TemporaryDirectory()
+                target_dir = Path(temp_out_ctx.name)
+            else:
+                target_dir = OUT_ROOT
+            target_dir.mkdir(parents=True, exist_ok=True)
+            chart_path = render_standalone_chart_html(
+                store, code, out_dir=target_dir, include_ua=(include_ua and not is_isolated_db)
+            )
+
+        md_text = render_stock_dossier_markdown(dossier, chart_path=chart_path if out_dir is not None or not is_isolated_db else None)
+        q_rep = validate_stock_dossier(
+            dossier,
+            require_ua=False,
+            require_stage_b=hydrate,
+            require_chart_html=chart_path if render_html else None,
+            md_text=md_text,
+        )
+        if strict_quality:
+            assert_dossier_quality(q_rep, strict_p1=False)
+
+        return {
+            "ok": True,
+            "mode": "stock",
+            "code": code,
+            "name": dossier["name"],
+            "chart_html": str(chart_path) if (chart_path and (out_dir is not None or not is_isolated_db)) else None,
+            "quality_gate": q_rep,
+            "dossier": dossier,
+            "markdown": md_text,
+        }
+    finally:
+        if empty_ua_ctx is not None:
+            empty_ua_ctx.cleanup()
+        if temp_out_ctx is not None:
+            temp_out_ctx.cleanup()
+
+
+def _solve_greedy_budget(candidates: list[tuple[str, float, float]], target_cash: float) -> dict[str, float]:
+    """依排序後之 (code, mv, max_cut_ratio) 貪婪分配縮減比例以精確逼近 target_cash（純確定性算子）。"""
+    cuts: dict[str, float] = {}
+    rem_need = max(0.0, float(target_cash))
+    for code, mv, max_r in candidates:
+        if rem_need <= 1e-6 or mv <= 0 or max_r <= 0:
+            continue
+        cap = mv * min(1.0, max_r)
+        take = min(rem_need, cap)
+        cuts[code] = round(min(1.0, take / mv), 4)
+        rem_need -= take
+    return cuts
+
+
+def compute_conditional_frontier(
+    rows: list[dict[str, Any]],
+    store: Store,
+    *,
+    analytics: dict[str, Any] | None = None,
+    cash_target_pct: float = 20.0,
+) -> list[dict[str, Any]]:
+    """通用確定性多目標條件式有效前緣算子：對任意投資組合與目標現金比例算出 5 組正交風險／基本面權衡解集。"""
+    total_mv = sum(max(0.0, float(r.get("mv") or 0.0)) for r in rows) or 1.0
+    raw_ct = float(cash_target_pct)
+    if not math.isfinite(raw_ct):
+        raise ValueError("cash_target_pct 必須為有限數值")
+    eff_cash_target = max(0.0, min(95.0, raw_ct))
+    target_cash = total_mv * eff_cash_target / 100.0
+
+    elig = [r for r in rows if r.get("code") and r.get("market") in ("sii", "otc")]
+    ret_maps: dict[str, dict[str, float]] = {}
+    for r in elig:
+        c = r["code"]
+        px = store.unified_prices(c, 260, include_crash_prices=False)
+        if len(px) < 40:
+            continue
+        try:
+            ev_f = load_ev_factors(store, c)
+        except Exception:
+            ev_f = {}
+        rm = {
+            d: float(rt)
+            for d, rt in adjusted_daily_returns(px, ev_f)
+            if rt is not None and math.isfinite(float(rt))
+        }
+        if len(rm) >= 35:
+            ret_maps[c] = rm
+
+    common_dates = sorted(set.intersection(*(set(m.keys()) for m in ret_maps.values()))) if ret_maps else []
+    if len(common_dates) < 30 and ret_maps:
+        # 若有剛掛牌新股導致完全交集過短，取全部有效日期聯集並對缺日補 0.0
+        common_dates = sorted(set().union(*(set(m.keys()) for m in ret_maps.values())))[-250:]
+    valid_codes = [r["code"] for r in elig if r["code"] in ret_maps]
+    R_mat = (
+        np.array([[ret_maps[c].get(d, 0.0) for c in valid_codes] for d in common_dates], dtype=float)
+        if (common_dates and valid_codes)
+        else np.zeros((60, max(1, len(valid_codes))), dtype=float)
+    )
+
+    rc_map = {x["code"]: float(x.get("risk_pct") or 0.0) for x in ((analytics or {}).get("risk_contrib") or []) if x.get("code")}
+    row_by_key = {(r.get("code") or r["name"]): r for r in rows}
+
+    def eval_plan(label: str, objective: str, cut_ratios: dict[str, float]) -> dict[str, Any]:
+        cash_freed = 0.0
+        realized_pnl = 0.0
+        rem_mv: dict[str, float] = {}
+        rem_count = 0
+        touched: list[str] = []
+        for r in rows:
+            k = r.get("code") or r["name"]
+            mv = max(0.0, float(r.get("mv") or 0.0))
+            pnl = float(r.get("pnl") or 0.0)
+            cut = min(1.0, max(0.0, float(cut_ratios.get(k, 0.0))))
+            if cut > 0.004 and mv > 0:
+                cash_freed += mv * cut
+                realized_pnl += pnl * cut
+                touched.append(f"{r['name']}({int(round(cut * 100))}%)")
+            rem = mv * (1.0 - cut)
+            rem_mv[k] = rem
+            if rem >= max(1000.0, total_mv * 0.0005):
+                rem_count += 1
+
+        cash_pct = cash_freed / total_mv * 100.0
+        if valid_codes and len(R_mat) >= 10:
+            w_tot = np.array([rem_mv.get(c, 0.0) / total_mv for c in valid_codes], dtype=float)
+            port_daily = R_mat @ w_tot
+            ann_vol = float(np.std(port_daily, ddof=1) * math.sqrt(252) * 100.0) if len(port_daily) > 1 else 0.0
+            q05 = float(np.quantile(port_daily, 0.05))
+            tail = port_daily[port_daily <= q05]
+            cvar95_pct = float(np.mean(tail) * 100.0) if len(tail) else q05 * 100.0
+            eq = np.cumprod(1.0 + port_daily)
+            peak = np.maximum.accumulate(eq)
+            mdd_pct = float(np.min(eq / peak - 1.0) * 100.0)
+            w_sum = float(w_tot.sum())
+            if w_sum > 1e-6 and R_mat.shape[1] >= 2:
+                w_sub = w_tot / w_sum
+                cov = np.cov(R_mat, rowvar=False, ddof=1) * 252.0
+                eigvals, eigvecs = np.linalg.eigh(cov)
+                eigvals = np.maximum(eigvals, 1e-10)
+                v_c = ((eigvecs.T @ w_sub) ** 2) * eigvals
+                pk_prob = v_c / max(float(v_c.sum()), 1e-12)
+                pk_prob = pk_prob[pk_prob > 1e-12]
+                enb = float(math.exp(-np.sum(pk_prob * np.log(pk_prob))))
+            else:
+                enb = 1.0 if w_sum > 1e-6 else 0.0
+        else:
+            ann_vol = cvar95_pct = mdd_pct = enb = 0.0
+
+        cvar95_w = abs(cvar95_pct / 100.0 * total_mv) / 10000.0
+        w_cagr_num = w_cagr_den = w_roic_num = w_roic_den = 0.0
+        for k, rem in rem_mv.items():
+            if rem <= 0 or k not in row_by_key:
+                continue
+            cd = row_by_key[k].get("card") or {}
+            um = cd.get("ua_market") or {}
+            fm = cd.get("fin_market") or {}
+            cg = um.get("eps_growth_cagr_est") if um.get("eps_growth_cagr_est") is not None else (cd.get("dcf") or {}).get("consensus_cagr")
+            if cg is not None:
+                w_cagr_num += rem * float(cg)
+                w_cagr_den += rem
+            roic = fm.get("roic_approx_pct")
+            if roic is not None:
+                w_roic_num += rem * float(roic)
+                w_roic_den += rem
+
+        return {
+            "label": label,
+            "objective": objective,
+            "cash_pct": round(cash_pct, 1),
+            "cash_w": round(cash_freed / 10000.0, 1),
+            "realized_pnl_w": round(realized_pnl / 10000.0, 1),
+            "ann_vol_pct": round(ann_vol, 1),
+            "mdd_1y_pct": round(mdd_pct, 1),
+            "cvar95_pct": round(cvar95_pct, 2),
+            "cvar95_w": round(cvar95_w, 1),
+            "enb": round(enb, 2),
+            "rem_count": rem_count,
+            "weighted_ua_cagr_pct": round(w_cagr_num / w_cagr_den, 1) if w_cagr_den > 0 else None,
+            "weighted_roic_pct": round(w_roic_num / w_roic_den, 1) if w_roic_den > 0 else None,
+            "rule_scope": "、".join(touched[:8]) + (f" 等 {len(touched)} 檔" if len(touched) > 8 else ""),
+        }
+
+    alpha = eff_cash_target / 100.0
+    p0 = eval_plan("基準 0｜現況滿倉（0% 現金）", "無變動對照基準", {})
+    p_pro_rata = eval_plan(
+        f"對照 1｜全組合等比例縮減 {eff_cash_target:g}%",
+        "無差別線性降倉（不改變內部風險集中結構）",
+        {(r.get("code") or r["name"]): alpha for r in rows},
+    )
+
+    # 目標函數 A：按邊際風險貢獻密度（risk_pct / weight）與風險總貢獻排序，優先壓低前段高波風險源（單檔上限 65%，不足放寬至 100%）
+    risk_ranked = sorted(
+        rows,
+        key=lambda r: (
+            rc_map.get(r.get("code") or "", 0.0),
+            rc_map.get(r.get("code") or "", 0.0) / max(0.1, float(r.get("weight") or 0.1)),
+        ),
+        reverse=True,
+    )
+    cuts_a = _solve_greedy_budget(
+        [(r.get("code") or r["name"], float(r.get("mv") or 0.0), 0.60) for r in risk_ranked],
+        target_cash,
+    )
+    if sum(float(row_by_key[k]["mv"]) * v for k, v in cuts_a.items()) < target_cash * 0.95:
+        cuts_a = _solve_greedy_budget(
+            [(r.get("code") or r["name"], float(r.get("mv") or 0.0), 1.0) for r in risk_ranked],
+            target_cash,
+        )
+    p_obj_a = eval_plan(
+        "目標 A｜極大化降波動與去同源週期共振",
+        "依邊際風險貢獻比由高至低收斂前段高波風險源（每檔上限 60%），保留低波動緩衝底座",
+        cuts_a,
+    )
+
+    # 目標函數 B：依基本面證偽／業外灌水／虧損／零共識／興櫃盲區客觀風險分排序清理
+    def _fund_weakness_score(r: dict) -> tuple[float, float]:
+        c = str(r.get("code") or "")
+        if r.get("market") == "esb":
+            return (100.0, float(r.get("mv") or 0.0))
+        if not c.isdigit() or c.startswith("00"):
+            return (5.0, 0.0)
+        cd = r.get("card") or {}
+        fm = cd.get("fin_market") or {}
+        um = cd.get("ua_market") or {}
+        ks_hit_cnt = sum(1 for k in (cd.get("kill_switches") or []) if k.get("hit"))
+        sc = float(ks_hit_cnt) * 12.0
+        if fm.get("non_op_trap") or ((fm.get("op_margin_q") is not None) and float(fm["op_margin_q"]) <= 0):
+            sc += 45.0
+        if (cd.get("ttm_eps") is not None) and float(cd["ttm_eps"]) <= 0:
+            sc += 35.0
+        if (fm.get("f_score") is not None) and int(fm["f_score"]) <= 3:
+            sc += 20.0
+        cg = um.get("eps_growth_cagr_est")
+        if cg is not None and float(cg) <= 0:
+            sc += 18.0
+        roic = fm.get("roic_approx_pct")
+        if roic is not None:
+            sc += max(0.0, 12.0 - float(roic))
+        return (sc, rc_map.get(c, 0.0))
+
+    fund_ranked = sorted(rows, key=_fund_weakness_score, reverse=True)
+    cuts_b = _solve_greedy_budget(
+        [(r.get("code") or r["name"], float(r.get("mv") or 0.0), 1.0) for r in fund_ranked],
+        target_cash,
+    )
+    p_obj_b = eval_plan(
+        "目標 B｜基本面證偽與資訊盲區優先清理",
+        "客觀對齊興櫃盲區、本業虧損／業外灌水、低 F-Score 與證偽觸發標的優先收斂",
+        cuts_b,
+    )
+
+    # 目標函數 C：零碎部位熵減（先結清權重 < 1.5% 小部位，但不超過目標現金一半）＋ 高波無正預期差部位收斂
+    small_rows = sorted([r for r in rows if float(r.get("weight") or 0.0) < 1.5], key=lambda x: float(x.get("mv") or 0.0))
+    cuts_c: dict[str, float] = {}
+    used_small = 0.0
+    for sr in small_rows:
+        mv_s = float(sr.get("mv") or 0.0)
+        if mv_s <= 0 or used_small + mv_s > target_cash * 0.65:
+            continue
+        cuts_c[sr.get("code") or sr["name"]] = 1.0
+        used_small += mv_s
+    rem_c_need = max(0.0, target_cash - used_small)
+    barbell_cands = []
+    for r in risk_ranked:
+        k = r.get("code") or r["name"]
+        if k in cuts_c:
+            continue
+        cd = r.get("card") or {}
+        um = cd.get("ua_market") or {}
+        dt_b = (((cd.get("dcf_causal") or {}).get("dual_track_dcf") or {}).get("fcf_roic_track") or {}).get("implied_g1_pct")
+        cg = um.get("eps_growth_cagr_est")
+        # 若具備顯著正向預期差（法人預估高於軌道 B 隱含門檻 >= 15pp），保護不優先砍
+        has_strong_pos_gap = (cg is not None and dt_b is not None and (float(cg) - float(dt_b)) >= 15.0)
+        if not has_strong_pos_gap:
+            barbell_cands.append((k, float(r.get("mv") or 0.0), 0.65))
+    if not barbell_cands:
+        barbell_cands = [(r.get("code") or r["name"], float(r.get("mv") or 0.0), 0.65) for r in risk_ranked if (r.get("code") or r["name"]) not in cuts_c]
+    cuts_c.update(_solve_greedy_budget(barbell_cands, rem_c_need))
+    p_obj_c = eval_plan(
+        "目標 C｜零碎部位熵減＋高原收斂（保留正預期差核心）",
+        "結清 <1.5% 零碎雜訊降低追蹤負擔，同步收斂無正預期差之高波風險源，保留高共識成長與防禦底座",
+        cuts_c,
+    )
+
+    return [p0, p_pro_rata, p_obj_a, p_obj_b, p_obj_c]
+
+
+def render_portfolio_hub_html(dash_data: dict[str, Any], top_dossiers: list[dict[str, Any]], frontier: list[dict[str, Any]], *, include_ua: bool = True) -> str:
+    """渲染投資組合滿血戰情總控台 HTML（嚴守 omnikit-mobile-web 行動端 WebKit 無橫向溢位與 44px 觸控底線）。"""
+    port = dash_data.get("portfolio") or {}
+    an = dash_data.get("analytics") or {}
+    syn = ((dash_data.get("regime") or {}).get("synthesis") or {})
+    mode_badge = "本機軍師滿血版 · 含優分析預估與 Stage B 深剖" if include_ua else "100% 官方公開資料純淨版"
+
+    chart_btns = "".join(
+        f'<a class="chip" href="chart_{d["code"]}.html">{d["code"]} {html_lib.escape(d["name"])} · 7圖</a>'
+        for d in top_dossiers
+    )
+
+    gap_rows = []
+    for d in top_dossiers:
+        g_s = " / ".join(fmt_num(d[k], 1, "%", True) for k in ("eps_g_2026", "eps_g_2027", "eps_g_2028", "eps_g_2029"))
+        gap_b = d.get("gap_vs_b")
+        cls_gap = "up" if (gap_b is not None and gap_b >= 8) else ("down" if (gap_b is not None and gap_b <= -8) else "")
+        w_val = float(d.get("weight") or 0.0)
+        gap_rows.append(
+            f"<tr>"
+            f"<td><a href='chart_{d['code']}.html'><b>{d['code']} {html_lib.escape(d['name'])}</b></a><div class='sub'>{html_lib.escape(d.get('bm_label') or '')}</div></td>"
+            f"<td class='num'>{w_val:.2f}%<div class='sub'>風險 {fmt_num(d.get('risk_contrib_pct'),1,'%')}</div></td>"
+            f"<td class='num'>{fmt_num(d.get('close'),1)}<div class='sub'>PE {fmt_num(d.get('pe'),1)}x (P{d['pe_pct'] if d.get('pe_pct') is not None else '—'})</div></td>"
+            f"<td class='num mono'>{g_s}</td>"
+            f"<td class='num'><b>{fmt_num(d.get('ua_cagr_27_29'),1,'%',True)}</b></td>"
+            f"<td class='num'>{fmt_num(d.get('implied_a'),1,'%',True)} / {fmt_num(d.get('implied_b'),1,'%',True)}</td>"
+            f"<td class='num {cls_gap}'><b>{fmt_num(gap_b,1,' pp',True)}</b></td>"
+            f"<td>{html_lib.escape((d.get('the_crux') or '')[:90])}</td>"
+            f"</tr>"
+        )
+
+    stageb_rows = []
+    for d in top_dossiers:
+        c = d["code"]
+        inv_s = (d["deep"].get("inventory_section") or {}) if d["deep"].get("ok") else {}
+        cap_s = (d["deep"].get("capex_depreciation_section") or {}) if d["deep"].get("ok") else {}
+        if _is_financial_model(c, d.get("bm_id"), d.get("industry")):
+            stageb_rows.append(
+                f"<tr><td><b>{c} {html_lib.escape(d['name'])}</b></td>"
+                f"<td colspan='5' class='muted'>金融／租賃資本型商業模式（不適用製造業存貨與合約負債表）｜TTM ROE <b>{fmt_num(d.get('roe'),1,'%')}</b>｜PB <b>{fmt_num(d.get('pb'),2)}x</b>（5Y P{d['pb_pct'] if d.get('pb_pct') is not None else '—'}）</td>"
+                f"<td>聚焦淨值比歷史分位、資本適足與配息保護</td></tr>"
+            )
+        else:
+            stageb_rows.append(
+                f"<tr>"
+                f"<td><a href='chart_{c}.html'><b>{c} {html_lib.escape(d['name'])}</b></a></td>"
+                f"<td class='num'>{fmt_num(inv_s.get('inv_qoq_pct'),1,'%',True)} / {fmt_num(inv_s.get('inv_to_sales'),2)}<div class='sub'>DOIH {fmt_num(inv_s.get('doih_days'),0,'天')}</div></td>"
+                f"<td class='num'>{fmt_num(inv_s.get('contract_liab_to_rev_pct'),2,'%')}<div class='sub'>QoQ {fmt_num(inv_s.get('cl_qoq_pct'),1,'%',True)}</div></td>"
+                f"<td class='num'>{fmt_num(inv_s.get('dso_days'),1,'天')}<div class='sub'>YoY {fmt_num(inv_s.get('receivables_yoy_pct'),1,'%',True)}</div></td>"
+                f"<td class='num'>{fmt_num(cap_s.get('capex_to_dep_ratio'),2)}x<div class='sub'>折舊/毛利 {fmt_num(cap_s.get('dep_to_gross_pct'),1,'%')}</div></td>"
+                f"<td class='num'>{fmt_num(cap_s.get('fcf_ttm_k'),0)}</td>"
+                f"<td>{html_lib.escape(inv_s.get('verdict') or '—')}｜{html_lib.escape(cap_s.get('phase') or '—')}</td>"
+                f"</tr>"
+            )
+
+    fr_rows = []
+    for fp in frontier:
+        fr_rows.append(
+            f"<tr>"
+            f"<td><b>{html_lib.escape(fp['label'])}</b><div class='sub'>{html_lib.escape(fp['objective'])}</div></td>"
+            f"<td class='num'><b>{fp['cash_pct']:.1f}%</b> ({fp['cash_w']:.1f}萬)</td>"
+            f"<td class='num'>{fp['realized_pnl_w']:+.1f}萬</td>"
+            f"<td class='num'><b>{fp['ann_vol_pct']:.1f}%</b></td>"
+            f"<td class='num'><b>{fp['cvar95_pct']:.2f}%</b> ({fp['cvar95_w']:.1f}萬)</td>"
+            f"<td class='num'>{fp['mdd_1y_pct']:.1f}%</td>"
+            f"<td class='num'>{fp['enb']:.2f}</td>"
+            f"<td class='num'>{fp['rem_count']} 檔</td>"
+            f"<td class='num'>{fmt_num(fp['weighted_ua_cagr_pct'],1,'%',True)} / {fmt_num(fp['weighted_roic_pct'],1,'%')}</td>"
+            f"<td>{html_lib.escape(fp['rule_scope'] or '—')}</td>"
+            f"</tr>"
+        )
+
+    raw_html = f"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html_lib.escape(str(dash_data.get('title') or '投資組合'))}｜UAnalyze 6.0 戰情總控台</title>
+<style>
+  *, *::before, *::after {{ box-sizing: border-box; }}
+  html, body {{ margin: 0; padding: 0; max-width: 100%; overflow-x: clip; overscroll-behavior: contain; touch-action: pan-y; -webkit-overflow-scrolling: touch; font-family: system-ui, -apple-system, "Microsoft JhengHei", sans-serif; background: var(--ua-bg, #0b0f17); color: var(--ua-fg, #e5e7eb); line-height: 1.5; }}
+  .wrap {{ max-width: 1440px; width: 100%; margin: 0 auto; padding: 20px 16px 56px; }}
+  .hero {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid rgba(148,163,184,.2); padding-bottom: 14px; margin-bottom: 18px; }}
+  .hero-right {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: #94a3b8; }}
+  h1 {{ margin: 6px 0 0; font-size: clamp(18px, 2.4vw, 22px); letter-spacing: .02em; }}
+  .badge {{ display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; background: rgba(34,211,238,.14); color: var(--ua-accent, #22d3ee); border: 1px solid rgba(34,211,238,.35); }}
+  .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 18px; }}
+  .kpi {{ background: var(--ua-surface, #111827); border: 1px solid rgba(148,163,184,.18); border-radius: 10px; padding: 12px 14px; min-width: 0; }}
+  .kpi .lbl {{ font-size: 12px; color: #94a3b8; }}
+  .kpi .val {{ font-size: 20px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }}
+  .cta-bar {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 22px; align-items: center; }}
+  .btn-main {{ min-height: 44px; min-width: 44px; padding: 8px 16px; border-radius: 8px; background: var(--ua-accent, #06b6d4); color: #041016; font-weight: 700; text-decoration: none; font-size: 14px; display: inline-flex; align-items: center; justify-content: center; }}
+  .chip {{ min-height: 44px; min-width: 44px; padding: 8px 12px; border-radius: 8px; background: var(--ua-surface, #111827); border: 1px solid rgba(148,163,184,.25); color: inherit; text-decoration: none; font-size: 13px; display: inline-flex; align-items: center; }}
+  .chip:hover {{ border-color: var(--ua-accent, #22d3ee); }}
+  h2 {{ font-size: 16px; margin: 26px 0 10px; padding-left: 10px; border-left: 3px solid var(--ua-accent, #22d3ee); }}
+  .tbl-wrap {{ width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; background: var(--ua-surface, #111827); border: 1px solid rgba(148,163,184,.18); border-radius: 10px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th, td {{ padding: 9px 11px; border-bottom: 1px solid rgba(148,163,184,.12); vertical-align: top; text-align: left; }}
+  th {{ font-size: 12px; color: #94a3b8; background: rgba(15,23,42,.55); white-space: nowrap; }}
+  td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+  td a {{ color: var(--ua-accent, #38bdf8); text-decoration: none; }}
+  .sub {{ font-size: 11px; color: #94a3b8; margin-top: 2px; }}
+  .mono {{ font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }}
+  .up {{ color: var(--ua-up, #ef4444); }}
+  .down {{ color: var(--ua-down, #22c55e); }}
+  .muted {{ color: #94a3b8; }}
+  .disc {{ margin-top: 24px; font-size: 12px; color: #94a3b8; padding: 12px 14px; border: 1px solid rgba(148,163,184,.18); border-radius: 8px; }}
+  @media (max-width: 767px) {{
+    input, select, textarea {{ font-size: 16px !important; }}
+    .wrap {{ padding: 14px 12px 44px; }}
+  }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div>
+      <span class="badge">{html_lib.escape(mode_badge)}</span>
+      <h1>{html_lib.escape(str(dash_data.get('title') or '投資組合'))}｜UAnalyze 6.0 戰情總控台</h1>
+    </div>
+    <div class="hero-right">
+      <span>基準日：{html_lib.escape(str(dash_data.get('last_trading_day') or '—'))}</span>
+      <span data-ua-os-slot></span>
+    </div>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="lbl">組合總市值</div><div class="val">{port.get('total_mv',0):,} 元</div></div>
+    <div class="kpi"><div class="lbl">未實現淨損益</div><div class="val">{port.get('total_pnl',0):+,} 元</div></div>
+    <div class="kpi"><div class="lbl">PCA 有效獨立押注 (ENB)</div><div class="val">{fmt_num(an.get('effective_bets'),2)} 檔 / {len(dash_data.get('rows') or [])} 檔</div></div>
+    <div class="kpi"><div class="lbl">年化波動 / PC1 集中度</div><div class="val">{fmt_num(an.get('port_vol_pct'),1,'%')} / {fmt_num(an.get('pc1_var_pct'),1,'%')}</div></div>
+    <div class="kpi"><div class="lbl">大盤五維體制</div><div class="val" style="font-size:15px">{html_lib.escape(str(syn.get('label') or syn.get('regime_label') or '體制監測中'))}</div></div>
+  </div>
+
+  <div class="cta-bar">
+    <a class="btn-main" href="index.html">開啟 3 模式主儀表板（共振網路圖 ＋ 滑桿調倉沙盒）</a>
+    {chart_btns}
+  </div>
+
+  <h2>一、預期差定錨總表（法人預估成長曲線 vs 軌道 A/B 反推 DCF 隱含成長）</h2>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr>
+        <th>代號 名稱</th><th class="num">權重 / 風險</th><th class="num">現價 / PE分位</th>
+        <th class="num">2026E / 2027E / 2028E / 2029E</th><th class="num">法人複合預估</th>
+        <th class="num">軌道A / 軌道B 隱含g</th><th class="num">預期差 (法人−軌B)</th><th>唯一關鍵勝負手 (The Crux)</th>
+      </tr></thead>
+      <tbody>{''.join(gap_rows)}</tbody>
+    </table>
+  </div>
+
+  <h2>二、Stage B 三表勾稽與訂單能見度深剖（存貨 × 合約負債 × DSO × CAPEX/折舊 × FCF）</h2>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr>
+        <th>代號 名稱</th><th class="num">存貨QoQ / 存銷比</th><th class="num">合約負債佔比</th>
+        <th class="num">應收帳款 DSO</th><th class="num">CAPEX÷折舊</th><th class="num">近四季 FCF(仟元)</th><th>Stage B 結構與擴產時滯判讀</th>
+      </tr></thead>
+      <tbody>{''.join(stageb_rows)}</tbody>
+    </table>
+  </div>
+
+  <h2>三、多目標函數 × 條件式現金釋放有效前緣對照表（合規反事實數學試算）</h2>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr>
+        <th>條件式目標函數</th><th class="num">釋放現金</th><th class="num">實現損益緩衝</th>
+        <th class="num">年化波動</th><th class="num">單日 95% CVaR</th><th class="num">近1年 MDD</th>
+        <th class="num">有效押注 ENB</th><th class="num">剩餘檔數</th><th class="num">加權預估CAGR / ROIC</th><th>客觀規則觸及範圍</th>
+      </tr></thead>
+      <tbody>{''.join(fr_rows)}</tbody>
+    </table>
+  </div>
+
+  <div class="disc">※ 客觀免責聲明：本工作檯由確定性程式整合官方公開申報資料與選配本機訂閱資料，所有指標與條件式有效前緣試算均不構成任何個別證券之買進、賣出、部位增減指示或單一價位預測；實際投資決策應由投資人獨立評估並承擔風險。</div>
+</div>
+</body>
+</html>"""
+    return inject_os_ui(raw_html)
+
+
+def render_portfolio_dossier_markdown(
+    dash_data: dict[str, Any],
+    top_dossiers: list[dict[str, Any]],
+    frontier: list[dict[str, Any]],
+    us_snap: dict[str, Any],
+    *,
+    dash_dir: Path | None = None,
+    cash_target_pct: float = 20.0,
+) -> str:
+    """將投資組合全模組 Dossier 渲染為買方投委會級深度 Markdown 報告。"""
+    reg = dash_data.get("regime") or {}
+    syn = reg.get("synthesis") or {}
+    an = dash_data.get("analytics") or {}
+    port = dash_data.get("portfolio") or {}
+
+    L = [
+        f"# {dash_data.get('title') or '投資組合'}｜UAnalyze 6.0 滿血機構級投委會深度報告",
+        "",
+        f"- **基準交易日**：`{dash_data.get('last_trading_day') or '—'}`｜**總市值**：`{port.get('total_mv', 0):,} 元`（共 `{len(dash_data.get('rows') or [])}` 檔）｜**未實現淨損益**：`{port.get('total_pnl', 0):+,} 元`",
+    ]
+    if dash_dir is not None:
+        L += [
+            f"- **3 模式切換主儀表板（含共振網路圖＋滑桿調倉沙盒）**：[index.html](file:///{(dash_dir / 'index.html').resolve().as_posix()})",
+            f"- **戰情總控台（一頁總覽預期差＋Stage B＋有效前緣）**：[hub.html](file:///{(dash_dir / 'hub.html').resolve().as_posix()})",
+        ]
+
+    L += [
+        "",
+        "## 一、宏觀五維體制與組合共振 X 光",
+        f"- **大盤體制**：`{syn.get('label') or syn.get('regime_label') or '監測中'}`｜**PCA 有效獨立押注數（ENB）**：`{fmt_num(an.get('effective_bets'), 2)} 檔`｜**PC1 解釋變異比**：`{fmt_num(an.get('pc1_var_pct'), 1, '%')}`｜**組合年化波動**：`{fmt_num(an.get('port_vol_pct'), 1, '%')}`",
+        "",
+        "## 二、預期差定錨總表（法人預估成長 vs 雙軌反推 DCF）",
+        "",
+        "| 代號 名稱 | 權重 / 風險貢獻 | 現價 (PE / 5Y分位) | 2026E / 2027E / 2028E / 2029E | 法人複合預估 | 軌道 A / 軌道 B 隱含 g | 預期差 Gap (法人−軌B) |",
+        "| :--- | ---: | ---: | :--- | ---: | ---: | ---: |",
+    ]
+    for d in top_dossiers:
+        g_s = " / ".join(fmt_num(d[k], 1, "%", True) for k in ("eps_g_2026", "eps_g_2027", "eps_g_2028", "eps_g_2029"))
+        pe_s = f"{fmt_num(d.get('close'),1)} ({fmt_num(d.get('pe'),1)}x / P{d['pe_pct']})" if d.get("pe_pct") is not None else f"{fmt_num(d.get('close'),1)} ({fmt_num(d.get('pe'),1)}x)"
+        L.append(
+            f"| **{d['code']} {d['name']}** | {float(d.get('weight') or 0):.1f}% / {fmt_num(d.get('risk_contrib_pct'),1,'%')} | "
+            f"{pe_s} | `{g_s}` | **`{fmt_num(d.get('ua_cagr_27_29'),1,'%',True)}`** | "
+            f"`{fmt_num(d.get('implied_a'),1,'%',True)} / {fmt_num(d.get('implied_b'),1,'%',True)}` | **`{fmt_num(d.get('gap_vs_b'),1,'pp',True)}`** |"
+        )
+
+    L += [
+        "",
+        "## 三、Stage B 三表勾稽與訂單能見度深剖",
+        "",
+        "| 代號 名稱 | 存貨 QoQ / 存銷比 | 合約負債佔營收 (QoQ) | 應收 DSO | CAPEX÷折舊 (折舊/毛利) | 近四季 FCF (仟元) | Stage B 結構判讀 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for d in top_dossiers:
+        c = d["code"]
+        inv_s = (d["deep"].get("inventory_section") or {}) if d["deep"].get("ok") else {}
+        cap_s = (d["deep"].get("capex_depreciation_section") or {}) if d["deep"].get("ok") else {}
+        if _is_financial_model(c, d.get("bm_id"), d.get("industry")):
+            L.append(
+                f"| **{c} {d['name']}** | 金融／租賃不適用 | 不適用 | 不適用 | ROE `{fmt_num(d.get('roe'),1,'%')}` | 金融口徑異於製造業 | PB `{fmt_num(d.get('pb'),2)}x`（5Y P{d['pb_pct'] if d.get('pb_pct') is not None else '—'}）｜聚焦淨值比與資本報酬穩定度 |"
+            )
+        else:
+            L.append(
+                f"| **{c} {d['name']}** | `{fmt_num(inv_s.get('inv_qoq_pct'),1,'%',True)}` / `{fmt_num(inv_s.get('inv_to_sales'),2)}` | "
+                f"`{fmt_num(inv_s.get('contract_liab_to_rev_pct'),2,'%')}` (`{fmt_num(inv_s.get('cl_qoq_pct'),1,'%',True)}`) | "
+                f"`{fmt_num(inv_s.get('dso_days'),1,'天')}` | `{fmt_num(cap_s.get('capex_to_dep_ratio'),2)}x` (`{fmt_num(cap_s.get('dep_to_gross_pct'),1,'%')}`) | "
+                f"`{fmt_num(cap_s.get('fcf_ttm_k'),0)}` | {inv_s.get('verdict') or '—'}；{cap_s.get('phase') or '—'} |"
+            )
+
+    csp_sum = us_snap.get("csp_summary") or {}
+    L += [
+        "",
+        "## 四、細分供應鏈橫向市占 PK 與美股 SEC EDGAR 客戶錨點",
+        f"- **美股雲端資本支出錨點**：四大 CSP 單季合計 CAPEX `{fmt_num(csp_sum.get('latest_capex_sum_usd_bn'),2)}` 十億美元（YoY `{fmt_num(csp_sum.get('yoy_pct'),1,'%',True)}`｜{csp_sum.get('regime') or '—'}）",
+        "",
+        "| 重倉標的 | 對標供應鏈 / 同業池 | 池內營收份額 (YoY 消長) | 毛利率 vs 池中位 | 四象限定位 | 供應鏈重點與美股客戶訊號 |",
+        "| :--- | :--- | ---: | ---: | :--- | :--- |",
+    ]
+    for d in top_dossiers:
+        pk = d["peers"] or {}
+        if not pk.get("ok"):
+            continue
+        me = next((x for x in (pk.get("rows") or []) if x["code"] == d["code"]), {})
+        med = pk.get("medians") or {}
+        hl = _sanitize_doc_text("；".join((pk.get("highlights") or [])[:2]))
+        L.append(
+            f"| **{d['code']} {d['name']}** | {pk.get('title')} ({pk.get('peer_count')}家) | "
+            f"`{fmt_num(me.get('share_now_pct'),2,'%')}` (`{fmt_num(me.get('share_delta_pp'),2,'pp',True)}`) | "
+            f"`{fmt_num(me.get('gross_margin_q'),1,'%')}` vs `{fmt_num(med.get('gross_margin_q'),1,'%')}` | {me.get('quadrant') or '—'} | {hl} |"
+        )
+
+    L += [
+        "",
+        "## 五、13 年無前視歷史事件勝率與四宮格",
+        "",
+        "| 代號 名稱 | 當前觸發之客觀訊號 | 當前『營收×營益率』象限 | 該象限 60 日勝率 | 60 日對含息 0050 超額 |",
+        "| :--- | :--- | :--- | ---: | ---: |",
+    ]
+    for d in top_dossiers:
+        es = d["event_study"] or {}
+        if not es.get("ready"):
+            L.append(f"| **{d['code']} {d['name']}** | 資料不足 | — | — | — |")
+            continue
+        studies = es.get("studies") or []
+        act_s = "、".join(s["label"] for s in studies if s.get("currently_triggered")) or "無多頭訊號觸發"
+        cur_ry = d.get("rev_yoy") or 0.0
+        cur_om_up = (d.get("om_yoy") or 0.0) > 0
+        q_idx = (0 if cur_om_up else 1) if cur_ry >= 15.0 else (2 if cur_om_up else 3)
+        q_grid = es.get("regimes_grid") or []
+        q_cur = q_grid[q_idx] if len(q_grid) > q_idx else {}
+        L.append(
+            f"| **{d['code']} {d['name']}** | {act_s} | {q_cur.get('quadrant') or '—'} (n={q_cur.get('samples',0)}) | "
+            f"`{fmt_num(q_cur.get('win_rate_60d_pct'),1,'%')}` | **`{fmt_num(q_cur.get('avg_excess_60d_pct'),2,'%',True)}`** |"
+        )
+
+    L += ["", "## 六、反討好紅藍軍交鋒與唯一關鍵勝負手（The Crux）", ""]
+    for d in top_dossiers:
+        deb = d["debate"] or {}
+        ks_hits = [k for k in d["kill_switches"] if k.get("hit")]
+        L += [
+            f"### {d['code']} {d['name']}（權重 `{float(d.get('weight') or 0):.2f}%`｜林區：`{d.get('lynch_class')}`｜本體論：`{d.get('bm_label')}`）",
+            f"- **唯一關鍵勝負手（The Crux）**：{deb.get('the_crux') or '—'}",
+            "- **多方硬數據**：" + "；".join(f"`[{b.get('id')}]` {b['point']}" for b in (deb.get("bull_case") or [])[:2]),
+            "- **空方硬數據反證**：" + "；".join(f"`[{b.get('id')}]` {b['point']}" for b in (deb.get("bear_case") or [])[:2]),
+            f"- **證偽警戒線（已觸發 `{len(ks_hits)}/{len(d['kill_switches'])}` 項）**："
+            + ("；".join(f"【已觸發】{k['name']}（{k['current']}）" for k in ks_hits) if ks_hits else "零觸發") + "。",
+            "",
+        ]
+
+    L += [
+        f"## 七、多目標函數 × {cash_target_pct:g}% 現金釋放條件式有效前緣對照表",
+        "",
+        "| 條件式目標函數方案 | 釋放現金比例 (金額) | 實現淨損益緩衝 | 組合年化波動 | 單日 95% CVaR | 近 1 年 MDD | 有效押注 ENB | 剩餘檔數 | 客觀規則觸及範圍 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for fp in frontier:
+        L.append(
+            f"| **{fp['label']}** | **`{fp['cash_pct']:.1f}%`** (`{fp['cash_w']:.1f}萬`) | `{fp['realized_pnl_w']:+.1f}萬` | "
+            f"**`{fp['ann_vol_pct']:.1f}%`** | **`{fp['cvar95_pct']:.2f}%`** (`{fp['cvar95_w']:.1f}萬`) | `{fp['mdd_1y_pct']:.1f}%` | "
+            f"`{fp['enb']:.2f}` | {fp['rem_count']} 檔 | {fp['rule_scope'] or '無變動'} |"
+        )
+
+    L += [
+        "",
+        "※ 客觀免責聲明：本報告所有數據、風險歸因、雙軌反推 DCF、歷史事件勝率與條件式有效前緣試算均由確定性程式依官方公開申報資料與選配本機訂閱資料自動運算產出，旨在提供客觀風險結構與假設檢驗參考，絕不構成任何個別證券之買進、賣出、部位增減指示或單一價位預測；所有資產配置與投資決策應由投資人自行獨立評估並承擔風險。",
+    ]
+    return "\n".join(L)
+
+
+def compile_portfolio_dossier(
+    *,
+    holdings_csv: Path | None = None,
+    csv_text: str | None = None,
+    portfolio_name: str | None = None,
+    cash_target_pct: float = 20.0,
+    top_n: int = 10,
+    store: Store | None = None,
+    include_ua: bool = True,
+    hydrate: bool = False,
+    render_html: bool = True,
+    out_dir: Path | None = None,
+    report_out: Path | None = None,
+    ua_dir: Path | None = None,
+    strict_quality: bool = True,
+) -> dict[str, Any]:
+    """任意投資組合（主組合、portfolios_local 親友組合或直傳 CSV 文字）全模組確定性檔案編譯入口。"""
+    store = store or Store()
+
+    # 解析輸入組合來源
+    tmp_csv_ctx = None
+    if csv_text:
+        slug = _sanitize_slug(portfolio_name, "custom")
+        tmp_csv_ctx = tempfile.TemporaryDirectory()
+        csv_p = Path(tmp_csv_ctx.name) / f"holdings-{slug}.csv"
+        csv_p.write_text(csv_text, encoding="utf-8")
+    elif holdings_csv is not None:
+        csv_p = Path(holdings_csv)
+        slug = _sanitize_slug(portfolio_name or csv_p.stem, "custom")
+    elif portfolio_name:
+        slug = _sanitize_slug(portfolio_name, "custom")
+        lp_map = dict(local_portfolios())
+        if slug in lp_map:
+            csv_p = lp_map[slug]
+        else:
+            raise FileNotFoundError(f"在 private/portfolios_local/ 找不到組合：{slug}")
+    else:
+        csv_p = latest_holdings_csv()
+        slug = _sanitize_slug(portfolio_name, "main")
+
+    try:
+        hs_preview = parse_holdings_csv_text(csv_p.read_text(encoding="utf-8-sig"))
+        if not hs_preview:
+            raise ValueError(f"庫存 CSV 無有效持股列：{csv_p.name}")
+        raw_ct = float(cash_target_pct)
+        if not math.isfinite(raw_ct):
+            raise ValueError("cash_target_pct 必須為有限數值")
+        eff_cash_target = max(0.0, min(95.0, raw_ct))
+        from .portfolio import resolve_codes
+        resolve_codes(hs_preview, store.names())
+        all_codes = [h.code for h in hs_preview if h.code]
+        if hydrate and all_codes:
+            hydrate_public_gaps(store, all_codes)
+
+        # 決定輸出與隔離目錄（若 render_html=False 或測試記憶體庫，使用暫存目錄絕不污染正式 private/）
+        is_isolated_db = (str(store.path) == ":memory:") or (Path(store.path).resolve() != DEFAULT_DB.resolve())
+        temp_out_ctx = None
+        if out_dir is not None:
+            dash_dir = Path(out_dir)
+        elif (not render_html) or is_isolated_db:
+            temp_out_ctx = tempfile.TemporaryDirectory()
+            dash_dir = Path(temp_out_ctx.name) / slug
+        else:
+            dash_dir = (OUT_ROOT / slug) if slug != "main" else (OUT_ROOT / "dossier_main")
+
+        empty_ua_ctx = None
+        if not include_ua:
+            empty_ua_ctx = tempfile.TemporaryDirectory()
+            eff_ua_dir = Path(empty_ua_ctx.name)
+        elif ua_dir is not None:
+            eff_ua_dir = Path(ua_dir)
+        elif is_isolated_db:
+            empty_ua_ctx = tempfile.TemporaryDirectory()
+            eff_ua_dir = Path(empty_ua_ctx.name)
+        else:
+            eff_ua_dir = build_mod.UA_DIR
+
+        try:
+            # 預先依最新收盤價估算前 N 大重倉代號，讓 build_mod.build 單次完成含 7 圖導覽列（避免雙倍耗時）
+            est_sii_otc: list[tuple[float, str]] = []
+            for h in hs_preview:
+                if h.code and h.market in ("sii", "otc") and str(h.code).isdigit() and not str(h.code).startswith("00"):
+                    last_px = store.unified_prices(h.code, 1, include_crash_prices=False)
+                    c_px = float(last_px[-1]["close"]) if (last_px and last_px[-1].get("close")) else None
+                    est_sii_otc.append((h.market_value(c_px), h.code))
+            est_sii_otc.sort(key=lambda x: -x[0])
+            est_top_codes = [c for _, c in est_sii_otc[: max(1, int(top_n))]]
+
+            nav_init = [{"name": "戰情總控台 (Hub)", "href": "hub.html"}] + (
+                [{"name": f"{c} 七圖", "href": f"chart_{c}.html"} for c in est_top_codes] if render_html else []
+            )
+            dash_raw = build_mod.build(
+                store=store,
+                out=dash_dir,
+                ua_dir=eff_ua_dir,
+                holdings_csv=csv_p,
+                title=f"{slug} 持股總表",
+                nav=nav_init,
+                with_cards=True,
+            )
+
+            rows = dash_raw.get("rows") or []
+            sii_otc_ord = [
+                r for r in rows
+                if r.get("code") and r.get("market") in ("sii", "otc")
+                and str(r["code"]).isdigit() and not str(r["code"]).startswith("00")
+            ]
+            top_rows = sii_otc_ord[: max(1, int(top_n))]
+            top_codes = [r["code"] for r in top_rows]
+
+            # 若實際權重排序與預估有差異，才補刷一次導覽列以確保 100% 精準對齊
+            if render_html and top_codes and top_codes != est_top_codes:
+                nav_full = [{"name": "戰情總控台 (Hub)", "href": "hub.html"}] + [
+                    {"name": f"{c} 七圖", "href": f"chart_{c}.html"} for c in top_codes
+                ]
+                dash_raw = build_mod.build(
+                    store=store,
+                    out=dash_dir,
+                    ua_dir=eff_ua_dir,
+                    holdings_csv=csv_p,
+                    title=f"{slug} 持股總表",
+                    nav=nav_full,
+                    with_cards=True,
+                )
+                rows = dash_raw.get("rows") or []
+                top_rows = [r for r in rows if r.get("code") in set(top_codes)]
+
+            rc_by_c = {x["code"]: x for x in ((dash_raw.get("analytics") or {}).get("risk_contrib") or []) if x.get("code")}
+            mx_by_c = {x["code"]: x for x in ((dash_raw.get("review") or {}).get("matrix") or []) if x.get("code")}
+
+            chart_files: list[str] = []
+            top_dossiers: list[dict[str, Any]] = []
+            for r in top_rows:
+                c = r["code"]
+                rc_it = rc_by_c.get(c) or {}
+                mx_it = mx_by_c.get(c) or {}
+                td = _extract_stock_dossier_from_card(
+                    c,
+                    store,
+                    card=r.get("card") or {},
+                    m=r.get("m") or {},
+                    weight=r.get("weight"),
+                    mv=r.get("mv"),
+                    pnl=r.get("pnl"),
+                    pnl_pct=r.get("pnl_pct"),
+                    shares=r.get("shares"),
+                    risk_contrib_pct=rc_it.get("risk_pct"),
+                    vol_ann_pct=rc_it.get("vol_pct") or mx_it.get("vol60"),
+                    bucket=mx_it.get("bucket"),
+                )
+                top_dossiers.append(td)
+                if render_html:
+                    cp = render_standalone_chart_html(
+                        store, c, out_dir=dash_dir, include_ua=(include_ua and not is_isolated_db)
+                    )
+                    chart_files.append(str(cp))
+
+            frontier = compute_conditional_frontier(
+                rows,
+                store,
+                analytics=dash_raw.get("analytics"),
+                cash_target_pct=eff_cash_target,
+            )
+            us_snap = compute_us_customer_snapshot(store)
+
+            hub_path = None
+            if render_html:
+                hub_html = render_portfolio_hub_html(dash_raw, top_dossiers, frontier, include_ua=(include_ua and not is_isolated_db))
+                hub_path = dash_dir / "hub.html"
+                hub_path.write_text(hub_html, encoding="utf-8")
+
+            md_text = render_portfolio_dossier_markdown(
+                dash_raw,
+                top_dossiers,
+                frontier,
+                us_snap,
+                dash_dir=dash_dir if render_html else None,
+                cash_target_pct=eff_cash_target,
+            )
+            if report_out is not None:
+                rp = Path(report_out)
+                rp.parent.mkdir(parents=True, exist_ok=True)
+                rp.write_text(md_text, encoding="utf-8")
+
+            bundle = {
+                "ok": True,
+                "mode": "portfolio",
+                "portfolio_name": slug,
+                "last_trading_day": dash_raw.get("last_trading_day"),
+                "portfolio": dash_raw.get("portfolio"),
+                "analytics": {
+                    k: v for k, v in (dash_raw.get("analytics") or {}).items()
+                    if k not in ("corr_matrix", "tail_matrix", "co_drop_matrix", "replay_meta")
+                },
+                "rows": rows,
+                "top_dossiers": top_dossiers,
+                "frontier": frontier,
+                "dashboard_html": str(dash_dir / "index.html") if render_html else None,
+                "hub_html": str(hub_path) if hub_path else None,
+                "chart_files": chart_files,
+                "report_path": str(report_out) if report_out else None,
+                "markdown": md_text,
+            }
+            q_rep = validate_portfolio_dossier(
+                bundle,
+                require_ua=False,
+                require_stage_b=hydrate,
+                require_html=render_html,
+            )
+            bundle["quality_gate"] = q_rep
+            if strict_quality:
+                assert_dossier_quality(q_rep, strict_p1=False)
+            return bundle
+        finally:
+            if empty_ua_ctx is not None:
+                empty_ua_ctx.cleanup()
+            if temp_out_ctx is not None:
+                temp_out_ctx.cleanup()
+    finally:
+        if tmp_csv_ctx is not None:
+            tmp_csv_ctx.cleanup()
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="UAnalyze 6.0 單一確定性複合檔案編譯器（單股與投資組合滿血研報＋互動網頁）")
+    sub = ap.add_subparsers(dest="subcmd")
+
+    sp_stock = sub.add_parser("stock", help="編譯單一個股全模組投委會檔案與 7 圖 Studio")
+    sp_stock.add_argument("code", help="台股代號（如 6187、3017、8299）")
+    sp_stock.add_argument("--hydrate", action="store_true", help="按需連 TWSE/TPEx/MOPS 補齊公開日 K 與 Stage B 細項季財報")
+    sp_stock.add_argument("--no-ua", action="store_true", help="純公開資料模式（不載入本機優分析訂閱層）")
+    sp_stock.add_argument("--no-html", action="store_true", help="僅輸出資料與報告，不寫入離線 HTML")
+    sp_stock.add_argument("--out-dir", default=None, help="指定 HTML 輸出目錄")
+    sp_stock.add_argument("--json", action="store_true", help="以 JSON 輸出完整結構")
+
+    sp_port = sub.add_parser("portfolio", help="編譯投資組合全模組投委會檔案、條件式有效前緣與離線互動工作檯")
+    sp_port.add_argument("--csv", default=None, help="庫存 CSV 路徑（未指定時讀 --name 或最新主持股 CSV）")
+    sp_port.add_argument("--name", default=None, help="private/portfolios_local/<名稱>.csv 名稱或輸出子目錄名")
+    sp_port.add_argument("--cash-target", type=float, default=20.0, help="條件式有效前緣目標現金比例 %%（預設 20）")
+    sp_port.add_argument("--top-n", type=int, default=10, help="執行全模組深剖與產出 7 圖之重倉檔數（預設 10）")
+    sp_port.add_argument("--hydrate", action="store_true", help="按需連公開端點補齊缺口日 K 與 Stage B 細項財報")
+    sp_port.add_argument("--no-ua", action="store_true", help="純公開資料模式（不載入本機優分析訂閱層）")
+    sp_port.add_argument("--no-html", action="store_true", help="不產出離線互動 HTML")
+    sp_port.add_argument("--out-dir", default=None, help="指定儀表板輸出目錄")
+    sp_port.add_argument("--report-out", default=None, help="選填：將 Markdown 報告另存檔案路徑")
+    sp_port.add_argument("--json", action="store_true", help="以 JSON 輸出摘要與檔案路徑")
+
+    a = ap.parse_args(argv)
+    if a.subcmd == "stock":
+        res = compile_stock_dossier(
+            a.code,
+            include_ua=not a.no_ua,
+            hydrate=a.hydrate,
+            render_html=not a.no_html,
+            out_dir=Path(a.out_dir) if a.out_dir else None,
+        )
+        if a.json:
+            print(json.dumps({k: v for k, v in res.items() if k != "markdown"}, ensure_ascii=False, indent=2))
+        else:
+            print(res["markdown"])
+        return 0
+
+    if a.subcmd == "portfolio":
+        res = compile_portfolio_dossier(
+            holdings_csv=Path(a.csv) if a.csv else None,
+            portfolio_name=a.name,
+            cash_target_pct=a.cash_target,
+            top_n=a.top_n,
+            include_ua=not a.no_ua,
+            hydrate=a.hydrate,
+            render_html=not a.no_html,
+            out_dir=Path(a.out_dir) if a.out_dir else None,
+            report_out=Path(a.report_out) if a.report_out else None,
+        )
+        if a.json:
+            slim = {k: v for k, v in res.items() if k not in ("rows", "top_dossiers", "markdown")}
+            print(json.dumps(slim, ensure_ascii=False, indent=2))
+        else:
+            print(res["markdown"])
+        return 0
+
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

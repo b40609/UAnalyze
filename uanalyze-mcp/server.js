@@ -38,6 +38,7 @@ const LEGACY_BRIDGE_TOOLS = new Set([
   "uanalyze_peer_matrix",
   "uanalyze_analyze_transcript",
   "uanalyze_calculate_margin_sensitivity",
+  "uanalyze_causal_dcf",
 ]);
 
 const TOOLS = [
@@ -232,6 +233,27 @@ const TOOLS = [
     }
   },
   {
+    name: "uanalyze_full_dossier",
+    description: "（6.0 頂層複合編譯器 Megatool）單一呼叫強制組裝全 8 大模組（本體論體檢卡 × 雙軌反推 DCF 與法人預估預期差 Gap × Stage B 存貨/合約負債/DSO/CAPEX深剖 × 細分供應鏈同業市占 PK 與美股 SEC EDGAR 錨點 × 13 年無前視歷史事件勝率 × 反討好紅藍軍 The Crux × 多目標函數條件式現金釋放有效前緣對照表），通過正面機構專業度閘門（quality_gate）與負面合規閘門後，同步產出投委會深度研報與離線互動工作檯（index.html + hub.html + chart_*.html）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["stock", "portfolio"], description: "編譯模式：stock（單股全模組檔案與 7 圖 Studio）或 portfolio（整包持股／外部親友組合診斷、條件式有效前緣與互動工作檯）" },
+        stock_code: { type: "string", description: "mode='stock' 時必填：台股代號，例如 '6187'、'3017'、'8299'" },
+        portfolio_name: { type: "string", description: "mode='portfolio' 選填：private/portfolios_local/<名稱>.csv 名稱或輸出子資料夾識別名" },
+        csv_path: { type: "string", description: "mode='portfolio' 選填：本機庫存 CSV 路徑（僅接受 .csv 檔案）" },
+        csv_text: { type: "string", description: "mode='portfolio' 選填：直接傳入庫存 CSV 文字內容（適合從截圖轉成標準 CSV 後直傳）" },
+        cash_target_pct: { type: "number", description: "mode='portfolio' 選填：條件式有效前緣之目標現金釋放比例 %，預設 20" },
+        top_n: { type: "number", description: "mode='portfolio' 選填：執行全模組深剖與產出獨立 7 圖之重倉檔數（1～25），預設 10" },
+        include_ua: { type: "boolean", description: "是否載入本機優分析訂閱預估層（Ryan 本機軍師檢視預設 true；產出給外部親友看之純公開版設 false）" },
+        hydrate: { type: "boolean", description: "是否先按需連 TWSE/TPEx/MOPS 官方公開端點補齊缺口日 K 與 Stage B 細項季財報，預設 false" },
+        render_html: { type: "boolean", description: "是否同步產出離線互動 HTML 工作檯與 7 圖 Studio，預設 true" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      },
+      required: ["mode"]
+    }
+  },
+  {
     name: "uanalyze_head_to_head",
     description: "（5.0 Stage 3 主力免持股）雙股二選一 PK 辯論（如 3017 奇鋐 vs 3324 雙鴻）：8 維硬數據正面計分板（營收成長、毛利、營益、ROIC、本業純度、F-Score、反推隱含成長、外資籌碼）與雙方 The Crux 勝負手對照",
     inputSchema: {
@@ -316,18 +338,6 @@ const TOOLS = [
         limit: { type: "number", description: "最多顯示筆數（1～50），預設 15" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
-    }
-  },
-  {
-    name: "uanalyze_causal_dcf",
-    description: "（4.0 核心 Step 2-3）商業模式本體論適配 × 白盒 DCF 參數因果定錨、終值比重、ΔWACC/Δg1/Δg2 邊際彈性模擬、同產業 Base-Rate 現實檢驗與 Critic 反詰關卡",
-    inputSchema: {
-      type: "object",
-      properties: {
-        stock_code: { type: "string", description: "台股股票代號，例如 '2330'、'6187'、'2327'" },
-        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown（輸出完整專業操盤因果版）" }
-      },
-      required: ["stock_code"]
     }
   },
   {

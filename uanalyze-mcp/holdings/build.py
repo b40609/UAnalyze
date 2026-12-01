@@ -21,7 +21,7 @@ from .debate import attach_debates, load_debates
 from .metrics import PRICE_DAYS, branch_metrics, chip_metrics, price_metrics, ua_metrics
 from .card import build_card
 from .os_ui import inject_os_ui
-from .portfolio import PRIVATE, has_holdings_csv, load, other_portfolios, resolve_codes
+from .portfolio import PRIVATE, has_holdings_csv, load, local_portfolios, other_portfolios, resolve_codes
 from .portfolio_review import build_portfolio_review
 from .store import Store
 
@@ -232,19 +232,31 @@ def main(argv=None) -> int:
                 print(f"分點更新失敗：{e}")
                 soft.append(f"分點更新失敗：{e}")
     others = other_portfolios()
+    locals_full = local_portfolios()
+    sub_names = [n for n, _ in others] + [n for n, _ in locals_full if n not in {x for x, _ in others}]
     if has_holdings_csv():
-        nav = [{"name": "主組合", "href": "../index.html"}] + [{"name": n, "href": f"../{n}/index.html"} for n, _ in others]
-        d = build(nav=[{"name": "主組合", "href": "index.html"}] + [{"name": n, "href": f"{n}/index.html"} for n, _ in others])
+        nav = [{"name": "主組合", "href": "../index.html"}] + [{"name": n, "href": f"../{n}/index.html"} for n in sub_names]
+        d = build(nav=[{"name": "主組合", "href": "index.html"}] + [{"name": n, "href": f"{n}/index.html"} for n in sub_names])
         print(f"持股 {len(d['rows'])} 檔，今天有變化 {len(d['changes'])} 則，持續狀態 {len(d['watch'])} 則；"
               f"輸出 {OUT / 'index.html'}")
         for name, hs in others:
             o = build(out=OUT / name, holdings=hs, title=f"{name} 持股健檢", nav=nav)
             print(f"{name}：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
+        for name, csv_p in locals_full:
+            if name in {x for x, _ in others}:
+                continue
+            o = build(out=OUT / name, holdings_csv=csv_p, title=f"{name} 持股總表", nav=nav)
+            print(f"{name}（本機完整庫存）：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
     else:
         print("未偵測到 private/holdings-*.csv（全市場研究模式）：已完成全市場公開底座更新，略過個人持股總表建置。")
         for name, hs in others:
             o = build(out=OUT / name, holdings=hs, title=f"{name} 持股健檢", nav=[])
             print(f"{name}：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
+        for name, csv_p in locals_full:
+            if name in {x for x, _ in others}:
+                continue
+            o = build(out=OUT / name, holdings_csv=csv_p, title=f"{name} 持股總表", nav=[])
+            print(f"{name}（本機完整庫存）：{len(o['rows'])} 檔，輸出 {OUT / name / 'index.html'}")
     try:
         from .regime import build_regime_html
         st_reg = Store()

@@ -116,7 +116,7 @@ class TestInjection(unittest.TestCase):
         self.assertEqual(head.count("</style>"), 1)
 
     def test_every_build_point_injects(self):
-        for mod in ("build.py", "regime.py", "crash.py", "share.py", "workbench.py", "charts.py", "sim_engine.py"):
+        for mod in ("build.py", "regime.py", "crash.py", "share.py", "workbench.py", "charts.py", "sim_engine.py", "dossier.py"):
             src = (HOLD / mod).read_text(encoding="utf-8")
             self.assertIn("inject_os_ui(", src, f"{mod} 沒有呼叫 inject_os_ui")
         self.assertEqual((HOLD / "share.py").read_text(encoding="utf-8").count("inject_os_ui("), 3)
@@ -128,6 +128,7 @@ class TestInjection(unittest.TestCase):
             self.assertIn("UAOS.gearHtml()", (HOLD / tpl).read_text(encoding="utf-8"), tpl)
         self.assertIn("data-ua-os-slot", (HOLD / "charts.py").read_text(encoding="utf-8"))
         self.assertIn("data-ua-os-slot", (HOLD / "sim_engine.py").read_text(encoding="utf-8"))
+        self.assertIn("data-ua-os-slot", (HOLD / "dossier.py").read_text(encoding="utf-8"))
 
     def test_guide_page_render_contains_os_layer(self):
         from holdings import share
