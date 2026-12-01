@@ -349,6 +349,7 @@ def handle_request():
             from holdings.dossier import REPORTS_ROOT, _sanitize_slug, compile_portfolio_dossier, compile_stock_dossier
             from holdings.store import Store
             mode = str(args.get("mode", "stock")).strip().lower()
+            style = str(args.get("style", "brief")).strip().lower()
             fmt = str(args.get("format", "markdown")).strip().lower()
             include_ua = _parse_bool(args.get("include_ua"), True)
             hydrate = _parse_bool(args.get("hydrate"), False)
@@ -394,6 +395,7 @@ def handle_request():
                         include_ua=include_ua,
                         hydrate=hydrate,
                         render_html=render_html,
+                        style=style,
                         pdf_out=pdf_p,
                     )
                 finally:
@@ -415,6 +417,7 @@ def handle_request():
                         include_ua=include_ua,
                         hydrate=hydrate,
                         render_html=render_html,
+                        style=style,
                         pdf_out=pdf_p,
                     )
                 finally:

@@ -90,7 +90,13 @@ def _extract_section_table_rows(md_text: str, heading_keyword: str) -> list[list
     return tbl_rows
 
 
-def _validate_pdf_file(pdf_path: Path, issues: list[QualityIssue], target: str) -> None:
+def _validate_pdf_file(
+    pdf_path: Path,
+    issues: list[QualityIssue],
+    target: str,
+    *,
+    max_pages: int | None = None,
+) -> None:
     if not pdf_path.exists():
         issues.append(QualityIssue("P0", "DOSSIER_INVALID_PDF", f"指定 PDF 檔案未產出：{pdf_path}", target))
         return
@@ -101,6 +107,13 @@ def _validate_pdf_file(pdf_path: Path, issues: list[QualityIssue], target: str) 
     pages = len(re.findall(rb"/Type\s*/Page\b", raw))
     if pages < 1:
         issues.append(QualityIssue("P0", "DOSSIER_INVALID_PDF", f"PDF 有效頁數為 0：{pdf_path}", target))
+    elif max_pages is not None and pages > max_pages:
+        issues.append(QualityIssue(
+            "P0",
+            "DOSSIER_BRIEF_EXCEEDS_ONE_PAGE",
+            f"精簡版 PDF 超過硬頁數上限（實得 {pages} 頁 > 上限 {max_pages} 頁），拒絕交卷：{pdf_path}",
+            target,
+        ))
 
 FINANCIAL_OR_LEASING_CODES = frozenset({
     "2880", "2881", "2882", "2883", "2884", "2885", "2886", "2887", "2889", "2890",
@@ -137,6 +150,7 @@ def validate_stock_dossier(
     require_stage_b: bool = False,
     require_chart_html: Path | None = None,
     require_pdf_path: Path | None = None,
+    max_pdf_pages: int | None = None,
     md_text: str | None = None,
 ) -> dict[str, Any]:
     """檢驗單一個股複合檔案是否滿足機構級深度契約與合規紅線。"""
@@ -218,7 +232,7 @@ def validate_stock_dossier(
             issues.append(QualityIssue("P0", "DOSSIER_MISSING_CHART_HTML", f"7 圖離線網頁未產出或檔案異常：{require_chart_html}", code))
 
     if require_pdf_path is not None:
-        _validate_pdf_file(require_pdf_path, issues, code)
+        _validate_pdf_file(require_pdf_path, issues, code, max_pages=max_pdf_pages)
 
     p0_cnt = sum(1 for x in issues if x.severity == "P0")
     p1_cnt = sum(1 for x in issues if x.severity == "P1")
@@ -234,14 +248,17 @@ def validate_stock_dossier(
 def validate_portfolio_dossier(
     bundle: dict[str, Any],
     *,
+    style: str | None = None,
     require_ua: bool = False,
     require_stage_b: bool = False,
     require_html: bool = True,
     require_pdf_path: Path | None = None,
+    max_pdf_pages: int | None = None,
 ) -> dict[str, Any]:
-    """檢驗投資組合複合檔案是否滿足投委會級六大維度、渲染非空契約、條件式有效前緣與網頁／PDF 實體契約。"""
+    """檢驗投資組合複合檔案是否滿足核心深度契約、渲染非空契約、條件式有效前緣與網頁／PDF 頁數契約。"""
     issues: list[QualityIssue] = []
     md_text = str(bundle.get("markdown") or "")
+    eff_style = str(style or bundle.get("style") or "full").strip().lower()
 
     # Gate 1：負面合規紅線（零買賣喊單禁語、零討好詞、零 LaTeX、零髒字面量）
     assert_clean_debate(md_text)
@@ -275,14 +292,21 @@ def validate_portfolio_dossier(
             "portfolio",
         ))
 
-    required_headings = (
-        "預期差定錨總表",
-        "Stage B 三表勾稽與訂單能見度深剖",
-        "細分供應鏈橫向市占 PK",
-        "歷史事件勝率與四宮格",
-        "反討好紅藍軍交鋒與唯一關鍵勝負手",
-        "條件式有效前緣對照表",
-    )
+    if eff_style == "brief":
+        required_headings = (
+            "核心結論",
+            "核心重倉一頁總覽",
+            "有效前緣對照",
+        )
+    else:
+        required_headings = (
+            "預期差定錨總表",
+            "Stage B 三表勾稽與訂單能見度深剖",
+            "細分供應鏈橫向市占 PK",
+            "歷史事件勝率與四宮格",
+            "反討好紅藍軍交鋒與唯一關鍵勝負手",
+            "條件式有效前緣對照表",
+        )
     for h in required_headings:
         if h not in md_text:
             issues.append(QualityIssue("P0", "PORT_MISSING_SECTION", f"組合深度報告缺少必備專業章節：{h}", "markdown"))
@@ -305,25 +329,45 @@ def validate_portfolio_dossier(
             issues.append(QualityIssue(it["severity"], it["code"], it["message"], it["target"]))
 
     # Gate 2B：渲染後反假綠燈硬檢核（防字典鍵名猜錯導致整張表格全空 — 或金融股錯套製造業存貨）
-    if any(td.get("event_study_ready") for td in top_dossiers):
-        ev_rows = _extract_section_table_rows(md_text, "歷史事件勝率與四宮格")
-        if ev_rows and not any((len(r) >= 4 and "%" in r[3]) for r in ev_rows):
-            issues.append(QualityIssue(
-                "P0",
-                "PORT_RENDER_EMPTY_EVENT_TABLE",
-                "第五章「13 年歷史事件勝率」渲染表格全欄為空（疑似 sim_engine 回傳鍵名讀取錯誤導致假綠燈）",
-                "markdown",
-            ))
+    if eff_style == "brief":
+        brief_rows = _extract_section_table_rows(md_text, "核心重倉一頁總覽")
+        if brief_rows:
+            if any(td.get("event_study_ready") for td in top_dossiers):
+                if not any((len(r) >= 5 and "%" in r[4]) for r in brief_rows):
+                    issues.append(QualityIssue(
+                        "P0",
+                        "PORT_RENDER_EMPTY_EVENT_TABLE",
+                        "精簡版「13年事件勝率」欄全數為空（疑似 sim_engine 回傳鍵名失配導致假綠燈）",
+                        "markdown",
+                    ))
+            if any((td.get("peers") or {}).get("ok") for td in top_dossiers):
+                if not any((len(r) >= 4 and r[3] not in ("", "—", "-")) for r in brief_rows):
+                    issues.append(QualityIssue(
+                        "P0",
+                        "PORT_RENDER_EMPTY_PEER_QUADRANT",
+                        "精簡版「同業四象限」欄全數為空（疑似 peers 回傳鍵名失配導致假綠燈）",
+                        "markdown",
+                    ))
+    else:
+        if any(td.get("event_study_ready") for td in top_dossiers):
+            ev_rows = _extract_section_table_rows(md_text, "歷史事件勝率與四宮格")
+            if ev_rows and not any((len(r) >= 4 and "%" in r[3]) for r in ev_rows):
+                issues.append(QualityIssue(
+                    "P0",
+                    "PORT_RENDER_EMPTY_EVENT_TABLE",
+                    "第五章「13 年歷史事件勝率」渲染表格全欄為空（疑似 sim_engine 回傳鍵名讀取錯誤導致假綠燈）",
+                    "markdown",
+                ))
 
-    if any((td.get("peers") or {}).get("ok") for td in top_dossiers):
-        pk_rows = _extract_section_table_rows(md_text, "細分供應鏈橫向市占 PK")
-        if pk_rows and not any((len(r) >= 5 and r[4] not in ("", "—", "-")) for r in pk_rows):
-            issues.append(QualityIssue(
-                "P0",
-                "PORT_RENDER_EMPTY_PEER_QUADRANT",
-                "第四章「細分供應鏈 PK」四象限定位欄全數為空（疑似 peers 回傳鍵名讀取錯誤導致假綠燈）",
-                "markdown",
-            ))
+        if any((td.get("peers") or {}).get("ok") for td in top_dossiers):
+            pk_rows = _extract_section_table_rows(md_text, "細分供應鏈橫向市占 PK")
+            if pk_rows and not any((len(r) >= 5 and r[4] not in ("", "—", "-")) for r in pk_rows):
+                issues.append(QualityIssue(
+                    "P0",
+                    "PORT_RENDER_EMPTY_PEER_QUADRANT",
+                    "第四章「細分供應鏈 PK」四象限定位欄全數為空（疑似 peers 回傳鍵名讀取錯誤導致假綠燈）",
+                    "markdown",
+                ))
 
     for td in top_dossiers:
         c = str(td.get("code") or "")
@@ -351,7 +395,8 @@ def validate_portfolio_dossier(
                     issues.append(QualityIssue("P1", "PORT_HTML_NO_OS_UI", f"{label} 未注入 OS 個人化主題層", key))
 
     if require_pdf_path is not None:
-        _validate_pdf_file(require_pdf_path, issues, "pdf")
+        eff_max_pages = max_pdf_pages if max_pdf_pages is not None else (1 if eff_style == "brief" else None)
+        _validate_pdf_file(require_pdf_path, issues, "pdf", max_pages=eff_max_pages)
 
     p0_cnt = sum(1 for x in issues if x.severity == "P0")
     p1_cnt = sum(1 for x in issues if x.severity == "P1")

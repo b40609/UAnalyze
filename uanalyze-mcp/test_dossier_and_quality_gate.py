@@ -21,6 +21,8 @@ from holdings import os_ui, share
 from holdings.analytics import compute_portfolio_analytics
 from holdings.debate import assert_clean_debate
 from holdings.dossier import (
+    assert_event_study_schema,
+    assert_peers_schema,
     compile_portfolio_dossier,
     compile_stock_dossier,
     compute_conditional_frontier,
@@ -419,6 +421,37 @@ class TestDossierCompilerAndFrontier(unittest.TestCase):
                 )
                 out_port = tmp / "port_out"
                 rep_md_path = tmp / "report.md"
+                # 1. 預設模式為 style='brief'（1 頁精簡決策版）
+                res_brief = compile_portfolio_dossier(
+                    csv_text=csv_text,
+                    portfolio_name="unit_port_brief",
+                    cash_target_pct=20.0,
+                    top_n=3,
+                    store=st,
+                    include_ua=False,
+                    render_html=False,
+                )
+                self.assertEqual(res_brief["style"], "brief")
+                self.assertEqual(res_brief["quality_gate"]["p0_count"], 0)
+                self.assertIn("核心結論", res_brief["markdown"])
+                self.assertIn("核心重倉一頁總覽", res_brief["markdown"])
+                assert_clean_debate(res_brief["markdown"])
+
+                # 硬頁數閘門突變自證：塞入 2 頁假 PDF 到 brief 閘門，必觸發 P0 DOSSIER_BRIEF_EXCEEDS_ONE_PAGE
+                fake_2p_pdf = tmp / "two_pages.pdf"
+                fake_2p_pdf.write_bytes(b"%PDF-1.4\n" + (b"/Type /Page\n" * 2) + (b"0" * 12000))
+                rep_2p = validate_portfolio_dossier(res_brief, style="brief", require_html=False, require_pdf_path=fake_2p_pdf)
+                self.assertIn("DOSSIER_BRIEF_EXCEEDS_ONE_PAGE", [i["code"] for i in rep_2p["issues"]])
+                with self.assertRaises(ShallowReportError):
+                    assert_dossier_quality(rep_2p)
+
+                # 上游鍵契約突變自證：拔掉 events 或 quadrant_label 直接 KeyError，不靜默吐破折號
+                with self.assertRaises(KeyError):
+                    assert_event_study_schema({"ready": True, "studies": []})
+                with self.assertRaises(KeyError):
+                    assert_peers_schema({"ok": True, "title": "x", "peer_count": 1, "rows": [{"code": "3017"}], "medians": {}, "highlights": []})
+
+                # 2. 完整投委會附錄模式 style='full'
                 res_p = compile_portfolio_dossier(
                     csv_text=csv_text,
                     portfolio_name="unit_port",
@@ -427,6 +460,7 @@ class TestDossierCompilerAndFrontier(unittest.TestCase):
                     store=st,
                     include_ua=False,
                     render_html=True,
+                    style="full",
                     out_dir=out_port,
                     report_out=rep_md_path,
                 )

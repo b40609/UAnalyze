@@ -49,7 +49,7 @@
 | **8. 個人持股組合 6 構面診斷、共振 X 光**（唯讀：讀已建好的總表） | `python -X utf8 -m holdings.build`（不加 `--update`：只用本機資料重建總表，不連網、不發佈） | `uanalyze_portfolio_review` +<br/>`uanalyze_key_branches` +<br/>`uanalyze_governance_events` | `private/dashboard/index.html`（個人持股主頁） |
 | **9. 個人券商對帳單 CSV 唯讀覆盤、優分析共識修正雷達與全歷史無限回補** | `python -X utf8 -m holdings.trade_review --sample-demo`<br/>`python -X utf8 -m holdings.history_backfill --revision-radar`<br/>`python -X utf8 -m holdings.history_backfill --status` | `uanalyze_trade_review` +<br/>`uanalyze_consensus_radar` | `private/dashboard/research.html`（分頁 6 本機私有區） |
 | **10. 美股回測資料底座**（四指數 PIT 歷史成分股含被剔除者、四基準含息總報酬、SEC 10-K／10-Q 財報可用日；免金鑰，存 `private/data/us_market.db`） | `python -X utf8 -m holdings.us_universe --status`<br/>`python -X utf8 -m holdings.us_universe --sync`（連網抓取，溫和限流） | 無（CLI） | 對話直接列 `--status` 輸出 |
-| **11. 整包持股／外部庫存截圖滿血投委會檔案 × 條件式現金釋放有效前緣 × 專屬互動工作檯** | `python -X utf8 -m holdings.dossier portfolio --cash-target 20` | `uanalyze_full_dossier` | `private/dashboard/dossier_main/hub.html` + `index.html` + `chart_<代號>.html` |
+| **11. 整包持股／外部庫存截圖滿血投委會檔案 × 條件式現金釋放有效前緣 × 專屬互動工作檯** | `python -X utf8 -m holdings.dossier portfolio --cash-target 20`（預設 `--style brief` 1 頁核心結論；完整明細加 `--style full`） | `uanalyze_full_dossier` | `private/dashboard/dossier_main/hub.html` + `index.html` + `chart_<代號>.html` |
 
 > **第 8 列只讀**：使用者只是問「幫我看組合」時，用 MCP `uanalyze_portfolio_review` 或上面那條不加 `--update` 的指令。`uanalyze-mcp/holdings/run_daily.ps1` 僅供平日 18:30 排程使用：它會連網同步全市場、對外發佈朋友持股頁並推播，**不要為了回答問題手動執行**；真的要手動補跑每日全量更新，先向使用者確認（對外發佈屬於先確認才做）。
 >

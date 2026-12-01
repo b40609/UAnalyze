@@ -441,6 +441,38 @@ class TestLayer1CrossModuleContracts(unittest.TestCase):
         finally:
             st.db.close()
 
+    def test_dossier_upstream_schema_contracts(self) -> None:
+        """鎖死 dossier.py 與上游引擎（sim_engine / peers / regime）之真實鍵名雙向契約，防靜默猜鍵退化。"""
+        from holdings import dossier, sim_engine
+
+        st = _build_golden_fixture_store()
+        try:
+            pk = peers.compare_peers(st, query="3017", max_peers=4)
+            self.assertTrue(pk.get("ok"))
+            dossier.assert_peers_schema(pk)
+
+            es = sim_engine.run_stock_event_study(st, code="3017", public_only=True)
+            dossier.assert_event_study_schema(es)
+
+            reg = regime.compute_regime_snapshot(st, save=False)
+            dossier.assert_regime_schema(reg)
+
+            # 負向突變：拔掉關鍵鍵名必立刻拋 KeyError，禁止靜默吞錯
+            with self.assertRaises(KeyError):
+                dossier.assert_peers_schema({"ok": True, "title": "t", "peer_count": 1, "rows": [{"code": "3017"}], "medians": {}, "highlights": []})
+            with self.assertRaises(KeyError):
+                dossier.assert_event_study_schema({"ready": True, "studies": []})
+            with self.assertRaises(KeyError):
+                dossier.assert_regime_schema({"synthesis": {"regime_label": "x"}})
+
+            # 列印 HTML 色標必須依粗體強調值正負決定（防同格前綴 +4% 把負 Gap -12pp 誤染成 pos）
+            html_out = dossier.render_dossier_print_html("| 指標 |\n| :--- |\n| 估`+4%` Gap **`-12pp`** |\n| 估`+25%` Gap **`+62pp`** |\n")
+            self.assertIn("class='neg'", html_out)
+            self.assertIn("class='pos'", html_out)
+            self.assertNotIn("class='pos' style='text-align:left'>估<code>+4%</code> Gap <b><code>-12pp</code></b>", html_out)
+        finally:
+            st.db.close()
+
 
 class TestLayer2PropertyBasedFinancialInvariants(unittest.TestCase):
     """Layer 2：250+ 組確定性隨機與極端邊界金融數學不變量屬性測試。"""

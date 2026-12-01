@@ -239,6 +239,7 @@ const TOOLS = [
       type: "object",
       properties: {
         mode: { type: "string", enum: ["stock", "portfolio"], description: "編譯模式：stock（單股全模組檔案與 7 圖 Studio）或 portfolio（整包持股／外部親友組合診斷、條件式有效前緣與互動工作檯）" },
+        style: { type: "string", enum: ["brief", "full"], description: "報告篇幅模式：brief（預設，後端跑滿全 8 大引擎、前端鎖死 1 頁 A4 核心結論）或 full（完整 8 頁投委會明細附錄）" },
         stock_code: { type: "string", description: "mode='stock' 時必填：台股代號，例如 '6187'、'3017'、'8299'" },
         portfolio_name: { type: "string", description: "mode='portfolio' 選填：private/portfolios_local/<名稱>.csv 名稱或輸出子資料夾識別名" },
         csv_path: { type: "string", description: "mode='portfolio' 選填：本機庫存 CSV 路徑（僅接受 .csv 檔案）" },
