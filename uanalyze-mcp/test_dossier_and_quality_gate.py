@@ -25,7 +25,9 @@ from holdings.dossier import (
     compile_stock_dossier,
     compute_conditional_frontier,
     parse_holdings_csv_text,
+    render_dossier_print_html,
 )
+from holdings.ontology import classify_business_model
 from holdings.portfolio import (
     Holding,
     Lot,
@@ -460,6 +462,49 @@ class TestDossierCompilerAndFrontier(unittest.TestCase):
                 self.assertNotIn("120%", fr_clamped[1]["label"])
                 with self.assertRaises(ValueError):
                     compute_conditional_frontier(res_p["rows"], st, cash_target_pct=float("nan"))
+
+                # 反假綠燈驗證：列印 HTML 必含跨頁表頭與刊頭；金融業本體論正確歸類且不誤報缺存貨
+                print_html = render_dossier_print_html(res_p["markdown"], title="測試投委會報告", subtitle="基準日 2025-12-01")
+                self.assertIn("table-header-group", print_html)
+                self.assertIn("doc-banner", print_html)
+                self.assertEqual(classify_business_model("2891", "金融保險業")["id"], "financial_capital")
+                self.assertEqual(classify_business_model("5871", "其他業")["id"], "financial_capital")
+                self.assertNotIn("尚未補抓該股 Stage B 個股存貨細項", res_p["markdown"].split("### 2891")[1].split("## 七、")[0])
+
+                # 負向突變自證：故意注入 None 髒字面量、空事件表、空同業四象限、金融股存貨錯位，品質閘門必全數 P0 阻斷！
+                bad_dirty = dict(res_p, markdown=res_p["markdown"] + "\n- 營業費用飛輪（營運槓桿 DOL None 倍）")
+                rep_dirty = validate_portfolio_dossier(bad_dirty, require_html=False)
+                self.assertIn("RENDER_DIRTY_LITERAL", [i["code"] for i in rep_dirty["issues"]])
+                with self.assertRaises(ShallowReportError):
+                    assert_dossier_quality(rep_dirty)
+
+                bad_ev_md = res_p["markdown"].split("## 五、")[0] + (
+                    "## 五、13 年無前視歷史事件勝率與四宮格\n\n"
+                    "| 代號 名稱 | 當前觸發 | 象限 | 勝率 | 報酬 | 歷史 |\n"
+                    "| :--- | :--- | :--- | ---: | ---: | :--- |\n"
+                    "| **3017 奇鋐** | 無 | — (n=0) | `—` | `—` | — |\n\n"
+                ) + "## 六、" + res_p["markdown"].split("## 六、", 1)[1]
+                bad_ev = dict(res_p, markdown=bad_ev_md)
+                bad_ev["top_dossiers"] = [dict(res_p["top_dossiers"][0], event_study_ready=True)]
+                rep_ev = validate_portfolio_dossier(bad_ev, require_html=False)
+                self.assertIn("PORT_RENDER_EMPTY_EVENT_TABLE", [i["code"] for i in rep_ev["issues"]])
+
+                bad_pk_md = res_p["markdown"].split("## 四、")[0] + (
+                    "## 四、細分供應鏈橫向市占 PK 與美股 SEC EDGAR 客戶錨點\n\n"
+                    "| 重倉標的 | 同業池 | 份額 | 毛利 | 四象限定位 | 訊號 |\n"
+                    "| :--- | :--- | ---: | ---: | :--- | :--- |\n"
+                    "| **3017 奇鋐** | 測試 (4家) | `25%` | `30%` | — | 訊號 |\n\n"
+                ) + "## 五、" + res_p["markdown"].split("## 五、", 1)[1]
+                rep_pk = validate_portfolio_dossier(dict(res_p, markdown=bad_pk_md), require_html=False)
+                self.assertIn("PORT_RENDER_EMPTY_PEER_QUADRANT", [i["code"] for i in rep_pk["issues"]])
+
+                bad_fin_md = res_p["markdown"].replace(
+                    "### 2891 中信金",
+                    "### 2891 中信金\n- 本機尚未補抓該股 Stage B 個股存貨細項",
+                    1,
+                )
+                rep_fin = validate_portfolio_dossier(dict(res_p, markdown=bad_fin_md), require_html=False)
+                self.assertIn("PORT_FIN_ONTOLOGY_MISMATCH", [i["code"] for i in rep_fin["issues"]])
             finally:
                 st.db.close()
 
@@ -494,6 +539,21 @@ class TestMcpBridgeFullDossierGuard(unittest.TestCase):
         payload2 = json.loads(buf2.getvalue().strip())
         self.assertIn("error", payload2)
         self.assertIn("portfolio_name", payload2["error"])
+
+        # 防任意寫檔：pdf_out 不得指向 private/reports/ 目錄以外
+        req_pdf = json.dumps(
+            {
+                "tool": "uanalyze_full_dossier",
+                "args": {"mode": "stock", "stock_code": "3017", "pdf_out": "C:/Windows/Temp/evil.pdf"},
+            },
+            ensure_ascii=False,
+        )
+        buf3 = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO(req_pdf)), redirect_stdout(buf3):
+            bridge.handle_request()
+        payload3 = json.loads(buf3.getvalue().strip())
+        self.assertIn("error", payload3)
+        self.assertIn("pdf_out", payload3["error"])
 
 
 if __name__ == "__main__":

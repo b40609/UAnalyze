@@ -37,6 +37,12 @@ _LATEX_INLINE_MATH_RE = re.compile(
 
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'`<>|()]+")
 _FILE_URI_RE = re.compile(r"file:///[^\s\"'`<>|()]+")
+_DIRTY_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z_])(?:None|NaN|undefined)\s*(?:%|倍|元|天|點|pp|x|億|萬)"
+    r"|\bDOL\s+None\b"
+    r"|(?:毛利率|營益率|淨利率|ROE|ROIC|PE|PB|EPS|年增|年減)\s*[:：]?\s*(?:None|NaN)\b"
+    r"|（(?:None|NaN)%?）"
+)
 
 
 def assert_no_latex(text: str) -> None:
@@ -49,6 +55,52 @@ def assert_no_latex(text: str) -> None:
     m = _LATEX_BLOCK_RE.search(s) or _LATEX_CMD_RE.search(s) or _LATEX_INLINE_MATH_RE.search(s)
     if m:
         raise ValueError(f"內容觸及禁止之 LaTeX 數學語法（{m.group(0)}），請改用純文字數值表示")
+
+
+def find_dirty_literals(text: str) -> list[str]:
+    """掃描渲染後文本是否外洩 Python/JS 髒字面量（如 DOL None 倍、None%、NaN%）。"""
+    return [m.group(0) for m in _DIRTY_LITERAL_RE.finditer(str(text or ""))]
+
+
+def _extract_section_table_rows(md_text: str, heading_keyword: str) -> list[list[str]]:
+    """擷取指定 ## 章節下第一張 Markdown 表格之資料列（排除表頭與分隔線）。"""
+    lines = str(md_text or "").splitlines()
+    in_sec = False
+    tbl_rows: list[list[str]] = []
+    seen_sep = False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("## "):
+            if in_sec:
+                break
+            if heading_keyword in s:
+                in_sec = True
+            continue
+        if not in_sec:
+            continue
+        if s.startswith("|"):
+            if re.match(r"^\|\s*[:\-]", s):
+                seen_sep = True
+                continue
+            if seen_sep:
+                cols = [c.strip().strip("`* ") for c in s.strip("|").split("|")]
+                tbl_rows.append(cols)
+        elif seen_sep and tbl_rows:
+            break
+    return tbl_rows
+
+
+def _validate_pdf_file(pdf_path: Path, issues: list[QualityIssue], target: str) -> None:
+    if not pdf_path.exists():
+        issues.append(QualityIssue("P0", "DOSSIER_INVALID_PDF", f"指定 PDF 檔案未產出：{pdf_path}", target))
+        return
+    raw = pdf_path.read_bytes()
+    if not raw.startswith(b"%PDF-") or len(raw) < 10_000:
+        issues.append(QualityIssue("P0", "DOSSIER_INVALID_PDF", f"PDF 檔頭異常或檔案過小（{len(raw)} bytes）：{pdf_path}", target))
+        return
+    pages = len(re.findall(rb"/Type\s*/Page\b", raw))
+    if pages < 1:
+        issues.append(QualityIssue("P0", "DOSSIER_INVALID_PDF", f"PDF 有效頁數為 0：{pdf_path}", target))
 
 FINANCIAL_OR_LEASING_CODES = frozenset({
     "2880", "2881", "2882", "2883", "2884", "2885", "2886", "2887", "2889", "2890",
@@ -84,6 +136,7 @@ def validate_stock_dossier(
     require_ua: bool = False,
     require_stage_b: bool = False,
     require_chart_html: Path | None = None,
+    require_pdf_path: Path | None = None,
     md_text: str | None = None,
 ) -> dict[str, Any]:
     """檢驗單一個股複合檔案是否滿足機構級深度契約與合規紅線。"""
@@ -95,6 +148,9 @@ def validate_stock_dossier(
     if md_text is not None:
         assert_clean_debate(md_text)
         assert_no_latex(md_text)
+        dirty = find_dirty_literals(md_text)
+        if dirty:
+            issues.append(QualityIssue("P0", "RENDER_DIRTY_LITERAL", f"渲染正文外洩未格式化空值：{', '.join(dirty[:5])}", code))
     if dossier.get("debate"):
         assert_clean_debate(dossier["debate"])
 
@@ -161,6 +217,9 @@ def validate_stock_dossier(
         if not require_chart_html.exists() or require_chart_html.stat().st_size < 10_000:
             issues.append(QualityIssue("P0", "DOSSIER_MISSING_CHART_HTML", f"7 圖離線網頁未產出或檔案異常：{require_chart_html}", code))
 
+    if require_pdf_path is not None:
+        _validate_pdf_file(require_pdf_path, issues, code)
+
     p0_cnt = sum(1 for x in issues if x.severity == "P0")
     p1_cnt = sum(1 for x in issues if x.severity == "P1")
     return {
@@ -178,14 +237,18 @@ def validate_portfolio_dossier(
     require_ua: bool = False,
     require_stage_b: bool = False,
     require_html: bool = True,
+    require_pdf_path: Path | None = None,
 ) -> dict[str, Any]:
-    """檢驗投資組合複合檔案是否滿足投委會級六大維度、條件式有效前緣與互動網頁實體契約。"""
+    """檢驗投資組合複合檔案是否滿足投委會級六大維度、渲染非空契約、條件式有效前緣與網頁／PDF 實體契約。"""
     issues: list[QualityIssue] = []
     md_text = str(bundle.get("markdown") or "")
 
-    # Gate 1：負面合規紅線（零買賣喊單禁語、零討好詞、零 LaTeX）
+    # Gate 1：負面合規紅線（零買賣喊單禁語、零討好詞、零 LaTeX、零髒字面量）
     assert_clean_debate(md_text)
     assert_no_latex(md_text)
+    dirty = find_dirty_literals(md_text)
+    if dirty:
+        issues.append(QualityIssue("P0", "RENDER_DIRTY_LITERAL", f"渲染正文外洩未格式化空值：{', '.join(dirty[:5])}", "markdown"))
 
     # Gate 2：組合層正面專業度底線
     rows = bundle.get("rows") or []
@@ -241,6 +304,41 @@ def validate_portfolio_dossier(
         for it in sub["issues"]:
             issues.append(QualityIssue(it["severity"], it["code"], it["message"], it["target"]))
 
+    # Gate 2B：渲染後反假綠燈硬檢核（防字典鍵名猜錯導致整張表格全空 — 或金融股錯套製造業存貨）
+    if any(td.get("event_study_ready") for td in top_dossiers):
+        ev_rows = _extract_section_table_rows(md_text, "歷史事件勝率與四宮格")
+        if ev_rows and not any((len(r) >= 4 and "%" in r[3]) for r in ev_rows):
+            issues.append(QualityIssue(
+                "P0",
+                "PORT_RENDER_EMPTY_EVENT_TABLE",
+                "第五章「13 年歷史事件勝率」渲染表格全欄為空（疑似 sim_engine 回傳鍵名讀取錯誤導致假綠燈）",
+                "markdown",
+            ))
+
+    if any((td.get("peers") or {}).get("ok") for td in top_dossiers):
+        pk_rows = _extract_section_table_rows(md_text, "細分供應鏈橫向市占 PK")
+        if pk_rows and not any((len(r) >= 5 and r[4] not in ("", "—", "-")) for r in pk_rows):
+            issues.append(QualityIssue(
+                "P0",
+                "PORT_RENDER_EMPTY_PEER_QUADRANT",
+                "第四章「細分供應鏈 PK」四象限定位欄全數為空（疑似 peers 回傳鍵名讀取錯誤導致假綠燈）",
+                "markdown",
+            ))
+
+    for td in top_dossiers:
+        c = str(td.get("code") or "")
+        if _is_financial_model(c, td.get("bm_id"), td.get("industry")):
+            sec_m = re.search(rf"^###\s+{re.escape(c)}\b[\s\S]*?(?=^###\s+|^##\s+|\Z)", md_text, re.MULTILINE)
+            if sec_m:
+                sec_txt = sec_m.group(0)
+                if "尚未補抓該股 Stage B 個股存貨細項" in sec_txt or "一般營運製造／綜合商業型" in sec_txt:
+                    issues.append(QualityIssue(
+                        "P0",
+                        "PORT_FIN_ONTOLOGY_MISMATCH",
+                        f"金融／租賃標的 {c} 被誤套製造業本體論或誤報缺存貨細項",
+                        c,
+                    ))
+
     if require_html:
         for key, label in (("dashboard_html", "3 模式主儀表板 index.html"), ("hub_html", "戰情總控台 hub.html")):
             p_raw = bundle.get(key)
@@ -251,6 +349,9 @@ def validate_portfolio_dossier(
                 txt = p_obj.read_text(encoding="utf-8")
                 if OS_UI_MARKER not in txt:
                     issues.append(QualityIssue("P1", "PORT_HTML_NO_OS_UI", f"{label} 未注入 OS 個人化主題層", key))
+
+    if require_pdf_path is not None:
+        _validate_pdf_file(require_pdf_path, issues, "pdf")
 
     p0_cnt = sum(1 for x in issues if x.severity == "P0")
     p1_cnt = sum(1 for x in issues if x.severity == "P1")

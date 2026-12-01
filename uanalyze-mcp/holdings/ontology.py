@@ -225,6 +225,33 @@ BUSINESS_MODELS: dict[str, dict[str, Any]] = {
             "併購整合與倉儲數位化費用稀釋（營業槓桿）",
         ],
     },
+    "financial_capital": {
+        "id": "financial_capital",
+        "label": "金融／金控／保險與資本租賃型",
+        "summary": "以資本適足率、利差、保單資金成本與授信資產品質為獲利核心，資產負債表以金融資產與存放款為主，不適用製造業存貨與毛利率框架。",
+        "core_metrics": [
+            "股價淨值比（PB）近 5 年歷史百分位與 TTM ROE 資本回報穩定度",
+            "淨利差（NIM）、逾放比／延滯率、備抵呆帳覆蓋率與資本適足率",
+            "現金股利配發率、殖利率下檔緩衝與雙重槓桿比率",
+        ],
+        "invalid_or_inverse_metrics": [
+            {
+                "metric": "製造業存貨週轉天數、存銷比與合約負債",
+                "why": "金融業與租賃業無製造業原物料／製成品存貨科目，強套 Stage B 存貨或毛利率檢驗會造成嚴重誤判。",
+            },
+            {
+                "metric": "一般製造業負債比率（>60% 警戒）",
+                "why": "吸收存款、保戶準備金與融資租賃資金來源本即呈現高財務槓桿，應改看資本適足率與權益回報品質。",
+            },
+        ],
+        "dcf_norm": "不宜套用製造業自由現金流公式；估值應以歷史 PB 河流圖對照永續 ROE（Justified PB）與穩定配息殖利率區間為主軸。",
+        "value_drivers": [
+            "放款／租賃資產規模成長與手續費收入占比（量）",
+            "淨利差（NIM）與資金成本利差變化（價）",
+            "信用成本、延滯率與投資評價損益波動（風險成本）",
+            "保留盈餘累積淨值與現金股利政策（資本效率）",
+        ],
+    },
 }
 
 # 代表性個股商業模式映射（補足官方粗略產業分類，例如「其他電子業」裡同時有設備與系統組裝）
@@ -269,6 +296,8 @@ CODE_MODEL_OVERRIDES: dict[str, str] = {
     "5274": "asset_light_design_retail", "3034": "asset_light_design_retail",
     "2379": "asset_light_design_retail", "5904": "asset_light_design_retail",
     "2912": "asset_light_design_retail",
+    # 資本租賃與非銀金融（官方常歸類於其他業）
+    "5871": "financial_capital", "5876": "financial_capital", "9941": "financial_capital",
 }
 
 # 單一真相源：供 card.py 等模組直接引用電子／航運內建景氣循環代號，徹底消滅雙份名單分裂
@@ -283,6 +312,7 @@ CYCLICAL_IND_SET = {
     "橡膠工業", "玻璃陶瓷", "油電燃氣業", "紡織纖維",
 }
 CONSTRUCTION_IND_SET = {"建材營造"}
+FINANCIAL_IND_SET = {"金融保險業", "金融業"}
 TECH_DIST_IND_SET = {"電子通路業"}
 SPEC_UPGRADE_IND_SET = {"電子零組件業", "電腦及週邊設備業", "通信網路業"}
 ASSET_LIGHT_IND_SET = {"資訊服務業", "數位雲端", "貿易百貨", "文化創意業", "觀光餐旅"}
@@ -359,6 +389,9 @@ def classify_business_model(
     if ind in CONSTRUCTION_IND_SET and (point_in_time or c not in CODE_MODEL_OVERRIDES):
         mid = "construction_project"
         why = f"官方產業「{ind}」屬建案完工交屋集中入帳模式，單月／單季營收具脈衝特性"
+    elif ind in FINANCIAL_IND_SET and (point_in_time or c not in CODE_MODEL_OVERRIDES):
+        mid = "financial_capital"
+        why = f"官方產業「{ind}」屬金融／金控／保險資本模式，核心改看 PB 分位、ROE 與資本適足"
     elif (not point_in_time) and c in CODE_MODEL_OVERRIDES:
         mid = CODE_MODEL_OVERRIDES[c]
         why = f"依台股細產業知識庫直接歸類（代號 {c}／官方產業：{ind or '未分類'}）"

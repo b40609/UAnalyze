@@ -212,28 +212,40 @@ def stock_debate(store: Store | None, code: str) -> dict[str, Any]:
 
     # ── 成長與動能證據 ──
     if rv.get("cum_yoy") is not None:
+        yoy_s = f"（最新單月年增 {rv['yoy']:+.1f}%）" if rv.get("yoy") is not None else ""
         if rv["cum_yoy"] >= 15.0:
-            bull.append(_ev("Fact", f"今年累計月營收年增 {rv['cum_yoy']:+.1f}%（最新單月年增 {rv.get('yoy')}%），主業營收維持強勁擴張", f"公開月營收 {rm_lbl}"))
+            bull.append(_ev("Fact", f"今年累計月營收年增 {rv['cum_yoy']:+.1f}%{yoy_s}，主業營收維持強勁擴張", f"公開月營收 {rm_lbl}"))
         elif rv["cum_yoy"] < 0:
-            bear.append(_ev("Fact", f"今年累計月營收年減 {rv['cum_yoy']:+.1f}%（最新單月 {rv.get('yoy')}%），終端需求仍處衰退區間", f"公開月營收 {rm_lbl}"))
+            bear.append(_ev("Fact", f"今年累計月營收年減 {rv['cum_yoy']:+.1f}%{yoy_s}，終端需求仍處衰退區間", f"公開月營收 {rm_lbl}"))
     if rv.get("rev_is_new_high"):
         bull.append(_ev("Fact", f"最新單月營收創庫內近 {rv['rev_months_count']} 個月新高（連續 {rv.get('rev_yoy_streak', 0)} 個月年增為正）", f"MOPS 月營收 {rm_lbl}"))
 
     # ── 三率與營運槓桿飛輪 ──
     if fm.get("three_margins_up_yoy"):
-        bull.append(_ev("Fact", f"單季三率較去年同季全面擴張：毛利率 {fm['gross_margin_q']}%({fm['gm_yoy_pp']:+.1f}點)、營益率 {fm['op_margin_q']}%({fm['om_yoy_pp']:+.1f}點)、淨利率 {fm['net_margin_q']}%", f"MOPS {q_lbl}"))
-    elif fm.get("gm_yoy_pp") is not None and fm["gm_yoy_pp"] <= -2.0:
+        nm_s = f"、淨利率 {fm['net_margin_q']}%" if fm.get("net_margin_q") is not None else ""
+        bull.append(_ev("Fact", f"單季三率較去年同季全面擴張：毛利率 {fm['gross_margin_q']}%({fm['gm_yoy_pp']:+.1f}點)、營益率 {fm['op_margin_q']}%({fm['om_yoy_pp']:+.1f}點){nm_s}", f"MOPS {q_lbl}"))
+    elif fm.get("gm_yoy_pp") is not None and fm["gm_yoy_pp"] <= -2.0 and fm.get("gross_margin_q") is not None:
         bear.append(_ev("Fact", f"最新單季毛利率 {fm['gross_margin_q']}% 較去年同季下滑 {abs(fm['gm_yoy_pp']):.1f} 個百分點，須查證屬「擴產折舊／產品轉換期」或「價格競爭失血」", f"MOPS {q_lbl}"))
     if fm.get("opex_flywheel_hit"):
-        bull.append(_ev("Fact", f"營業費用飛輪啟動：營收年增 {fm['rev_q_yoy_pct']:+.1f}% 且費用率稀釋 {fm['opex_dilution_pp']:+.1f} 點（營運槓桿 DOL {fm.get('dol')} 倍）", f"MOPS {q_lbl}"))
-    elif fm.get("om_yoy_pp") is not None and fm["om_yoy_pp"] <= -2.0:
+        dol_s = f"（營運槓桿 DOL {fm['dol']:.2f} 倍）" if fm.get("dol") is not None else ""
+        bull.append(_ev("Fact", f"營業費用飛輪啟動：營收年增 {fm['rev_q_yoy_pct']:+.1f}% 且費用率稀釋 {fm['opex_dilution_pp']:+.1f} 點{dol_s}", f"MOPS {q_lbl}"))
+    elif fm.get("om_yoy_pp") is not None and fm["om_yoy_pp"] <= -2.0 and fm.get("op_margin_q") is not None:
         bear.append(_ev("Fact", f"最新單季營益率 {fm['op_margin_q']}% 較去年同季縮減 {abs(fm['om_yoy_pp']):.1f} 點，獲利轉換效率轉弱", f"MOPS {q_lbl}"))
 
     # ── 資本效率與會計品質排雷 ──
     if fm.get("roic_approx_pct") is not None and fm["roic_approx_pct"] >= 15.0 and not ctx["cyclical_peak_warning"]:
-        bull.append(_ev("Fact", f"資本回報優異：TTM ROE {fm.get('roe_ttm_pct')}%、ROIC 近似 {fm['roic_approx_pct']}%（淨利率 {fm.get('net_margin_ttm')}% × 週轉 {fm.get('asset_turnover')}x）", f"MOPS {q_lbl}"))
+        dup_parts = []
+        if fm.get("net_margin_ttm") is not None:
+            dup_parts.append(f"淨利率 {fm['net_margin_ttm']}%")
+        if fm.get("asset_turnover") is not None:
+            dup_parts.append(f"週轉 {fm['asset_turnover']}x")
+        dup_s = f"（{' × '.join(dup_parts)}）" if dup_parts else ""
+        roe_s = f"TTM ROE {fm['roe_ttm_pct']}%、" if fm.get("roe_ttm_pct") is not None else ""
+        bull.append(_ev("Fact", f"資本回報優異：{roe_s}ROIC 近似 {fm['roic_approx_pct']}%{dup_s}", f"MOPS {q_lbl}"))
     if fm.get("non_op_trap"):
-        bear.append(_ev("Fact", f"會計排雷紅燈：近四季本業獲利純度僅 {fm.get('core_purity_pct')}%（業外佔稅前 {fm.get('non_op_share_pct')}%），表面本益比含大量非本業一次性損益", f"MOPS {q_lbl}"))
+        non_op_s = f"（業外佔稅前 {fm['non_op_share_pct']}%）" if fm.get("non_op_share_pct") is not None else ""
+        cp_s = f"{fm['core_purity_pct']}%" if fm.get("core_purity_pct") is not None else "偏低"
+        bear.append(_ev("Fact", f"會計排雷紅燈：近四季本業獲利純度僅 {cp_s}{non_op_s}，表面本益比含大量非本業一次性損益", f"MOPS {q_lbl}"))
     elif fm.get("core_purity_pct") is not None and fm["core_purity_pct"] >= 90.0:
         bull.append(_ev("Fact", f"獲利含金結構紮實：本業獲利純度達 {fm['core_purity_pct']}%（非靠業外撐場）", f"MOPS {q_lbl}"))
 
@@ -243,12 +255,15 @@ def stock_debate(store: Store | None, code: str) -> dict[str, Any]:
         elif fm["f_score"] <= 3:
             bear.append(_ev("Fact", f"Piotroski F-Score 僅 {fm['f_score']}/{fm['f_score_max']} 偏低，部分財務效率或毛利／槓桿因子較去年同期退步", f"MOPS {q_lbl}"))
 
-    if fm.get("debt_ratio_pct") is not None and fm["debt_ratio_pct"] >= 60.0 and fm.get("sector_type") == "general":
-        bear.append(_ev("Fact", f"負債比率達 {fm['debt_ratio_pct']}%（權益乘數 {fm.get('equity_multiplier')} 倍），高槓桿在景氣反轉期放大盈餘波動", f"MOPS {q_lbl}"))
+    is_fin_model = (bm["id"] == "financial_capital") or (fm.get("sector_type") == "financial")
+    if (not is_fin_model) and fm.get("debt_ratio_pct") is not None and fm["debt_ratio_pct"] >= 60.0 and fm.get("sector_type") == "general":
+        em_s = f"（權益乘數 {fm['equity_multiplier']} 倍）" if fm.get("equity_multiplier") is not None else ""
+        bear.append(_ev("Fact", f"負債比率達 {fm['debt_ratio_pct']}%{em_s}，高槓桿在景氣反轉期放大盈餘波動", f"MOPS {q_lbl}"))
 
     # ── 估值隱含預期與商業模式陷阱 ──
     if ctx["cyclical_peak_warning"]:
-        bear.append(_ev("Inference", f"景氣循環高峰低 PE 警示：屬「{bm['label']}」卻呈現 PE {ctx['pe']} 倍 × ROE {fm.get('roe_ttm_pct')}%，依歷史循環規律低 PE 常對應獲利峰值而非長線低估", "商業模式本體論＋MOPS 財報"))
+        roe_txt = f" × ROE {fm['roe_ttm_pct']}%" if fm.get("roe_ttm_pct") is not None else ""
+        bear.append(_ev("Inference", f"景氣循環高峰低 PE 警示：屬「{bm['label']}」卻呈現 PE {ctx['pe']} 倍{roe_txt}，依歷史循環規律低 PE 常對應獲利峰值而非長線低估", "商業模式本體論＋MOPS 財報"))
 
     imp_g = ctx["implied_g_5y_pct"]
     br = ctx["base_rate"]
@@ -273,12 +288,20 @@ def stock_debate(store: Store | None, code: str) -> dict[str, Any]:
         elif ctx["foreign_20d"] <= -1000:
             bear.append(_ev("Fact", f"外資近 20 日累計賣超 {ctx['foreign_20d']:+,.0f} 張，法人籌碼短線承壓", "證交所／櫃買三大法人"))
 
-    # ── Stage B 存貨與現金流補充 ──
-    if fm.get("has_detailed_fin"):
+    # ── Stage B 存貨與現金流補充（金融／租賃業依本體論改看 PB／ROE 與資本結構，不誤報缺製造業存貨） ──
+    if is_fin_model:
+        if ctx.get("pb") is not None and ctx["pb"] >= 1.6:
+            bear.append(_ev("Fact", f"目前股價淨值比 PB {ctx['pb']} 倍處歷史相對高檔，須留意利差回落或配息預期修正時之淨值倍數收斂風險", "金融資本估值錨點"))
+        elif ctx.get("pb") is not None and ctx["pb"] <= 1.1:
+            bull.append(_ev("Fact", f"股價淨值比 PB {ctx['pb']} 倍接近淨值防禦帶，具備資本面下檔緩衝參考", "金融資本估值錨點"))
+        if fm.get("roe_ttm_pct") is not None and fm["roe_ttm_pct"] >= 12.0:
+            bull.append(_ev("Fact", f"近四季資本報酬率 TTM ROE 達 {fm['roe_ttm_pct']}%，資本複利效率穩健", f"MOPS {q_lbl}"))
+    elif fm.get("has_detailed_fin"):
         if fm.get("fcf_ttm") is not None and fm["fcf_ttm"] < 0:
             bear.append(_ev("Fact", f"近四季自由現金流為負（{fm['fcf_ttm'] / 1e5:.1f} 億元），處於高資本支出擴張或現金回收偏慢階段", f"MOPS 現金流量表 {fm.get('detailed_quarter')}"))
         if fm.get("cl_qoq") is not None and fm["cl_qoq"] >= 15.0:
-            bull.append(_ev("Fact", f"合約負債單季跳增 {fm['cl_qoq']:+.1f}%（佔季營收 {fm.get('cl_pct')}%），在手訂單能見度升溫", f"MOPS 資產負債表 {fm.get('detailed_quarter')}"))
+            cl_s = f"（佔季營收 {fm['cl_pct']}%）" if fm.get("cl_pct") is not None else ""
+            bull.append(_ev("Fact", f"合約負債單季跳增 {fm['cl_qoq']:+.1f}%{cl_s}，在手訂單能見度升溫", f"MOPS 資產負債表 {fm.get('detailed_quarter')}"))
     else:
         bear.append(_ev("Assumption", "本機尚未補抓該股 Stage B 個股存貨細項、合約負債與現金流量表，自由現金流與存銷比方向仍待補抓驗證", "資料覆蓋聲明"))
 
@@ -289,9 +312,15 @@ def stock_debate(store: Store | None, code: str) -> dict[str, Any]:
 
     # ── 裁判提煉：唯一關鍵勝負手（The Crux）與事前驗屍（Pre-Mortem） ──
     if ctx["cyclical_peak_warning"]:
-        the_crux = f"【週期位置之爭】{ctx['name']} 的高 ROE（{fm.get('roe_ttm_pct')}%）與低 PE（{ctx['pe']} 倍）究竟是新結構需求剛起步，還是大宗報價週期頂部？關鍵驗證在未來 2 季現貨報價與存銷比是否反轉抬頭。"
+        roe_crux = f"（{fm['roe_ttm_pct']}%）" if fm.get("roe_ttm_pct") is not None else ""
+        the_crux = f"【週期位置之爭】{ctx['name']} 的高 ROE{roe_crux}與低 PE（{ctx['pe']} 倍）究竟是新結構需求剛起步，還是大宗報價週期頂部？關鍵驗證在未來 2 季現貨報價與存銷比是否反轉抬頭。"
     elif fm.get("non_op_trap"):
-        the_crux = f"【獲利真偽之爭】{ctx['name']} 扣除業外（純度僅 {fm.get('core_purity_pct')}%）後，本業營益率與營收是否足以支撐當前市值？"
+        cp_crux = f"{fm['core_purity_pct']}%" if fm.get("core_purity_pct") is not None else "偏低"
+        the_crux = f"【獲利真偽之爭】{ctx['name']} 扣除業外（純度僅 {cp_crux}）後，本業營益率與營收是否足以支撐當前市值？"
+    elif is_fin_model:
+        pb_txt = f"PB {ctx['pb']} 倍" if ctx.get("pb") is not None else "淨值倍數"
+        roe_txt = f"ROE {fm['roe_ttm_pct']}%" if fm.get("roe_ttm_pct") is not None else "資本回報"
+        the_crux = f"【利差與資產品質之爭】{ctx['name']} 在目前 {pb_txt} 與 {roe_txt} 下，未來 2 季淨利差、延滯率／備抵呆帳提存與配息能力能否維持穩定，決定淨值倍數擴張或收斂。"
     elif (rv.get("cum_yoy") or 0) >= 20.0 and (fm.get("gm_yoy_pp") or 0) <= -2.0:
         the_crux = f"【量增利縮之爭】{ctx['name']} 營收高增（{rv['cum_yoy']:+.1f}%）但單季毛利率年減 {abs(fm['gm_yoy_pp']):.1f} 點——毛利下滑究竟是「擴產初期折舊與產品換代陣痛」，還是「同業價格戰侵蝕定價權」？未來 2 季毛利率能否止穩回升即為勝負手。"
     elif imp_g is not None and imp_g >= 25.0:
@@ -299,9 +328,14 @@ def stock_debate(store: Store | None, code: str) -> dict[str, Any]:
     else:
         the_crux = f"【成長延續 vs 邊際風險】核心拉鋸在於「{bull[0]['point'][:42]}…」能否持續壓過「{bear[0]['point'][:42]}…」。"
 
+    if is_fin_model:
+        pm_b = "情境 B（信用成本／資產減損升溫）：景氣放緩推升逾放率、延滯率或海外曝險提存，導致 ROE 明顯滑落並引發 PB 估值倍數下修。"
+    else:
+        gm_now_s = f"（{fm['gross_margin_q']}%）" if fm.get("gross_margin_q") is not None else ""
+        pm_b = f"情境 B（毛利／成本失守）：原物料上漲、新廠折舊過重或二線同業殺價，導致單季毛利率較目前{gm_now_s}再跌逾 3 個百分點且無法靠費用稀釋彌補。"
     pre_mortem = [
         f"情境 A（需求／訂單證偽）：大客戶資本支出遞延或下單放緩，導致累計月營收年增滑落至 {max(0.0, (rv.get('cum_yoy') or 0) * 0.2):.0f}% 以下，市場同步下修獲利與本益比倍數。",
-        f"情境 B（毛利／成本失守）：原物料上漲、新廠折舊過重或二線同業殺價，導致單季毛利率較目前（{fm.get('gross_margin_q')}%）再跌逾 3 個百分點且無法靠費用稀釋彌補。",
+        pm_b,
         "情境 C（系統性估值重定價）：無風險利率走高或市場進入去槓桿體制（WACC +1%～+1.5%），高久期估值中樞被全面壓縮。",
     ]
 

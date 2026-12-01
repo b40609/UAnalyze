@@ -248,6 +248,7 @@ const TOOLS = [
         include_ua: { type: "boolean", description: "是否載入本機優分析訂閱預估層（Ryan 本機軍師檢視預設 true；產出給外部親友看之純公開版設 false）" },
         hydrate: { type: "boolean", description: "是否先按需連 TWSE/TPEx/MOPS 官方公開端點補齊缺口日 K 與 Stage B 細項季財報，預設 false" },
         render_html: { type: "boolean", description: "是否同步產出離線互動 HTML 工作檯與 7 圖 Studio，預設 true" },
+        pdf_out: { type: "string", description: "選填：直接產出 A4 橫式投委會 PDF 檔名或路徑（僅限輸出至 private/reports/*.pdf）" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       },
       required: ["mode"]

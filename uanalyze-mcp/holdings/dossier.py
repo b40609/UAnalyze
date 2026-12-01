@@ -27,6 +27,7 @@ import io
 import json
 import math
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -267,6 +268,308 @@ def _extract_stock_dossier_from_card(
     }
 
 
+def _pricing_verdict(d: dict[str, Any]) -> str:
+    """純確定性客觀定價結構判讀（依據預期差 Gap、循環高峰、本業純度與金融本體論，零買賣喊單）。"""
+    c = str(d.get("code") or "")
+    if _is_financial_model(c, d.get("bm_id"), d.get("industry")):
+        pb = d.get("pb")
+        pb_p = d.get("pb_pct")
+        roe = d.get("roe")
+        if pb_p is not None and pb_p >= 75:
+            return f"金融資本溢價帶：PB {fmt_num(pb, 2)}x 處 5Y 第 {pb_p} 分位（ROE {fmt_num(roe, 1, '%')}），留意利差與配息護城河"
+        if pb_p is not None and pb_p <= 25:
+            return f"金融資本防禦帶：PB {fmt_num(pb, 2)}x 處 5Y 第 {pb_p} 分位（ROE {fmt_num(roe, 1, '%')}），看淨值與配息保護"
+        return f"金融資本均衡帶：PB {fmt_num(pb, 2)}x、ROE {fmt_num(roe, 1, '%')}，核心看利差與延滯率"
+    if d.get("non_op_trap") or (d.get("om_q") is not None and float(d["om_q"]) <= 0):
+        return f"本業弱化／業外警戒：營益率 {fmt_num(d.get('om_q'), 1, '%')}、本業純度 {fmt_num(d.get('core_purity'), 1, '%')}，表面 PE 失真度高"
+    if d.get("bm_id") == "commodity_cyclical" and d.get("pe") is not None and float(d["pe"]) <= 10.0:
+        cg = d.get("ua_cagr_27_29")
+        if cg is not None and float(cg) <= 2.0:
+            return f"景氣循環高峰訊號：PE 僅 {fmt_num(d.get('pe'), 1)}x 但中期預估複合 {fmt_num(cg, 1, '%', True)}，防獲利均值回歸"
+        return f"景氣循環低 PE 區：PE {fmt_num(d.get('pe'), 1)}x，須以存銷比與現貨報價位置取代靜態 PE 判讀"
+    gap_b = d.get("gap_vs_b")
+    if gap_b is not None:
+        if gap_b >= 15.0:
+            return f"顯著正向預期差（{gap_b:+.1f}pp）：法人預估高於軌道 B 隱含門檻，關鍵在後續營收與毛利兌現"
+        if gap_b <= -15.0:
+            return f"顯著負向預期差（{gap_b:+.1f}pp）：現價反推門檻高於法人預估，容錯空間偏窄"
+        return f"定價大致平衡（預期差 {gap_b:+.1f}pp）：市場隱含預期貼近法人共識軌跡"
+    if d.get("ttm_eps") is not None and float(d["ttm_eps"]) <= 0.2:
+        return f"低獲利基期效應：近四季 EPS 僅 {fmt_num(d.get('ttm_eps'), 2)} 元，宜改錨定 PB {fmt_num(d.get('pb'), 2)}x 歷史分位"
+    return "缺乏完整法人預估覆蓋：以公開財報三率、Stage B 先行指標與反推門檻交叉核驗"
+
+
+def _event_study_summary(d: dict[str, Any]) -> dict[str, Any]:
+    """對齊 sim_engine.run_stock_event_study 真實回傳鍵（events / quadrant_60d）萃取摘要。"""
+    es = d.get("event_study") or {}
+    if not es.get("ready"):
+        return {"ready": False, "active_labels": "資料不足", "q_label": "—", "q_samples": 0, "q_win60": None, "q_ret60": None, "rev20_str": "—"}
+    events = es.get("events") or []
+    active = [ev["label"] for ev in events if ev.get("currently_triggered")]
+    active_labels = "、".join(active) if active else "無多頭事件觸發"
+
+    rev20 = next((ev for ev in events if ev.get("id") == "rev_yoy_20"), None)
+    if rev20 and (rev20.get("horizons") or {}).get("60d"):
+        h60 = rev20["horizons"]["60d"]
+        rev20_str = f"{fmt_num(h60.get('win_rate_pct'), 1, '%')}（超額 {fmt_num(h60.get('avg_excess_0050_pct'), 1, '%', True)}，n={h60.get('samples', 0)}）"
+    else:
+        rev20_str = "無歷史觸發"
+
+    q_grid = es.get("quadrant_60d") or []
+    cur_ry = d.get("rev_yoy")
+    cur_om_up = (d.get("om_yoy") or 0.0) > 0
+    # 依當前營收動能（>=15% 為高）與營益率趨勢對應 sim_engine 四象限順序
+    q_idx = (0 if cur_om_up else 1) if ((cur_ry or 0.0) >= 15.0) else (2 if cur_om_up else 3)
+    q_cur = q_grid[q_idx] if len(q_grid) > q_idx else {}
+    # 若目標象限歷史樣本為 0，標註樣本數並提供樣本最多之歷史常態象限作為參照
+    if not q_cur or int(q_cur.get("samples") or 0) == 0:
+        non_empty = [q for q in q_grid if int(q.get("samples") or 0) > 0]
+        if non_empty:
+            best_q = max(non_empty, key=lambda x: int(x.get("samples") or 0))
+            q_label = f"{q_cur.get('quadrant') or '當前象限'}(n=0；常態:{best_q['quadrant']})"
+            return {
+                "ready": True,
+                "active_labels": active_labels,
+                "q_label": q_label,
+                "q_samples": int(best_q.get("samples") or 0),
+                "q_win60": best_q.get("win_rate_60d_pct"),
+                "q_ret60": best_q.get("avg_ret_60d_pct"),
+                "rev20_str": rev20_str,
+            }
+    return {
+        "ready": True,
+        "active_labels": active_labels,
+        "q_label": f"{q_cur.get('quadrant') or '—'} (n={int(q_cur.get('samples') or 0)})",
+        "q_samples": int(q_cur.get("samples") or 0),
+        "q_win60": q_cur.get("win_rate_60d_pct"),
+        "q_ret60": q_cur.get("avg_ret_60d_pct"),
+        "rev20_str": rev20_str,
+    }
+
+
+def render_dossier_print_html(md_text: str, *, title: str = "UAnalyze 6.0 投委會深度報告", subtitle: str = "") -> str:
+    """將投委會深度 Markdown 編譯為高密度 A4 橫式列印 HTML（跨頁表頭重複、列不截斷、色標對比、0 外部依賴）。"""
+    lines = md_text.splitlines()
+    out: list[str] = []
+    i = 0
+
+    def inline_fmt(s: str) -> str:
+        s = html_lib.escape(s)
+        s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"<span class='lnk'>\1</span>", s)
+        s = re.sub(r"\*\*`([^`]+)`\*\*", r"<b><code>\1</code></b>", s)
+        s = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", s)
+        s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+        return s
+
+    while i < len(lines):
+        s = lines[i].strip()
+        if not s:
+            i += 1
+            continue
+        if s == "---":
+            out.append("<hr>")
+            i += 1
+            continue
+        if s.startswith("# "):
+            out.append(
+                f"<div class='doc-banner'><div class='doc-kicker'>UANALYZE 6.0 INSTITUTIONAL RESEARCH DOSSIER</div>"
+                f"<h1>{inline_fmt(s[2:])}</h1>"
+                + (f"<div class='doc-sub'>{html_lib.escape(subtitle)}</div>" if subtitle else "")
+                + "</div>"
+            )
+            i += 1
+            continue
+        if s.startswith("## "):
+            out.append(f"<h2>{inline_fmt(s[3:])}</h2>")
+            i += 1
+            continue
+        if s.startswith("### "):
+            out.append(f"<h3>{inline_fmt(s[4:])}</h3>")
+            i += 1
+            continue
+        if s.startswith(">"):
+            q_lines = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                q_lines.append(inline_fmt(lines[i].strip().lstrip(">").strip()))
+                i += 1
+            out.append("<div class='callout'>" + "<br>".join(q_lines) + "</div>")
+            continue
+        if s.startswith("|") and i + 1 < len(lines) and re.match(r"^\|\s*[:\-]", lines[i + 1].strip()):
+            hdr = [c.strip() for c in s.strip("|").split("|")]
+            align_raw = [c.strip() for c in lines[i + 1].strip().strip("|").split("|")]
+            aligns = [
+                "right" if (a.endswith(":") and not a.startswith(":"))
+                else ("center" if (a.startswith(":") and a.endswith(":")) else "left")
+                for a in align_raw
+            ]
+            i += 2
+            body_rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                cols = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                tds = []
+                for idx, col in enumerate(cols):
+                    al = aligns[idx] if idx < len(aligns) else "left"
+                    cls = ""
+                    if re.search(r"\+\d+(?:\.\d+)?\s*(?:pp|%)", col):
+                        cls = " class='pos'"
+                    elif re.search(r"-\d+(?:\.\d+)?\s*(?:pp|%)", col):
+                        cls = " class='neg'"
+                    tds.append(f"<td{cls} style='text-align:{al}'>{inline_fmt(col)}</td>")
+                body_rows.append(f"<tr>{''.join(tds)}</tr>")
+                i += 1
+            ths = "".join(
+                f"<th style='text-align:{aligns[idx] if idx < len(aligns) else 'left'}'>{inline_fmt(h)}</th>"
+                for idx, h in enumerate(hdr)
+            )
+            out.append(f"<table><thead><tr>{ths}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>")
+            continue
+        if s.startswith(("- ", "1. ", "2. ", "3. ")):
+            ul_items = []
+            while i < len(lines) and lines[i].strip().startswith(("- ", "  - ", "1. ", "2. ", "3. ")):
+                raw_li = re.sub(r"^(\-|\d+\.)\s+", "", lines[i].strip())
+                cls = "sub-li" if lines[i].startswith("  ") else ""
+                ul_items.append(f"<li class='{cls}'>{inline_fmt(raw_li)}</li>")
+                i += 1
+            out.append(f"<ul>{''.join(ul_items)}</ul>")
+            continue
+        if s.startswith("※"):
+            out.append(f"<div class='disclaimer'>{inline_fmt(s)}</div>")
+            i += 1
+            continue
+        out.append(f"<p>{inline_fmt(s)}</p>")
+        i += 1
+
+    return f"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>{html_lib.escape(title)}</title>
+<style>
+  @page {{ size: A4 landscape; margin: 11mm 12mm 14mm 12mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: "Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif; color: #0f172a; font-size: 8.8pt; line-height: 1.44; margin: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+  .doc-banner {{ background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 100%); color: #f8fafc; padding: 11px 15px 10px; border-radius: 6px; margin-bottom: 10px; border-bottom: 3px solid #0284c7; }}
+  .doc-kicker {{ font-size: 7.2pt; letter-spacing: .14em; color: #38bdf8; font-weight: 700; margin-bottom: 3px; }}
+  .doc-banner h1 {{ font-size: 14.5pt; color: #ffffff; margin: 0; border: none; padding: 0; }}
+  .doc-sub {{ font-size: 8.1pt; color: #cbd5e1; margin-top: 4px; }}
+  h2 {{ font-size: 11pt; color: #0c4a6e; margin: 13px 0 5px; padding: 3px 8px; border-left: 3.5px solid #0284c7; background: #f0f9ff; border-radius: 0 4px 4px 0; page-break-after: avoid; break-after: avoid; }}
+  h3 {{ font-size: 9.4pt; color: #0f172a; margin: 8px 0 3px; background: #f1f5f9; border-left: 3px solid #475569; padding: 3px 8px; border-radius: 3px; page-break-after: avoid; break-after: avoid; }}
+  p {{ margin: 3px 0 5px; }}
+  hr {{ border: none; border-top: 1px solid #cbd5e1; margin: 9px 0; }}
+  .callout {{ background: #f8fafc; border: 1px solid #cbd5e1; border-left: 3.5px solid #0284c7; border-radius: 4px; padding: 6px 10px; font-size: 8.3pt; color: #334155; margin-bottom: 8px; }}
+  ul {{ margin: 2px 0 6px 16px; padding: 0; }}
+  li {{ margin-bottom: 2px; }}
+  li.sub-li {{ margin-left: 14px; font-size: 8.4pt; color: #334155; }}
+  code {{ font-family: Consolas, ui-monospace, monospace; background: #f1f5f9; padding: 0.5px 3.5px; border-radius: 3px; font-size: 8.1pt; color: #0f172a; }}
+  .lnk {{ color: #0369a1; font-weight: 600; }}
+  table {{ width: 100%; border-collapse: collapse; margin: 5px 0 9px; font-size: 7.8pt; table-layout: auto; }}
+  thead {{ display: table-header-group; }}
+  tr {{ page-break-inside: avoid; break-inside: avoid; }}
+  th {{ background: #0f172a; color: #f8fafc; padding: 4.5px 5.5px; font-weight: 600; border: 1px solid #334155; white-space: nowrap; }}
+  td {{ padding: 4px 5.5px; border: 1px solid #cbd5e1; vertical-align: top; }}
+  tbody tr:nth-child(even) {{ background: #f8fafc; }}
+  td.pos b code {{ color: #b91c1c; background: #fef2f2; }}
+  td.neg b code {{ color: #15803d; background: #f0fdf4; }}
+  .disclaimer {{ margin-top: 12px; padding: 7px 10px; font-size: 7.6pt; color: #475569; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; page-break-inside: avoid; }}
+</style>
+</head>
+<body>
+{''.join(out)}
+</body>
+</html>"""
+
+
+def _find_playwright_python() -> Path | None:
+    """若當前解譯器未裝 Playwright，自動探測 repo 根目錄 .venv Python。"""
+    repo_root = PRIVATE.parent
+    for cand in (
+        repo_root / ".venv" / "Scripts" / "python.exe",
+        repo_root / ".venv" / "bin" / "python",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def render_dossier_pdf(
+    md_text: str,
+    pdf_path: Path,
+    *,
+    title: str = "UAnalyze 6.0 投委會深度報告",
+    subtitle: str = "",
+) -> dict[str, Any]:
+    """將深度報告確定性渲染為 A4 橫式高密度投委會 PDF（含頁碼頁尾與 %PDF- 實體驗證）。"""
+    out_p = Path(pdf_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    html_doc = render_dossier_print_html(md_text, title=title, subtitle=subtitle)
+
+    footer_tpl = (
+        '<div style="width:100%;font-family:\'Microsoft JhengHei\',sans-serif;font-size:7.5pt;'
+        'color:#64748b;padding:0 12mm;display:flex;justify-content:space-between;align-items:center;">'
+        '<span>UAnalyze 6.0 確定性複合編譯器自動產出 · 僅供客觀研究參考，非投資推介</span>'
+        '<span>第 <span class="pageNumber"></span> / <span class="totalPages"></span> 頁</span>'
+        '</div>'
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_html = Path(td) / "dossier_print.html"
+        tmp_html.write_text(html_doc, encoding="utf-8")
+        try:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                try:
+                    page = browser.new_page()
+                    page.goto(tmp_html.resolve().as_uri(), wait_until="load", timeout=30000)
+                    page.pdf(
+                        path=str(out_p),
+                        format="A4",
+                        landscape=True,
+                        print_background=True,
+                        display_header_footer=True,
+                        header_template="<div></div>",
+                        footer_template=footer_tpl,
+                        margin={"top": "11mm", "right": "12mm", "bottom": "14mm", "left": "12mm"},
+                    )
+                finally:
+                    browser.close()
+        except ImportError as exc:
+            venv_py = _find_playwright_python()
+            if venv_py is None or venv_py.resolve() == Path(sys.executable).resolve():
+                raise RuntimeError(
+                    "本環境未安裝 Playwright Chromium，無法直接渲染 PDF（請執行 uv pip install playwright && playwright install chromium）"
+                ) from exc
+            helper = (
+                "import sys; from pathlib import Path; from playwright.sync_api import sync_playwright; "
+                "html_u, pdf_p, ft = sys.argv[1], sys.argv[2], sys.argv[3]; "
+                "p = sync_playwright().start(); "
+                "b = p.chromium.launch(headless=True); "
+                "pg = b.new_page(); pg.goto(html_u, wait_until='load', timeout=30000); "
+                "pg.pdf(path=pdf_p, format='A4', landscape=True, print_background=True, "
+                "display_header_footer=True, header_template='<div></div>', footer_template=ft, "
+                "margin={'top':'11mm','right':'12mm','bottom':'14mm','left':'12mm'}); "
+                "b.close(); p.stop()"
+            )
+            r = subprocess.run(
+                [str(venv_py), "-X", "utf8", "-c", helper, tmp_html.resolve().as_uri(), str(out_p), footer_tpl],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(f"Playwright PDF 渲染失敗 (exit {r.returncode}): {r.stderr.strip()}") from exc
+
+    raw = out_p.read_bytes()
+    if not raw.startswith(b"%PDF-"):
+        raise RuntimeError(f"產出檔案非有效 PDF 格式：{out_p}")
+    pages = len(re.findall(rb"/Type\s*/Page\b", raw))
+    return {"path": str(out_p), "bytes": len(raw), "pages": pages}
+
+
 def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None = None) -> str:
     """將單一個股全模組 Dossier 渲染為買方投委會級深度 Markdown。"""
     c = d["code"]
@@ -277,11 +580,14 @@ def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None 
     es = d["event_study"] or {}
     deb = d["debate"] or {}
     ks_hits = [k for k in d["kill_switches"] if k.get("hit")]
+    gov = d.get("gov") or {}
+    pl = gov.get("pledge") or {}
 
     L = [
         f"# {c} {d['name']}｜UAnalyze 6.0 單股全模組投委會深度檔案",
         "",
         f"- **商業模式本體論**：`{d.get('bm_label') or '—'}`｜**林區分類**：`{d.get('lynch_class') or '—'}`｜**最新收盤**：`{fmt_num(d.get('close'), 2)}` 元",
+        f"- **定價結構客觀判讀**：{_pricing_verdict(d)}",
     ]
     if chart_path is not None:
         L.append(f"- **離線 7 大互動圖表 Studio**：[{chart_path.name}](file:///{chart_path.resolve().as_posix()})")
@@ -292,12 +598,23 @@ def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None 
         f"- **年度預估 EPS 成長軌跡（2026E～2029E）**：`{g_curve}`｜**中期預估複合**：**`{fmt_num(d.get('ua_cagr_27_29'), 1, '%', True)}`**",
         f"- **現價反推 5 年隱含成長率**：軌道 A（100% 會計 EPS 折現）`{fmt_num(d.get('implied_a'), 1, '%', True)}`（終值佔 `{fmt_num(d.get('tv_share_pct'), 1, '%')}`）｜軌道 B（ROIC 校準 FCF 折現）`{fmt_num(d.get('implied_b'), 1, '%', True)}`",
         f"- **定價預期差 Gap（法人預估 − 軌道 B 隱含門檻）**：**`{fmt_num(d.get('gap_vs_b'), 1, ' pp', True)}`**",
+    ]
+    if d.get("football_bars"):
+        fb_txt = " ｜ ".join(
+            f"{b['label']} `{fmt_num(b.get('low'), 1)}~{fmt_num(b.get('high'), 1)}`(中位 `{fmt_num(b.get('mid'), 1)}`)"
+            for b in d["football_bars"][:4]
+        )
+        L.append(f"- **估值足球場客觀區間**：{fb_txt}")
+
+    L += [
         "",
         "## 二、Stage B 三表勾稽與訂單能見度深剖",
         f"- **獲利體質**：單季毛利率 `{fmt_num(d.get('gm_q'), 1, '%')}`（YoY `{fmt_num(d.get('gm_yoy'), 1, 'pp', True)}`）｜營益率 `{fmt_num(d.get('om_q'), 1, '%')}`（YoY `{fmt_num(d.get('om_yoy'), 1, 'pp', True)}`）｜ROIC `{fmt_num(d.get('roic'), 1, '%')}`｜本業純度 `{fmt_num(d.get('core_purity'), 1, '%')}`｜F-Score `{d.get('f_score')}`",
     ]
+    if pl.get("max_pledge_pct") is not None:
+        L.append(f"- **公司治理設質**：董監最高設質 `{fmt_num(pl.get('max_pledge_pct'), 1, '%')}`（{gov.get('pledge_flag') or '—'}）")
     if _is_financial_model(c, d.get("bm_id"), d.get("industry")):
-        L.append(f"- **金融／租賃資本指標**：TTM ROE `{fmt_num(d.get('roe'), 1, '%')}`（不適用製造業存貨與合約負債表）")
+        L.append(f"- **金融／租賃資本指標**：TTM ROE `{fmt_num(d.get('roe'), 1, '%')}`｜PB `{fmt_num(d.get('pb'), 2)}x`（不適用製造業存貨與合約負債表）")
     else:
         L += [
             f"- **存貨與合約負債**：存貨 QoQ `{fmt_num(inv_s.get('inv_qoq_pct'), 1, '%', True)}`｜存銷比 `{fmt_num(inv_s.get('inv_to_sales'), 2)}`（DOIH `{fmt_num(inv_s.get('doih_days'), 0, '天')}`）｜合約負債佔單季營收 `{fmt_num(inv_s.get('contract_liab_to_rev_pct'), 2, '%')}`（QoQ `{fmt_num(inv_s.get('cl_qoq_pct'), 1, '%', True)}`）",
@@ -308,7 +625,8 @@ def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None 
     L += ["", "## 三、細分供應鏈橫向市占 PK 與美股客戶錨點"]
     if pk.get("ok"):
         me = next((x for x in (pk.get("rows") or []) if x["code"] == c), {})
-        L.append(f"- **所屬同業池**：{pk.get('title')}（共 {pk.get('peer_count')} 家）｜池內營收份額 `{fmt_num(me.get('share_now_pct'), 2, '%')}`（年變動 `{fmt_num(me.get('share_delta_pp'), 2, 'pp', True)}`）｜定位：{me.get('quadrant') or '—'}")
+        q_lbl = me.get("quadrant_label") or me.get("positioning") or "—"
+        L.append(f"- **所屬同業池**：{pk.get('title')}（共 {pk.get('peer_count')} 家）｜池內營收份額 `{fmt_num(me.get('share_now_pct'), 2, '%')}`（年變動 `{fmt_num(me.get('share_delta_pp'), 2, 'pp', True)}`）｜定位：{q_lbl}")
         for hl in (pk.get("highlights") or [])[:3]:
             L.append(f"- {_sanitize_doc_text(hl)}")
     if d.get("us_anchor") and d["us_anchor"].get("linked_customers"):
@@ -320,7 +638,7 @@ def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None 
 
     L += ["", "## 四、13 年無前視歷史事件勝率研究"]
     if es.get("ready"):
-        for st_item in (es.get("studies") or []):
+        for st_item in (es.get("events") or []):
             h60 = (st_item.get("horizons") or {}).get("60d") or {}
             trig_tag = "【當前觸發】" if st_item.get("currently_triggered") else "【未觸發】"
             L.append(
@@ -349,6 +667,7 @@ def compile_stock_dossier(
     hydrate: bool = False,
     render_html: bool = True,
     out_dir: Path | None = None,
+    pdf_out: Path | None = None,
     ua_tables_dir: Path | None = None,
     ua_extras_dir: Path | None = None,
     strict_quality: bool = True,
@@ -396,11 +715,20 @@ def compile_stock_dossier(
             )
 
         md_text = render_stock_dossier_markdown(dossier, chart_path=chart_path if out_dir is not None or not is_isolated_db else None)
+        pdf_meta = None
+        if pdf_out is not None:
+            pdf_meta = render_dossier_pdf(
+                md_text,
+                Path(pdf_out),
+                title=f"{code} {dossier['name']}｜UAnalyze 6.0 單股投委會深度檔案",
+                subtitle=f"商業模式：{dossier.get('bm_label') or '—'} ｜ 最新收盤：{fmt_num(dossier.get('close'), 2)} 元",
+            )
         q_rep = validate_stock_dossier(
             dossier,
             require_ua=False,
             require_stage_b=hydrate,
             require_chart_html=chart_path if render_html else None,
+            require_pdf_path=Path(pdf_out) if pdf_out is not None else None,
             md_text=md_text,
         )
         if strict_quality:
@@ -412,6 +740,8 @@ def compile_stock_dossier(
             "code": code,
             "name": dossier["name"],
             "chart_html": str(chart_path) if (chart_path and (out_dir is not None or not is_isolated_db)) else None,
+            "pdf_path": str(pdf_out) if pdf_out is not None else None,
+            "pdf_meta": pdf_meta,
             "quality_gate": q_rep,
             "dossier": dossier,
             "markdown": md_text,
@@ -859,17 +1189,24 @@ def render_portfolio_dossier_markdown(
     *,
     dash_dir: Path | None = None,
     cash_target_pct: float = 20.0,
+    include_ua: bool = True,
 ) -> str:
-    """將投資組合全模組 Dossier 渲染為買方投委會級深度 Markdown 報告。"""
+    """將投資組合全模組 Dossier 渲染為買方投委會級深度 Markdown 報告（所有鍵名 100% 對齊實機 schema）。"""
     reg = dash_data.get("regime") or {}
     syn = reg.get("synthesis") or {}
+    dims = reg.get("dimensions") or {}
+    b2 = (dims.get("2_breadth_regime") or {}).get("breadth") or {}
+    tr6 = dims.get("6_trend_hysteresis") or {}
     an = dash_data.get("analytics") or {}
     port = dash_data.get("portfolio") or {}
+    tier_note = "本機自用滿血版（含優分析預估層，請勿直接對外散布）" if include_ua else "100% 官方公開資料純淨版"
 
     L = [
         f"# {dash_data.get('title') or '投資組合'}｜UAnalyze 6.0 滿血機構級投委會深度報告",
         "",
-        f"- **基準交易日**：`{dash_data.get('last_trading_day') or '—'}`｜**總市值**：`{port.get('total_mv', 0):,} 元`（共 `{len(dash_data.get('rows') or [])}` 檔）｜**未實現淨損益**：`{port.get('total_pnl', 0):+,} 元`",
+        "> **資料分級與全模組確定性覆蓋聲明**",
+        f"> - **基準交易日**：`{dash_data.get('last_trading_day') or '—'}`｜**總市值**：`{port.get('total_mv', 0):,} 元`（共 `{len(dash_data.get('rows') or [])}` 檔）｜**帳面未實現淨損益**：`{port.get('total_pnl', 0):+,} 元`",
+        f"> - **版本權限**：{tier_note}",
     ]
     if dash_dir is not None:
         L += [
@@ -877,15 +1214,37 @@ def render_portfolio_dossier_markdown(
             f"- **戰情總控台（一頁總覽預期差＋Stage B＋有效前緣）**：[hub.html](file:///{(dash_dir / 'hub.html').resolve().as_posix()})",
         ]
 
+    reg_lbl = syn.get("regime_label") or syn.get("label") or "監測中"
+    stress_v = fmt_num(syn.get("stress_score"), 1, " / 100")
+    ma60_v = fmt_num(b2.get("above_ma60_pct"), 1, "%")
+    trend_lbl = tr6.get("state_label") or "—"
+    risk_lvl = tr6.get("risk_level") or "—"
+
     L += [
         "",
         "## 一、宏觀五維體制與組合共振 X 光",
-        f"- **大盤體制**：`{syn.get('label') or syn.get('regime_label') or '監測中'}`｜**PCA 有效獨立押注數（ENB）**：`{fmt_num(an.get('effective_bets'), 2)} 檔`｜**PC1 解釋變異比**：`{fmt_num(an.get('pc1_var_pct'), 1, '%')}`｜**組合年化波動**：`{fmt_num(an.get('port_vol_pct'), 1, '%')}`",
+        f"- **大盤五維體制**：`{reg_lbl}`｜**長期趨勢燈號**：`{trend_lbl}`（風險等級：`{risk_lvl}`）｜**綜合壓力分數**：`{stress_v}`｜**全市場站上季線比例**：`{ma60_v}`",
+        f"- **組合風險結構**：**PCA 有效獨立押注數（ENB）**：`{fmt_num(an.get('effective_bets'), 2)} 檔`｜**PC1 解釋變異比**：`{fmt_num(an.get('pc1_var_pct'), 1, '%')}`｜**組合年化波動**：`{fmt_num(an.get('port_vol_pct'), 1, '%')}`｜**平均兩兩相關**：`{fmt_num(an.get('avg_corr'), 3)}`",
+    ]
+    edges = (an.get("edges") or [])[:6]
+    if edges:
+        L += [
+            "",
+            "| 高共振股票對（近 2 年還原日報酬） | 全期相關係數 | A 大跌 <= -2% 時 B 平均單日表現 | 同步下跌機率 | 共同交易日 |",
+            "| :--- | ---: | ---: | ---: | ---: |",
+        ]
+        for e in edges:
+            L.append(
+                f"| **{e['code_a']} {e['a']} × {e['code_b']} {e['b']}** | `{e['corr']:+.2f}` | "
+                f"`{fmt_num(e.get('tail_drop_pct'), 2, '%', True)}` | `{fmt_num(e.get('co_drop_prob'), 0, '%')}` | {e['days']} 日 |"
+            )
+
+    L += [
         "",
         "## 二、預期差定錨總表（法人預估成長 vs 雙軌反推 DCF）",
         "",
-        "| 代號 名稱 | 權重 / 風險貢獻 | 現價 (PE / 5Y分位) | 2026E / 2027E / 2028E / 2029E | 法人複合預估 | 軌道 A / 軌道 B 隱含 g | 預期差 Gap (法人−軌B) |",
-        "| :--- | ---: | ---: | :--- | ---: | ---: | ---: |",
+        "| 代號 名稱 | 權重 / 風險貢獻 | 現價 (PE / 5Y分位) | 2026E / 2027E / 2028E / 2029E | 法人複合預估 | 軌道 A / 軌道 B 隱含 g | 預期差 Gap (法人−軌B) | 定價結構客觀判讀 |",
+        "| :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- |",
     ]
     for d in top_dossiers:
         g_s = " / ".join(fmt_num(d[k], 1, "%", True) for k in ("eps_g_2026", "eps_g_2027", "eps_g_2028", "eps_g_2029"))
@@ -893,30 +1252,35 @@ def render_portfolio_dossier_markdown(
         L.append(
             f"| **{d['code']} {d['name']}** | {float(d.get('weight') or 0):.1f}% / {fmt_num(d.get('risk_contrib_pct'),1,'%')} | "
             f"{pe_s} | `{g_s}` | **`{fmt_num(d.get('ua_cagr_27_29'),1,'%',True)}`** | "
-            f"`{fmt_num(d.get('implied_a'),1,'%',True)} / {fmt_num(d.get('implied_b'),1,'%',True)}` | **`{fmt_num(d.get('gap_vs_b'),1,'pp',True)}`** |"
+            f"`{fmt_num(d.get('implied_a'),1,'%',True)} / {fmt_num(d.get('implied_b'),1,'%',True)}` | **`{fmt_num(d.get('gap_vs_b'),1,'pp',True)}`** | {_pricing_verdict(d)} |"
         )
 
     L += [
         "",
         "## 三、Stage B 三表勾稽與訂單能見度深剖",
         "",
-        "| 代號 名稱 | 存貨 QoQ / 存銷比 | 合約負債佔營收 (QoQ) | 應收 DSO | CAPEX÷折舊 (折舊/毛利) | 近四季 FCF (仟元) | Stage B 結構判讀 |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+        "| 代號 名稱 | 存貨 QoQ / 存銷比 (DOIH) | 合約負債佔營收 (QoQ) | 應收 DSO | CAPEX÷折舊 (折舊/毛利) | 近四季 FCF (仟元) | 訂單粗篩 & 董監最高設質 | Stage B 結構判讀 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |",
     ]
     for d in top_dossiers:
         c = d["code"]
         inv_s = (d["deep"].get("inventory_section") or {}) if d["deep"].get("ok") else {}
         cap_s = (d["deep"].get("capex_depreciation_section") or {}) if d["deep"].get("ok") else {}
+        gov = d.get("gov") or {}
+        pl = gov.get("pledge") or {}
+        pl_s = f"設質 {fmt_num(pl.get('max_pledge_pct'), 1, '%')}（{gov.get('pledge_flag') or '—'}）" if pl.get("max_pledge_pct") is not None else "設質 —"
+        ov = d.get("ua_ov") or {}
+        ov_s = f"營收{ov.get('rev_trend')}・存銷比{ov.get('inv_sales_trend')}｜{pl_s}" if ov.get("rev_trend") else pl_s
         if _is_financial_model(c, d.get("bm_id"), d.get("industry")):
             L.append(
-                f"| **{c} {d['name']}** | 金融／租賃不適用 | 不適用 | 不適用 | ROE `{fmt_num(d.get('roe'),1,'%')}` | 金融口徑異於製造業 | PB `{fmt_num(d.get('pb'),2)}x`（5Y P{d['pb_pct'] if d.get('pb_pct') is not None else '—'}）｜聚焦淨值比與資本報酬穩定度 |"
+                f"| **{c} {d['name']}** | 金融／租賃不適用 | 不適用 | 不適用 | ROE `{fmt_num(d.get('roe'),1,'%')}` | 金融口徑異於製造業 | PB `{fmt_num(d.get('pb'),2)}x`（5Y P{d['pb_pct'] if d.get('pb_pct') is not None else '—'}）｜{pl_s} | 聚焦淨值比歷史分位、利差、延滯率與資本適足 |"
             )
         else:
             L.append(
-                f"| **{c} {d['name']}** | `{fmt_num(inv_s.get('inv_qoq_pct'),1,'%',True)}` / `{fmt_num(inv_s.get('inv_to_sales'),2)}` | "
+                f"| **{c} {d['name']}** | `{fmt_num(inv_s.get('inv_qoq_pct'),1,'%',True)}` / `{fmt_num(inv_s.get('inv_to_sales'),2)}` ({fmt_num(inv_s.get('doih_days'),0,'天')}) | "
                 f"`{fmt_num(inv_s.get('contract_liab_to_rev_pct'),2,'%')}` (`{fmt_num(inv_s.get('cl_qoq_pct'),1,'%',True)}`) | "
                 f"`{fmt_num(inv_s.get('dso_days'),1,'天')}` | `{fmt_num(cap_s.get('capex_to_dep_ratio'),2)}x` (`{fmt_num(cap_s.get('dep_to_gross_pct'),1,'%')}`) | "
-                f"`{fmt_num(cap_s.get('fcf_ttm_k'),0)}` | {inv_s.get('verdict') or '—'}；{cap_s.get('phase') or '—'} |"
+                f"`{fmt_num(cap_s.get('fcf_ttm_k'),0)}` | {ov_s} | {inv_s.get('verdict') or '—'}；{cap_s.get('phase') or '—'} |"
             )
 
     csp_sum = us_snap.get("csp_summary") or {}
@@ -925,7 +1289,7 @@ def render_portfolio_dossier_markdown(
         "## 四、細分供應鏈橫向市占 PK 與美股 SEC EDGAR 客戶錨點",
         f"- **美股雲端資本支出錨點**：四大 CSP 單季合計 CAPEX `{fmt_num(csp_sum.get('latest_capex_sum_usd_bn'),2)}` 十億美元（YoY `{fmt_num(csp_sum.get('yoy_pct'),1,'%',True)}`｜{csp_sum.get('regime') or '—'}）",
         "",
-        "| 重倉標的 | 對標供應鏈 / 同業池 | 池內營收份額 (YoY 消長) | 毛利率 vs 池中位 | 四象限定位 | 供應鏈重點與美股客戶訊號 |",
+        "| 重倉標的 | 對標供應鏈 / 同業池 | 池內營收份額 (YoY 消長) | 毛利率 vs 池中位 | 四象限定位（角色定位） | 供應鏈重點與美股客戶訊號 |",
         "| :--- | :--- | ---: | ---: | :--- | :--- |",
     ]
     for d in top_dossiers:
@@ -934,48 +1298,60 @@ def render_portfolio_dossier_markdown(
             continue
         me = next((x for x in (pk.get("rows") or []) if x["code"] == d["code"]), {})
         med = pk.get("medians") or {}
-        hl = _sanitize_doc_text("；".join((pk.get("highlights") or [])[:2]))
+        q_lbl = me.get("quadrant_label") or me.get("positioning") or "—"
+        if me.get("quadrant_label") and me.get("positioning"):
+            q_lbl = f"{me['quadrant_label']}（{me['positioning']}）"
+        us_txt = ""
+        if d.get("us_anchor") and d["us_anchor"].get("linked_customers"):
+            us_txt = "美股錨點：" + "、".join(
+                f"{u['ticker']}({u['latest_fiscal_label']} 營收YoY {fmt_num(u.get('rev_yoy_pct'),1,'%',True)})"
+                for u in d["us_anchor"]["linked_customers"][:3]
+            ) + "。"
+        hl = _sanitize_doc_text(us_txt + "；".join((pk.get("highlights") or [])[:2]))
         L.append(
             f"| **{d['code']} {d['name']}** | {pk.get('title')} ({pk.get('peer_count')}家) | "
             f"`{fmt_num(me.get('share_now_pct'),2,'%')}` (`{fmt_num(me.get('share_delta_pp'),2,'pp',True)}`) | "
-            f"`{fmt_num(me.get('gross_margin_q'),1,'%')}` vs `{fmt_num(med.get('gross_margin_q'),1,'%')}` | {me.get('quadrant') or '—'} | {hl} |"
+            f"`{fmt_num(me.get('gross_margin_q'),1,'%')}` vs `{fmt_num(med.get('gross_margin_q'),1,'%')}` | {q_lbl} | {hl} |"
         )
 
     L += [
         "",
         "## 五、13 年無前視歷史事件勝率與四宮格",
         "",
-        "| 代號 名稱 | 當前觸發之客觀訊號 | 當前『營收×營益率』象限 | 該象限 60 日勝率 | 60 日對含息 0050 超額 |",
-        "| :--- | :--- | :--- | ---: | ---: |",
+        "| 代號 名稱 | 當前觸發之客觀訊號 | 當前『營收×營益率』象限 (樣本數) | 該象限 60 日勝率 | 該象限 60 日平均報酬 | 歷史『營收 YoY>=20%』60 日勝率 (超額 0050) |",
+        "| :--- | :--- | :--- | ---: | ---: | :--- |",
     ]
     for d in top_dossiers:
-        es = d["event_study"] or {}
-        if not es.get("ready"):
-            L.append(f"| **{d['code']} {d['name']}** | 資料不足 | — | — | — |")
+        ev_sum = _event_study_summary(d)
+        if not ev_sum["ready"]:
+            L.append(f"| **{d['code']} {d['name']}** | 資料不足 | — | — | — | — |")
             continue
-        studies = es.get("studies") or []
-        act_s = "、".join(s["label"] for s in studies if s.get("currently_triggered")) or "無多頭訊號觸發"
-        cur_ry = d.get("rev_yoy") or 0.0
-        cur_om_up = (d.get("om_yoy") or 0.0) > 0
-        q_idx = (0 if cur_om_up else 1) if cur_ry >= 15.0 else (2 if cur_om_up else 3)
-        q_grid = es.get("regimes_grid") or []
-        q_cur = q_grid[q_idx] if len(q_grid) > q_idx else {}
         L.append(
-            f"| **{d['code']} {d['name']}** | {act_s} | {q_cur.get('quadrant') or '—'} (n={q_cur.get('samples',0)}) | "
-            f"`{fmt_num(q_cur.get('win_rate_60d_pct'),1,'%')}` | **`{fmt_num(q_cur.get('avg_excess_60d_pct'),2,'%',True)}`** |"
+            f"| **{d['code']} {d['name']}** | {ev_sum['active_labels']} | {ev_sum['q_label']} | "
+            f"`{fmt_num(ev_sum['q_win60'],1,'%')}` | **`{fmt_num(ev_sum['q_ret60'],2,'%',True)}`** | {ev_sum['rev20_str']} |"
         )
 
     L += ["", "## 六、反討好紅藍軍交鋒與唯一關鍵勝負手（The Crux）", ""]
     for d in top_dossiers:
         deb = d["debate"] or {}
         ks_hits = [k for k in d["kill_switches"] if k.get("hit")]
+        fb_line = ""
+        if d.get("football_bars"):
+            fb_line = " ｜ ".join(
+                f"{b['label']} `{fmt_num(b.get('low'),1)}~{fmt_num(b.get('high'),1)}`(中位 `{fmt_num(b.get('mid'),1)}`)"
+                for b in d["football_bars"][:4]
+            )
         L += [
             f"### {d['code']} {d['name']}（權重 `{float(d.get('weight') or 0):.2f}%`｜林區：`{d.get('lynch_class')}`｜本體論：`{d.get('bm_label')}`）",
             f"- **唯一關鍵勝負手（The Crux）**：{deb.get('the_crux') or '—'}",
-            "- **多方硬數據**：" + "；".join(f"`[{b.get('id')}]` {b['point']}" for b in (deb.get("bull_case") or [])[:2]),
-            "- **空方硬數據反證**：" + "；".join(f"`[{b.get('id')}]` {b['point']}" for b in (deb.get("bear_case") or [])[:2]),
+        ]
+        if fb_line:
+            L.append(f"- **估值足球場客觀區間（現價 `{fmt_num(d.get('close'),1)}` 元）**：{fb_line}")
+        L += [
+            "- **多方硬數據**：" + "；".join(f"`[{b.get('id')}]` {b['point']}" for b in (deb.get("bull_case") or [])[:3]),
+            "- **空方硬數據反證**：" + "；".join(f"`[{b.get('id')}]` {b['point']}" for b in (deb.get("bear_case") or [])[:3]),
             f"- **證偽警戒線（已觸發 `{len(ks_hits)}/{len(d['kill_switches'])}` 項）**："
-            + ("；".join(f"【已觸發】{k['name']}（{k['current']}）" for k in ks_hits) if ks_hits else "零觸發") + "。",
+            + ("；".join(f"**【已觸發】{k['name']}**（{k['current']}）" for k in ks_hits) if ks_hits else "零觸發") + "。",
             "",
         ]
 
@@ -1012,6 +1388,7 @@ def compile_portfolio_dossier(
     render_html: bool = True,
     out_dir: Path | None = None,
     report_out: Path | None = None,
+    pdf_out: Path | None = None,
     ua_dir: Path | None = None,
     strict_quality: bool = True,
 ) -> dict[str, Any]:
@@ -1177,11 +1554,26 @@ def compile_portfolio_dossier(
                 us_snap,
                 dash_dir=dash_dir if render_html else None,
                 cash_target_pct=eff_cash_target,
+                include_ua=(include_ua and not is_isolated_db),
             )
             if report_out is not None:
                 rp = Path(report_out)
                 rp.parent.mkdir(parents=True, exist_ok=True)
                 rp.write_text(md_text, encoding="utf-8")
+
+            pdf_meta = None
+            if pdf_out is not None:
+                port_meta = dash_raw.get("portfolio") or {}
+                an_meta = dash_raw.get("analytics") or {}
+                pdf_meta = render_dossier_pdf(
+                    md_text,
+                    Path(pdf_out),
+                    title=f"{dash_raw.get('title') or slug}｜UAnalyze 6.0 投委會深度報告",
+                    subtitle=(
+                        f"基準日 {dash_raw.get('last_trading_day') or '—'} ｜ 總市值 {port_meta.get('total_mv', 0):,} 元 ｜ "
+                        f"未實現 {port_meta.get('total_pnl', 0):+,} 元 ｜ ENB {fmt_num(an_meta.get('effective_bets'), 2)} 檔"
+                    ),
+                )
 
             bundle = {
                 "ok": True,
@@ -1200,6 +1592,8 @@ def compile_portfolio_dossier(
                 "hub_html": str(hub_path) if hub_path else None,
                 "chart_files": chart_files,
                 "report_path": str(report_out) if report_out else None,
+                "pdf_path": str(pdf_out) if pdf_out is not None else None,
+                "pdf_meta": pdf_meta,
                 "markdown": md_text,
             }
             q_rep = validate_portfolio_dossier(
@@ -1207,6 +1601,7 @@ def compile_portfolio_dossier(
                 require_ua=False,
                 require_stage_b=hydrate,
                 require_html=render_html,
+                require_pdf_path=Path(pdf_out) if pdf_out is not None else None,
             )
             bundle["quality_gate"] = q_rep
             if strict_quality:
@@ -1232,6 +1627,7 @@ def main(argv=None) -> int:
     sp_stock.add_argument("--no-ua", action="store_true", help="純公開資料模式（不載入本機優分析訂閱層）")
     sp_stock.add_argument("--no-html", action="store_true", help="僅輸出資料與報告，不寫入離線 HTML")
     sp_stock.add_argument("--out-dir", default=None, help="指定 HTML 輸出目錄")
+    sp_stock.add_argument("--pdf-out", default=None, help="選填：直接渲染並輸出 A4 橫式投委會 PDF 檔案路徑")
     sp_stock.add_argument("--json", action="store_true", help="以 JSON 輸出完整結構")
 
     sp_port = sub.add_parser("portfolio", help="編譯投資組合全模組投委會檔案、條件式有效前緣與離線互動工作檯")
@@ -1244,6 +1640,7 @@ def main(argv=None) -> int:
     sp_port.add_argument("--no-html", action="store_true", help="不產出離線互動 HTML")
     sp_port.add_argument("--out-dir", default=None, help="指定儀表板輸出目錄")
     sp_port.add_argument("--report-out", default=None, help="選填：將 Markdown 報告另存檔案路徑")
+    sp_port.add_argument("--pdf-out", default=None, help="選填：直接渲染並輸出 A4 橫式投委會 PDF 檔案路徑")
     sp_port.add_argument("--json", action="store_true", help="以 JSON 輸出摘要與檔案路徑")
 
     a = ap.parse_args(argv)
@@ -1254,6 +1651,7 @@ def main(argv=None) -> int:
             hydrate=a.hydrate,
             render_html=not a.no_html,
             out_dir=Path(a.out_dir) if a.out_dir else None,
+            pdf_out=Path(a.pdf_out) if a.pdf_out else None,
         )
         if a.json:
             print(json.dumps({k: v for k, v in res.items() if k != "markdown"}, ensure_ascii=False, indent=2))
@@ -1272,6 +1670,7 @@ def main(argv=None) -> int:
             render_html=not a.no_html,
             out_dir=Path(a.out_dir) if a.out_dir else None,
             report_out=Path(a.report_out) if a.report_out else None,
+            pdf_out=Path(a.pdf_out) if a.pdf_out else None,
         )
         if a.json:
             slim = {k: v for k, v in res.items() if k not in ("rows", "top_dossiers", "markdown")}

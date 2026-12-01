@@ -346,13 +346,22 @@ def handle_request():
                 print(format_debate_markdown(res))
 
         elif tool_name == "uanalyze_full_dossier":
-            from holdings.dossier import _sanitize_slug, compile_portfolio_dossier, compile_stock_dossier
+            from holdings.dossier import REPORTS_ROOT, _sanitize_slug, compile_portfolio_dossier, compile_stock_dossier
             from holdings.store import Store
             mode = str(args.get("mode", "stock")).strip().lower()
             fmt = str(args.get("format", "markdown")).strip().lower()
             include_ua = _parse_bool(args.get("include_ua"), True)
             hydrate = _parse_bool(args.get("hydrate"), False)
             render_html = _parse_bool(args.get("render_html"), True)
+            pdf_p = None
+            raw_pdf_out = str(args.get("pdf_out") or "").strip()
+            if raw_pdf_out:
+                rep_root = REPORTS_ROOT.resolve()
+                cand_pdf = Path(raw_pdf_out)
+                cand_pdf = (cand_pdf if cand_pdf.is_absolute() else (rep_root / cand_pdf.name)).resolve()
+                if cand_pdf.suffix.lower() != ".pdf" or not cand_pdf.is_relative_to(rep_root):
+                    raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+                pdf_p = cand_pdf
             if mode == "portfolio":
                 raw_csv_path = str(args.get("csv_path") or "").strip()
                 csv_p = None
@@ -385,6 +394,7 @@ def handle_request():
                         include_ua=include_ua,
                         hydrate=hydrate,
                         render_html=render_html,
+                        pdf_out=pdf_p,
                     )
                 finally:
                     store.db.close()
@@ -405,6 +415,7 @@ def handle_request():
                         include_ua=include_ua,
                         hydrate=hydrate,
                         render_html=render_html,
+                        pdf_out=pdf_p,
                     )
                 finally:
                     store.db.close()
