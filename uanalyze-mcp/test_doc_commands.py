@@ -103,6 +103,19 @@ class TestDocCommands(unittest.TestCase):
         self.assertIn("僅供排程使用", ps1)
 
 
+def _read_doc_with_at_imports(doc: str) -> str:
+    """讀取專案文件；若為 Claude Code `@<檔名>` 單行引用，驗證目標存在並展開檢查。"""
+    raw = (REPO / doc).read_text(encoding="utf-8")
+    stripped = raw.strip()
+    if stripped.startswith("@") and "\n" not in stripped:
+        ref = stripped[1:].strip()
+        target = (REPO / ref).resolve()
+        if REPO.resolve() not in target.parents or not target.is_file():
+            raise AssertionError(f"{doc} 的 @ 引用目標不存在或越界：{ref}")
+        return target.read_text(encoding="utf-8")
+    return raw
+
+
 class TestSingleTestEntry(unittest.TestCase):
     def test_every_test_file_is_listed_or_excluded(self):
         on_disk = {p.name for p in HERE.glob("test_*.py")}
@@ -120,10 +133,15 @@ class TestSingleTestEntry(unittest.TestCase):
         in_py = set(re.findall(r'"([^"]+)"', m.group(1)))
         self.assertEqual(in_py, set(run_tests.OFFLINE_TESTS), "pyproject.toml 的 python_files 與 run_tests.py 不一致")
         for doc in ("AGENTS.md", "CLAUDE.md", "NOW.md"):
-            text = (REPO / doc).read_text(encoding="utf-8")
+            text = _read_doc_with_at_imports(doc)
             self.assertIn("uanalyze-mcp/run_tests.py", text, f"{doc} 沒有指向單一測試入口")
             stale = sorted(set(re.findall(r"uanalyze-mcp/(test_[a-z_0-9]+\.py)", text)) - {"test_system_invariants.py"})
             self.assertEqual(stale, [], f"{doc} 還留著自己的一份測試清單，會跟 run_tests.py 漂移")
+
+    def test_at_import_rejects_missing_or_outside_target(self):
+        with mock.patch.object(Path, "read_text", return_value="@MISSING_DOC.md\n"):
+            with self.assertRaises(AssertionError):
+                _read_doc_with_at_imports("CLAUDE.md")
 
 
 if __name__ == "__main__":
