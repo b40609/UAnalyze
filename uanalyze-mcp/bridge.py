@@ -884,7 +884,27 @@ def handle_request():
 
         elif tool_name == "uanalyze_trade_review":
             from holdings.store import Store
-            from holdings.trade_review import SAMPLE_DEMO_CSV, analyze_trade_records, parse_broker_csv_text, review_csv_files
+            from holdings.trade_review import (
+                SAMPLE_DEMO_CSV,
+                analyze_trade_records,
+                parse_broker_csv_with_stats,
+                review_csv_files,
+                verify_kol_claim,
+            )
+            claim_arg = args.get("verify_claim")
+            if isinstance(claim_arg, dict):
+                res = verify_kol_claim(
+                    claimed_win_rate=claim_arg.get("claimed_win_rate"),
+                    claimed_trades=claim_arg.get("claimed_trades"),
+                    claimed_winning_months=claim_arg.get("claimed_winning_months"),
+                    total_months=claim_arg.get("total_months"),
+                    claimed_monthly_return=claim_arg.get("claimed_monthly_return"),
+                    payoff_ratio=claim_arg.get("payoff_ratio"),
+                    n_candidates_pool=claim_arg.get("n_candidates_pool", 1000),
+                    null_win_prob=claim_arg.get("null_win_prob", 0.5),
+                )
+                print(json.dumps(res, ensure_ascii=False))
+                return
             csv_path = str(args.get("csv_path") or "").strip()
             csv_text = str(args.get("csv_text") or "").strip()
             p_csv = None
@@ -897,9 +917,21 @@ def handle_request():
                 if p_csv is not None:
                     res = review_csv_files([p_csv], store=st)
                 elif csv_text:
-                    res = analyze_trade_records(parse_broker_csv_text(csv_text), store=st)
+                    recs, st_csv = parse_broker_csv_with_stats(csv_text)
+                    res = analyze_trade_records(
+                        recs,
+                        store=st,
+                        rejected_rows=st_csv["rejected_rows"],
+                        duplicate_rows=st_csv["duplicate_rows"],
+                    )
                 else:
-                    res = analyze_trade_records(parse_broker_csv_text(SAMPLE_DEMO_CSV), store=st)
+                    recs, st_csv = parse_broker_csv_with_stats(SAMPLE_DEMO_CSV)
+                    res = analyze_trade_records(
+                        recs,
+                        store=st,
+                        rejected_rows=st_csv["rejected_rows"],
+                        duplicate_rows=st_csv["duplicate_rows"],
+                    )
             finally:
                 st.db.close()
             print(json.dumps(res, ensure_ascii=False))

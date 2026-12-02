@@ -45,6 +45,7 @@ from .ua_tables import (
 )
 
 UA_DIR = PRIVATE / "ua_data"
+_REAL_UA_DIR = UA_DIR.resolve()
 # 自動讀的導航員欄位（parse_nav_classification 產出）；同一天有人工讀的分類時不覆蓋
 NAV_AUTO_KEYS = ("nav_class", "nav_scores", "nav_primary", "cycle_stage", "nav_generated_at", "nav_src")
 
@@ -53,6 +54,7 @@ STATE_F = PRIVATE / "data" / "ua_state.json"
 LOG_F = PRIVATE / "ua_access_log.csv"
 RAW = PRIVATE / "ua_raw"
 HOME = "https://pro.uanalyze.com.tw/lab/dashboard/lynch-tengrower"
+STORE_HOME = "https://store.uanalyze.com.tw/"
 
 MAX_PAGES_PER_DAY = 300         # 只當保險絲：程式出錯無限重跑時才擋；真正的防護是循序、間隔 15～45 秒、遇 403／429／驗證碼停
 GAP_SECONDS = (15, 45)          # 頁面之間隨機等待
@@ -137,6 +139,7 @@ class UABrowser:
         self._last = 0.0
         self.got: list[dict] = []
         self.bad: list[str] = []
+        self.auth_failed = False
 
     def __enter__(self):
         from playwright.sync_api import sync_playwright
@@ -189,11 +192,15 @@ class UABrowser:
         if looks_captcha(self.page.content()):
             block(self.st, f"驗證碼（{what}）")
             raise Blocked(f"出現驗證碼，暫停 {BLOCK_HOURS} 小時（不繞過）")
-        if is_login_url(self.page.url):
+        cur_url = self.page.url or ""
+        if is_login_url(cur_url):
+            self.auth_failed = True
             self.st["login_ok"] = False
             raise Blocked("登入已過期，請執行 --login 重新登入")
-        self.st["login_ok"] = True
-        self.st["last_ok"] = dt.datetime.now().isoformat(timespec="seconds")
+        # 同一輪若已判定過登入失效，或目前僅在 store. 公開頁，不覆寫 login_ok 為 True（防 SPA 跳轉時間差誤判）
+        if not self.auth_failed and urlparse(cur_url).netloc.startswith("pro."):
+            self.st["login_ok"] = True
+            self.st["last_ok"] = dt.datetime.now().isoformat(timespec="seconds")
 
     def dismiss_overlays(self, wait_ms: int = 800) -> bool:
         """關閉站內公告／每日新聞彈窗（如 .daily-news-overlay），避免遮擋搜尋框點擊。不碰驗證碼或登入頁。"""
@@ -258,6 +265,24 @@ class UABrowser:
         self.dismiss_overlays()
         return self.got[n0:]
 
+    def touch_store_sso(self, purpose: str, wait_ms: int = 2500) -> bool:
+        """輕量開啟 store.uanalyze.com.tw 首頁維持單一登入 session cookie。
+        - 不在公開商城頁對靜態 <script> 執行 pro. 專用 looks_captcha（避免商城載入 recaptcha SDK 誤觸 24h 封鎖）；
+        - 若遇 HTTP 403/429 仍依風控規則暫停；若被導向 /login 或逾時僅回傳 False，不覆蓋已完成之 pro. 同步結果。
+        """
+        self._pace()
+        try:
+            self.page.goto(STORE_HOME, wait_until="domcontentloaded", timeout=30000)
+            self.page.wait_for_timeout(wait_ms)
+        finally:
+            count_page(self.st)
+            log_access(STORE_HOME, purpose)
+        self._last = time.time()
+        if self.bad:
+            block(self.st, self.bad[0])
+            raise Blocked(f"遇到封鎖訊號，暫停 {BLOCK_HOURS} 小時：{self.bad[0]}")
+        return not is_login_url(self.page.url or "")
+
     def pick_stock(
         self,
         code: str,
@@ -280,8 +305,19 @@ class UABrowser:
         try:
             box.click(timeout=10000)
         except Exception:
+            if is_login_url(self.page.url or ""):
+                self.auth_failed = True
+                self.st["login_ok"] = False
+                raise Blocked("登入已過期，請執行 --login 重新登入") from None
             self.dismiss_overlays()
-            box.click(timeout=15000)
+            try:
+                box.click(timeout=15000)
+            except Exception:
+                if is_login_url(self.page.url or ""):
+                    self.auth_failed = True
+                    self.st["login_ok"] = False
+                    raise Blocked("登入已過期，請執行 --login 重新登入") from None
+                raise
         box.fill("")
         box.type(code, delay=120)
         opt = self.page.locator("[role=option]", has_text=code).first
@@ -412,14 +448,17 @@ def sync_market_tables(
     *,
     log=print,
     tables_dir: Path = MARKET_TABLES_DIR,
+    touch_store: bool | None = None,
 ) -> dict[str, Any]:
-    """Phase 1a 全市場 2 張整表同步（僅 2 個頁面動作）：
-    1. 開快速選股表（/42769）→ 收 EPSGrowthRankings ＋ 同頁 120/240 日新高名單；
-    2. 開訂單能見度（/41648）→ 收 OrderVisibilitySingleRankings。
+    """Phase 1a 全市場 2 張整表同步：
+    1. 開快速選股表（/42769）→ 收 EPSGrowthRankings ＋ 同頁 120/240 日新高名單（若已過期，首頁即跳 /login 結束，僅 1 動作）；
+    2. 開訂單能見度（/41648）→ 收 OrderVisibilitySingleRankings；
+    3. 單獨執行時（touch_store=True），確認登入有效後順手開一次 store. 首頁維持 SSO session（走法 3）。
     """
     today = dt.date.today().isoformat()
     eps_body = ov_body = hi120_body = hi240_body = None
     err = None
+    do_touch = (browser is None) if touch_store is None else bool(touch_store)
 
     def _run_with(b: UABrowser):
         nonlocal eps_body, ov_body, hi120_body, hi240_body
@@ -440,12 +479,25 @@ def sync_market_tables(
             if body is not None and "/OrderVisibilitySingleRankings" in u:
                 ov_body = body
 
+    store_warn = None
+    active_b: UABrowser | None = None
     try:
         if browser is not None:
+            active_b = browser
             _run_with(browser)
         else:
             with UABrowser() as b:
+                active_b = b
                 _run_with(b)
+                # 單獨 --tables-only 時，保活異常（含逾時或 403/429 Blocked）僅記 store_warn，絕不丟棄已取得的 2 張整表；
+                # 若觸發 403/429，touch_store_sso 內部已寫入 b.st["blocked_until"] 並由 __exit__ 持久化。
+                if do_touch and not b.auth_failed and (eps_body is not None or ov_body is not None):
+                    try:
+                        b.touch_store_sso("Phase1a整表同步：開啟 store 網域維持單一登入狀態")
+                    except Blocked as be:
+                        store_warn = str(be)
+                    except Exception as se:  # noqa: BLE001
+                        store_warn = f"{type(se).__name__}: {str(se).splitlines()[0][:120]}"
     except Blocked as e:
         err = str(e)
     except Exception as e:  # noqa: BLE001
@@ -482,9 +534,25 @@ def sync_market_tables(
     elif not err:
         summary["error"] = "未擷取到 EPSGrowthRankings 或 OrderVisibilitySingleRankings 回應"
 
-    st = load_state()
-    st["last_tables_sync"] = summary
-    save_state(st)
+    # 當由外層 sync() 傳入長生命週期 browser 時，於 2 張整表完成解析與落盤「之後」才執行 store. 保活；
+    # 保活若逾時或一般錯誤只記 store_touch_warning，絕不丟棄已落盤的整表
+    if browser is not None and do_touch and not summary["error"] and not browser.auth_failed:
+        try:
+            browser.touch_store_sso("Phase1a整表同步：開啟 store 網域維持單一登入狀態")
+        except Blocked as be:
+            store_warn = str(be)
+        except Exception as se:  # noqa: BLE001
+            store_warn = f"{type(se).__name__}: {str(se).splitlines()[0][:120]}"
+    if store_warn:
+        summary["store_touch_warning"] = store_warn
+
+    if browser is not None:
+        browser.st["last_tables_sync"] = summary
+        save_state(browser.st)
+    else:
+        st = load_state()
+        st["last_tables_sync"] = summary
+        save_state(st)
     log(
         f"Phase1a 整表同步：成長率 {summary['eps_growth_count']} 檔、訂單能見度 {summary['order_visibility_count']} 檔、"
         f"合併 {summary['total_codes']} 檔{('；錯誤：' + summary['error']) if summary['error'] else ''}"
@@ -507,9 +575,9 @@ def merge_snapshot(path: Path, asof: str, stocks: dict[str, dict]) -> dict:
         j["stocks"][code] = {**v, **keep}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(j, ensure_ascii=False, indent=1), encoding="utf-8")
-    # 僅在正式 UA_DIR 且正式 market.db 已存在時，自動追加「本次實際抓取」之單股共識時序快照至 ua_consensus_history
+    # 僅在真正寫入正式 _REAL_UA_DIR（非測試 mock 暫存路徑）且正式 market.db 已存在時，自動追加單股共識快照至 ua_consensus_history
     try:
-        if Path(path).resolve().parent == UA_DIR.resolve() and stocks:
+        if Path(path).resolve().parent == _REAL_UA_DIR and stocks:
             from .store import DEFAULT_DB, Store
             if DEFAULT_DB.exists():
                 from .history_backfill import append_single_snapshot_to_consensus_history
@@ -555,7 +623,11 @@ def sync(
     try:
         with UABrowser() as b:
             if include_tables:
-                tables_res = sync_market_tables(browser=b, log=log, tables_dir=tables_dir)
+                tables_res = sync_market_tables(browser=b, log=log, tables_dir=tables_dir, touch_store=True)
+                t_err = str((tables_res or {}).get("error") or "")
+                # 走法 1：整表步驟若已判定登入過期、封鎖或暫停，立即中止整輪，不再開法人預估頁（過期輪僅 1 個頁面動作）
+                if b.auth_failed or t_err.startswith(("登入已過期", "暫停中", "遇到封鎖", "出現驗證碼")):
+                    raise Blocked(t_err or "登入已過期，請執行 --login 重新登入")
             b.open(CONSENSUS_PAGE, "每日同步：開法人預估頁")
             for c in codes:
                 found = b.pick_stock(
@@ -576,6 +648,12 @@ def sync(
                 if _persist_captured_extras(c, found.get("_extras"), today, extras_dir=extras_dir):
                     extras_saved += 1
                 log(f"  {c}：{'完成' if c in res else '沒拿到'}{('（導航員：' + nav['nav_class'] + '）') if nav and nav.get('nav_class') else ''}")
+            if not include_tables and not b.auth_failed:
+                # 走法 3：未跑整表時，於個股切換全數完成後輕量觸碰 store. 網域維持單一登入狀態；保活異常不覆蓋已完成之共識結果
+                try:
+                    b.touch_store_sso("每日同步：開啟 store 網域維持單一登入狀態")
+                except Exception as se:  # noqa: BLE001
+                    log(f"  [store 保活提示] {type(se).__name__}: {str(se).splitlines()[0][:120]}")
     except Blocked as e:
         err = str(e)
     except Exception as e:  # noqa: BLE001  UI 改版／彈窗逾時等例外同樣記進 ua_state.json，避免靜默殘留舊狀態

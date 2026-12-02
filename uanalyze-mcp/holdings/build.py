@@ -44,20 +44,62 @@ def load_ua(ua_dir: Path = UA_DIR) -> tuple[dict, dict]:
     return snaps[-1], (snaps[-2] if len(snaps) == 2 else {})
 
 
-def ua_notice() -> str | None:
-    """優分析同步出問題時，在儀表板最上面提示（登入過期、暫停中、上次同步失敗）。"""
-    f = PRIVATE / "data" / "ua_state.json"
+UA_LOGIN_TTL_DAYS = 7
+UA_EXPIRY_WARN_HOURS = 48
+
+
+def _to_local_naive(dt_val: dt.datetime) -> dt.datetime:
+    if dt_val.tzinfo is not None and dt_val.utcoffset() is not None:
+        return dt_val.astimezone().replace(tzinfo=None)
+    return dt_val
+
+
+def ua_notice(*, now: dt.datetime | None = None, state_path: Path | None = None) -> str | None:
+    """優分析同步出問題或即將滿 7 天憑證效期時，在儀表板與推播最上面提示（不讀 cookie，純依 ua_state.json 時間戳）。"""
+    f = state_path or (PRIVATE / "data" / "ua_state.json")
     if not f.exists():
         return None
+    now_dt = _to_local_naive(now) if now is not None else dt.datetime.now()
     st = json.loads(f.read_text(encoding="utf-8"))
     bu = st.get("blocked_until")
-    if bu and dt.datetime.now() < dt.datetime.fromisoformat(bu):
-        return f"優分析同步暫停到 {bu}：{st.get('blocked_reason', '')}（自動恢復，不用處理）"
+    if bu:
+        try:
+            if now_dt < _to_local_naive(dt.datetime.fromisoformat(str(bu))):
+                return f"優分析同步暫停到 {bu}：{st.get('blocked_reason', '')}（自動恢復，不用處理）"
+        except (ValueError, TypeError):
+            pass
     if st.get("login_ok") is False:
         return "優分析登入已過期：在 uanalyze-mcp 資料夾執行 python -X utf8 -m holdings.ua_sync --login，跳出的視窗登入一次"
     ls = st.get("last_sync") or {}
     if ls.get("error"):
         return f"優分析上次同步沒完成（{ls.get('at', '')}）：{ls['error']}"
+
+    login_at_s = st.get("login_at")
+    if login_at_s:
+        try:
+            login_dt = _to_local_naive(dt.datetime.fromisoformat(str(login_at_s)))
+            exp_dt = login_dt + dt.timedelta(days=UA_LOGIN_TTL_DAYS)
+            rem_sec = (exp_dt - now_dt).total_seconds()
+            if 0 < rem_sec <= UA_EXPIRY_WARN_HOURS * 3600:
+                return (
+                    f"優分析登入預計於 {exp_dt.strftime('%Y-%m-%d %H:%M')} 滿 7 天到期："
+                    "若後續同步未自動續期，請在 uanalyze-mcp 資料夾執行 python -X utf8 -m holdings.ua_sync --login"
+                )
+            if rem_sec <= 0:
+                last_ok_s = st.get("last_ok")
+                renewed = False
+                if last_ok_s:
+                    try:
+                        renewed = _to_local_naive(dt.datetime.fromisoformat(str(last_ok_s))) > exp_dt
+                    except (ValueError, TypeError):
+                        renewed = False
+                if not renewed:
+                    return (
+                        f"優分析登入已滿 7 天（{exp_dt.strftime('%Y-%m-%d %H:%M')}）："
+                        "待下輪 02:30 排程驗證單一登入自動續期，若失敗請執行 python -X utf8 -m holdings.ua_sync --login"
+                    )
+        except (ValueError, TypeError):
+            pass
     return None
 
 

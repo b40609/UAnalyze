@@ -102,10 +102,16 @@ class PublicHttp:
         # 以下僅放寬嚴格擴充、允許 TLS 1.2 RSA cipher 與忽略無 close_notify 斷線；憑證鏈與主機名驗證 100% 維持開啟。
         self.ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
         self.ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
-        try:
-            self.ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-        except ssl.SSLError:
-            pass
+        # OP_LEGACY_SERVER_CONNECT 僅套用於 MOPS／電子書專屬 TLS context，其餘公開主機（TWSE/TPEx/SEC/Nasdaq）維持完整 RFC 5746 保護
+        self._mops_ctx = ssl.create_default_context()
+        self._mops_ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+        self._mops_ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+        self._mops_ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0)
+        for _c in (self.ctx, self._mops_ctx):
+            try:
+                _c.set_ciphers("DEFAULT:@SECLEVEL=1")
+            except ssl.SSLError:
+                pass
         self._custom_opener = opener is not None
         self._mops_via_curl = False
         self._urlopen = opener or urllib.request.urlopen
@@ -165,42 +171,58 @@ class PublicHttp:
 
     @staticmethod
     def _schannel_curl_read(url: str, body: bytes | None, timeout: int = 30) -> bytes:
-        """以 Windows 內建 curl.exe（原生 Schannel TLS，強制驗證系統憑證鏈與主機名，絕不加 --insecure 且禁止跨站轉址）安全讀取。"""
+        """以 Windows 內建 curl.exe（原生 Schannel TLS，強制驗證系統憑證鏈與主機名，絕不加 --insecure 且禁止跨站轉址）單次安全讀取。"""
         curl_bin = shutil.which("curl.exe")
         if not curl_bin:
             raise PublicDataError("找不到 Windows curl.exe 執行 MOPS Schannel TLS 相容讀取")
+        marker = b"\n__UA_HTTP_STATUS__:"
         cmd = [
-            curl_bin, "--silent", "--show-error", "--fail",
+            curl_bin, "--silent", "--show-error",
             "--proto", "=https", "--max-redirs", "0",
             "--max-time", str(int(timeout)), "-A", USER_AGENT,
+            "-w", "\n__UA_HTTP_STATUS__:%{http_code}",
         ]
         if body is not None:
             cmd += ["-X", "POST", "--data-raw", body.decode("ascii")]
         cmd.append(url)
         r = subprocess.run(cmd, capture_output=True, timeout=timeout + 5, check=False)
+        out = r.stdout
+        http_code = 0
+        if marker in out:
+            payload, tail = out.rsplit(marker, 1)
+            out = payload
+            try:
+                http_code = int(tail.strip().decode("ascii", errors="ignore") or "0")
+            except ValueError:
+                http_code = 0
+        if http_code >= 400:
+            raise urllib.error.HTTPError(url, http_code, f"HTTP Error {http_code}", hdrs=None, fp=None)
         if r.returncode != 0:
             detail = r.stderr.decode("utf-8", errors="replace").strip()
+            if r.returncode == 28:
+                raise TimeoutError(f"curl.exe 讀取逾時 (exit 28): {detail}")
+            if r.returncode in (52, 56):
+                # 對應連線被遠端重設或無回應中斷（MOPS 停手紅線：NO_RESET_RETRY_HOSTS 不重試）
+                raise ConnectionResetError(f"curl.exe 連線重設/中斷 (exit {r.returncode}): {detail}")
             raise urllib.error.URLError(f"curl.exe Schannel 讀取失敗 (exit {r.returncode}): {detail}")
-        return r.stdout
+        return out
 
     def _request(self, url: str, host: str, body: bytes | None) -> bytes:
         """送出一次請求；暫時性網路與 5xx 錯誤依 retry_delays 退避重試，每次重試仍經過同主機節流。"""
-        # 若本實例已確認 Windows OpenSSL 3.5 讀 MOPS 會發生無 close_notify EOF 異常，
-        # 後續 mopsov 請求直接單次走 Schannel curl.exe，絕不重複對 MOPS 送雙倍請求。
-        if (not self._custom_opener) and self._mops_via_curl and host == "mopsov.twse.com.tw":
-            self._throttle(host)
-            return self._schannel_curl_read(url, body, timeout=30)
-
+        use_curl = (not self._custom_opener) and self._mops_via_curl and host == "mopsov.twse.com.tw"
         attempt = 0
         while True:
             self._throttle(host)
-            req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
-                                         method="POST" if body else "GET")
             try:
-                with self._urlopen(req, context=self.ctx, timeout=30) as resp:
+                if use_curl:
+                    return self._schannel_curl_read(url, body, timeout=30)
+                req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+                                             method="POST" if body else "GET")
+                tls_ctx = self._mops_ctx if host in ("mopsov.twse.com.tw", "doc.twse.com.tw") else self.ctx
+                with self._urlopen(req, context=tls_ctx, timeout=30) as resp:
                     return resp.read()
             except (urllib.error.URLError, FileNotFoundError, ssl.SSLError, *RETRYABLE_ERRORS) as e:
-                if (not self._custom_opener) and self._is_mops_tls_eof_glitch(e, host):
+                if (not use_curl) and (not self._custom_opener) and self._is_mops_tls_eof_glitch(e, host):
                     self._mops_via_curl = True
                     self._throttle(host)
                     return self._schannel_curl_read(url, body, timeout=30)
@@ -838,17 +860,34 @@ class PublicData:
                 "sources": [p["source"] for p in parts], "parts": parts}
 
     def stock_ebook_filing_dates(self, code: str, roc_year: int) -> tuple[list[dict], dict]:
-        """從證交所公開電子書系統（doc.twse.com.tw/server-java/t57sb01）取得單股指定民國年度各季實際財報上傳日期。"""
-        qs = urllib.parse.urlencode({
-            "step": "1", "colorchg": "1", "co_id": str(code).strip(),
-            "year": str(int(roc_year)), "seamon": "", "mtype": "A",
-        })
-        url = f"{TWSE_EBOOK_FILING_URL}?{qs}"
+        """從證交所公開電子書系統（doc.twse.com.tw/server-java/t57sb01）取得單股指定民國年度各季實際財報上傳日期。
+
+        金控／金融股（28xx）或含子母公司選單（check2858）之代號需帶 check2858=Y 才會直接回傳財報清單；
+        一般代號維持原參數以 100% 命中既有本機快取，若回應頁出現 check2858 選單則自動補帶 check2858=Y。
+        """
+        code_s = str(code).strip()
         cur_roc = _dt.date.today().year - 1911
-        # 兩年前以上歷史年度不會再新增季報，永久快取；近兩年吃 12 小時快取
         ttl = None if roc_year <= cur_roc - 2 else SNAPSHOT_TTL
+
+        def _build_ebook_url(with_check2858: bool) -> str:
+            params = {
+                "step": "1", "colorchg": "1", "co_id": code_s,
+                "year": str(int(roc_year)), "seamon": "", "mtype": "A",
+            }
+            if with_check2858:
+                params["check2858"] = "Y"
+            return f"{TWSE_EBOOK_FILING_URL}?{urllib.parse.urlencode(params)}"
+
+        use_2858 = len(code_s) == 4 and code_s.startswith(("28", "58", "60"))
+        url = _build_ebook_url(use_2858)
         raw, meta = self.http.fetch(url, ttl=ttl)
         html_text = decode_html(raw)
+        if (not use_2858) and ("check2858" in html_text) and ("證券代號" not in html_text):
+            self.http.invalidate(url)
+            url = _build_ebook_url(True)
+            raw, meta = self.http.fetch(url, ttl=ttl)
+            html_text = decode_html(raw)
+
         # 限流頁（HTTP 200、約 469 bytes，內文「查詢過量，請稍後再查詢!」）：清快取並拋出可辨識的錯誤，讓批次端暫停後重試
         if "查詢過量" in html_text:
             self.http.invalidate(url)
@@ -857,7 +896,7 @@ class PublicData:
         if ("證券代號" not in html_text) and ("查無" not in html_text) and ("沒有符合" not in html_text):
             self.http.invalidate(url)
             raise PublicDataError(f"證交所電子書頁缺少表頭（疑似暫時異常或限流），已清除快取：{url}")
-        rows = parse_twse_ebook_filing_dates(html_text, str(code).strip(), src=meta.get("url") or url)
+        rows = parse_twse_ebook_filing_dates(html_text, code_s, src=meta.get("url") or url)
         return rows, meta
 
     def latest_season(self, code: str, market: str) -> tuple[int, int]:

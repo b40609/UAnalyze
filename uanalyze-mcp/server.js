@@ -488,12 +488,16 @@ const TOOLS = [
   },
   {
     name: "uanalyze_trade_review",
-    description: "（6.0 個人對帳單唯讀覆盤）解析台灣券商匯出之歷史交割 CSV，執行 FIFO 損益、摩擦成本、處置效應診斷、同期 0050 對照與 Thesis Ledger 論點紀律對帳",
+    description: "（6.0 個人對帳單唯讀覆盤與統計顯著性檢定）解析台灣券商歷史交割 CSV，執行 FIFO 損益、五級統計顯著性檢定（t 檢定＋置中 Bootstrap＋時序樣本外）、處置效應診斷、同期 0050 對照、Thesis Ledger 紀律對帳與外部高勝率宣稱驗算",
     inputSchema: {
       type: "object",
       properties: {
         csv_path: { type: "string", description: "選填：本機券商對帳單 CSV 檔案路徑（未提供則執行範例展示）" },
-        csv_text: { type: "string", description: "選填：直接傳入 CSV 純文字" }
+        csv_text: { type: "string", description: "選填：直接傳入 CSV 純文字" },
+        verify_claim: {
+          type: "object",
+          description: "選填：離線驗算外部勝率／連勝／月報酬宣稱（如 {claimed_win_rate: 0.9259, claimed_trades: 27}）"
+        }
       }
     }
   }

@@ -28,11 +28,12 @@ from typing import Any
 
 from .card import build_card, market_metrics
 from .charts import build_stock_chart_pack
+from .contract_canary import run_offline_canary
 from .history_backfill import compute_consensus_revision_radar, get_history_coverage_status
 from .portfolio import PRIVATE
 from .sim_engine import render_backtest_html, run_backtest, run_stock_event_study
 from .store import DEFAULT_DB, Store
-from .trade_review import DEFAULT_LEDGER_PATH, analyze_trade_records, parse_broker_csv_text
+from .trade_review import DEFAULT_LEDGER_PATH, analyze_trade_records, parse_broker_csv_with_stats, verify_kol_claim
 from .trial_ledger import default_ledger_path
 from .workbench import OUT_DIR, build_research_workbench
 
@@ -171,6 +172,9 @@ def dispatch_api_request(
             st.db.close()
         return 200, {"ok": True, "result": res}
 
+    if method == "GET" and route == "/api/contract_canary":
+        return 200, {"ok": True, "canary": run_offline_canary()}
+
     if method == "POST" and route == "/api/trade_review":
         try:
             req = json.loads(body_bytes.decode("utf-8") or "{}") if body_bytes else {}
@@ -178,13 +182,35 @@ def dispatch_api_request(
             return 400, {"ok": False, "error": f"JSON 格式錯誤：{e}"}
         if not isinstance(req, dict):
             return 400, {"ok": False, "error": "請求內容須為 JSON 物件"}
+        if isinstance(req.get("verify_claim"), dict):
+            c_req = req["verify_claim"]
+            try:
+                claim_res = verify_kol_claim(
+                    claimed_win_rate=c_req.get("claimed_win_rate"),
+                    claimed_trades=c_req.get("claimed_trades"),
+                    claimed_winning_months=c_req.get("claimed_winning_months"),
+                    total_months=c_req.get("total_months"),
+                    claimed_monthly_return=c_req.get("claimed_monthly_return"),
+                    payoff_ratio=c_req.get("payoff_ratio"),
+                    n_candidates_pool=c_req.get("n_candidates_pool", 1000),
+                    null_win_prob=c_req.get("null_win_prob", 0.5),
+                )
+            except Exception as e:
+                return 400, {"ok": False, "error": str(e)}
+            return 200, {"ok": True, "claim_verification": claim_res}
         csv_text = str(req.get("csv_text") or "")
         if not csv_text.strip():
             return 400, {"ok": False, "error": "csv_text 不可為空"}
         st = Store(db_path, readonly=True)
         try:
-            recs = parse_broker_csv_text(csv_text)
-            review = analyze_trade_records(recs, store=st, ledger_path=ledger_path)
+            recs, st_csv = parse_broker_csv_with_stats(csv_text)
+            review = analyze_trade_records(
+                recs,
+                store=st,
+                ledger_path=ledger_path,
+                rejected_rows=st_csv["rejected_rows"],
+                duplicate_rows=st_csv["duplicate_rows"],
+            )
         except Exception as e:
             return 400, {"ok": False, "error": str(e)}
         finally:

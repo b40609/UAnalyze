@@ -23,6 +23,8 @@ import csv
 import datetime as dt
 import io
 import json
+import math
+import random
 import re
 import sys
 from pathlib import Path
@@ -46,7 +48,18 @@ _COL_ALIASES = {
     "fee": ("手續費", "費用", "fee", "commission"),
     "tax": ("交易稅", "證交稅", "稅款", "tax"),
     "net_amt": ("淨收付", "淨收付金額", "應收付金額", "交割金額", "net_amount"),
+    "trade_id": ("成交序號", "trade_id"),
+    "order_id": ("委託書號", "委託單號", "網路單號", "單號", "order_id", "order_no"),
 }
+
+
+class ParsedTradeList(list):
+    """繼承原生 list 以維持 100% 向後相容，同時攜帶 CSV 解析階段之被拒列與重複列統計供 fail-closed 閘門攔截。"""
+
+    def __init__(self, items: Any = (), *, rejected_rows: int = 0, duplicate_rows: int = 0) -> None:
+        super().__init__(items)
+        self.rejected_rows = int(rejected_rows)
+        self.duplicate_rows = int(duplicate_rows)
 
 
 def _decode_csv_bytes(raw: bytes) -> str:
@@ -120,11 +133,12 @@ def _normalize_side(s: str) -> str | None:
     return None
 
 
-def parse_broker_csv_text(csv_text: str) -> list[dict[str, Any]]:
-    """解析台灣各家券商匯出之對帳單 CSV 文字，回傳標準化時間排序成交紀錄。"""
+def parse_broker_csv_with_stats(csv_text: str) -> tuple[ParsedTradeList, dict[str, int]]:
+    """解析台灣各家券商匯出之對帳單 CSV 文字，回傳 (標準化成交紀錄 ParsedTradeList, {"rejected_rows": ..., "duplicate_rows": ...})。"""
     lines = [ln for ln in csv_text.splitlines() if ln.strip()]
     if not lines:
-        return []
+        empty_res = ParsedTradeList([], rejected_rows=0, duplicate_rows=0)
+        return empty_res, {"rejected_rows": 0, "duplicate_rows": 0}
 
     # 略過券商匯出檔頂部常見之帳號／區間說明列，定位真正包含「代號」與「日期」的表頭列
     header_idx = 0
@@ -136,7 +150,8 @@ def parse_broker_csv_text(csv_text: str) -> list[dict[str, Any]]:
     reader = csv.reader(io.StringIO("\n".join(lines[header_idx:])))
     raw_headers = next(reader, None)
     if not raw_headers:
-        return []
+        empty_res = ParsedTradeList([], rejected_rows=0, duplicate_rows=0)
+        return empty_res, {"rejected_rows": 0, "duplicate_rows": 0}
     headers = [str(h or "").strip().lower() for h in raw_headers]
 
     col_map: dict[str, int] = {}
@@ -153,7 +168,7 @@ def parse_broker_csv_text(csv_text: str) -> list[dict[str, Any]]:
                     break
             if canonical in col_map:
                 break
-        if canonical in col_map:
+        if canonical in col_map or canonical == "trade_id":
             continue
         # 第二輪：子字串退路（單價欄明確排除含「金／額」之總金額欄）
         for al_l in al_lowers:
@@ -177,22 +192,45 @@ def parse_broker_csv_text(csv_text: str) -> list[dict[str, Any]]:
         )
 
     out: list[dict[str, Any]] = []
+    rejected_rows = 0
+    duplicate_rows = 0
+    seen_fill_keys: set[tuple[Any, ...]] = set()
+    max_req_col = max(col_map[k] for k in required)
+    _FOOTER_PREFIXES = ("合計", "總計", "小計", "total", "subtotal", "備註", "說明", "注意事項")
+
     for row_seq, row in enumerate(reader):
-        if not row or len(row) <= max(col_map[k] for k in required):
+        if not row or not any(str(c or "").strip() for c in row):
             continue
-        d_iso = _parse_any_date(row[col_map["date"]])
+        d_cell = str(row[col_map["date"]] if col_map["date"] < len(row) else "").strip()
+        c_cell = str(row[col_map["code"]] if col_map["code"] < len(row) else "").strip()
+        if d_cell.lower() == headers[col_map["date"]] and c_cell.lower() == headers[col_map["code"]]:
+            continue
+        first_nonempty = next((str(c or "").strip() for c in row if str(c or "").strip()), "")
+        if first_nonempty.lower().startswith(_FOOTER_PREFIXES) and not _parse_any_date(d_cell):
+            continue
+        if len(row) <= max_req_col:
+            rejected_rows += 1
+            continue
+        d_iso = _parse_any_date(d_cell)
         if not d_iso:
+            rejected_rows += 1
             continue
-        raw_code = str(row[col_map["code"]] or "").strip()
+        raw_code = c_cell
+        if not raw_code:
+            rejected_rows += 1
+            continue
         m_c = _CODE_EXTRACT_RE.search(raw_code)
-        code = m_c.group(1) if m_c else raw_code.split()[0]
+        code = m_c.group(1) if m_c else (raw_code.split()[0] if raw_code.split() else "")
         if not code:
+            rejected_rows += 1
             continue
         side = _normalize_side(row[col_map["side"]])
         if not side:
+            rejected_rows += 1
             continue
         px = _parse_num(row[col_map["price"]])
         if px is None or px <= 0:
+            rejected_rows += 1
             continue
 
         shares = None
@@ -203,10 +241,24 @@ def parse_broker_csv_text(csv_text: str) -> list[dict[str, Any]]:
             if lots_v is not None and lots_v > 0:
                 shares = lots_v * 1000.0
         if shares is None or shares <= 0:
+            rejected_rows += 1
             continue
         shares_r = round(abs(float(shares)), 4)
         if shares_r <= 0:
+            rejected_rows += 1
             continue
+
+        oid = ""
+        if "order_id" in col_map and col_map["order_id"] < len(row):
+            oid = str(row[col_map["order_id"]] or "").strip()
+        trade_col = col_map.get("trade_id")
+        trade_id = row[trade_col].strip() if trade_col is not None and trade_col < len(row) else ""
+        if trade_id:
+            dup_k = (d_iso, code, side, shares_r, round(px, 4), oid, trade_id)
+            if dup_k in seen_fill_keys:
+                duplicate_rows += 1
+                continue
+            seen_fill_keys.add(dup_k)
 
         gross = shares_r * px
         fee = _parse_num(row[col_map["fee"]]) if ("fee" in col_map and col_map["fee"] < len(row)) else None
@@ -239,6 +291,8 @@ def parse_broker_csv_text(csv_text: str) -> list[dict[str, Any]]:
             "fee": round(fee, 2),
             "tax": round(tax, 2),
             "estimated_cost": est_cost,
+            "order_id": oid,
+            "trade_id": trade_id,
         })
 
     # 依日期與原始成交序號穩定排序；券商若由新到舊匯出（首列日期晚於末列），同日內也反轉原始順序，還原實際成交先後
@@ -246,7 +300,13 @@ def parse_broker_csv_text(csv_text: str) -> list[dict[str, Any]]:
     out.sort(key=lambda x: (x["date"], -x["seq"] if desc else x["seq"]))
     for i, r in enumerate(out):
         r["ord"] = i
-    return out
+    parsed_list = ParsedTradeList(out, rejected_rows=rejected_rows, duplicate_rows=duplicate_rows)
+    return parsed_list, {"rejected_rows": rejected_rows, "duplicate_rows": duplicate_rows}
+
+
+def parse_broker_csv_text(csv_text: str) -> ParsedTradeList:
+    """解析台灣各家券商匯出之對帳單 CSV 文字，回傳標準化時間排序成交紀錄（自帶 rejected_rows / duplicate_rows 屬性）。"""
+    return parse_broker_csv_with_stats(csv_text)[0]
 
 
 def _load_thesis_by_code(ledger_path: Path | None) -> dict[str, list[dict[str, Any]]]:
@@ -292,15 +352,974 @@ def _apply_share_splits_up_to(
         lot["last_adj_date"] = last_d
 
 
+# ── S-UA-2 交割單統計顯著性檢定、單一時序樣本外驗證與 KOL 宣稱驗算（純標準庫） ──
+
+VERDICT_LEVELS: tuple[str, ...] = (
+    "gambling",
+    "insufficient",
+    "luck_suspected",
+    "fragile_edge",
+    "statistical_edge",
+)
+
+VERDICT_DISPLAY: dict[str, str] = {
+    "gambling": "負期望結構（賭博型態）",
+    "insufficient": "樣本或完整性不足",
+    "luck_suspected": "疑似隨機運氣",
+    "fragile_edge": "脆弱優勢",
+    "statistical_edge": "具統計顯著正期望",
+}
+
+P_VALUE_SEMANTICS_NOTE = (
+    "單尾 p 值僅代表「在真實平均每筆損益 <= 0 之虛無假設下，純靠抽樣波動出現至少與觀察值同樣高平均損益之尾端機率」；"
+    "嚴禁解讀為「獲利來自運氣的機率」或「真實存在優勢的機率」。"
+)
+
+DELIBERATE_OMISSIONS: tuple[str, ...] = (
+    "不對單一策略標籤或單一論點子集認證統計優勢（防止多重比較未校正將隨機波動誤判為優勢）",
+    "不做班佛定律（Benford's Law）檢驗",
+    "不輸出未校準之詐騙機率百分比或信心儀表",
+    "不輸出個人化部位比例建議或未來報酬投射",
+)
+
+_Z_ALPHA_005 = 1.6449
+_Z_POWER_080 = 0.8416
+_MAX_BOOTSTRAP_DRAWS = 20_000_000
+_WORLD_GDP_TWD_SCALE = 3.5e15
+_TW_CODE_RE = re.compile(r"^(00\d{2,4}[A-Za-z]?|[1-9]\d{3,5}[A-Za-z]?)$")
+
+
+def _sanitize_json_floats(obj: Any) -> Any:
+    """遞迴將非有限浮點數（inf / -inf / nan）轉為 None，確保嚴格 JSON 相容。"""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_floats(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_floats(x) for x in obj]
+    return obj
+
+
+def _finite_float_list(values: Any, *, label: str = "pnls") -> list[float]:
+    out: list[float] = []
+    for idx, v in enumerate(values):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f"{label}[{idx}] 必須為有限數值")
+        out.append(float(v))
+    return out
+
+
+def _normal_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _z_from_prob(prob: float) -> float:
+    lo, hi = -6.0, 6.0
+    for _ in range(80):
+        mid = (lo + hi) / 2.0
+        if _normal_cdf(mid) < prob:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def _betacf(a: float, b: float, x: float, *, max_iter: int = 200, eps: float = 1e-12) -> float:
+    tiny = 1e-30
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_incomplete_beta(x: float, a: float, b: float) -> float:
+    """正則化不完全 beta 函數 I_x(a, b)（純標準庫 Lentz 連分數展開）。"""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    ln_beta = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+    front = math.exp(ln_beta + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return front * _betacf(a, b, x) / a
+    return 1.0 - front * _betacf(b, a, 1.0 - x) / b
+
+
+def _student_t_sf(t_stat: float, df: int) -> float:
+    """Student-t 分布單尾存活函數 P(T > t_stat)。"""
+    if df <= 0:
+        return 1.0
+    if t_stat == 0.0:
+        return 0.5
+    if math.isinf(t_stat):
+        return 0.0 if t_stat > 0 else 1.0
+    x = df / (df + t_stat * t_stat)
+    ib = _reg_incomplete_beta(x, df / 2.0, 0.5)
+    return 0.5 * ib if t_stat > 0 else 1.0 - 0.5 * ib
+
+
+def test_expectancy_significance(
+    pnls: list[float],
+    *,
+    n_bootstrap: int = 5000,
+    alpha: float = 0.05,
+    seed: int = 1234,
+) -> dict[str, Any]:
+    """檢定每筆已平倉淨損益期望值是否顯著大於 0（t 檢定 ＋ 置中 Bootstrap 雙重 p < alpha）。"""
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha 必須介於 0 與 1 之間，收到 {alpha!r}")
+    if isinstance(n_bootstrap, bool) or not isinstance(n_bootstrap, int) or n_bootstrap < 1:
+        raise ValueError(f"n_bootstrap 必須為正整數，收到 {n_bootstrap!r}")
+    arr = _finite_float_list(pnls, label="pnls")
+    n = len(arr)
+    if n == 0:
+        return {
+            "n": 0, "mean": 0.0, "std": 0.0, "t_stat": 0.0,
+            "p_value_t": 1.0, "p_value_bootstrap": 1.0,
+            "ci_low": 0.0, "ci_high": 0.0, "is_significant": False,
+            "alpha": float(alpha), "p_value_semantics": P_VALUE_SEMANTICS_NOTE,
+        }
+    mean = math.fsum(arr) / n
+    if n < 2:
+        return {
+            "n": n, "mean": round(mean, 4), "std": 0.0, "t_stat": 0.0,
+            "p_value_t": 1.0, "p_value_bootstrap": 1.0,
+            "ci_low": round(mean, 4), "ci_high": round(mean, 4), "is_significant": False,
+            "alpha": float(alpha), "p_value_semantics": P_VALUE_SEMANTICS_NOTE,
+        }
+
+    eff_boot = max(1000, _MAX_BOOTSTRAP_DRAWS // n) if (n * n_bootstrap > _MAX_BOOTSTRAP_DRAWS) else n_bootstrap
+    var = math.fsum((v - mean) ** 2 for v in arr) / (n - 1)
+    std = math.sqrt(var)
+    se = std / math.sqrt(n) if std > 0 else 0.0
+    if se > 0:
+        t_stat = mean / se
+        p_t = _student_t_sf(t_stat, n - 1)
+    else:
+        t_stat = math.inf if mean > 0 else (-math.inf if mean < 0 else 0.0)
+        p_t = 0.0 if mean > 0 else 1.0
+
+    # 置中重抽樣（Shift Method）：將樣本平移至 H0（均值 0）世界後有放回抽樣，並採 (k+1)/(B+1) 修正
+    rng = random.Random(seed)
+    shifted = [v - mean for v in arr]
+    boot_means: list[float] = []
+    n_ge_obs = 0
+    for _ in range(eff_boot):
+        bm0 = math.fsum(rng.choices(shifted, k=n)) / n
+        if bm0 >= mean:
+            n_ge_obs += 1
+        boot_means.append(bm0 + mean)
+    boot_means.sort()
+    p_boot = (n_ge_obs + 1) / (eff_boot + 1)
+
+    lo_idx = int((alpha / 2.0) * eff_boot)
+    hi_idx = min(int((1.0 - alpha / 2.0) * eff_boot), eff_boot - 1)
+    ci_low = boot_means[lo_idx]
+    ci_high = boot_means[hi_idx]
+    is_sig = bool((mean > 0.0) and (p_t < alpha) and (p_boot < alpha))
+
+    return _sanitize_json_floats({
+        "n": n,
+        "mean": round(mean, 2),
+        "std": round(std, 2),
+        "t_stat": round(t_stat, 4) if math.isfinite(t_stat) else None,
+        "p_value_t": round(p_t, 6),
+        "p_value_bootstrap": round(p_boot, 6),
+        "ci_low": round(ci_low, 2),
+        "ci_high": round(ci_high, 2),
+        "is_significant": is_sig,
+        "alpha": float(alpha),
+        "n_bootstrap_used": eff_boot,
+        "p_value_semantics": P_VALUE_SEMANTICS_NOTE,
+    })
+
+
+def required_sample_size_from_pnls(
+    pnls: list[float], *, alpha: float = 0.05, power: float = 0.80
+) -> int | None:
+    """依真實損益樣本變異估算達到單尾 alpha 與檢定力 power 所需之最少交易筆數；期望值 <= 0 時回傳 None。"""
+    arr = _finite_float_list(pnls, label="pnls")
+    n = len(arr)
+    if n < 2:
+        return None
+    mean = math.fsum(arr) / n
+    if mean <= 0.0:
+        return None
+    var = math.fsum((v - mean) ** 2 for v in arr) / (n - 1)
+    std = math.sqrt(var)
+    if std == 0.0:
+        return 30
+    z_a = _Z_ALPHA_005 if abs(alpha - 0.05) <= 1e-12 else _z_from_prob(1.0 - alpha)
+    z_p = _Z_POWER_080 if abs(power - 0.80) <= 1e-12 else _z_from_prob(power)
+    need = ((z_a + z_p) * std / mean) ** 2
+    return max(30, int(math.ceil(need)))
+
+
+def required_sample_size_binomial(win_rate: float, payoff_ratio: float) -> int | None:
+    """僅提供勝率與盈虧比（無逐筆損益離散度）時之二項近似所需樣本數下限；期望 <= 0 回傳 None。"""
+    if win_rate <= 0.0 or win_rate >= 1.0 or payoff_ratio <= 0.0 or math.isinf(payoff_ratio):
+        return 100
+    edge = win_rate * payoff_ratio - (1.0 - win_rate)
+    if edge <= 0.0:
+        return None
+    var = win_rate * ((payoff_ratio - edge) ** 2) + (1.0 - win_rate) * ((-1.0 - edge) ** 2)
+    n_req = ((_Z_ALPHA_005 + _Z_POWER_080) * math.sqrt(var) / edge) ** 2
+    return max(30, int(math.ceil(n_req)))
+
+
+def _parse_exit_timestamp(lot: dict[str, Any]) -> tuple[bool, dt.datetime | None, dt.date | None, dt.timedelta | None]:
+    """解析平倉時間以檢查完整性與時區一致性：回傳 (是否合法, 比較用無時區時間, 當地日曆日, UTC 偏移)。"""
+    raw_t = lot.get("exit_time") if lot.get("exit_time") is not None else lot.get("exit_date")
+    if raw_t is None:
+        return False, None, None, None
+    s = str(raw_t).strip()
+    if not s:
+        return False, None, None, None
+    try:
+        if "T" in s or " " in s or "+" in s[10:] or s.endswith("Z"):
+            iso_s = s[:-1] + "+00:00" if s.endswith("Z") else s
+            dt_obj = dt.datetime.fromisoformat(iso_s)
+            offset = dt_obj.utcoffset()
+            if offset is not None:
+                # 轉為 UTC naive 供跨列排序，同時保留當地日曆日與 offset 檢查是否混用時區基準
+                utc_naive = (dt_obj - offset).replace(tzinfo=None)
+                return True, utc_naive, dt_obj.date(), offset
+            return True, dt_obj, dt_obj.date(), None
+        d_obj = dt.date.fromisoformat(s)
+        return True, dt.datetime.combine(d_obj, dt.time.min), d_obj, None
+    except ValueError:
+        return False, None, None, None
+
+
+def _infer_lot_currency(lot: dict[str, Any]) -> str | None:
+    """判定單筆平倉損益幣別；不同幣別或不明幣別在樣本外與期望值裁決中一律 fail-closed。"""
+    explicit = str(lot.get("currency") or lot.get("pnl_currency") or "").strip().upper()
+    if explicit:
+        return None if explicit in ("UNKNOWN", "MIXED", "N/A") else explicit
+    code = str(lot.get("code") or "").strip()
+    if code and _TW_CODE_RE.fullmatch(code):
+        return "TWD"
+    return None
+
+
+def _validate_lots_comparability(
+    closed_lots: list[dict[str, Any]],
+    *,
+    rejected_rows: int = 0,
+    duplicate_rows: int = 0,
+) -> tuple[bool, str, list[tuple[dt.datetime, dt.date, int, dict[str, Any]]]]:
+    """Fail-closed 完整性與可比性守門：檢查被拒列、精確重複列、缺失出場時間、時區混用與幣別不可比。"""
+    if rejected_rows > 0 or duplicate_rows > 0:
+        parts = []
+        if rejected_rows > 0:
+            parts.append(f"{rejected_rows} 列被拒絕載入")
+        if duplicate_rows > 0:
+            parts.append(f"{duplicate_rows} 列疑似精確重複")
+        return False, f"資料完整性未通過（{'、'.join(parts)}）", []
+
+    raw_parsed: list[tuple[dt.datetime, dt.date, dt.timedelta | None, int, dict[str, Any]]] = []
+    tz_kinds: set[bool] = set()
+    distinct_offsets: set[dt.timedelta] = set()
+    currencies: set[str] = set()
+    unknown_curr = 0
+
+    for idx, lot in enumerate(closed_lots):
+        ok_t, ts_key, local_day, offset = _parse_exit_timestamp(lot)
+        if not ok_t or ts_key is None or local_day is None:
+            return False, "部分平倉紀錄缺少合法出場時間（exit_date / exit_time），依 fail-closed 原則拒算", []
+        tz_kinds.add(offset is not None)
+        if offset is not None:
+            distinct_offsets.add(offset)
+        curr = _infer_lot_currency(lot)
+        if curr:
+            currencies.add(curr)
+        else:
+            unknown_curr += 1
+        pnl_v = lot.get("net_pnl_twd") if lot.get("net_pnl_twd") is not None else lot.get("pnl")
+        if pnl_v is None or isinstance(pnl_v, bool) or not isinstance(pnl_v, (int, float)) or not math.isfinite(float(pnl_v)):
+            return False, f"第 {idx + 1} 筆平倉紀錄缺少有限損益數值，依 fail-closed 原則拒算", []
+        raw_parsed.append((ts_key, local_day, offset, idx, lot))
+
+    if len(tz_kinds) > 1:
+        return False, "出場時間混用有時區偏移與無時區格式，無法安全建立時序，依 fail-closed 原則拒算", []
+    if len(currencies) > 1 or (closed_lots and unknown_curr > 0):
+        shown = "、".join(sorted(currencies)) or "未知"
+        return False, f"損益幣別不可比或不明（偵測到：{shown}，不明 {unknown_curr} 筆），依 fail-closed 原則拒算", []
+
+    # 若混用多種不同 UTC 偏移（如 +08:00 與 Z），統一以 UTC 物理日期為日曆邊界；單一時區或無偏移維持原日曆日
+    use_utc_day = len(distinct_offsets) > 1
+    parsed_items: list[tuple[dt.datetime, dt.date, int, dict[str, Any]]] = [
+        (ts_k, ts_k.date() if use_utc_day else loc_d, idx_k, lot_k)
+        for ts_k, loc_d, _off, idx_k, lot_k in raw_parsed
+    ]
+    parsed_items.sort(key=lambda x: (x[0], x[2]))
+    return True, "", parsed_items
+
+
+def _aggregate_exit_decisions(
+    ordered_items: list[tuple[dt.datetime, dt.date, int, dict[str, Any]]]
+) -> list[tuple[dt.datetime, dt.date, int, dict[str, Any]]]:
+    """將 FIFO 分批買進配對片段或同日同股拆單賣出合併為「獨立出場決策事件」，防止樣本數 n 被拆單灌水。"""
+    if not ordered_items:
+        return []
+    groups: dict[tuple[Any, ...], list[tuple[dt.datetime, dt.date, int, dict[str, Any]]]] = {}
+    for item in ordered_items:
+        _ts, exit_day, orig_idx, lot = item
+        dec_id = lot.get("decision_id")
+        code_s = str(lot.get("code") or "").strip()
+        if dec_id is not None and str(dec_id).strip():
+            key: tuple[Any, ...] = ("id", str(dec_id).strip())
+        elif code_s:
+            key = ("code_day", code_s, exit_day)
+        else:
+            key = ("idx", orig_idx)
+        groups.setdefault(key, []).append(item)
+
+    aggregated: list[tuple[dt.datetime, dt.date, int, dict[str, Any]]] = []
+    for grp in groups.values():
+        if len(grp) == 1:
+            ts0, day0, idx0, lot0 = grp[0]
+            copied = dict(lot0)
+            copied.setdefault("fragment_count", 1)
+            aggregated.append((ts0, day0, idx0, copied))
+            continue
+
+        pnl_sum = math.fsum(
+            float(x[3].get("net_pnl_twd") if x[3].get("net_pnl_twd") is not None else x[3]["pnl"])
+            for x in grp
+        )
+        all_pos_sh = all((x[3].get("shares") or 0) > 0 for x in grp)
+        tot_sh = math.fsum(float(x[3]["shares"]) for x in grp) if all_pos_sh else 0.0
+        avg_ep: float | None = None
+        if all_pos_sh and tot_sh > 0 and all((x[3].get("entry_price") or 0) > 0 for x in grp):
+            avg_ep = math.fsum(float(x[3]["shares"]) * float(x[3]["entry_price"]) for x in grp) / tot_sh
+
+        agg_hd: int | None = None
+        if all(x[3].get("holding_days") is not None for x in grp):
+            hds = [int(x[3]["holding_days"]) for x in grp]
+            if all(d == 0 for d in hds):
+                agg_hd = 0
+            elif all_pos_sh and tot_sh > 0:
+                w_hd = math.fsum(float(x[3]["shares"]) * float(x[3]["holding_days"]) for x in grp) / tot_sh
+                agg_hd = max(1, int(round(w_hd)))
+            else:
+                agg_hd = max(1, int(round(sum(hds) / len(hds))))
+
+        last_ts, last_day, _last_idx, last_lot = grp[-1]
+        first_idx = grp[0][2]
+        merged: dict[str, Any] = {
+            "code": str(last_lot.get("code") or "").strip(),
+            "exit_date": last_day.isoformat(),
+            "_first_fragment_day": grp[0][1],
+            "net_pnl_twd": round(pnl_sum, 4),
+            "shares": round(tot_sh, 4) if tot_sh > 0 else None,
+            "entry_price": round(avg_ep, 4) if avg_ep is not None else None,
+            "holding_days": agg_hd,
+            "fragment_count": len(grp),
+        }
+        if last_lot.get("exit_time") is not None:
+            merged["exit_time"] = last_lot["exit_time"]
+        if last_lot.get("currency") is not None:
+            merged["currency"] = last_lot["currency"]
+        aggregated.append((last_ts, last_day, first_idx, merged))
+
+    aggregated.sort(key=lambda x: (x[0], x[2]))
+    return aggregated
+
+
+def _summarize_lot_segment(
+    lots: list[dict[str, Any]], label: str, *, n_bootstrap: int, alpha: float, seed: int
+) -> dict[str, Any]:
+    pnls = [float(x.get("net_pnl_twd") if x.get("net_pnl_twd") is not None else x["pnl"]) for x in lots]
+    n = len(pnls)
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p < 0]
+    gp = math.fsum(wins)
+    gl = abs(math.fsum(losses))
+    pf = (gp / gl) if gl > 0 else (None if gp > 0 else 0.0)
+    sig = test_expectancy_significance(pnls, n_bootstrap=n_bootstrap, alpha=alpha, seed=seed)
+    return {
+        "label": label,
+        "n_trades": n,
+        "win_rate_pct": round(len(wins) / n * 100.0, 1) if n else 0.0,
+        "expectancy_twd": round(math.fsum(pnls) / n, 2) if n else 0.0,
+        "total_pnl_twd": round(math.fsum(pnls), 0),
+        "profit_factor": round(pf, 2) if pf is not None else None,
+        "p_value_t": sig["p_value_t"],
+        "p_value_bootstrap": sig["p_value_bootstrap"],
+        "is_significant": sig["is_significant"],
+    }
+
+
+def holdout_validate_closed_lots(
+    closed_lots: list[dict[str, Any]],
+    *,
+    split_ratio: float = 0.7,
+    n_bootstrap: int = 3000,
+    alpha: float = 0.05,
+    seed: int = 1234,
+    rejected_rows: int = 0,
+    duplicate_rows: int = 0,
+) -> dict[str, Any]:
+    """依實際平倉時間執行單一切點樣本外驗證（前後各 >= 10 筆、同時間不拆段、兩段顯著且後段衰減 < 50%）。"""
+    if not (0.0 < float(split_ratio) < 1.0):
+        raise ValueError(f"split_ratio 必須介於 0 與 1 之間，收到 {split_ratio!r}")
+
+    ok_comp, why_not, ordered = _validate_lots_comparability(
+        closed_lots, rejected_rows=rejected_rows, duplicate_rows=duplicate_rows
+    )
+    if not ok_comp:
+        return {
+            "available": False,
+            "unavailable_reason": why_not,
+            "edge_persisted": False,
+            "degradation": None,
+            "in_sample": None,
+            "out_sample": None,
+            "headline": f"無法執行時序樣本外驗證：{why_not}",
+            "notes": [
+                "樣本外驗證要求完整平倉時間、單一時區、單一結算幣別與零缺漏樣本，不靜默丟棄問題列。",
+            ],
+        }
+
+    agg_ordered = _aggregate_exit_decisions(ordered)
+    n = len(agg_ordered)
+    if n < 20:
+        return {
+            "available": False,
+            "unavailable_reason": f"獨立出場決策僅 {n} 筆（少於 20 筆），切分後無法滿足前後段各至少 10 筆",
+            "edge_persisted": False,
+            "degradation": None,
+            "in_sample": None,
+            "out_sample": None,
+            "headline": f"獨立出場樣本數不足（{n} 筆 < 20 筆），暫不執行樣本內／樣本外切分。",
+            "notes": ["前後段各需至少 10 筆獨立平倉決策，避免極小樣本造成高假陰性與高變異。"],
+        }
+
+    target_split = min(max(10, int(n * split_ratio)), n - 10)
+    # 嚴禁將同一平倉日曆日（含純日期與帶時刻混用）之多筆交易拆入前後段，防止同一交易日跨段洩漏
+    valid_splits = []
+    earliest_out_day = agg_ordered[-1][1]
+    for i in range(n - 1, 9, -1):
+        _, end_day, _, event = agg_ordered[i]
+        earliest_out_day = min(earliest_out_day, event.get("_first_fragment_day", end_day))
+        if n - i >= 10 and agg_ordered[i - 1][1] < earliest_out_day:
+            valid_splits.append(i)
+    if not valid_splits:
+        return {
+            "available": False,
+            "unavailable_reason": "缺少可維持前後段各至少 10 筆之嚴格日曆日邊界（多筆同日平倉）",
+            "edge_persisted": False,
+            "degradation": None,
+            "in_sample": None,
+            "out_sample": None,
+            "headline": "缺少可切分之獨立平倉日邊界，不以檔案列順序冒充時序樣本外驗證。",
+            "notes": ["同一平倉日之多筆成交不得拆跨樣本內與樣本外。"],
+        }
+
+    split_idx = min(valid_splits, key=lambda i: (abs(i - target_split), i))
+    in_lots = [x[3] for x in agg_ordered[:split_idx]]
+    out_lots = [x[3] for x in agg_ordered[split_idx:]]
+
+    in_seg = _summarize_lot_segment(in_lots, "樣本內（前段）", n_bootstrap=n_bootstrap, alpha=alpha, seed=seed)
+    out_seg = _summarize_lot_segment(out_lots, "樣本外（後段）", n_bootstrap=n_bootstrap, alpha=alpha, seed=seed + 1)
+
+    in_exp = in_seg["expectancy_twd"]
+    out_exp = out_seg["expectancy_twd"]
+    degradation = ((in_exp - out_exp) / abs(in_exp)) if in_exp != 0 else 1.0
+    edge_persisted = bool(
+        in_exp > 0.0
+        and in_seg["is_significant"]
+        and out_exp > 0.0
+        and out_seg["is_significant"]
+        and degradation < 0.5
+    )
+
+    if in_exp <= 0.0:
+        headline = "前段樣本內期望值不為正，無既有正期望可供樣本外延續驗證。"
+    elif not in_seg["is_significant"]:
+        headline = "前段樣本內尚未通過顯著性檢定，即使後段為正亦不可倒推為既有優勢延續。"
+    elif edge_persisted:
+        headline = "通過單一時序樣本外驗證：前後兩段皆顯著為正，且後段期望值衰減小於 50%。"
+    elif out_exp > 0.0 and not out_seg["is_significant"]:
+        headline = "後段樣本外帳面雖為正，但未通過單尾顯著性檢定（p >= 0.05），尚無法確認優勢延續。"
+    else:
+        headline = f"未通過樣本外驗證：後段期望值明顯衰減（衰減率 {degradation * 100.0:.1f}%）或翻負。"
+
+    return _sanitize_json_floats({
+        "available": True,
+        "unavailable_reason": "",
+        "split_index": split_idx,
+        "split_boundary_after": str(in_lots[-1].get("exit_time") or in_lots[-1].get("exit_date")),
+        "split_boundary_before": str(out_lots[0].get("exit_time") or out_lots[0].get("exit_date")),
+        "edge_persisted": edge_persisted,
+        "degradation": round(degradation, 4),
+        "in_sample": in_seg,
+        "out_sample": out_seg,
+        "headline": headline,
+        "notes": [
+            "前提提醒：單一時序切點驗證假設交易規則在檢視後段資料前即已固定；若規則係看完整段歷史後才調整，後段並非真正未知樣本。",
+            P_VALUE_SEMANTICS_NOTE,
+        ],
+    })
+
+
+def evaluate_trade_edge(
+    closed_lots: list[dict[str, Any]],
+    *,
+    min_trades: int = 30,
+    n_bootstrap: int = 5000,
+    split_ratio: float = 0.7,
+    alpha: float = 0.05,
+    seed: int = 1234,
+    rejected_rows: int = 0,
+    duplicate_rows: int = 0,
+) -> dict[str, Any]:
+    """對已平倉紀錄執行五級統計顯著性與結構風險裁決（gambling / insufficient / luck_suspected / fragile_edge / statistical_edge）。"""
+    ok_comp, why_not, ordered = _validate_lots_comparability(
+        closed_lots, rejected_rows=rejected_rows, duplicate_rows=duplicate_rows
+    )
+    oos = holdout_validate_closed_lots(
+        closed_lots,
+        split_ratio=split_ratio,
+        n_bootstrap=min(n_bootstrap, 3000),
+        alpha=alpha,
+        seed=seed,
+        rejected_rows=rejected_rows,
+        duplicate_rows=duplicate_rows,
+    )
+    if not ok_comp:
+        return {
+            "level": "insufficient",
+            "display_name": VERDICT_DISPLAY["insufficient"],
+            "integrity_ok": False,
+            "integrity_reason": why_not,
+            "raw_closed_lots_count": len(closed_lots),
+            "independent_exits_count": 0,
+            "aggregated_fragments": 0,
+            "headline": f"資料完整性或可比性未通過（{why_not}）：僅供描述性檢視，不認證統計優勢。",
+            "required_trades": None,
+            "significance": None,
+            "out_of_sample": oos,
+            "red_flags": [{"code": "integrity_gate_blocked", "severity": "high", "message": why_not}],
+            "reasons": [why_not],
+            "deliberate_omissions": list(DELIBERATE_OMISSIONS),
+        }
+
+    agg_ordered = _aggregate_exit_decisions(ordered)
+    raw_lot_cnt = len(closed_lots)
+    lots_sorted = [x[3] for x in agg_ordered]
+    pnls = [float(x.get("net_pnl_twd") if x.get("net_pnl_twd") is not None else x["pnl"]) for x in lots_sorted]
+    n = len(pnls)
+    sig = test_expectancy_significance(pnls, n_bootstrap=n_bootstrap, alpha=alpha, seed=seed)
+
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p < 0]
+    n_wins, n_losses = len(wins), len(losses)
+    win_rate = (n_wins / n) if n else 0.0
+    loss_rate = (n_losses / n) if n else 0.0
+    gp = math.fsum(wins)
+    gl = abs(math.fsum(losses))
+    avg_win = (gp / n_wins) if n_wins else 0.0
+    avg_loss = (gl / n_losses) if n_losses else 0.0
+    payoff_ratio = (avg_win / avg_loss) if avg_loss > 0 else (math.inf if avg_win > 0 else 0.0)
+    expectancy = sig["mean"]
+    top_share = (max(pnls) / gp) if (gp > 0 and pnls) else 0.0
+
+    req_n = None
+    if n >= 10 or (n_wins > 0 and n_losses > 0):
+        req_n = required_sample_size_from_pnls(pnls, alpha=alpha)
+    elif expectancy > 0:
+        req_n = required_sample_size_binomial(win_rate, payoff_ratio)
+    req_out = max(min_trades, req_n) if (req_n is not None and expectancy > 0) else None
+
+    # 時序唯一性與因果高水位回撤檢查（以日曆日與時間戳確認不存在同日跨股順序歧義）
+    exit_days = [x[1] for x in agg_ordered]
+    exit_keys = [x[0] for x in agg_ordered]
+    seq_unique = len(exit_keys) == len(set(exit_keys)) and len(exit_days) == len(set(exit_days))
+    max_consec_losses = 0
+    max_dd_pct = 0.0
+    dd_pct_reliable = False
+    if seq_unique and n > 0:
+        streak = 0
+        for p in pnls:
+            if p < 0:
+                streak += 1
+                max_consec_losses = max(max_consec_losses, streak)
+            else:
+                streak = 0
+        notional_ok = all(
+            (x.get("shares") or 0) > 0 and (x.get("entry_price") or 0) > 0
+            for x in lots_sorted
+        )
+        if notional_ok:
+            dd_pct_reliable = True
+            eq = 0.0
+            peak = 0.0
+            run_cap = 0.0
+            for lot_i, p in zip(lots_sorted, pnls):
+                run_cap = max(run_cap, float(lot_i["shares"]) * float(lot_i["entry_price"]))
+                eq += p
+                peak = max(peak, eq)
+                dd = peak - eq
+                denom = run_cap + peak
+                if denom > 0:
+                    max_dd_pct = max(max_dd_pct, dd / denom)
+
+    red_flags: list[dict[str, str]] = []
+    if expectancy < 0:
+        red_flags.append({
+            "code": "negative_expectancy",
+            "severity": "high",
+            "message": f"樣本每筆平均淨損益為負（{expectancy:+.2f} 元）。",
+        })
+    if top_share > 0.50 and n_wins >= 1:
+        red_flags.append({
+            "code": "concentrated_profit",
+            "severity": "high",
+            "message": f"單筆最高獲利佔總獲利達 {top_share * 100.0:.1f}%（> 50%），整體正損益高度依賴單一極端交易。",
+        })
+    if win_rate > 0.70 and payoff_ratio < 0.40 and n_losses > 0:
+        red_flags.append({
+            "code": "win_small_lose_big",
+            "severity": "high",
+            "message": f"勝率雖達 {win_rate * 100.0:.1f}%，但平均盈虧比僅 {payoff_ratio:.2f}（< 0.40），屬典型贏小賠大偏態結構。",
+        })
+    if expectancy > 0 and n_wins > 0 and n_losses > 0 and math.isfinite(payoff_ratio):
+        breakeven_payoff = loss_rate / win_rate
+        edge_margin = payoff_ratio - breakeven_payoff
+        if 0.0 < edge_margin < 0.25 * max(breakeven_payoff, 1e-9):
+            red_flags.append({
+                "code": "thin_edge_margin",
+                "severity": "medium",
+                "message": f"盈虧比 {payoff_ratio:.2f} 僅略高於打平門檻 {breakeven_payoff:.2f}（安全邊際 {edge_margin:.2f}），摩擦或勝率微幅波動即可翻負。",
+            })
+    if dd_pct_reliable and max_dd_pct > 0.50:
+        red_flags.append({
+            "code": "severe_drawdown",
+            "severity": "high",
+            "message": f"因果估算最大回撤達 {max_dd_pct * 100.0:.1f}%（> 50%），歷史過程曾發生嚴重本金回吐。",
+        })
+    if seq_unique and max_consec_losses >= 8:
+        red_flags.append({
+            "code": "long_losing_streak",
+            "severity": "medium",
+            "message": f"序列中曾出現連續 {max_consec_losses} 筆虧損。",
+        })
+    holding_known = [x.get("holding_days") for x in lots_sorted if x.get("holding_days") is not None]
+    if n > 0 and len(holding_known) == n:
+        intraday_ratio = sum(1 for d in holding_known if d == 0) / n
+        if intraday_ratio >= 0.70 and not sig["is_significant"]:
+            red_flags.append({
+                "code": "intraday_noise",
+                "severity": "medium",
+                "message": f"當日沖銷佔比達 {intraday_ratio * 100.0:.1f}% 且期望值未達統計顯著，易受高摩擦成本侵蝕。",
+            })
+    if sig["is_significant"]:
+        if not oos.get("available"):
+            red_flags.append({
+                "code": "oos_unavailable",
+                "severity": "medium",
+                "message": oos.get("headline") or "缺少可切分之獨立平倉日邊界，尚未完成樣本外驗證。",
+            })
+        elif not oos.get("edge_persisted"):
+            out_s = oos.get("out_sample") or {}
+            sev = "high" if (out_s.get("expectancy_twd", 0.0) <= 0.0 or (oos.get("degradation") or 0.0) >= 0.5) else "medium"
+            red_flags.append({
+                "code": "oos_not_persisted",
+                "severity": sev,
+                "message": oos.get("headline") or "樣本外區段未能延續顯著正期望或衰減達 50% 以上。",
+            })
+
+    high_flags = [f for f in red_flags if f["severity"] == "high"]
+    has_thin_margin = any(f["code"] == "thin_edge_margin" for f in red_flags)
+    has_oos_issue = (not oos.get("available")) or (not oos.get("edge_persisted"))
+    reasons: list[str] = []
+    if raw_lot_cnt > n:
+        reasons.append(
+            f"已將 {raw_lot_cnt} 筆 FIFO 分批成交片段依（標的 × 平倉日）聚合成 {n} 筆獨立出場決策後檢定，防止拆單虛增樣本數。"
+        )
+
+    if n < min_trades:
+        level = "insufficient"
+        if expectancy <= 0:
+            headline = f"樣本不足（獨立出場 {n} 筆 < 最低門檻 {min_trades} 筆）：目前每筆平均 {expectancy:+.2f} 元，尚不足以區分方法缺陷或短期波動。"
+        else:
+            headline = f"樣本不足（獨立出場 {n} 筆，估算至少需 {req_out} 筆）：目前帳面雖為正，但獨立出場次數不足以排除隨機波動。"
+        reasons.append(f"目前僅有 {n} 筆獨立出場決策，未達最低統計檢定門檻 {min_trades} 筆。")
+    elif expectancy < 0:
+        level = "gambling"
+        headline = f"負期望結構（獨立出場 {n} 筆，每筆平均 {expectancy:+.2f} 元）：扣除費稅後樣本期望值為負。"
+        reasons.append(f"在 {n} 筆獨立出場下，扣費稅後平均每筆損益為 {expectancy:+.2f} 元（95% 信賴區間 [{sig['ci_low']:.2f}, {sig['ci_high']:.2f}]）。")
+    elif not sig["is_significant"]:
+        level = "luck_suspected"
+        headline = (
+            f"疑似隨機運氣：帳面平均每筆 {expectancy:+.2f} 元，但未同時通過單尾 t 檢定（p={sig['p_value_t']:.4f}）"
+            f"與置中 Bootstrap 檢定（p={sig['p_value_bootstrap']:.4f}，門檻 < {alpha}）。"
+        )
+        reasons.append("需 t 檢定與置中 Bootstrap 兩者單尾 p 值皆小於 0.05，方可視為反對『平均損益不為正』之統計證據。")
+    elif high_flags or has_thin_margin or has_oos_issue:
+        level = "fragile_edge"
+        headline = "脆弱優勢：全樣本平均損益雖通過雙重顯著性檢定，但存在單筆暴賺集中、偏態風險、過薄邊際，或尚未通過樣本外延續驗證。"
+        reasons.append(f"全樣本 t 檢定 p={sig['p_value_t']:.4f}、置中 Bootstrap p={sig['p_value_bootstrap']:.4f}，但結構風險或樣本外驗證觸發警訊。")
+    else:
+        level = "statistical_edge"
+        headline = f"具統計顯著正期望：獨立出場 {n} 筆通過單尾 t 檢定（p={sig['p_value_t']:.4f}）、置中 Bootstrap（p={sig['p_value_bootstrap']:.4f}）與時序樣本外驗證，且無高風險結構警訊。"
+        reasons.append("歷史樣本呈現反對『平均損益 <= 0』之統計證據且通過前後段驗證，惟過去統計顯著不代表未來市場結構不變。")
+
+    return _sanitize_json_floats({
+        "level": level,
+        "display_name": VERDICT_DISPLAY[level],
+        "integrity_ok": True,
+        "integrity_reason": "",
+        "raw_closed_lots_count": raw_lot_cnt,
+        "independent_exits_count": n,
+        "aggregated_fragments": raw_lot_cnt - n,
+        "headline": headline,
+        "min_trades_gate": min_trades,
+        "required_trades": req_out,
+        "top_trade_pnl_share": round(top_share, 4),
+        "payoff_ratio": round(payoff_ratio, 4) if math.isfinite(payoff_ratio) else None,
+        "max_consecutive_losses": max_consec_losses if seq_unique else None,
+        "causal_max_drawdown_pct": round(max_dd_pct * 100.0, 2) if dd_pct_reliable else None,
+        "significance": sig,
+        "out_of_sample": oos,
+        "red_flags": red_flags,
+        "reasons": reasons,
+        "deliberate_omissions": list(DELIBERATE_OMISSIONS),
+    })
+
+
+def binomial_tail_ge(n: int, k: int, p0: float = 0.5) -> float:
+    """二項分布上尾機率 P(X >= k), X ~ Binomial(n, p0)，以正則化不完全 beta 計算避免大樣本組合數溢位。"""
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise ValueError("n 必須為非負整數")
+    if isinstance(k, bool) or not isinstance(k, int):
+        raise ValueError("k 必須為整數")
+    if isinstance(p0, bool) or not isinstance(p0, (int, float)) or not (0.0 <= float(p0) <= 1.0):
+        raise ValueError("p0 必須介於 0 與 1 之間")
+    if k <= 0:
+        return 1.0
+    if k > n or p0 <= 0.0:
+        return 0.0
+    if p0 >= 1.0:
+        return 1.0
+    return min(1.0, max(0.0, _reg_incomplete_beta(float(p0), float(k), float(n - k + 1))))
+
+
+def prob_streak_in_trials(n_trials: int, streak: int, p_win: float = 0.5) -> float:
+    """動態規劃精確計算 n_trials 次獨立試驗中出現至少一次連續 streak 勝之機率。"""
+    if streak <= 0:
+        return 1.0
+    if n_trials < streak or p_win <= 0.0:
+        return 0.0
+    if p_win >= 1.0:
+        return 1.0
+    q = 1.0 - p_win
+    states = [0.0] * streak
+    states[0] = 1.0
+    achieved = 0.0
+    for _ in range(n_trials):
+        nxt = [0.0] * streak
+        nxt[0] = q * math.fsum(states)
+        for j in range(streak - 1):
+            nxt[j + 1] += p_win * states[j]
+        achieved += p_win * states[streak - 1]
+        states = nxt
+    return min(1.0, max(0.0, achieved))
+
+
+def _coerce_opt_float(val: Any, name: str) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{name} 不可為布林值")
+    try:
+        fv = float(val.strip()) if isinstance(val, str) else float(val)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"{name} 須為有限數值，收到 {val!r}") from e
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} 須為有限數值，收到 {val!r}")
+    return fv
+
+
+def _coerce_opt_int(val: Any, name: str) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{name} 不可為布林值")
+    if isinstance(val, int):
+        return val
+    fv = _coerce_opt_float(val, name)
+    if fv is None or not fv.is_integer():
+        raise ValueError(f"{name} 須為整數，收到 {val!r}")
+    return int(fv)
+
+
+def verify_kol_claim(
+    *,
+    claimed_win_rate: Any = None,
+    claimed_trades: Any = None,
+    claimed_winning_months: Any = None,
+    total_months: Any = None,
+    claimed_monthly_return: Any = None,
+    payoff_ratio: Any = None,
+    n_candidates_pool: Any = 1000,
+    null_win_prob: Any = 0.5,
+) -> dict[str, Any]:
+    """離線驗算外部高勝率／連勝／高月報酬宣稱之樣本數要求、虛無假設尾端機率與倖存者偏差期望人數。"""
+    c_wr = _coerce_opt_float(claimed_win_rate, "claimed_win_rate")
+    c_tr = _coerce_opt_int(claimed_trades, "claimed_trades")
+    c_wm = _coerce_opt_int(claimed_winning_months, "claimed_winning_months")
+    t_mo = _coerce_opt_int(total_months, "total_months")
+    c_mr = _coerce_opt_float(claimed_monthly_return, "claimed_monthly_return")
+    p_ra = _coerce_opt_float(payoff_ratio, "payoff_ratio")
+    pool_n = _coerce_opt_int(1000 if n_candidates_pool is None else n_candidates_pool, "n_candidates_pool")
+    null_p = _coerce_opt_float(0.5 if null_win_prob is None else null_win_prob, "null_win_prob")
+    assert pool_n is not None and null_p is not None
+
+    if c_wr is not None and not (0.0 <= c_wr <= 1.0):
+        raise ValueError("claimed_win_rate 須以 0～1 小數表示（例如 0.9259 代表 92.59%）")
+    if not (0.0 <= null_p <= 1.0):
+        raise ValueError("null_win_prob 須介於 0 與 1 之間")
+    if pool_n < 1:
+        raise ValueError("n_candidates_pool 須為正整數")
+    if c_mr is not None and c_mr <= -1.0:
+        raise ValueError("claimed_monthly_return 須大於 -1.0")
+    if p_ra is not None and p_ra < 0.0:
+        raise ValueError("payoff_ratio 不可為負數")
+
+    findings: list[str] = []
+    luck_prob_wr: float | None = None
+    luck_prob_streak: float | None = None
+    expected_survivors: float | None = None
+    req_trades: int | None = None
+    years_world_gdp: float | None = None
+    contradiction: str | None = None
+
+    if c_wr is not None:
+        if not c_tr or c_tr < 1:
+            findings.append(
+                f"宣稱勝率 {c_wr * 100.0:.2f}% 但未揭露總交易筆數，缺乏分母無法計算統計尾端機率。"
+            )
+        else:
+            wins = int(round(c_wr * c_tr))
+            luck_prob_wr = binomial_tail_ge(c_tr, wins, null_p)
+            expected_survivors = pool_n * luck_prob_wr
+            findings.append(
+                f"宣稱 {c_tr} 筆贏 {wins} 筆（勝率 {c_wr * 100.0:.2f}%）："
+                f"在無預測能力虛無假設（單次勝率 {null_p * 100.0:.1f}%）下，尾端機率為 {luck_prob_wr:.6f}；"
+                f"若市場上有 {pool_n} 個隨機嘗試者，期望約有 {expected_survivors:.2f} 人純靠隨機波動達成同級紀錄（倖存者偏差）。"
+            )
+
+    if c_wm and c_wm > 0:
+        t_m = t_mo if (t_mo and t_mo >= c_wm) else c_wm
+        luck_prob_streak = prob_streak_in_trials(t_m, c_wm, null_p)
+        exp_st = pool_n * luck_prob_streak
+        if expected_survivors is None:
+            expected_survivors = exp_st
+        findings.append(
+            f"宣稱於 {t_m} 個月內連續 {c_wm} 個月獲利：虛無假設下出現機率為 {luck_prob_streak:.4%}，"
+            f"{pool_n} 人母體中期望達成人數為 {exp_st:.2f} 人。"
+        )
+
+    if c_wr is not None and p_ra is not None and p_ra >= 0:
+        exp_r = c_wr * p_ra - (1.0 - c_wr)
+        if exp_r < -1e-12:
+            contradiction = (
+                f"宣稱勝率 {c_wr * 100.0:.2f}% 搭配盈虧比 {p_ra:.2f} 之期望值為 {exp_r:+.3f} R（負期望），內部數學自相矛盾。"
+            )
+            findings.append(contradiction)
+        elif exp_r > 1e-12 and p_ra > 0:
+            req_trades = required_sample_size_binomial(c_wr, p_ra)
+            if c_tr and req_trades and c_tr < req_trades:
+                findings.append(
+                    f"依二項近似與 80% 檢定力估算，至少需約 {req_trades} 筆獨立交易才較有機會辨識正期望，現有 {c_tr} 筆仍偏少。"
+                )
+
+    if c_mr is not None and c_mr > 0:
+        years_world_gdp = math.log(_WORLD_GDP_TWD_SCALE / 100_000.0) / (12.0 * math.log(1.0 + c_mr))
+        findings.append(
+            f"宣稱月報酬 {c_mr * 100.0:.1f}% 若長期無衰減複利外推，10 萬台幣約 {years_world_gdp:.1f} 年即超越全球年度 GDP 量級，顯示該報酬率不可長期線性外推。"
+        )
+
+    if not any(x is not None for x in (luck_prob_wr, luck_prob_streak, years_world_gdp, contradiction)):
+        verdict = "insufficient_claim_info"
+    elif contradiction:
+        verdict = "internally_contradictory"
+    elif luck_prob_wr is not None and luck_prob_wr >= 0.05:
+        verdict = "indistinguishable_from_random"
+    elif years_world_gdp is not None and years_world_gdp < 30.0:
+        verdict = "unsustainable_extrapolation"
+    elif expected_survivors is not None and expected_survivors >= 1.0:
+        verdict = "explainable_by_survivorship_bias"
+    else:
+        verdict = "requires_full_unfiltered_audit"
+
+    return _sanitize_json_floats({
+        "verdict": verdict,
+        "null_win_prob": null_p,
+        "n_candidates_pool": pool_n,
+        "luck_prob_win_rate": round(luck_prob_wr, 8) if luck_prob_wr is not None else None,
+        "luck_prob_streak": round(luck_prob_streak, 8) if luck_prob_streak is not None else None,
+        "expected_survivors": round(expected_survivors, 3) if expected_survivors is not None else None,
+        "required_trades_lower_bound": req_trades,
+        "years_to_world_gdp_scale": round(years_world_gdp, 2) if years_world_gdp is not None else None,
+        "internal_contradiction": contradiction,
+        "findings": findings,
+        "p_value_semantics": "勝率尾端機率指各筆結果獨立、每筆勝率等於設定值時，在同樣筆數中觀察到至少這麼多次獲勝的機率。",
+        "disclaimer": "※ 本驗算僅計算無預測能力虛無假設下之數學尾端機率與母體倖存者偏差期望值，不構成對特定個人之事實認定或投資建議。",
+    })
+
+
 def analyze_trade_records(
     records: list[dict[str, Any]],
     store: Store | None = None,
     *,
     ledger_path: Path | None = DEFAULT_LEDGER_PATH,
+    rejected_rows: int | None = None,
+    duplicate_rows: int | None = None,
+    cross_file_deduped_rows: int = 0,
+    n_bootstrap: int = 5000,
 ) -> dict[str, Any]:
-    """對標準化成交紀錄執行 FIFO 配對、分割減資股數調整、同期 0050 對照與論點紀律覆盤。"""
+    """對標準化成交紀錄執行 FIFO 配對、分割減資股數調整、同期 0050 對照、論點紀律與五級統計顯著性覆盤。"""
+    eff_rejected = int(getattr(records, "rejected_rows", 0) if rejected_rows is None else max(int(rejected_rows), int(getattr(records, "rejected_rows", 0))))
+    eff_duplicate = int(getattr(records, "duplicate_rows", 0) if duplicate_rows is None else max(int(duplicate_rows), int(getattr(records, "duplicate_rows", 0))))
     if not records:
-        return {"ready": False, "reason": "無有效成交紀錄"}
+        extra_note = f"（{eff_rejected} 列被拒載、{eff_duplicate} 列重複）" if (eff_rejected or eff_duplicate) else ""
+        return {
+            "ready": False,
+            "reason": f"無有效成交紀錄{extra_note}",
+            "rejected_rows": eff_rejected,
+            "duplicate_rows": eff_duplicate,
+        }
 
     store = store or Store(readonly=True)
     names_db = store.names()
@@ -487,7 +1506,7 @@ def analyze_trade_records(
     avg_loss_days = round(sum(x["holding_days"] for x in losses) / len(losses), 1) if losses else 0.0
     disposition_warn = bool(wins and losses and avg_loss_days > avg_win_days * 1.5 and avg_loss_days >= 10)
 
-    # 論點紀律歸因對照（有論點 vs 無論點）
+    # 論點紀律歸因對照（有論點 vs 無論點；僅列描述統計，刻意不對子集單獨認證統計優勢防多重比較誤差）
     with_th = [x for x in closed_lots if x["has_thesis"]]
     no_th = [x for x in closed_lots if not x["has_thesis"]]
     discipline_audit = {
@@ -497,7 +1516,15 @@ def analyze_trade_records(
         "without_thesis_count": len(no_th),
         "without_thesis_win_rate_pct": round(sum(1 for x in no_th if x["net_pnl_twd"] > 0) / len(no_th) * 100.0, 1) if no_th else None,
         "without_thesis_avg_ret_pct": round(sum(x["ret_pct"] for x in no_th) / len(no_th), 2) if no_th else None,
+        "multi_comparison_note": "子集對照僅供紀律描述統計，刻意不對單一標籤或子集認證統計顯著優勢（防止多重比較未校正誤差）。",
     }
+
+    stat_verdict = evaluate_trade_edge(
+        closed_lots,
+        n_bootstrap=n_bootstrap,
+        rejected_rows=eff_rejected,
+        duplicate_rows=eff_duplicate,
+    )
 
     # 同期含息 0050 買進持有基準報酬
     d_start = records[0]["date"]
@@ -535,7 +1562,14 @@ def analyze_trade_records(
 
     return {
         "ready": True,
-        "period": {"from": d_start, "to": d_end, "raw_fills": len(records)},
+        "period": {
+            "from": d_start,
+            "to": d_end,
+            "raw_fills": len(records),
+            "rejected_rows": eff_rejected,
+            "duplicate_rows": eff_duplicate,
+            "cross_file_deduped_rows": int(cross_file_deduped_rows),
+        },
         "summary": {
             "closed_lots_count": len(closed_lots),
             "win_rate_pct": round(len(wins) / len(closed_lots) * 100.0, 1) if closed_lots else 0.0,
@@ -556,7 +1590,10 @@ def analyze_trade_records(
             ),
             "same_period_0050_ret_pct": bm_0050_ret_pct,
             "same_period_0050_price_ret_pct": bm_0050_price_ret_pct,
+            "verdict_level": stat_verdict["level"],
+            "verdict_display": stat_verdict["display_name"],
         },
+        "statistical_verdict": stat_verdict,
         "discipline_audit": discipline_audit,
         "open_positions": open_positions,
         "closed_lots": list(reversed(closed_lots[-300:])),
@@ -578,22 +1615,49 @@ def analyze_trade_records(
 def review_csv_files(paths: list[Path], store: Store | None = None, *, ledger_path: Path | None = DEFAULT_LEDGER_PATH) -> dict[str, Any]:
     all_recs: list[dict[str, Any]] = []
     seen_keys: set[tuple] = set()
+    prior_id_formats: dict[tuple, set[tuple[bool, bool]]] = {}
+    total_rejected = 0
+    total_duplicate = 0
+    cross_file_deduped = 0
     for f_idx, p in enumerate(paths):
         raw = Path(p).read_bytes()
-        recs = parse_broker_csv_text(_decode_csv_bytes(raw))
+        recs, st_csv = parse_broker_csv_with_stats(_decode_csv_bytes(raw))
+        total_rejected += st_csv["rejected_rows"]
+        total_duplicate += st_csv["duplicate_rows"]
         for r in recs:
             r["file_idx"] = f_idx
         per_file_occ: dict[tuple, int] = {}
+        file_formats: dict[tuple, set[tuple[bool, bool]]] = {}
         for r in recs:
             base_k = (r["date"], r["code"], r["side"], r["shares"], r["price"])
-            occ = per_file_occ.get(base_k, 0) + 1
-            per_file_occ[base_k] = occ
-            dedup_k = (*base_k, occ)
+            id_format = (bool(r["order_id"]), bool(r["trade_id"]))
+            previous_formats = prior_id_formats.get(base_k)
+            if previous_formats and previous_formats != {id_format}:
+                raise ValueError("跨檔重疊成交的識別欄位不一致，請以一致格式重新匯出或分開覆盤。")
+            file_formats.setdefault(base_k, set()).add(id_format)
+            if r["trade_id"]:
+                dedup_k = ("fill", *base_k, r["order_id"], r["trade_id"])
+            else:
+                base_k = (*base_k, r["order_id"])
+                occ = per_file_occ.get(base_k, 0) + 1
+                per_file_occ[base_k] = occ
+                dedup_k = ("occ", *base_k, occ)
             if dedup_k not in seen_keys:
                 seen_keys.add(dedup_k)
                 all_recs.append(r)
+            else:
+                cross_file_deduped += 1
+        for key, formats in file_formats.items():
+            prior_id_formats.setdefault(key, set()).update(formats)
     all_recs.sort(key=lambda x: (x["date"], x.get("file_idx", 0), x.get("ord", x["seq"])))
-    return analyze_trade_records(all_recs, store=store, ledger_path=ledger_path)
+    return analyze_trade_records(
+        all_recs,
+        store=store,
+        ledger_path=ledger_path,
+        rejected_rows=total_rejected,
+        duplicate_rows=total_duplicate,
+        cross_file_deduped_rows=cross_file_deduped,
+    )
 
 
 SAMPLE_DEMO_CSV = """成交日期,股票代號,股票名稱,買賣別,成交股數,成交單價,手續費,交易稅
@@ -607,22 +1671,53 @@ SAMPLE_DEMO_CSV = """成交日期,股票代號,股票名稱,買賣別,成交股�
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 6.0 個人券商對帳單 CSV 唯讀覆盤引擎")
+    ap = argparse.ArgumentParser(description="UAnalyze 6.0 個人券商對帳單 CSV 唯讀覆盤與統計顯著性檢定引擎")
     ap.add_argument("files", nargs="*", help="一或多個券商匯出之歷史成交 CSV 檔案路徑")
     ap.add_argument("--sample-demo", action="store_true", help="以內建範例 CSV 示範覆盤輸出結構")
+    ap.add_argument("--verify-claim", action="store_true", help="離線驗算外部勝率／連勝／月報酬宣稱之尾端機率與倖存者偏差")
+    ap.add_argument("--win-rate", type=float, default=None, help="宣稱勝率（0～1 小數，如 0.9259）")
+    ap.add_argument("--trades", type=int, default=None, help="宣稱交易筆數（如 27）")
+    ap.add_argument("--winning-months", type=int, default=None, help="宣稱連續獲利月數")
+    ap.add_argument("--total-months", type=int, default=None, help="總觀察月數")
+    ap.add_argument("--monthly-return", type=float, default=None, help="宣稱月報酬率（0～1 小數，如 0.20）")
+    ap.add_argument("--payoff-ratio", type=float, default=None, help="宣稱盈虧比")
+    ap.add_argument("--pool-size", type=int, default=1000, help="市場隨機嘗試者母體數（預設 1000）")
+    ap.add_argument("--null-win-prob", type=float, default=0.5, help="虛無假設單次勝率（預設 0.5）")
     args = ap.parse_args(argv)
 
+    if args.verify_claim:
+        claim_res = verify_kol_claim(
+            claimed_win_rate=args.win_rate,
+            claimed_trades=args.trades,
+            claimed_winning_months=args.winning_months,
+            total_months=args.total_months,
+            claimed_monthly_return=args.monthly_return,
+            payoff_ratio=args.payoff_ratio,
+            n_candidates_pool=args.pool_size,
+            null_win_prob=args.null_win_prob,
+        )
+        print(json.dumps(claim_res, ensure_ascii=False, indent=2))
+        return 0
+
     st = Store(readonly=True)
-    if args.sample_demo:
-        recs = parse_broker_csv_text(SAMPLE_DEMO_CSV)
-        res = analyze_trade_records(recs, store=st)
+    try:
+        if args.sample_demo:
+            recs, st_csv = parse_broker_csv_with_stats(SAMPLE_DEMO_CSV)
+            res = analyze_trade_records(
+                recs,
+                store=st,
+                rejected_rows=st_csv["rejected_rows"],
+                duplicate_rows=st_csv["duplicate_rows"],
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if not args.files:
+            ap.error("請指定至少一個 CSV 檔案路徑，或使用 --sample-demo / --verify-claim")
+        res = review_csv_files([Path(p) for p in args.files], store=st)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
-    if not args.files:
-        ap.error("請指定至少一個 CSV 檔案路徑，或使用 --sample-demo")
-    res = review_csv_files([Path(p) for p in args.files], store=st)
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0
+    finally:
+        st.db.close()
 
 
 if __name__ == "__main__":
