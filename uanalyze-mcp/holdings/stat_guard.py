@@ -2086,9 +2086,16 @@ def shuffled_label_placebo(
     rng = random.Random(seed)
     real = _series(False)
     if real_net_by_period is not None:
-        real = [(float(real_net_by_period[i]) if real_net_by_period[i] is not None else 0.0)
-                - (float(bench_by_period[i]) if bench_by_period is not None else 0.0)  # type: ignore[arg-type]
-                for i in use]
+        ext_real = [(float(real_net_by_period[i]) if real_net_by_period[i] is not None else 0.0)
+                    - (float(bench_by_period[i]) if bench_by_period is not None else 0.0)  # type: ignore[arg-type]
+                    for i in use]
+        degenerate = all(len(uni_ret[i]) <= len(held[i]) for i in use)
+        if degenerate and abs((sum(ext_real) / len(ext_real)) - (sum(real) / len(real))) > 1e-6:
+            raise ValueError(
+                "real_net_by_period 與 returns_by_period 口徑不一致（單標籤／全選置換恆等性破裂）；"
+                "路徑相依模擬請改用對等口徑安慰劑（如 feasible_shuffled_label_placebo）。"
+            )
+        real = ext_real
     real_mean = sum(real) / len(real)
     placebo_means: list[float] = []
     placebo_series: list[list[float]] = []

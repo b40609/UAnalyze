@@ -58,9 +58,10 @@ from . import strategy_lab2 as sl2
 from . import strategy_lab21 as s21
 from .factor_lab import BENCHMARK_ETF_CODE, _clean_code
 from .stat_guard import student_t_one_sided_p
-from .store import Store
+from .store import ADJ_FACTOR_MAX, ADJ_FACTOR_MIN, DEFAULT_DB, Store
 from .trial_ledger import (
     _read_entries,
+    _verify_chain,
     default_ledger_path,
     params_hash,
     record_trials_once,
@@ -69,7 +70,7 @@ from .trial_ledger import (
 
 HERE = Path(__file__).resolve().parent
 ROUND_ID = "r3_20261129"
-HOLDOUT_ROUND_ID = "r3_holdout_20261129"
+HOLDOUT_ROUND_ID = "r3_holdout_v2_20261207"
 REPORT_DIR = sl2.REPORT_DIR
 DISCLAIMER = sl2.DISCLAIMER
 LEV2 = sl.BENCH2_CODE
@@ -170,6 +171,9 @@ KNOWN_BEFORE_HOLDOUT_REGISTRATION: tuple[str, ...] = (
      "沒有算任何策略的選股名單或報酬。跳價門檻、每年筆數上限與交易日完整性檢查是看了這些筆數之後訂的。"),
     "候選策略取自已公開的台股回測，來源方的回測期間可能涵蓋保留期；來源方試過多少版本無從得知。",
     "登記與執行由 agent 完成；見證方式是先把程式 commit 並 push，再登記，登記雜湊寫進下一個 commit。",
+    ("2026-12-07 開立 v2 輪次（r3_holdout_v2_20261207）重登說明：前輪 r3_holdout_20261129 尚未開箱（runs=0、資料閘門未過、未計算任何保留期報酬），"
+     "經跨家唯讀審查發現 5 項鎖檔內程式缺陷（滿倉費用縮放、置換持倉口徑、閘門零係數與獨立日曆漏日、帳本雜湊鏈驗證、正 2 追蹤跨日樣本），"
+     "修補並補齊回歸測試後開新輪次重登，舊登記保留於帳本與檔案供稽核；重登當下 market_quotes 最早推至 2005-10-12，仍未計算保留期報酬。"),
 )
 
 HOLDOUT_CRITERIA: dict[str, Any] = {
@@ -349,15 +353,20 @@ def tracking_report(panel: sl2.DailyPanel, rf: RiskFree) -> dict[str, Any]:
     ra: list[float] = []
     rs: list[float] = []
     by_year: dict[str, list[float]] = {}
+    skipped_gap_pairs = 0
     for u0, u1 in itertools.pairwise(common):
         a, s = act[u1] / act[u0] - 1.0, syn[u1] / syn[u0] - 1.0
-        ra.append(a)
-        rs.append(s)
         y = by_year.setdefault(panel.days[u1][:4], [1.0, 1.0])
         y[0] *= 1.0 + a
         y[1] *= 1.0 + s
+        if u1 - u0 != 1:
+            skipped_gap_pairs += 1
+            continue
+        ra.append(a)
+        rs.append(s)
     if len(ra) < 60:
-        return {"ready": False, "error": "重疊的交易日不足 60 天"}
+        return {"ready": False, "n_days": len(ra), "skipped_gap_pairs": skipped_gap_pairs,
+                "error": f"相鄰單日重疊的交易日不足 60 天（僅 {len(ra)} 天，另跳過 {skipped_gap_pairs} 組跨日缺口）"}
     years = (dt.date.fromisoformat(panel.days[common[-1]]) - dt.date.fromisoformat(panel.days[common[0]])).days / 365.25
     ga = act[common[-1]] / act[common[0]]
     gs = syn[common[-1]] / syn[common[0]]
@@ -368,6 +377,7 @@ def tracking_report(panel: sl2.DailyPanel, rf: RiskFree) -> dict[str, Any]:
     corr = cov / math.sqrt(sum((a - ma) ** 2 for a in ra) * sum((s - ms) ** 2 for s in rs))
     return {
         "ready": True, "first_day": panel.days[common[0]], "last_day": panel.days[common[-1]], "n_days": len(ra),
+        "skipped_gap_pairs": skipped_gap_pairs,
         "ann_actual_pct": round(ann_a, 2), "ann_synthetic_pct": round(ann_s, 2), "ann_diff_pct": round(ann_s - ann_a, 2),
         "daily_corr": round(corr, 4),
         "tracking_error_ann_pct": round(statistics.stdev(diff) * math.sqrt(252.0) * 100.0, 2),
@@ -740,15 +750,17 @@ def compare(net: list[float | None], other: list[float | None], idx: list[int]) 
 
 def build_core(store: Store, *, starts: dict[str, str | None], end_label: str, holdout: bool, rf: RiskFree,
                liq_min_k: float = sl.LIQ_MIN_VALUE_K, base: dict[str, Any] | None = None,
-               panel: sl2.DailyPanel | None = None, log=print) -> dict[str, Any]:
+               panel: sl2.DailyPanel | None = None, _holdout_authorized: bool = False, log=print) -> dict[str, Any]:
     """建立每日面板與月頻排程，從各策略的起算月份到 end_label 逐月選股，算出選股部位的每月報酬與每日路徑。
 
     holdout=False（2014 年以後）：面板就是 market_quotes 的原樣，流程與第 2.1 輪相同；起算月份早於 POST_START 會被拒絕，
     避免不小心算到保留期。
     holdout=True（保留期）：先套保留期資料規則（還原係數缺漏的單日跳價改成 0、上櫃股票 2008-12 以前不進母體），
-    正 2 換成合成正 2。這個分支只給 run_holdout 用。
+    正 2 換成合成正 2。這個分支必須經由 run_holdout 驗證事前登記與資料閘門授權才能呼叫。
     """
     live = {s: v for s, v in starts.items() if v}
+    if holdout and not _holdout_authorized:
+        raise PermissionError("禁止繞過 run_holdout 事前登記與資料閘門直接呼叫 build_core(..., holdout=True)。")
     if not holdout and any(v < POST_START for v in live.values()):
         raise ValueError(f"起算月份早於 {POST_START} 的只能走保留期流程（run_holdout）。")
     base = base or sl._load_base(store, min_market_coverage=0)
@@ -1039,9 +1051,20 @@ def _prereg_sid(round_id: str = HOLDOUT_ROUND_ID) -> str:
     return f"PREREG_{round_id}"
 
 
+def _read_verified_ledger(trial_ledger: Path | str) -> tuple[list[dict[str, Any]], list[str]]:
+    """讀取試驗帳本並完整驗證 JSON 與雜湊鏈，不忽略任何解析錯誤或斷鏈。"""
+    p = Path(trial_ledger)
+    if not p.exists():
+        return [], []
+    entries, problems = _read_entries(p)
+    return entries, problems + _verify_chain(entries)
+
+
 def holdout_prereg_entries(trial_ledger: Path | str, *, all_rounds: bool = False) -> list[dict[str, Any]]:
     """試驗帳本裡的保留期登記紀錄。all_rounds=True 時連其他輪次 ID（PREREG_r3_holdout 開頭）一起列。"""
-    entries, _problems = _read_entries(Path(trial_ledger))
+    entries, problems = _read_verified_ledger(trial_ledger)
+    if problems:
+        return []
     out = []
     for e in entries:
         if e.get("kind") != sl2.PREREG_KIND:
@@ -1055,17 +1078,26 @@ def holdout_prereg_entries(trial_ledger: Path | str, *, all_rounds: bool = False
 def holdout_registration_state(trial_ledger: Path | str | None, *, prereg_dir: Path | None = None) -> dict[str, Any]:
     doc = holdout_prereg_document()
     out: dict[str, Any] = {"round": HOLDOUT_ROUND_ID, "current_hash": doc["prereg_hash"], "registered": False,
-                           "matches_current_code": False, "code_files": doc["code_files"]}
+                           "matches_current_code": False, "chain_ok": None, "ledger_errors": [],
+                           "code_files": doc["code_files"]}
     if trial_ledger is None:
         out["note"] = "這次執行沒有查試驗帳本。"
         return out
-    ents = holdout_prereg_entries(trial_ledger)
+    entries, ledger_errors = _read_verified_ledger(trial_ledger)
+    chain_ok = not ledger_errors
+    out["chain_ok"] = chain_ok
+    out["ledger_errors"] = ledger_errors[:20]
+    if not chain_ok:
+        out["runs"] = len([e for e in entries if e.get("kind") == HOLDOUT_RUN_KIND and e.get("strategy_id") == f"HOLDOUT_RUN_{HOLDOUT_ROUND_ID}"])
+        out["error"] = f"試驗帳本雜湊鏈損毀或存在壞行（{len(ledger_errors)} 處），拒絕採信任何登記紀錄。"
+        return out
+    ents = [e for e in entries if e.get("kind") == sl2.PREREG_KIND and str(e.get("strategy_id") or "") == _prereg_sid()]
+    all_ents = [e for e in entries if e.get("kind") == sl2.PREREG_KIND and str(e.get("strategy_id") or "").startswith("PREREG_r3_holdout")]
     want = params_hash({"prereg_hash": doc["prereg_hash"]})
     out.update({"registered": bool(ents), "matches_current_code": any(e.get("param_hash") == want for e in ents),
                 "registered_at": [e.get("ts") for e in ents],
-                "all_rounds": [{"id": e.get("strategy_id"), "ts": e.get("ts")}
-                               for e in holdout_prereg_entries(trial_ledger, all_rounds=True)],
-                "runs": len(holdout_run_entries(trial_ledger))})
+                "all_rounds": [{"id": e.get("strategy_id"), "ts": e.get("ts")} for e in all_ents],
+                "runs": len([e for e in entries if e.get("kind") == HOLDOUT_RUN_KIND and e.get("strategy_id") == f"HOLDOUT_RUN_{HOLDOUT_ROUND_ID}"])})
     f = (prereg_dir or REPORT_DIR) / f"strategy_lab_{HOLDOUT_ROUND_ID}_prereg_{doc['prereg_hash'][:12]}.json"
     if f.exists():
         out["prereg_file"] = str(f)
@@ -1077,9 +1109,14 @@ def register_holdout(*, trial_ledger: Path | str, data_fingerprint: str = "", da
     """保留期事前登記：只寫一次。
 
     同一個輪次 ID 已經有登記：內容相同就原樣回報（不重複記）；內容不同就拒絕（registered=False），
-    程式或規格要改必須換新的輪次 ID，舊的登記留在帳本裡。
+    程式或規格要改必須換新的輪次 ID，舊的登記留在帳本裡。既有帳本雜湊鏈損毀時亦拒絕寫入。
     """
     doc = holdout_prereg_document()
+    _entries, ledger_errors = _read_verified_ledger(trial_ledger)
+    if ledger_errors:
+        return {"registered": False, "prereg_hash": doc["prereg_hash"], "chain_ok": False,
+                "ledger_errors": ledger_errors[:20],
+                "error": f"試驗帳本雜湊鏈損毀或存在壞行（{len(ledger_errors)} 處），拒絕寫入保留期事前登記。"}
     want = params_hash({"prereg_hash": doc["prereg_hash"]})
     ents = holdout_prereg_entries(trial_ledger)
     if ents and not any(e.get("param_hash") == want for e in ents):
@@ -1104,7 +1141,7 @@ def register_holdout(*, trial_ledger: Path | str, data_fingerprint: str = "", da
 
 
 def holdout_run_entries(trial_ledger: Path | str) -> list[dict[str, Any]]:
-    entries, _problems = _read_entries(Path(trial_ledger))
+    entries, _problems = _read_verified_ledger(trial_ledger)
     return [e for e in entries if e.get("kind") == HOLDOUT_RUN_KIND and e.get("strategy_id") == f"HOLDOUT_RUN_{HOLDOUT_ROUND_ID}"]
 
 
@@ -1128,10 +1165,11 @@ def data_state(store: Store) -> dict[str, Any]:
 
 
 def data_gate(store: Store, *, spec: dict[str, Any] | None = None, deep: bool = True,
-              jumps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+              jumps: list[dict[str, Any]] | None = None, calendar_days: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
     """保留期資料閘門：只檢查資料覆蓋度（日期、檔數、除權息與月營收筆數），不讀也不算任何策略報酬。
 
     deep=False 只做便宜的查詢；deep=True 另外檢查「還原係數缺漏的單日跳價」筆數（需要 jumps，由呼叫端載入面板後傳進來）。
+    同時比對資料庫內獨立交易日曆（calendar／taiex／otc 日期）與有效還原係數區間（ADJ_FACTOR_MIN～ADJ_FACTOR_MAX）。
     回傳 ok 與逐項結果；沒過的項目在 need 寫明還缺什麼。
     """
     g = spec or GATE_SPEC
@@ -1149,6 +1187,17 @@ def data_gate(store: Store, *, spec: dict[str, Any] | None = None, deep: bool = 
     days = [r[0] for r in db.execute(
         "SELECT DISTINCT date FROM market_quotes WHERE market = 'sii' AND close > 0 AND date >= ? AND date <= ? ORDER BY date",
         (w0, w1))]
+    day_set = set(days)
+    ref_days: set[str] = {str(d) for d in (calendar_days or ()) if w0 <= str(d) <= w1}
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for cal_tbl in ("trading_calendar", "calendar"):
+        if cal_tbl in tables:
+            ref_days.update(str(r[0]) for r in db.execute(f"SELECT DISTINCT date FROM {cal_tbl} WHERE date >= ? AND date <= ?", (w0, w1)))
+    if "taiex" in tables:
+        ref_days.update(str(r[0]) for r in db.execute("SELECT DISTINCT date FROM taiex WHERE close > 0 AND date >= ? AND date <= ?", (w0, w1)))
+    ref_days.update(str(r[0]) for r in db.execute(
+        "SELECT DISTINCT date FROM market_quotes WHERE market = 'otc' AND close > 0 AND date >= ? AND date <= ?", (w0, w1)))
+    missing_ref_days = sorted(ref_days - day_set)
     by_year: dict[int, int] = {}
     for d in days:
         by_year[int(d[:4])] = by_year.get(int(d[:4]), 0) + 1
@@ -1160,6 +1209,9 @@ def data_gate(store: Store, *, spec: dict[str, Any] | None = None, deep: bool = 
             if (dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days > g["max_gap_calendar_days"]]
     _add("g3_no_long_gap", ok_first and not gaps, f"相鄰交易日相隔超過 {g['max_gap_calendar_days']} 天的缺口 {len(gaps)} 個",
          "日行情中間有缺口：" + "、".join(f"{a}→{b}" for a, b in gaps[:5]) if gaps else "先補齊日行情")
+    _add("g3b_calendar_days_complete", not missing_ref_days,
+         f"比對獨立參考交易日（{len(ref_days)} 天），上市行情缺漏 {len(missing_ref_days)} 天",
+         "獨立參考交易日於上市行情缺漏：" + "、".join(missing_ref_days[:10]) + ("…" if len(missing_ref_days) > 10 else ""))
     per_m: dict[tuple[str, str], int] = {}
     for ym, mkt, n in db.execute(
             "SELECT substr(date, 1, 7), market, COUNT(DISTINCT code) FROM market_quotes WHERE close > 0 AND date >= ? AND date <= ? "
@@ -1175,12 +1227,15 @@ def data_gate(store: Store, *, spec: dict[str, Any] | None = None, deep: bool = 
          f"上櫃日行情缺 {len(bad_otc)} 個月（{bad_otc[0]}～{bad_otc[-1]}）" if bad_otc else "")
     b_days = {r[0] for r in db.execute(
         "SELECT date FROM market_quotes WHERE code = ? AND close > 0 AND date >= ? AND date <= ?", (BENCHMARK_ETF_CODE, w0, w1))}
-    cov = (len(b_days & set(days)) / len(days)) if days else 0.0
+    denom_days = day_set | ref_days
+    cov = (len(b_days & denom_days) / len(denom_days)) if denom_days else 0.0
     _add("g6_bench_coverage", ok_first and cov >= g["bench_coverage_min"], f"0050 在視窗內交易日的覆蓋率 {cov:.3f}",
          f"0050 日行情覆蓋率要 >= {g['bench_coverage_min']}")
     ex_by: dict[tuple[int, str], int] = {}
-    for y, src, n in db.execute("SELECT substr(date, 1, 4), src, COUNT(*) FROM crash_adj WHERE kind = 'ex' AND date <= ? GROUP BY 1, 2",
-                                (w1,)):
+    for y, src, n in db.execute(
+            "SELECT substr(date, 1, 4), src, COUNT(*) FROM crash_adj "
+            "WHERE kind = 'ex' AND date <= ? AND factor IS NOT NULL AND factor >= ? AND factor <= ? GROUP BY 1, 2",
+            (w1, ADJ_FACTOR_MIN, ADJ_FACTOR_MAX)):
         mkt = "otc" if "tpex" in str(src).lower() else "sii"
         ex_by[(int(y), mkt)] = ex_by.get((int(y), mkt), 0) + n
     for cid, mkt, (a, b), lo, name in (("g7_sii_exright", "sii", g["sii_ex_years"], g["min_sii_ex_per_year"], "上市"),
@@ -1188,7 +1243,10 @@ def data_gate(store: Store, *, spec: dict[str, Any] | None = None, deep: bool = 
         lack = [f"{y} 年 {ex_by.get((y, mkt), 0)} 筆" for y in range(a, b + 1) if ex_by.get((y, mkt), 0) < lo]
         _add(cid, not lack, f"{name}除權息係數 {a}～{b} 各年筆數：" + ("都達標" if not lack else "、".join(lack)),
              f"{name}除權息每年至少 {lo} 筆；不足：{'、'.join(lack)}")
-    b_ex = {int(r[0]) for r in db.execute("SELECT substr(date, 1, 4) FROM crash_adj WHERE code = ? AND kind = 'ex'", (BENCHMARK_ETF_CODE,))}
+    b_ex = {int(r[0]) for r in db.execute(
+        "SELECT substr(date, 1, 4) FROM crash_adj WHERE code = ? AND kind = 'ex' "
+        "AND factor IS NOT NULL AND factor >= ? AND factor <= ?",
+        (BENCHMARK_ETF_CODE, ADJ_FACTOR_MIN, ADJ_FACTOR_MAX))}
     lack_b = [str(y) for y in range(g["bench_ex_years"][0], g["bench_ex_years"][1] + 1) if y not in b_ex]
     _add("g9_bench_exright", not lack_b, "0050 每年除息係數：" + ("齊全" if not lack_b else "缺 " + "、".join(lack_b)),
          "0050 缺除息係數的年份：" + "、".join(lack_b))
@@ -1372,13 +1430,18 @@ def run_holdout(store: Store | None = None, *, trial_ledger: Path | str | None =
     """
     store = store or Store(readonly=True)
     official = plan is None and gate_spec is None and end_label is None and post_window is None
+    is_prod_db = (str(store.path) != ":memory:") and (Path(store.path).resolve() == DEFAULT_DB.resolve())
+    if (not official) and is_prod_db:
+        return {"ready": False, "stage": "registration", "disclaimer": DISCLAIMER,
+                "error": "正式資料庫禁止覆寫 plan／gate_spec／end_label／post_window 進行非正式保留期執行。"}
     plan = plan or HOLDOUT_PLAN
     end_label = end_label or HOLDOUT_END
     post_window = post_window or (POST_START, POST_END)
     trial_ledger = trial_ledger if trial_ledger is not None else default_ledger_path()
     state = holdout_registration_state(trial_ledger, prereg_dir=prereg_dir)
-    if not state["matches_current_code"]:
+    if (not state.get("chain_ok")) or (not state["matches_current_code"]):
         return {"ready": False, "stage": "registration", "registration": state, "disclaimer": DISCLAIMER, "error": (
+            state.get("error") or
             "保留期還沒有事前登記，或登記之後改過被鎖住的程式檔、利率資料檔或規格（雜湊不符）。"
             "還沒登記請先執行 --register-holdout；登記後改過的要換新的輪次 ID 重新登記。")}
     gate = data_gate(store, spec=gate_spec, deep=False)
@@ -1395,7 +1458,8 @@ def run_holdout(store: Store | None = None, *, trial_ledger: Path | str | None =
                 "error": "保留期資料閘門沒過，不計算。還缺：\n- " + "\n- ".join(gate["missing"])}
     prior_runs = len(holdout_run_entries(trial_ledger))
     starts = {s: plan[s].get("start") for s in FX_ORDER if plan[s]["status"] != "untestable"}
-    core_h = build_core(store, starts=starts, end_label=end_label, holdout=True, rf=rf, base=base, panel=panel, log=log)
+    core_h = build_core(store, starts=starts, end_label=end_label, holdout=True, rf=rf, base=base, panel=panel,
+                        _holdout_authorized=True, log=log)
     if not core_h.get("ready"):
         return {"ready": False, "stage": "gate", "gate": gate, "registration": state, "error": core_h.get("error"),
                 "disclaimer": DISCLAIMER}

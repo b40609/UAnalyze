@@ -37,11 +37,23 @@ _LOCK_TIMEOUT_S = 30.0
 
 
 @contextlib.contextmanager
-def _ledger_lock(path: Path):
-    """同時以執行緒鎖與跨程序檔案排他鎖保護讀尾列、去重與追加，防止工作檯與 CLI 並行寫斷雜湊鏈。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _ledger_lock(path: Path, *, readonly: bool = False):
+    """同時以執行緒鎖與跨程序檔案排他鎖保護讀寫，防止工作檯、CLI 與排程並行寫斷雜湊鏈。
+
+    鎖檔固定置於帳本同目錄（`path.name + ".lock"`），確保不同 TEMP/TMPDIR 環境的程序共用同一把鎖。
+    readonly=True 時絕不建立新鎖檔（避免唯讀查詢於正式資料目錄產生殘留檔），僅在鎖檔已存在時排隊取鎖。
+    """
     lock_path = path.with_name(path.name + ".lock")
-    with _LOCK, lock_path.open("a+b") as lfh:
+    if readonly:
+        if not lock_path.exists():
+            with _LOCK:
+                yield
+            return
+        mode = "r+b"
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mode = "a+b"
+    with _LOCK, lock_path.open(mode) as lfh:
         if os.name == "nt":
             import msvcrt
 
@@ -147,6 +159,7 @@ def record_trial(
             "prev_hash": prev,
         }
         entry = {**body, "hash": _entry_hash(body)}
+        p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as fh:
             fh.write(_canonical(entry) + "\n")
             fh.flush()
@@ -193,6 +206,7 @@ def record_trials_once(
             seen.add(key)
             added += 1
         if lines:
+            p.parent.mkdir(parents=True, exist_ok=True)
             with p.open("a", encoding="utf-8") as fh:
                 fh.write("\n".join(lines) + "\n")
                 fh.flush()
@@ -224,8 +238,14 @@ def summarize_trials(
             "corrected": False,
             "note": "尚無試驗帳本，無法得知累計試驗次數。",
         }
-    entries, problems = _read_entries(p)
-    problems = problems + _verify_chain(entries)
+    entries, problems = [], []
+    for attempt in range(3):
+        with _ledger_lock(p, readonly=True):
+            entries, problems = _read_entries(p)
+        problems = problems + _verify_chain(entries)
+        if not problems or attempt == 2:
+            break
+        time.sleep(0.05)
     pool = [e for e in entries if kind is None or e.get("kind") == kind]
     distinct = {(e.get("kind"), e.get("strategy_id"), e.get("param_hash")) for e in pool}
     n_distinct = max(1, len(distinct))

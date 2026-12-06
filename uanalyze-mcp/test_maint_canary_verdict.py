@@ -25,7 +25,15 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import public_data as pd_mod  # noqa: E402
-from holdings import build, contract_canary, debate, local_server, notify, trade_review, ua_sync  # noqa: E402
+from holdings import (  # noqa: E402
+    build,
+    contract_canary,
+    debate,
+    local_server,
+    notify,
+    trade_review,
+    ua_sync,
+)
 from holdings.store import Store  # noqa: E402
 
 
@@ -777,34 +785,46 @@ class TestMaintCanaryAndTradeVerdict(unittest.TestCase):
         from holdings.quality_gate import ShallowReportError
         from test_dossier_and_quality_gate import _seed_rich_store
 
-        # 1. P1（trial_ledger.py）：雙程序同時追加試驗帳本，跨程序排他鎖確保雜湊鏈 100% 連續不斷裂
+        # 1. P1（trial_ledger.py）：8 程序（含 4 個異構 TEMP/TMP/TMPDIR 環境）並行追加與併發 summarize_trials，鎖檔固定於帳本旁確保零斷鏈
         child_code = (
             "import os, sys\n"
             f"sys.path.insert(0, {str(HERE)!r})\n"
             "from holdings import trial_ledger as lg\n"
             "if sys.stdin.readline().strip() != 'go': raise RuntimeError('barrier')\n"
-            "res = lg.record_trials_once([(sys.argv[2], {'x': 1})], kind='test', path=sys.argv[1])\n"
+            "items = [(f'{sys.argv[2]}_{k}', {'x': k}) for k in range(10)]\n"
+            "res = lg.record_trials_once(items, kind='test', path=sys.argv[1])\n"
+            "s = lg.summarize_trials(kind='test', path=sys.argv[1])\n"
+            "assert s['chain_ok'] is True, s\n"
             "print(res, flush=True)\n"
         )
         with tempfile.TemporaryDirectory() as td:
             ledger_f = Path(td) / "ledger.jsonl"
+            alt_tmp = Path(td) / "alt_temp"
+            alt_tmp.mkdir(parents=True, exist_ok=True)
             trial_ledger.record_trial(kind="test", strategy_id="seed", params={}, path=ledger_f)
-            procs = [
-                subprocess.Popen(
-                    [sys.executable, "-B", "-X", "utf8", "-c", child_code, str(ledger_f), sid],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
+            procs = []
+            for idx, sid in enumerate(("A", "B", "C", "D", "E", "F", "G", "H")):
+                env = dict(os.environ)
+                if idx >= 4:
+                    env["TEMP"] = str(alt_tmp)
+                    env["TMP"] = str(alt_tmp)
+                    env["TMPDIR"] = str(alt_tmp)
+                procs.append(
+                    subprocess.Popen(
+                        [sys.executable, "-B", "-X", "utf8", "-c", child_code, str(ledger_f), sid],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        env=env,
+                    )
                 )
-                for sid in ("A", "B", "C", "D")
-            ]
-            outs = [p.communicate(input="go\n", timeout=15) for p in procs]
+            outs = [p.communicate(input="go\n", timeout=20) for p in procs]
             self.assertTrue(all(p.returncode == 0 for p in procs), outs)
             entries, parse_errs = trial_ledger._read_entries(ledger_f)
             chain_errs = trial_ledger._verify_chain(entries)
-            self.assertEqual(len(entries), 5)
+            self.assertEqual(len(entries), 81)
             self.assertEqual(parse_errs + chain_errs, [])
 
         # 2. P1（trade_review.py）：彌補虧損減資後賣出，未調整價差與幽靈殘股須標待對帳，絕不灌水可靠損益／勝率／統計優勢

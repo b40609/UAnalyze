@@ -15,6 +15,7 @@ from __future__ import annotations
 import array
 import datetime as dt
 import hashlib
+import itertools
 import json
 import shutil
 import sys
@@ -152,20 +153,23 @@ def test_2_feasible_period() -> None:
     nav_end = 1.0 + 0.4 * (59.049 / 90.0 - 1.0)
     assert abs(r["end_weights"]["E"] - 0.4 * (59.049 / 90.0) / nav_end) < 1e-9
 
-    # (4) 賣不掉佔住資金：現金只有 0.4，要買 1.0 → 各檔等比例縮小，不融資
+    # (4) 賣不掉佔住資金：現金只有 0.4，要買 1.0 → 預扣買入手續費後各檔等比例縮小，絕不超買透支現金
     r = sl2.feasible_period(p, ei, xi, {"D": 0.6}, {"B": 0.5, "G": 0.5})
-    assert r["scaled"] and abs(r["buys"] - 0.4) < 1e-9
-    assert abs(r["start_weights"]["B"] - 0.2) < 1e-9 and abs(r["start_weights"]["G"] - 0.2) < 1e-9
-    assert abs(sum(r["start_weights"].values()) - 1.0) < 1e-9
+    max_buy_04 = 0.4 / (1.0 + BUY / 100.0)
+    assert r["scaled"] and abs(r["buys"] - max_buy_04) < 1e-12
+    assert abs(r["start_weights"]["B"] - max_buy_04 / 2.0) < 1e-12 and abs(r["start_weights"]["G"] - max_buy_04 / 2.0) < 1e-12
+    assert abs(sum(r["start_weights"].values()) + r["buys"] * (BUY / 100.0) - 1.0) < 1e-12
+    assert abs(r["cash_after_entry"]) < 1e-12
 
-    # (5) 停損：收盤觸發、下一個交易日收盤成交
+    # (5) 停損：收盤觸發、下一個交易日收盤成交（滿倉進場同樣預扣買入手續費縮放）
     r = sl2.feasible_period(p, ei, xi, {}, {"S": 1.0}, stop_pct=10.0)
+    max_full = 1.0 / (1.0 + BUY / 100.0)
     lot = r["lots"][0]
     assert lot["why"] == "stop" and lot["trig_day"] == 2 and lot["sold_day"] == 3 and abs(lot["ret"] - (-0.05)) < 1e-12
-    assert abs(r["net_pct"] - (-5.0 - BUY - SELL * 0.95)) < 1e-9 and r["n_stop"] == 1
-    # 對照：原口徑是觸發當天同一個收盤價成交（−12%）；不設停損是 +20%
+    assert abs(r["net_pct"] - max_full * (-5.0 - BUY - SELL * 0.95)) < 1e-9 and r["n_stop"] == 1
+    # 對照：原口徑是觸發當天同一個收盤價成交（−12%）；不設停損是 +20% x 滿倉可買本金
     assert abs(sl2.period_returns(p, ["S"], ei, xi, stop_pct=10.0)["S"][0] - (-12.0)) < 1e-9
-    assert abs(sl2.feasible_period(p, ei, xi, {}, {"S": 1.0})["gross_pct"] - 20.0) < 1e-9
+    assert abs(sl2.feasible_period(p, ei, xi, {}, {"S": 1.0})["gross_pct"] - max_full * 20.0) < 1e-9
     # 觸發後隔天跌停：再順延一天
     lot = sl2.feasible_period(p, ei, xi, {}, {"S2": 1.0}, stop_pct=10.0)["lots"][0]
     assert lot["why"] == "stop" and lot["sold_day"] == 4 and abs(lot["ret"] - (-0.22)) < 1e-12
@@ -193,7 +197,38 @@ def test_2_feasible_period() -> None:
     # (8) 新買進報酬（安慰劑的母體報酬）：漲停買不到 = 0、沒有成交的不列、其餘照同一套停損規則
     fr = sl2.fresh_entry_returns(p, ["A", "B", "N", "S"], ei, xi, stop_pct=10.0)
     assert fr["A"] == 0.0 and "N" not in fr and abs(fr["B"] - 10.0) < 1e-9 and abs(fr["S"] - (-5.0)) < 1e-9
-    print("[PASS] 2. 成交可行性：漲停買不到留現金、已持有不需成交、跌停順延、現金不足縮小、停損隔日成交、過期結清、逐期接續")
+
+    # (9) 12-06 跨家審查回歸：9 檔平盤滿倉自融資零透支，以及對等口徑安慰劑單標籤恆等性（p == 1.0）
+    flat_codes = {str(k): [100.0, 100.0] for k in range(9)}
+    pf_flat = _panel(["2026-01-02", "2026-01-05"], flat_codes)
+    ex_flat = sl2.feasible_period(pf_flat, 0, 1, {}, dict.fromkeys(flat_codes, 1.0 / 9.0))
+    implied_cash = 1.0 - ex_flat["buys"] - ex_flat["cost_pct"] / 100.0
+    assert ex_flat["fee_scaled"] is True and ex_flat["scaled"] is False
+    assert abs(implied_cash) < 1e-12 and ex_flat["cash_after_entry"] >= 0.0
+    assert abs(ex_flat["buys"] - 1.0 / (1.0 + BUY / 100.0)) < 1e-12
+
+    p_id = _panel(
+        ["2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-12", "2026-01-13"],
+        {"A": [100.0, 100.0, 110.0, 121.0, 133.1, 146.41, 161.051, 177.1561]},
+    )
+    sch_id = [{"ei": i} for i in (0, 2, 4, 6, 7)]
+    pl_id = sl2.feasible_shuffled_label_placebo(p_id, sch_id, [{"A": 0.12}] * 4, [["A"]] * 4, n_perm=200)
+    assert pl_id["p_value"] == 1.0, pl_id
+    # 舊版無狀態 shuffled_label_placebo 若遭誤傳口徑不匹配的 real_net_by_period 應直接拒絕，不得吐出假顯著 p 值
+    from holdings.stat_guard import shuffled_label_placebo
+
+    r_id = sl2.simulate_monthly_feasible(p_id, sch_id, [[("A", 0.12)]] * 4)
+    uni_id = [sl2.fresh_entry_returns(p_id, ["A"], a["ei"], b["ei"]) for a, b in itertools.pairwise(sch_id)]
+    try:
+        shuffled_label_placebo(
+            [["A"]] * 4, uni_id, weights_by_period=[{"A": 0.12}] * 4,
+            cost_pct_by_period=r_id["cost_pct"], real_net_by_period=r_id["net"], n_perm=50,
+        )
+    except ValueError as e:
+        assert "口徑不一致" in str(e)
+    else:
+        raise AssertionError("單標籤口徑不一致的 real_net_by_period 必須被拒絕")
+    print("[PASS] 2. 成交可行性：漲停買不到留現金、已持有不需成交、跌停順延、自融資縮小、停損隔日成交、對等置換恆等性")
 
 
 def test_3_bench_fallback_and_timing() -> None:
@@ -391,8 +426,21 @@ def test_5_engine_equivalence_and_etf() -> None:
         for i in range(m0, n_m):
             assert (a["net"][i] is None) == (b["net"][i] is None)
             if a["net"][i] is not None:
-                assert abs(a["net"][i] - b["net"][i]) < 2e-4 and abs(a["cost_pct"][i] - b["cost_pct"][i]) < 2e-5, (s, i)
+                # 滿倉換股時 feasible 口徑會預扣買賣費用再縮放買單（不超買手續費），與舊口徑僅存在極小自融資縮放差
+                assert abs(a["net"][i] - b["net"][i]) < 0.06 and abs(a["cost_pct"][i] - b["cost_pct"][i]) < 0.002, (s, i)
         assert b["feasibility"]["blocked_up"] == 0 and b["feasibility"]["deferred_sells"] == 0
+    # 零費率時沒有自融資費用縮放差，兩套模擬在無漲跌停下逐期逐位完全等價
+    old_buy, old_sell = sl2.BUY_COST_PCT, sl2.SELL_COST_PCT
+    sl2.BUY_COST_PCT, sl2.SELL_COST_PCT = 0.0, 0.0
+    try:
+        w0 = prep["weights"]["all"]["M10m_tw_revenue_high_monthly"][1.0]
+        a0 = sl2.simulate_monthly(panel, sched, w0)
+        b0 = sl2.simulate_monthly_feasible(panel, sched, w0)
+        for i in range(m0, n_m):
+            if a0["net"][i] is not None:
+                assert abs(a0["net"][i] - b0["net"][i]) < 2e-4 and b0["cost_pct"][i] == 0.0, i
+    finally:
+        sl2.BUY_COST_PCT, sl2.SELL_COST_PCT = old_buy, old_sell
     # ETF：原母體含 0050，新母體沒有任何 00 開頭的代號；目標權重也沒有
     assert any("0050" in prep["codes"]["all"][i] for i in range(m0, n_m))
     for i in range(m0, n_m):

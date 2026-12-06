@@ -50,7 +50,6 @@ from .stat_guard import (
     pbo_cscv,
     romano_wolf_stepm,
     sample_moments,
-    shuffled_label_placebo,
 )
 from .store import Store
 from .trial_ledger import (
@@ -589,11 +588,12 @@ def run_round21(
                         "blocked_switches": tm["blocked_switches"], "latest_signal_hold": tm.get("latest_signal")})
         else:
             sim = mx["sims"][s][1.0]
-            targets = [dict(w) if w is not None else {} for w in w_fx[base][1.0]]
-            uni = mx["uni_stop"] if meta["stop_pct"] else mx["uni"]
-            placebo = sl2._placebo_brief(shuffled_label_placebo(
-                [list(t) for t in targets[ms]], uni[ms], weights_by_period=targets[ms], bench_by_period=bench[ms],
-                cost_pct_by_period=sim["cost_pct"][ms], n_perm=n_perm, real_net_by_period=sim["net"][ms]))
+            targets = [dict(w) if w is not None else None for w in w_fx[base][1.0]]
+            sched_ms = mx["sched"][m0 : n_m + 1]
+            codes_ms = prep["codes"]["no_etf"][ms]
+            placebo = sl2._placebo_brief(sl2.feasible_shuffled_label_placebo(
+                mx["panel"], sched_ms, targets[ms], codes_ms,
+                bench_by_period=bench[ms], stop_pct=meta["stop_pct"], n_perm=n_perm))
             cons_stats = sl2.period_stats(sim["cons"][ms], bench[ms], per_year=12.0)
             held = [n for n, v in zip(sim["n_held"][ms], sim["net"][ms], strict=True) if v is not None]
             fz = sim["feasibility"]

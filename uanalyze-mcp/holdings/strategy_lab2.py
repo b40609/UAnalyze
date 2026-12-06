@@ -48,8 +48,10 @@ import datetime as dt
 import hashlib
 import json
 import math
+import random
 import statistics
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +75,7 @@ from .stat_guard import (
     mcpt_return_permutation,
     min_track_record_length,
     pbo_cscv,
+    quantile_r7,
     romano_wolf_stepm,
     sample_moments,
     shuffled_label_placebo,
@@ -925,13 +928,17 @@ def feasible_period(panel: DailyPanel, ei: int, xi: int, prev_end: dict[str, flo
             else:
                 pend[c] = held - tgt
                 deferred.append((c, held - tgt, st))
-    cash = 1.0 - sum(keep.values()) - sum(pend.values())
+    sell_rate = SELL_COST_PCT / 100.0
+    buy_rate = BUY_COST_PCT / 100.0
+    cash_available = max(0.0, 1.0 - sum(keep.values()) - sum(pend.values()) - sell_rate * sells_now)
+    max_affordable_buy = cash_available / (1.0 + buy_rate)
     need = sum(want.values())
-    scale = 1.0 if need <= cash + 1e-9 else max(0.0, cash) / need
+    scale = 1.0 if (need <= 1e-12 or need <= max_affordable_buy + 1e-12) else max_affordable_buy / need
     buys = 0.0
     for c, b in want.items():
         keep[c] = keep.get(c, 0.0) + b * scale
         buys += b * scale
+    cash_after_entry = max(0.0, cash_available - buys * (1.0 + buy_rate))
     lots: list[dict[str, Any]] = []
     for c, w in keep.items():
         if w > 1e-12:
@@ -943,7 +950,7 @@ def feasible_period(panel: DailyPanel, ei: int, xi: int, prev_end: dict[str, flo
     gross = sum(lt["w"] * lt["ret"] for lt in lots)
     mid_sells = sum(lt["w"] * (1.0 + lt["ret"]) for lt in lots if lt["sold"])
     c_pct = BUY_COST_PCT * buys + SELL_COST_PCT * (sells_now + mid_sells)
-    nav_end = 1.0 + gross
+    nav_end = 1.0 + gross - c_pct / 100.0
     end_w: dict[str, float] = {}
     if nav_end > 0:
         for lt in lots:
@@ -956,7 +963,11 @@ def feasible_period(panel: DailyPanel, ei: int, xi: int, prev_end: dict[str, flo
         "gross_pct": gross * 100.0, "cost_pct": c_pct, "net_pct": gross * 100.0 - c_pct,
         "cons_pct": gross * 100.0 - DEFAULT_ROUNDTRIP_COST_PCT * sum(start_w.values()),
         "start_weights": start_w, "end_weights": end_w, "buys": buys, "sells_now": sells_now, "mid_sells": mid_sells,
-        "blocked": blocked, "deferred": deferred, "scaled": scale < 1.0, "lots": lots,
+        "cash_after_entry": cash_after_entry,
+        "blocked": blocked, "deferred": deferred,
+        "scaled": need > cash_available + 1e-12,
+        "fee_scaled": scale < 1.0 - 1e-12,
+        "lots": lots,
         "n_buy_orders": len(want) + len(blocked),
         "n_stop": sum(1 for lt in lots if lt["why"] == "stop"),
         "n_stop_unsold": sum(1 for lt in lots if lt["trig_day"] is not None and not lt["sold"]),
@@ -1029,6 +1040,121 @@ def fresh_entry_returns(panel: DailyPanel, codes: list[str], ei: int, xi: int, *
             continue
         out[c] = _lot_path(panel, c, ei, xi, stop_pct=stop_pct, pending=False, final=True)["ret"] * 100.0
     return out
+
+
+def feasible_shuffled_label_placebo(
+    panel: DailyPanel,
+    sched: list[dict[str, Any]],
+    targets_by_period: Sequence[dict[str, float] | None],
+    universe_codes_by_period: Sequence[Sequence[str]],
+    *,
+    bench_by_period: Sequence[float | None] | None = None,
+    stop_pct: float | None = None,
+    n_perm: int = 200,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """成交可行性口徑的對等標籤置換安慰劑：真策略與每次置換共用同一套 simulate_monthly_feasible 規則。
+
+    保留相鄰期別的延續持倉映射（carry-over bijection）：若真策略連續持有同一檔，置換組在該替代標的仍在當期母體內時
+    亦延續持有同一檔，確保真組與置換組具備對等的換手結構、既有持倉免漲停擋單、跌停順延與費用計算。
+    當每期母體只有唯一標籤（或全選）時，所有置換皆與原策略完全同路徑，尾端機率恆等於 1.0。
+    """
+    n_p = len(targets_by_period)
+    if len(sched) != n_p + 1:
+        raise ValueError("sched 長度必須等於 targets_by_period 長度加 1。")
+    if len(universe_codes_by_period) != n_p:
+        raise ValueError("universe_codes_by_period 與 targets_by_period 期數必須相同。")
+    if int(n_perm) < 20:
+        raise ValueError("n_perm 至少 20。")
+    if bench_by_period is not None and len(bench_by_period) != n_p:
+        raise ValueError("bench_by_period 長度須與期數相同。")
+
+    real_weights: list[list[tuple[str, float]] | None] = [
+        sorted((str(c), float(w)) for c, w in t.items() if float(w) > 0) if t is not None else None
+        for t in targets_by_period
+    ]
+    real_sim = simulate_monthly_feasible(panel, sched, real_weights, stop_pct=stop_pct)
+    real_net = real_sim["net"]
+    use = [
+        i for i in range(n_p)
+        if real_net[i] is not None and (bench_by_period is None or bench_by_period[i] is not None)
+    ]
+    if len(use) < 3:
+        return {"n_periods": len(use), "p_value": None, "note": "有效期數不足 3 期，未檢定。"}
+
+    pools: list[list[str]] = []
+    pool_sets: list[set[str]] = []
+    for i in range(n_p):
+        t = targets_by_period[i] or {}
+        p_set = {str(c) for c in universe_codes_by_period[i]} | {str(c) for c, w in t.items() if float(w) > 0}
+        pools.append(sorted(p_set))
+        pool_sets.append(p_set)
+
+    real_excess = [
+        float(real_net[i]) - (float(bench_by_period[i]) if bench_by_period is not None else 0.0)  # type: ignore[arg-type]
+        for i in use
+    ]
+    real_mean = sum(real_excess) / len(real_excess)
+
+    rng = random.Random(seed)
+    placebo_means: list[float] = []
+    placebo_series: list[list[float]] = []
+    ge = 0
+    for _ in range(int(n_perm)):
+        prev_map: dict[str, str] = {}
+        perm_weights: list[list[tuple[str, float]] | None] = []
+        for i in range(n_p):
+            t_raw = targets_by_period[i]
+            if t_raw is None:
+                perm_weights.append(None)
+                prev_map = {}
+                continue
+            t_items = [(str(c), float(w)) for c, w in sorted(t_raw.items()) if float(w) > 0]
+            if not t_items:
+                perm_weights.append([])
+                prev_map = {}
+                continue
+            cur_map: dict[str, str] = {}
+            used_codes: set[str] = set()
+            new_keys: list[str] = []
+            for c, _w in t_items:
+                prev_target = prev_map.get(c)
+                if prev_target is not None and prev_target in pool_sets[i] and prev_target not in used_codes:
+                    cur_map[c] = prev_target
+                    used_codes.add(prev_target)
+                else:
+                    new_keys.append(c)
+            avail = [u for u in pools[i] if u not in used_codes]
+            drawn = rng.sample(avail, len(new_keys)) if len(avail) >= len(new_keys) else rng.sample(pools[i], len(new_keys))
+            for c, d_code in zip(new_keys, drawn, strict=True):
+                cur_map[c] = d_code
+            perm_weights.append([(cur_map[c], w) for c, w in t_items])
+            prev_map = cur_map
+        p_sim = simulate_monthly_feasible(panel, sched, perm_weights, stop_pct=stop_pct)
+        p_net = p_sim["net"]
+        s = [
+            (float(p_net[i]) if p_net[i] is not None else 0.0)
+            - (float(bench_by_period[i]) if bench_by_period is not None else 0.0)  # type: ignore[arg-type]
+            for i in use
+        ]
+        mval = sum(s) / len(s)
+        placebo_means.append(mval)
+        placebo_series.append(s)
+        if mval >= real_mean - 1e-12:
+            ge += 1
+
+    p = (1 + ge) / (int(n_perm) + 1)
+    return {
+        "n_periods": len(use),
+        "n_perm": int(n_perm),
+        "basis": "excess_vs_bench" if bench_by_period is not None else "absolute_net",
+        "method": "成交可行性對等標籤置換（延續持倉映射＋同成交與費用規則）",
+        "real_mean_pct": round(real_mean, 4),
+        "placebo_mean_pct": round(sum(placebo_means) / len(placebo_means), 4),
+        "placebo_p95_pct": round(quantile_r7(placebo_means, 0.95) or 0.0, 4),
+        "p_value": round(p, 5),
+        "placebo_series": placebo_series,
+    }
 
 
 def bench_series(panel: DailyPanel, sched: list[dict[str, Any]], code: str, *, fallback: bool = False
@@ -1827,7 +1953,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["MONTHLY_META", "PREREG_CRITERIA", "bench_series", "feasible_period", "live_context_monthly",
+__all__ = ["MONTHLY_META", "PREREG_CRITERIA", "bench_series", "feasible_period", "feasible_shuffled_label_placebo", "live_context_monthly",
            "live_picks_monthly", "monthly_prepare", "params_hash", "register_round2", "run_round2",
            "simulate_monthly_feasible", "timing_window_pct"]
 

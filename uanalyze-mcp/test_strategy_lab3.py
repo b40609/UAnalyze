@@ -169,7 +169,21 @@ def test_3_synthetic_lev2_and_rf() -> None:
     assert cbc.annual_pct("2001-01-01") == cbc.table["2003-01"] and cbc.annual_pct("2031-05-05") == cbc.table[cbc.months[-1]]
     assert _close(cbc.daily_frac("2014-04-11", "2014-04-14"), 0.0088 * 3 / 365.0)
     assert "rf_tw_1m_deposit.csv" in s3.CODE_FILES and "cbc.gov.tw" in s3.RF_SOURCE
-    print("[PASS] 3. 合成正 2 公式（含日曆天數）、追蹤差異、無風險利率資料檔")
+    # 12-06 審查回歸：正 2 缺一天造成跨日配對，不得計入單日樣本（62 天缺 1 天 → 僅 59 組真正相鄰單日，未滿 60 天拒報）
+    days_62 = t21._weekdays("2026-01-01", 62)
+    b62 = [100.0 * (1.0 + 0.002 * i + 0.001 * (i % 2)) for i in range(62)]
+    a62 = [None if i == 20 else 100.0 * (1.0 + 0.004 * i + 0.001 * (i % 2)) for i in range(62)]
+    tr_gap = s3.tracking_report(t21._panel(days_62, {"0050": b62, "00631L": a62}), s3.RiskFree.constant(0.0))
+    assert tr_gap["ready"] is False and tr_gap["n_days"] == 59 and tr_gap["skipped_gap_pairs"] == 1, tr_gap
+    # 12-07 R3 回歸：130 天缺 1 天時，日頻統計排除跨日缺口（n_days=127, skipped=1），但年度表 by_year 須與全期報酬口徑一致
+    days_130 = t21._weekdays("2026-01-02", 130)
+    b130 = [100.0 * (1.001 ** i) for i in range(130)]
+    a130 = [None if i == 40 else (100.0 * (1.002 ** i) * (1.03 if i > 40 else 1.0)) for i in range(130)]
+    tr_130 = s3.tracking_report(t21._panel(days_130, {"0050": b130, "00631L": a130}), s3.RiskFree.constant(0.0))
+    full_ret_pct = round((a130[-1] / a130[0] - 1.0) * 100.0, 1)  # type: ignore[operator]
+    assert tr_130["ready"] is True and tr_130["n_days"] == 127 and tr_130["skipped_gap_pairs"] == 1, tr_130
+    assert abs(tr_130["by_year"][0]["actual_pct"] - full_ret_pct) <= 0.1, (tr_130["by_year"], full_ret_pct)
+    print("[PASS] 3. 合成正 2 公式（含日曆天數）、追蹤差異（嚴格排除跨日缺口）、無風險利率資料檔")
 
 
 def test_4_newey_west_and_holm() -> None:
@@ -284,7 +298,22 @@ def test_6_prereg_write_once() -> None:
         finally:
             s3.MIX_SLEEVE_W = old
         assert tl_mod.summarize_trials(path=ledger)["chain_ok"] is True
-    print("[PASS] 6. 事前登記只寫一次（同內容不重複、內容不同拒絕、雜湊不符拒絕執行）")
+        # 12-06 審查回歸：帳本含壞 JSON 或偽造雜湊鏈時，holdout_registration_state 與 register_holdout 一律拒絕
+        bad_ledger = Path(td) / "bad_ledger.jsonl"
+        doc_now = s3.holdout_prereg_document()
+        forged_entry = {
+            "kind": sl2.PREREG_KIND,
+            "strategy_id": s3._prereg_sid(),
+            "param_hash": tl_mod.params_hash({"prereg_hash": doc_now["prereg_hash"]}),
+            "prev_hash": "broken",
+            "hash": "broken",
+        }
+        bad_ledger.write_text(json.dumps(forged_entry) + "\n{bad_json\n", encoding="utf-8")
+        st_bad = s3.holdout_registration_state(bad_ledger, prereg_dir=pdir)
+        assert st_bad["chain_ok"] is False and st_bad["matches_current_code"] is False and st_bad["ledger_errors"], st_bad
+        reg_bad = s3.register_holdout(trial_ledger=bad_ledger, data_fingerprint="fp", prereg_dir=pdir)
+        assert reg_bad["registered"] is False and reg_bad["chain_ok"] is False, reg_bad
+    print("[PASS] 6. 事前登記只寫一次（同內容不重複、內容不同拒絕、斷鏈壞檔拒絕、雜湊不符拒絕執行）")
 
 
 RELAXED_GATE = {
@@ -361,6 +390,42 @@ def test_7_gate_refuses() -> None:
         assert "保留期" in str(e)
     else:
         raise AssertionError("holdout=False 不可以算到 2014-04 以前")
+    # 12-06 審查回歸：未經 run_holdout 授權直接呼叫 build_core(..., holdout=True) 必須拒絕
+    try:
+        s3.build_core(st, starts={s3.FX_ORDER[4]: "2018-06"}, end_label="2021-12", holdout=True, rf=s3.RiskFree.constant(1.0), log=QUIET)
+    except PermissionError as e:
+        assert "run_holdout" in str(e)
+    else:
+        raise AssertionError("未經授權不可直接呼叫 build_core(..., holdout=True)")
+    # 12-06／12-07 審查回歸：資料閘門不可將係數 0 計入除權息覆蓋，亦必須比對正式庫 trading_calendar 攔截短空窗漏日
+    import sqlite3
+    from types import SimpleNamespace
+    mem_db = sqlite3.connect(":memory:")
+    mem_db.executescript(
+        "CREATE TABLE market_quotes(date TEXT, market TEXT, code TEXT, close REAL);"
+        "CREATE TABLE crash_adj(date TEXT, code TEXT, src TEXT, kind TEXT, factor REAL);"
+        "CREATE TABLE revenue(date TEXT, yoy REAL);"
+        "CREATE TABLE trading_calendar(date TEXT PRIMARY KEY, weekday INTEGER, src TEXT, fetched_at TEXT);"
+        "INSERT INTO trading_calendar VALUES "
+        "('2013-01-02', 2, 'twse', '2026-11-29'), ('2013-01-03', 3, 'twse', '2026-11-29'), ('2013-01-04', 4, 'twse', '2026-11-29');"
+        "INSERT INTO market_quotes SELECT date, 'sii', '0050', 100 FROM trading_calendar WHERE date != '2013-01-03';"
+        "INSERT INTO market_quotes SELECT date, 'otc', '1234', 100 FROM trading_calendar WHERE date != '2013-01-03';"
+        "INSERT INTO crash_adj VALUES ('2013-01-04', '0050', 'twse', 'ex', 0), ('2013-01-04', '1234', 'tpex', 'ex', 0);"
+        "INSERT INTO revenue VALUES ('2013-01', 12);"
+    )
+    tiny_spec = dict(
+        s3.GATE_SPEC,
+        quotes_from_max="2013-01-02", window_first_month="2013-01", window_last_month="2013-01",
+        full_years=(2013, 2013), min_trading_days_per_year=2, max_gap_calendar_days=16,
+        min_sii_codes_per_month=1, min_otc_codes_per_month=1, otc_first_month="2013-01",
+        sii_ex_years=(2013, 2013), otc_ex_years=(2013, 2013), min_sii_ex_per_year=1, min_otc_ex_per_year=1,
+        bench_ex_years=(2013, 2013), revenue_from_max="2013-01", revenue_to="2013-01",
+        min_revenue_codes_per_month=1, revenue_yoy_share_min=1.0, min_delisted_codes=0,
+    )
+    g_bad = s3.data_gate(SimpleNamespace(db=mem_db), spec=tiny_spec, deep=True, jumps=[])  # type: ignore[arg-type]
+    bad_ids = {c["id"] for c in g_bad["checks"] if not c["ok"]}
+    assert g_bad["ok"] is False and {"g3b_calendar_days_complete", "g6_bench_coverage", "g7_sii_exright", "g8_otc_exright", "g9_bench_exright"} <= bad_ids, bad_ids
+    mem_db.close()
     # 估計補齊日：只看最早日期與排程上限
     eta = s3.backfill_eta(st, today=dt.date(2026, 11, 29))
     assert eta["market_quotes_first"] == "2016-01-04" and eta["nights_needed"] == math.ceil(eta["weekdays_remaining"] / eta["nightly_weekday_cap"])
