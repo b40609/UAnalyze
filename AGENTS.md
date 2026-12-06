@@ -55,7 +55,7 @@
 >
 > **新舊工具收斂規則**：早期 v1～v3 工具（如 `uanalyze_screener`、`uanalyze_peer_matrix`、`uanalyze_generate_decision_report`）已在 `bridge.py` 自動轉接至 5.0 全市場引擎以維持向下相容；新研究任務一律直接使用上表右側之 `5.0 / 5.5` 主力工具與模組。
 >
-> **保留期登記鎖檔（2026-11-29 起，到 `python -X utf8 -m holdings.strategy_lab3 --holdout` 真正跑完為止）**：第 3 輪 2014 年前保留期事前登記（輪次 `r3_holdout_20261129`，雜湊 `358ac429…`）鎖住 `uanalyze-mcp/holdings/` 下 7 個檔的內容雜湊：`strategy_lab.py`、`strategy_lab2.py`、`strategy_lab21.py`、`strategy_lab3.py`、`stat_guard.py`、`factor_lab.py`、`rf_tw_1m_deposit.csv`。改到任何一個，`--holdout` 會因登記不符拒跑。非改不可時，先確認保留期還沒算過，再開新輪次重新登記；不得改寫舊登記，也不得在登記前計算保留期報酬。用 `python -X utf8 -m holdings.strategy_lab3 --gate` 只看資料閘門，不受影響。
+> **保留期登記鎖檔（2026-12-07 v2 起，到 `python -X utf8 -m holdings.strategy_lab3 --holdout` 真正跑完為止）**：第 3 輪 2014 年前保留期事前登記現行輪次 `r3_holdout_v2_20261207`（雜湊 `64dd8652ae5c…`，對應程式提交 `5726717`；前輪 `r3_holdout_20261129`／`358ac429…` 未開箱且保留於帳本與檔案供稽核）鎖住 `uanalyze-mcp/holdings/` 下 7 個檔的內容雜湊：`strategy_lab.py`、`strategy_lab2.py`、`strategy_lab21.py`、`strategy_lab3.py`、`stat_guard.py`、`factor_lab.py`、`rf_tw_1m_deposit.csv`。改到任何一個，`--holdout` 會因登記不符拒跑。非改不可時，先確認保留期還沒算過，再開新輪次重新登記；不得改寫舊登記，也不得在登記前計算保留期報酬。用 `python -X utf8 -m holdings.strategy_lab3 --gate` 只看資料閘門，不受影響。
 
 ---
 
