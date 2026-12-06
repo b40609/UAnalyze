@@ -1965,19 +1965,36 @@ function renderUsEventsTab() {
       const da = tr.discipline_audit || {};
       const trNotes = [
         ...(tr.unmatched_prior_sells || []).map(u => `${u.code} ${u.name || ''} ${u.sell_date} 賣出 ${Number(u.unmatched_shares || 0).toLocaleString()} 股未配對：${u.note || ''}`),
-        ...(tr.open_positions || []).filter(o => o.share_count_note).map(o => `${o.code} ${o.name || ''} 未平倉 ${Number(o.shares || 0).toLocaleString()} 股：${o.share_count_note}`),
+        ...(tr.open_positions || []).filter(o => o.share_count_note).map(o => {
+          const shLabel = (o.reconciliation_required || o.shares == null)
+            ? `待券商對帳（未調整原始差額 ${Number(o.unadjusted_shares || 0).toLocaleString()} 股）`
+            : `${Number(o.shares).toLocaleString()} 股`;
+          return `${o.code} ${o.name || ''} 未平倉 ${shLabel}：${o.share_count_note}`;
+        }),
         ...(tr.limitations || []),
       ];
-      const lotRows = (tr.closed_lots || []).slice(0, 30).map(l => `
+      const lotRows = (tr.closed_lots || []).slice(0, 30).map(l => {
+        const needRec = Boolean(l.reconciliation_required || l.net_pnl_twd == null);
+        const corpSub = l.corp_actions_count
+          ? `<div class="muted" style="font-size:12px">期間有 ${Number(l.corp_actions_count)} 次公司事件，含權息報酬約 ${fmt(l.est_total_ret_pct, '%', true)}${needRec ? '（減資股數與退還款待券商對帳）' : ''}</div>`
+          : '';
+        const pnlCell = needRec
+          ? `<span class="badge warn">待券商對帳</span>`
+          : `<span class="priv-mask">${Number(l.net_pnl_twd).toLocaleString()}</span>`;
+        const retCell = needRec
+          ? `<span class="muted">待對帳</span>`
+          : `<b>${fmt(l.ret_pct, '%', true)}</b>`;
+        return `
         <tr>
-          <td class="left"><b>${esc(l.code)}</b> ${esc(l.name)}${l.corp_actions_count ? `<div class="muted" style="font-size:12px">期間有 ${Number(l.corp_actions_count)} 次公司事件，含權息報酬約 ${fmt(l.est_total_ret_pct, '%', true)}</div>` : ''}</td>
+          <td class="left"><b>${esc(l.code)}</b> ${esc(l.name)}${corpSub}</td>
           <td class="num">${esc(l.entry_date)}</td>
           <td class="num">${esc(l.exit_date)}</td>
           <td class="num">${l.holding_days}天</td>
-          <td class="num"><span class="priv-mask">${Number(l.net_pnl_twd || 0).toLocaleString()}</span></td>
-          <td class="num ${clsNum(l.ret_pct)}"><b>${fmt(l.ret_pct, '%', true)}</b></td>
+          <td class="num">${pnlCell}</td>
+          <td class="num ${needRec ? '' : clsNum(l.ret_pct)}">${retCell}</td>
           <td class="left"><span class="badge ${l.has_thesis ? 'ok' : 'warn'}">${l.has_thesis ? '有論點紀錄' : '計畫外交易'}</span></td>
-        </tr>`).join('');
+        </tr>`;
+      }).join('');
       trBody = `
         <div class="grid-4" style="margin:10px 0">
           <div class="kpi"><div class="k-l">已實現淨損益（含費稅）</div><div class="k-v ${clsNum(sm.realized_net_pnl_twd)}"><span class="priv-mask">${Number(sm.realized_net_pnl_twd || 0).toLocaleString()}</span> 元</div><div class="k-s">勝率 ${fmt(sm.win_rate_pct, '%')} ｜ 賺賠比 ${fmt(sm.profit_factor)}</div></div>

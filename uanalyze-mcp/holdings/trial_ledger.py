@@ -15,11 +15,13 @@
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,41 @@ GENESIS_HASH = "0" * 64
 TAMPERED_TRIAL_MULTIPLIER = 10
 
 _LOCK = threading.Lock()
+_LOCK_TIMEOUT_S = 30.0
+
+
+@contextlib.contextmanager
+def _ledger_lock(path: Path):
+    """同時以執行緒鎖與跨程序檔案排他鎖保護讀尾列、去重與追加，防止工作檯與 CLI 並行寫斷雜湊鏈。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    with _LOCK, lock_path.open("a+b") as lfh:
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + _LOCK_TIMEOUT_S
+            while True:
+                try:
+                    lfh.seek(0)
+                    msvcrt.locking(lfh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"等待試驗帳本跨程序鎖逾時（{_LOCK_TIMEOUT_S}s）：{lock_path}") from None
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                lfh.seek(0)
+                msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 def default_ledger_path() -> Path:
@@ -98,7 +135,7 @@ def record_trial(
 ) -> dict[str, Any]:
     """追加一筆試驗紀錄並回傳該筆（含 param_hash 與鏈雜湊）。"""
     p = Path(path) if path is not None else default_ledger_path()
-    with _LOCK:
+    with _ledger_lock(p):
         entries, _ = _read_entries(p)
         prev = str(entries[-1].get("hash") or GENESIS_HASH) if entries else GENESIS_HASH
         body = {
@@ -110,9 +147,9 @@ def record_trial(
             "prev_hash": prev,
         }
         entry = {**body, "hash": _entry_hash(body)}
-        p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as fh:
             fh.write(_canonical(entry) + "\n")
+            fh.flush()
     return entry
 
 
@@ -131,7 +168,7 @@ def record_trials_once(
     p = Path(path) if path is not None else default_ledger_path()
     ts = (now or dt.datetime.now()).isoformat(timespec="seconds")
     added = skipped = 0
-    with _LOCK:
+    with _ledger_lock(p):
         entries, _ = _read_entries(p)
         seen = {(str(e.get("kind")), str(e.get("strategy_id")), str(e.get("param_hash"))) for e in entries}
         prev = str(entries[-1].get("hash") or GENESIS_HASH) if entries else GENESIS_HASH
@@ -156,9 +193,9 @@ def record_trials_once(
             seen.add(key)
             added += 1
         if lines:
-            p.parent.mkdir(parents=True, exist_ok=True)
             with p.open("a", encoding="utf-8") as fh:
                 fh.write("\n".join(lines) + "\n")
+                fh.flush()
     return {"added": added, "skipped_existing": skipped}
 
 

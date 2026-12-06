@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -64,7 +65,7 @@ SNAPSHOT_TTL = 12 * 3600
 # 單次讀取逾時、伺服器中途斷線與上游／Cloudflare 暫時性 5xx（如 525 SSL 握手失敗、502/503/504）的有限次退避重試。
 # 4xx（含 403、429）一律不重試；MOPS 連線被重設（WinError 10054）視為限流訊號，不重試，照紅線停手。
 RETRY_DELAYS = (2.0, 5.0)
-RETRYABLE_ERRORS = (TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected,
+RETRYABLE_ERRORS = (TimeoutError, socket.gaierror, http.client.IncompleteRead, http.client.RemoteDisconnected,
                     ConnectionResetError, ConnectionAbortedError)
 RETRYABLE_HTTP_CODES = frozenset({500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526})
 NO_RESET_RETRY_HOSTS = {"mopsov.twse.com.tw"}

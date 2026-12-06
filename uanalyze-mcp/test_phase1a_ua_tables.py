@@ -392,6 +392,24 @@ class TestPhase1aUATables(unittest.TestCase):
             "瞭解目前處於高速成長期中段，谷底已遠。", rating_type="IndexRating"))
         self.assertEqual(nav2["nav_class"], "長期成長 75")
         self.assertEqual(nav2["cycle_stage"], "高速成長期中段")
+        # 含「僅、只有、僅有」等限制副詞時不得切掉首字或殘留副詞（12-03 實盤 2023/2327/8039 案例回歸）
+        nav_2327 = ua_tables.parse_nav_classification(_guides(
+            "此股被評為景氣循環股80分，而評分結果顯示長期成長僅50分。",
+            "目前處於復甦初段。"))
+        self.assertEqual(nav_2327["nav_class"], "景氣循環 80、長期成長 50")
+        self.assertEqual(nav_2327["nav_scores"], {"景氣循環": 80, "長期成長": 50})
+        nav_8039 = ua_tables.parse_nav_classification(_guides(
+            "評分結果顯示長期成長僅 40 分，尚未顯著轉強。",
+            "目前處於盤整期。"))
+        self.assertEqual(nav_8039["nav_class"], "長期成長 40")
+        nav_2023 = ua_tables.parse_nav_classification(_guides(
+            "看股票分類套件，長期成長只有 42 分。",
+            "目前處於谷底盤整。"))
+        self.assertEqual(nav_2023["nav_class"], "長期成長 42")
+        nav_short = ua_tables.parse_nav_classification(_guides(
+            "此股成長股只有 42 分、長期成長屬性評分僅有 38 分，位於歷史 80 分位。",
+            "目前處於谷底。"))
+        self.assertEqual(nav_short["nav_class"], "成長 42、長期成長 38")
         # 沒有分類步驟、空回應都回 None，不會寫入假分類
         self.assertIsNone(ua_tables.parse_nav_classification(_guides("營收成長20%。", "無週期資訊。", rating_type="aiChat")))
         self.assertIsNone(ua_tables.parse_nav_classification(None))

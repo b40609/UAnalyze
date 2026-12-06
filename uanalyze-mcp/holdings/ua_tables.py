@@ -283,22 +283,40 @@ def parse_high_rankings(body: dict[str, Any], *, label: str = "120High", strict:
 # 「被評為景氣循環股70分、轉機股62分」或「評分結果顯示長期成長屬性75分」；
 # 「循環週期」步驟（single_type == "KeyIndicator"）會寫「目前處於復甦中段」。
 # 只抽出分類名稱、分數與循環位置的短語，不轉存說明全文。
-_NAV_SCORE_RE = re.compile(r"([一-鿿]{2,6}?)(?:股|屬性|型)?\s*(\d{1,3})\s*分(?![位鐘之數])")
+_NAV_TRAIL_WORDS = (
+    r"(?:股票|股|屬性|類型|型|類)"
+    r"|(?:分數|得分|評分)"
+    r"|(?:僅有|只有|只得|僅得|僅為|只為|僅達|只達|高達|約為|約有|僅|只|達|約|為|有|得|獲|拿)"
+)
+_NAV_SCORE_RE = re.compile(
+    rf"([一-鿿]{{2,8}}?)(?:{_NAV_TRAIL_WORDS})*[\s:：]*(\d{{1,3}})\s*分(?![位鐘之數])"
+)
+_NAV_TRAIL_RE = re.compile(rf"(?:{_NAV_TRAIL_WORDS})+$")
 _NAV_CLASS_ROOTS = ("成長", "循環", "轉機", "資產", "股息", "配息", "收息", "價值", "防禦", "穩定", "穩健", "定存")
 # 已知分類名稱（優分析分類套件與林區六類）；擷取到的字串以「結尾」比對，避免把「被評為」之類前綴算進名稱
 _NAV_KNOWN = ("長期成長", "景氣循環", "穩定成長", "緩慢成長", "快速成長", "高速成長", "穩健成長", "資產價值",
               "高股息", "穩定配息", "轉機", "資產", "價值", "防禦", "定存")
-_NAV_FILLER = set("被評為是顯示屬於的與及和且或其列偏")
+_NAV_FILLER = set("被評為是顯示屬於的與及和且或其列偏而但惟雖在於對則卻")
+_NAV_LEAD_RE = re.compile(
+    r"^(?:此股|該股|本股|個股|公司|目前|另外|此外|同時|反觀|至於|結果|評分|套件|指標)+"
+)
 
 
 def _nav_name(raw: str) -> str | None:
-    raw = re.sub(r"(股|屬性|型)$", "", raw)
+    raw = _NAV_TRAIL_RE.sub("", raw.strip())
     for name in _NAV_KNOWN:
         if raw.endswith(name):
             return name
     t = raw
-    while len(t) > 2 and (len(t) > 4 or t[0] in _NAV_FILLER):
-        t = t[1:]
+    while len(t) > 2:
+        t2 = _NAV_LEAD_RE.sub("", t)
+        if t2 != t and len(t2) >= 2:
+            t = t2
+            continue
+        if len(t) > 4 or t[0] in _NAV_FILLER:
+            t = t[1:]
+            continue
+        break
     return t if any(root in t for root in _NAV_CLASS_ROOTS) else None
 
 

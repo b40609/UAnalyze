@@ -662,6 +662,8 @@ def _validate_lots_comparability(
             currencies.add(curr)
         else:
             unknown_curr += 1
+        if lot.get("reconciliation_required"):
+            return False, f"第 {idx + 1} 筆平倉紀錄（{lot.get('code') or '未知'}）含減資待券商對帳，依 fail-closed 原則不認證統計優勢", []
         pnl_v = lot.get("net_pnl_twd") if lot.get("net_pnl_twd") is not None else lot.get("pnl")
         if pnl_v is None or isinstance(pnl_v, bool) or not isinstance(pnl_v, (int, float)) or not math.isfinite(float(pnl_v)):
             return False, f"第 {idx + 1} 筆平倉紀錄缺少有限損益數值，依 fail-closed 原則拒算", []
@@ -1356,6 +1358,15 @@ def analyze_trade_records(
             if ev_k in ("ex", "capred") and d_from < ev_d <= (d_to or "9999-12-31")
         )
 
+    def _has_capred_event(code_k: str, d_from: str | None, d_to: str | None) -> bool:
+        """區間 (d_from, d_to] 內是否發生減資（公開價格還原係數無法區分彌補虧損減資與現金減資退還股款）。"""
+        if not d_from:
+            return False
+        return any(
+            ev_k == "capred" and d_from < ev_d <= (d_to or "9999-12-31")
+            for ev_d, ev_k, _ in all_corp_events.get(code_k, [])
+        )
+
     short_excluded: list[dict[str, Any]] = []
     for rec in records:
         if rec["side"] not in ("BUY", "SELL"):
@@ -1405,13 +1416,16 @@ def analyze_trade_records(
                 hold_days = max(0, (dt.date.fromisoformat(d_iso) - dt.date.fromisoformat(lot["date"])).days)
                 ex_cap_mult = 1.0
                 corp_cnt = 0
+                has_capred = False
                 for ev_d, ev_k, ev_f in all_corp_events.get(code, []):
                     if lot["date"] < ev_d <= d_iso:
                         corp_cnt += 1
+                        if ev_k == "capred":
+                            has_capred = True
                         if ev_k not in ("etf_split", "par_split"):
                             ex_cap_mult *= ev_f
                 est_tot_ret = ((unit_net_proceeds * ex_cap_mult / lot["unit_cost"]) - 1.0) * 100.0 if lot["unit_cost"] > 0 else ret_pct
-                closed_lots.append({
+                lot_item: dict[str, Any] = {
                     "code": code,
                     "name": nm or lot.get("name") or "",
                     "entry_date": lot["date"],
@@ -1420,13 +1434,20 @@ def analyze_trade_records(
                     "shares": round(matched, 2),
                     "entry_price": round(lot["entry_price"], 2),
                     "exit_price": round(px, 2),
-                    "net_pnl_twd": round(pnl_twd, 0),
-                    "ret_pct": round(ret_pct, 2),
+                    "net_pnl_twd": None if has_capred else round(pnl_twd, 0),
+                    "ret_pct": None if has_capred else round(ret_pct, 2),
                     "est_total_ret_pct": round(est_tot_ret, 2),
                     "corp_actions_count": corp_cnt,
+                    "reconciliation_required": has_capred,
                     "has_thesis": bool(lot["has_thesis"]),
                     "kill_switch": lot.get("kill_switch"),
-                })
+                }
+                if has_capred:
+                    lot_item["unverified_raw_pnl_twd"] = round(pnl_twd, 0)
+                    lot_item["reconciliation_note"] = (
+                        "持有期間發生減資，公開價格係數無法區分彌補虧損減資與現金減資退還股款，待券商對帳並排除於可靠損益與勝率彙總"
+                    )
+                closed_lots.append(lot_item)
                 lot["shares"] -= matched
                 rem -= matched
                 if lot["shares"] <= 1e-6:
@@ -1471,51 +1492,66 @@ def analyze_trade_records(
             continue
         tot_cost = sum(x["shares"] * x["unit_cost"] for x in q)
         avg_cost = tot_cost / tot_sh
-        unr_pnl = round(tot_sh * last_px - tot_cost, 0) if last_px is not None else None
+        has_open_capred = any(_has_capred_event(code, x["date"], last_d) for x in q)
+        n_open_ev = _share_changing_events(code, q[0]["date"], last_d)
+        unr_pnl = (
+            None
+            if (has_open_capred or last_px is None)
+            else round(tot_sh * last_px - tot_cost, 0)
+        )
         if unr_pnl is not None:
             unrealized_pnl_total += unr_pnl
-        open_positions.append({
+        open_item: dict[str, Any] = {
             "code": code,
             "name": q[0].get("name") or (names_db.get(code) or {}).get("name") or "",
             "first_entry_date": q[0]["date"],
-            "shares": round(tot_sh, 2),
-            "avg_cost": round(avg_cost, 2),
+            "shares": None if has_open_capred else round(tot_sh, 2),
+            "avg_cost": None if has_open_capred else round(avg_cost, 2),
             "latest_price": round(last_px, 2) if last_px is not None else None,
             "latest_date": last_d,
             "unrealized_pnl_twd": unr_pnl,
-            "unrealized_ret_pct": round((last_px / avg_cost - 1.0) * 100.0, 2) if (last_px and avg_cost > 0) else None,
-            "has_thesis": any(x["has_thesis"] for x in q),
-            **(
-                {
-                    "corp_actions_since_entry": n_open_ev,
-                    "share_count_note": "持有期間有除權息或減資，股數未依配股、減資調整，實際庫存與未實現損益請以券商庫存為準",
-                }
-                if (n_open_ev := _share_changing_events(code, q[0]["date"], last_d))
-                else {}
+            "unrealized_ret_pct": (
+                None
+                if (has_open_capred or not last_px or avg_cost <= 0)
+                else round((last_px / avg_cost - 1.0) * 100.0, 2)
             ),
-        })
+            "reconciliation_required": has_open_capred,
+            "has_thesis": any(x["has_thesis"] for x in q),
+        }
+        if has_open_capred:
+            open_item["unadjusted_shares"] = round(tot_sh, 2)
+            open_item["corp_actions_since_entry"] = max(1, n_open_ev)
+            open_item["share_count_note"] = (
+                "持有期間發生減資，公開價格係數無法確認銷除股數與現金退還金額，實際庫存與損益請以券商庫存對帳（已排除於可靠未實現損益彙總）"
+            )
+        elif n_open_ev:
+            open_item["corp_actions_since_entry"] = n_open_ev
+            open_item["share_count_note"] = "持有期間有除權息配股，股數未依配股調整，實際庫存與未實現損益請以券商庫存為準"
+        open_positions.append(open_item)
 
-    realized_pnl_total = round(sum(x["net_pnl_twd"] for x in closed_lots), 0)
-    wins = [x for x in closed_lots if x["net_pnl_twd"] > 0]
-    losses = [x for x in closed_lots if x["net_pnl_twd"] <= 0]
-    gross_profit = sum(x["net_pnl_twd"] for x in wins)
-    gross_loss = abs(sum(x["net_pnl_twd"] for x in losses))
+    verified_closed_lots = [x for x in closed_lots if not x.get("reconciliation_required")]
+    unverified_capred_lots = [x for x in closed_lots if x.get("reconciliation_required")]
+    realized_pnl_total = round(sum(float(x["net_pnl_twd"]) for x in verified_closed_lots), 0)
+    wins = [x for x in verified_closed_lots if float(x["net_pnl_twd"]) > 0]
+    losses = [x for x in verified_closed_lots if float(x["net_pnl_twd"]) <= 0]
+    gross_profit = sum(float(x["net_pnl_twd"]) for x in wins)
+    gross_loss = abs(sum(float(x["net_pnl_twd"]) for x in losses))
     profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else (99.0 if gross_profit > 0 else 0.0)
 
     avg_win_days = round(sum(x["holding_days"] for x in wins) / len(wins), 1) if wins else 0.0
     avg_loss_days = round(sum(x["holding_days"] for x in losses) / len(losses), 1) if losses else 0.0
     disposition_warn = bool(wins and losses and avg_loss_days > avg_win_days * 1.5 and avg_loss_days >= 10)
 
-    # 論點紀律歸因對照（有論點 vs 無論點；僅列描述統計，刻意不對子集單獨認證統計優勢防多重比較誤差）
-    with_th = [x for x in closed_lots if x["has_thesis"]]
-    no_th = [x for x in closed_lots if not x["has_thesis"]]
+    # 論點紀律歸因對照（有論點 vs 無論點；僅納入可靠已對帳樣本，且不對子集單獨認證統計優勢防多重比較誤差）
+    with_th = [x for x in verified_closed_lots if x["has_thesis"]]
+    no_th = [x for x in verified_closed_lots if not x["has_thesis"]]
     discipline_audit = {
         "with_thesis_count": len(with_th),
-        "with_thesis_win_rate_pct": round(sum(1 for x in with_th if x["net_pnl_twd"] > 0) / len(with_th) * 100.0, 1) if with_th else None,
-        "with_thesis_avg_ret_pct": round(sum(x["ret_pct"] for x in with_th) / len(with_th), 2) if with_th else None,
+        "with_thesis_win_rate_pct": round(sum(1 for x in with_th if float(x["net_pnl_twd"]) > 0) / len(with_th) * 100.0, 1) if with_th else None,
+        "with_thesis_avg_ret_pct": round(sum(float(x["ret_pct"]) for x in with_th) / len(with_th), 2) if with_th else None,
         "without_thesis_count": len(no_th),
-        "without_thesis_win_rate_pct": round(sum(1 for x in no_th if x["net_pnl_twd"] > 0) / len(no_th) * 100.0, 1) if no_th else None,
-        "without_thesis_avg_ret_pct": round(sum(x["ret_pct"] for x in no_th) / len(no_th), 2) if no_th else None,
+        "without_thesis_win_rate_pct": round(sum(1 for x in no_th if float(x["net_pnl_twd"]) > 0) / len(no_th) * 100.0, 1) if no_th else None,
+        "without_thesis_avg_ret_pct": round(sum(float(x["ret_pct"]) for x in no_th) / len(no_th), 2) if no_th else None,
         "multi_comparison_note": "子集對照僅供紀律描述統計，刻意不對單一標籤或子集認證統計顯著優勢（防止多重比較未校正誤差）。",
     }
 
@@ -1571,8 +1607,9 @@ def analyze_trade_records(
             "cross_file_deduped_rows": int(cross_file_deduped_rows),
         },
         "summary": {
-            "closed_lots_count": len(closed_lots),
-            "win_rate_pct": round(len(wins) / len(closed_lots) * 100.0, 1) if closed_lots else 0.0,
+            "closed_lots_count": len(verified_closed_lots),
+            "unverified_capred_lots_count": len(unverified_capred_lots),
+            "win_rate_pct": round(len(wins) / len(verified_closed_lots) * 100.0, 1) if verified_closed_lots else 0.0,
             "profit_factor": profit_factor,
             "realized_net_pnl_twd": realized_pnl_total,
             "unrealized_pnl_twd": round(unrealized_pnl_total, 0),
@@ -1603,6 +1640,16 @@ def analyze_trade_records(
             *(
                 [f"有 {len(short_excluded)} 筆融券或借券（放空、回補）成交不納入現股 FIFO 損益，請另行核對。"]
                 if short_excluded
+                else []
+            ),
+            *(
+                [
+                    (
+                        f"有 {len(unverified_capred_lots)} 筆已平倉與 {sum(1 for o in open_positions if o.get('reconciliation_required'))} 檔未平倉涉及減資事件，"
+                        "公開價格還原係數無法區分彌補虧損減資與現金減資退還股款，已標註 reconciliation_required 並排除於可靠損益與勝率彙總，請與券商對帳單核對。"
+                    )
+                ]
+                if (unverified_capred_lots or any(o.get("reconciliation_required") for o in open_positions))
                 else []
             ),
             "帳面交割損益（net_pnl_twd）依 CSV 成交紀錄採 FIFO 核算（不含另匯銀行之現金股利與無償配股撥入）；若持有期間有除權息或減資，已於單筆標註 corp_actions_count 並附含權息還原報酬 est_total_ret_pct，基準亦並陳含息與不含息 0050。",

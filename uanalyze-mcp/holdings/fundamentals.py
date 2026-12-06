@@ -394,16 +394,13 @@ def sync_fin_filing_dates(
         import time as _time
         sleep = _time.sleep
 
-    def _recently_fetched(code_: str, ry_key_: str) -> bool:
+    def _recent_fetch_date(code_: str, ry_key_: str) -> str | None:
         row = store.db.execute(
             "SELECT fetched_at FROM fetch_log WHERE kind='filing_recent' AND market=? AND date=?", (code_, ry_key_)
         ).fetchone()
         if not row or not row[0]:
-            return False
-        try:
-            return (today - dt.date.fromisoformat(str(row[0])[:10])).days < int(recent_refresh_days)
-        except ValueError:
-            return False
+            return None
+        return str(row[0])[:10]
 
     store = store or Store()
     pd = pd or PublicData()
@@ -423,50 +420,63 @@ def sync_fin_filing_dates(
     errors: list[str] = []
     stop_early = False
 
-    for code in codes:
-        if stop_early:
-            break
-        for ry in roc_years:
-            if max_requests is not None and fetched >= int(max_requests):
-                stop_early = True
-                break
+    # 預先過濾已快取項目並依「未抓過優先 -> 最久未更新優先 -> 原順序」排序，防止低額度下前段代號每滿 7 天搶走配額導致後段飢餓
+    pending_tasks: list[tuple[int, str, int, int, str, int, bool]] = []
+    for c_idx, code in enumerate(codes):
+        for r_idx, ry in enumerate(roc_years):
             ry_key = str(ry)
             is_settled_year = ry <= cur_roc - 2
+            prev_day: str | None = None
             if not force:
                 if is_settled_year and store.fetched("filing_y", code, ry_key):
                     skipped += 1
                     continue
-                if (not is_settled_year) and _recently_fetched(code, ry_key):
-                    skipped += 1
+                if not is_settled_year:
+                    prev_day = _recent_fetch_date(code, ry_key)
+                    if prev_day:
+                        try:
+                            if (today - dt.date.fromisoformat(prev_day)).days < int(recent_refresh_days):
+                                skipped += 1
+                                continue
+                        except ValueError:
+                            prev_day = None
+            pending_tasks.append((0 if prev_day is None else 1, prev_day or "", c_idx, r_idx, code, ry, is_settled_year))
+
+    pending_tasks.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+
+    for _, _, _, _, code, ry, is_settled_year in pending_tasks:
+        if max_requests is not None and fetched >= int(max_requests):
+            stop_early = True
+            break
+        ry_key = str(ry)
+        fetched += 1
+        rows = None
+        for attempt in (0, 1):
+            try:
+                rows, _ = pd.stock_ebook_filing_dates(code, ry)
+                break
+            except (PublicDataError, Exception) as e:
+                err_s = str(e)
+                if attempt == 0 and "查詢過量" in err_s:
+                    log(f"[filing_dates] {code} 民國 {ry} 遇查詢過量限流，暫停 {throttle_backoff_s:.0f} 秒後重試一次")
+                    sleep(throttle_backoff_s)
                     continue
-            fetched += 1
-            rows = None
-            for attempt in (0, 1):
-                try:
-                    rows, _ = pd.stock_ebook_filing_dates(code, ry)
-                    break
-                except (PublicDataError, Exception) as e:
-                    err_s = str(e)
-                    if attempt == 0 and "查詢過量" in err_s:
-                        log(f"[filing_dates] {code} 民國 {ry} 遇查詢過量限流，暫停 {throttle_backoff_s:.0f} 秒後重試一次")
-                        sleep(throttle_backoff_s)
-                        continue
-                    errors.append(f"{code} {ry}: {err_s}")
-                    log(f"[filing_dates] {code} 民國 {ry} 抓取失敗：{err_s}")
-                    if any(k in err_s for k in ("過於頻繁", "查詢過量", "429", "10054")):
-                        stop_early = True
-                    break
-            if rows is None:
-                if stop_early:
-                    break
-                continue
-            n = store.upsert("fin_filing_dates", rows) if rows else 0
-            total_rows += n
-            # 抓取日用注入的 today 記錄，與 _recently_fetched 的比較基準一致（不混用真實時鐘）
-            store.mark("filing_y" if is_settled_year else "filing_recent", code, ry_key, n,
-                       fetched_at=dt.datetime.combine(today, dt.datetime.now().time()).isoformat(timespec="seconds"))
-            if rows:
-                log(f"[filing_dates] {code} 民國 {ry}：寫入 {n} 季實際上傳日（最新 {rows[-1]['date']} -> {rows[-1]['filed_date']}）")
+                errors.append(f"{code} {ry}: {err_s}")
+                log(f"[filing_dates] {code} 民國 {ry} 抓取失敗：{err_s}")
+                if any(k in err_s for k in ("過於頻繁", "查詢過量", "429", "10054")):
+                    stop_early = True
+                break
+        if rows is None:
+            if stop_early:
+                break
+            continue
+        n = store.upsert("fin_filing_dates", rows) if rows else 0
+        total_rows += n
+        # 抓取日用注入的 today 記錄，與 recent_refresh_days 比較基準一致（不混用真實時鐘）
+        store.mark("filing_y" if is_settled_year else "filing_recent", code, ry_key, n,
+                   fetched_at=dt.datetime.combine(today, dt.datetime.now().time()).isoformat(timespec="seconds"))
+        if rows:
+            log(f"[filing_dates] {code} 民國 {ry}：寫入 {n} 季實際上傳日（最新 {rows[-1]['date']} -> {rows[-1]['filed_date']}）")
 
     log(f"[filing_dates] 完成：實抓 {fetched} 次（略過 {skipped} 次），寫入 {total_rows} 筆實際財報公告日")
     return {

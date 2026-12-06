@@ -10,6 +10,7 @@ import gzip
 import json
 import os
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -732,6 +733,270 @@ class TestMaintCanaryAndTradeVerdict(unittest.TestCase):
         dump_s = json.dumps({"edge": v_edge, "kol": kol_92}, ensure_ascii=False)
         debate.assert_clean_debate(dump_s)
         self.assertIsNone(re.search(r"\$[^$\n]+\$|\\frac|\\times|\\geq|\\leq", dump_s))
+
+    def test_07_public_http_retries_transient_dns_gaierror(self) -> None:
+        """週排程喚醒瞬間 DNS 暫時性失敗（socket.gaierror / Errno 11001）應依 retry_delays 退避重試後成功。"""
+        calls = {"n": 0}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self) -> bytes:
+                return b"col1,col2\n1,2\n"
+
+        def _flaky_opener(req, context=None, timeout=30):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
+            return _FakeResp()
+
+        with tempfile.TemporaryDirectory() as td:
+            http = pd_mod.PublicHttp(cache_dir=Path(td), opener=_flaky_opener)
+            http.retry_delays = (0.01, 0.02)
+            with mock.patch.object(http, "_throttle", return_value=None):
+                raw, meta = http.fetch("https://opendata.tdcc.com.tw/getOD.ashx?id=1-5", store_cache=False)
+            self.assertEqual(calls["n"], 2)
+            self.assertIn(b"col1,col2", raw)
+            self.assertFalse(meta["from_cache"])
+
+            def _always_fail(req, context=None, timeout=30):
+                raise urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
+
+            http2 = pd_mod.PublicHttp(cache_dir=Path(td), opener=_always_fail)
+            http2.retry_delays = (0.01,)
+            with mock.patch.object(http2, "_throttle", return_value=None), self.assertRaises(urllib.error.URLError):
+                http2.fetch("https://opendata.tdcc.com.tw/getOD.ashx?id=1-5", store_cache=False)
+
+    def test_08_cross_review_p1_p2_non_locked_regressions(self) -> None:
+        """12-06 跨家唯讀審查非鎖檔修補回歸：試驗帳本跨程序鎖、減資待對帳隔離、Dossier 先檢後發佈、財報申報日無飢餓輪轉。"""
+        from holdings import dossier, fundamentals, trial_ledger
+        from holdings.quality_gate import ShallowReportError
+        from test_dossier_and_quality_gate import _seed_rich_store
+
+        # 1. P1（trial_ledger.py）：雙程序同時追加試驗帳本，跨程序排他鎖確保雜湊鏈 100% 連續不斷裂
+        child_code = (
+            "import os, sys\n"
+            f"sys.path.insert(0, {str(HERE)!r})\n"
+            "from holdings import trial_ledger as lg\n"
+            "if sys.stdin.readline().strip() != 'go': raise RuntimeError('barrier')\n"
+            "res = lg.record_trials_once([(sys.argv[2], {'x': 1})], kind='test', path=sys.argv[1])\n"
+            "print(res, flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            ledger_f = Path(td) / "ledger.jsonl"
+            trial_ledger.record_trial(kind="test", strategy_id="seed", params={}, path=ledger_f)
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-B", "-X", "utf8", "-c", child_code, str(ledger_f), sid],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                )
+                for sid in ("A", "B", "C", "D")
+            ]
+            outs = [p.communicate(input="go\n", timeout=15) for p in procs]
+            self.assertTrue(all(p.returncode == 0 for p in procs), outs)
+            entries, parse_errs = trial_ledger._read_entries(ledger_f)
+            chain_errs = trial_ledger._verify_chain(entries)
+            self.assertEqual(len(entries), 5)
+            self.assertEqual(parse_errs + chain_errs, [])
+
+        # 2. P1（trade_review.py）：彌補虧損減資後賣出，未調整價差與幽靈殘股須標待對帳，絕不灌水可靠損益／勝率／統計優勢
+        st_cap = Store(":memory:")
+        try:
+            st_cap.upsert("crash_adj", [{"code": "9999", "date": "2026-01-05", "kind": "capred", "factor": 0.8}])
+            st_cap.upsert("market_quotes", [{"code": "9999", "date": "2026-01-08", "market": "sii", "close": 125.0}])
+            rev_cap = trade_review.analyze_trade_records(
+                [
+                    {"code": "9999", "side": "BUY", "shares": 100, "price": 100.0, "date": "2026-01-02", "fee": 0.0, "tax": 0.0},
+                    {"code": "9999", "side": "SELL", "shares": 80, "price": 125.0, "date": "2026-01-07", "fee": 0.0, "tax": 0.0},
+                ],
+                st_cap,
+                ledger_path=None,
+                n_bootstrap=100,
+            )
+            lot0 = rev_cap["closed_lots"][0]
+            self.assertTrue(lot0["reconciliation_required"])
+            self.assertIsNone(lot0["net_pnl_twd"])
+            self.assertEqual(lot0["est_total_ret_pct"], 0.0)
+            self.assertEqual(rev_cap["summary"]["closed_lots_count"], 0)
+            self.assertEqual(rev_cap["summary"]["unverified_capred_lots_count"], 1)
+            self.assertEqual(rev_cap["summary"]["realized_net_pnl_twd"], 0.0)
+            self.assertEqual(rev_cap["summary"]["win_rate_pct"], 0.0)
+            self.assertEqual(rev_cap["summary"]["unrealized_pnl_twd"], 0.0)
+            op0 = rev_cap["open_positions"][0]
+            self.assertTrue(op0["reconciliation_required"])
+            self.assertIsNone(op0["shares"])
+            self.assertIsNone(op0["unrealized_pnl_twd"])
+            self.assertEqual(rev_cap["statistical_verdict"]["level"], "insufficient")
+            self.assertFalse(rev_cap["statistical_verdict"]["integrity_ok"])
+        finally:
+            st_cap.db.close()
+
+        # 3. P1（dossier.py）：品質閘門拒絕時，既有正式報告與 HTML 儀表板必須 100% 完好存活不被覆寫
+        with tempfile.TemporaryDirectory() as td_dos:
+            td_p = Path(td_dos)
+            report_f = td_p / "report.md"
+            dash_d = td_p / "dash_out"
+            dash_d.mkdir(parents=True, exist_ok=True)
+            index_f = dash_d / "index.html"
+            hub_f = dash_d / "hub.html"
+            chart_f = dash_d / "chart_3017.html"
+            report_f.write_text("LAST_KNOWN_GOOD_MD", encoding="utf-8")
+            index_f.write_text("LAST_KNOWN_GOOD_INDEX", encoding="utf-8")
+            hub_f.write_text("LAST_KNOWN_GOOD_HUB", encoding="utf-8")
+            chart_f.write_text("LAST_KNOWN_GOOD_CHART", encoding="utf-8")
+            src_store = _seed_rich_store()
+            bad_gate = {"issues": [{"severity": "P0", "code": "TEST_GATE_FAILURE", "target": "portfolio", "message": "forced failure"}]}
+            try:
+                with (
+                    mock.patch.object(dossier, "validate_portfolio_dossier", return_value=bad_gate),
+                    self.assertRaises(ShallowReportError),
+                ):
+                    dossier.compile_portfolio_dossier(
+                        csv_text="帳戶,名稱,類別,市價,均價,股數,損益,報酬率%\n測試,奇鋐,現股,630,500,2000,260000,26.0\n",
+                        portfolio_name="review_gate",
+                        top_n=1,
+                        store=src_store,
+                        include_ua=False,
+                        render_html=True,
+                        out_dir=dash_d,
+                        report_out=report_f,
+                    )
+                self.assertEqual(report_f.read_text(encoding="utf-8"), "LAST_KNOWN_GOOD_MD")
+                self.assertEqual(index_f.read_text(encoding="utf-8"), "LAST_KNOWN_GOOD_INDEX")
+                self.assertEqual(hub_f.read_text(encoding="utf-8"), "LAST_KNOWN_GOOD_HUB")
+                self.assertEqual(chart_f.read_text(encoding="utf-8"), "LAST_KNOWN_GOOD_CHART")
+
+                with (
+                    mock.patch.object(dossier, "validate_stock_dossier", return_value=bad_gate),
+                    self.assertRaises(ShallowReportError),
+                ):
+                    dossier.compile_stock_dossier(
+                        "3017",
+                        store=src_store,
+                        include_ua=False,
+                        render_html=True,
+                        out_dir=dash_d,
+                    )
+                self.assertEqual(chart_f.read_text(encoding="utf-8"), "LAST_KNOWN_GOOD_CHART")
+            finally:
+                src_store.db.close()
+
+        # 4. P2（fundamentals.py）：7 天刷新期限低額度下公平輪轉，不讓後段代號永久飢餓
+        class _DummyFilingPd:
+            def __init__(self):
+                self.success: list[tuple[str, int]] = []
+
+            def stock_ebook_filing_dates(self, code: str, ry: int):
+                self.success.append((code, ry))
+                return [], None
+
+        st_rot = Store(":memory:")
+        try:
+            src_rot = _DummyFilingPd()
+            codes_rot = [str(c) for c in range(1001, 1009)]
+            for day_offset in range(21):
+                fundamentals.sync_fin_filing_dates(
+                    st_rot,
+                    codes=codes_rot,
+                    years=2,
+                    today=dt.date(2026, 11, 1) + dt.timedelta(days=day_offset),
+                    pd=src_rot,
+                    max_requests=2,
+                    recent_refresh_days=7,
+                    log=lambda *_: None,
+                )
+            reached = {c for c, _ in src_rot.success}
+            self.assertEqual(reached, set(codes_rot))
+        finally:
+            st_rot.db.close()
+
+        # 5. R2 P2-1／P2-2（dossier.py）：暫存建構繼承既有 state.json 新營收警示，且整批發佈遇鎖定失敗時全批原子回滾
+        with tempfile.TemporaryDirectory() as td_r2:
+            r2_p = Path(td_r2)
+            dash_r2 = r2_p / "dash_r2"
+            dash_r2.mkdir(parents=True, exist_ok=True)
+            (dash_r2 / "state.json").write_text(
+                json.dumps({"revenue": {"3017": "1999-01", "2330": "2026-01"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            src_r2 = _seed_rich_store()
+            try:
+                ok_bundle = dossier.compile_portfolio_dossier(
+                    csv_text="帳戶,名稱,類別,市價,均價,股數,損益,報酬率%\n測試,奇鋐,現股,630,500,2000,260000,26.0\n",
+                    portfolio_name="r2_state",
+                    top_n=1,
+                    store=src_r2,
+                    include_ua=False,
+                    render_html=True,
+                    out_dir=dash_r2,
+                )
+                row_3017 = next(r for r in ok_bundle["rows"] if r.get("code") == "3017")
+                self.assertTrue((row_3017["m"]["revenue"] or {}).get("new"))
+                self.assertTrue(any(a.get("rule") == "revenue_new" for a in (row_3017.get("alerts") or [])))
+                saved_state = json.loads((dash_r2 / "state.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved_state["revenue"].get("2330"), "2026-01")
+                self.assertNotEqual(saved_state["revenue"].get("3017"), "1999-01")
+
+                # P2-2：當 PDF 或中途任一目標檔發佈遇到 PermissionError，整批產物回滾至舊版且零 .tmp 殘留
+                rep_r2 = r2_p / "rep.md"
+                pdf_r2 = r2_p / "rep.pdf"
+                idx_r2 = dash_r2 / "index.html"
+                rep_r2.write_text("OLD_MD", encoding="utf-8")
+                pdf_r2.write_bytes(b"%PDF-OLD")
+                idx_r2.write_text("OLD_INDEX", encoding="utf-8")
+
+                def _mock_pdf(md_s, out_p, **_kw):
+                    raw_pdf = b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n%" + (b"0" * 10240) + b"\n%%EOF\n"
+                    Path(out_p).write_bytes(raw_pdf)
+                    return {"path": str(out_p), "bytes": len(raw_pdf), "pages": 1}
+
+                real_replace = os.replace
+                for fail_suffix in (".pdf", "index.html"):
+                    def _guarded_replace(src_arg, dst_arg, _suffix=fail_suffix):
+                        dst_s = str(dst_arg)
+                        if dst_s.endswith(_suffix) and not dst_s.endswith(".bak.tmp"):
+                            raise PermissionError(f"locked: {dst_s}")
+                        return real_replace(src_arg, dst_arg)
+
+                    with (
+                        mock.patch.object(dossier, "render_dossier_pdf", side_effect=_mock_pdf),
+                        mock.patch.object(os, "replace", side_effect=_guarded_replace),
+                        self.assertRaises(PermissionError),
+                    ):
+                        dossier.compile_portfolio_dossier(
+                            csv_text="帳戶,名稱,類別,市價,均價,股數,損益,報酬率%\n測試,奇鋐,現股,630,500,2000,260000,26.0\n",
+                            portfolio_name="r2_rollback",
+                            top_n=1,
+                            store=src_r2,
+                            include_ua=False,
+                            render_html=True,
+                            out_dir=dash_r2,
+                            report_out=rep_r2,
+                            pdf_out=pdf_r2,
+                        )
+                    self.assertEqual(rep_r2.read_text(encoding="utf-8"), "OLD_MD")
+                    self.assertEqual(pdf_r2.read_bytes(), b"%PDF-OLD")
+                    self.assertEqual(idx_r2.read_text(encoding="utf-8"), "OLD_INDEX")
+                    leftovers = [p.name for p in list(r2_p.rglob("*.tmp"))]
+                    self.assertEqual(leftovers, [])
+            finally:
+                src_r2.db.close()
+
+        # 6. R2 P2-3（research_workbench.html）：減資待對帳部位不得再把 None 股數／損益渲染成 0
+        wb_html = (HERE / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
+        self.assertNotIn("Number(o.shares || 0)", wb_html)
+        self.assertNotIn("Number(l.net_pnl_twd || 0)", wb_html)
+        self.assertIn("o.reconciliation_required", wb_html)
+        self.assertIn("l.reconciliation_required", wb_html)
+        self.assertIn("待券商對帳", wb_html)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,9 @@ import html as html_lib
 import io
 import json
 import math
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -694,6 +696,72 @@ def render_dossier_pdf(
     return {"path": str(out_p), "bytes": len(raw), "pages": pages}
 
 
+def _atomic_promote_file(src_file: Path, dst_file: Path) -> None:
+    """將已通過品質閘門之暫存產物原子替換至正式路徑，確保閘門失敗時既有正式產物 100% 不被覆寫毀損。"""
+    _transactional_promote_batch([(src_file, dst_file)])
+
+
+def _atomic_write_text(dst_file: Path, content: str) -> None:
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_src = dst_file.with_name(f".{dst_file.name}.{os.getpid()}.src.tmp")
+    try:
+        tmp_src.write_text(content, encoding="utf-8")
+        _transactional_promote_batch([(tmp_src, dst_file)])
+    finally:
+        if tmp_src.exists():
+            tmp_src.unlink(missing_ok=True)
+
+
+def _atomic_promote_tree(src_dir: Path, dst_dir: Path) -> None:
+    items = [
+        (p, dst_dir / p.relative_to(src_dir))
+        for p in sorted(src_dir.rglob("*"))
+        if p.is_file()
+    ]
+    _transactional_promote_batch(items)
+
+
+def _transactional_promote_batch(items: list[tuple[Path, Path]]) -> None:
+    """整批產物交易式原子發佈：優先測試替換易被檢視器獨佔鎖定之 PDF，中途任一目標失敗自動回滾全批至舊版。"""
+    if not items:
+        return
+    ordered = sorted(items, key=lambda kv: (0 if kv[1].suffix.lower() == ".pdf" else 1, str(kv[1])))
+    pid = os.getpid()
+    staged_tmps: list[tuple[Path, Path]] = []
+    backups: list[tuple[Path, Path | None]] = []
+    all_tmps: list[Path] = []
+    try:
+        for idx, (src_f, dst_f) in enumerate(ordered):
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            new_tmp = dst_f.with_name(f".{dst_f.name}.{pid}.{idx}.new.tmp")
+            all_tmps.append(new_tmp)
+            shutil.copy2(src_f, new_tmp)
+            staged_tmps.append((new_tmp, dst_f))
+
+        for idx, (new_tmp, dst_f) in enumerate(staged_tmps):
+            bak_tmp: Path | None = None
+            if dst_f.exists():
+                bak_tmp = dst_f.with_name(f".{dst_f.name}.{pid}.{idx}.bak.tmp")
+                all_tmps.append(bak_tmp)
+                shutil.copy2(dst_f, bak_tmp)
+            os.replace(new_tmp, dst_f)
+            backups.append((dst_f, bak_tmp))
+    except Exception:
+        for dst_f, bak_tmp in reversed(backups):
+            try:
+                if bak_tmp is not None and bak_tmp.exists():
+                    os.replace(bak_tmp, dst_f)
+                else:
+                    dst_f.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    finally:
+        for tmp_p in all_tmps:
+            if tmp_p.exists():
+                tmp_p.unlink(missing_ok=True)
+
+
 def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None = None) -> str:
     """將單一個股全模組 Dossier 渲染為買方投委會級深度 Markdown。"""
     c = d["code"]
@@ -856,7 +924,9 @@ def compile_stock_dossier(
     is_isolated_db = (str(store.path) == ":memory:") or (Path(store.path).resolve() != DEFAULT_DB.resolve())
     empty_ua_ctx = None
     temp_out_ctx = None
+    stage_ctx = tempfile.TemporaryDirectory()
     try:
+        stage_root = Path(stage_ctx.name)
         eff_ua_tables = ua_tables_dir
         eff_ua_extras = ua_extras_dir
         if (not include_ua) or (is_isolated_db and ua_tables_dir is None):
@@ -875,31 +945,39 @@ def compile_stock_dossier(
         )
         dossier = _extract_stock_dossier_from_card(code, store, card=card, m=m)
 
-        chart_path = None
+        final_chart_path: Path | None = None
+        staged_chart_path: Path | None = None
+        persist_html = False
         if render_html:
             if out_dir is not None:
                 target_dir = Path(out_dir)
+                persist_html = True
             elif is_isolated_db:
                 temp_out_ctx = tempfile.TemporaryDirectory()
                 target_dir = Path(temp_out_ctx.name)
             else:
                 target_dir = OUT_ROOT
-            target_dir.mkdir(parents=True, exist_ok=True)
-            chart_path = render_standalone_chart_html(
-                store, code, out_dir=target_dir, include_ua=(include_ua and not is_isolated_db)
+                persist_html = True
+            stage_chart_dir = stage_root / "charts"
+            stage_chart_dir.mkdir(parents=True, exist_ok=True)
+            staged_chart_path = render_standalone_chart_html(
+                store, code, out_dir=stage_chart_dir, include_ua=(include_ua and not is_isolated_db)
             )
+            final_chart_path = target_dir / staged_chart_path.name
 
-        eff_chart_link = chart_path if (out_dir is not None or not is_isolated_db) else None
+        eff_chart_link = final_chart_path if persist_html else None
         md_text = (
             render_stock_brief_markdown(dossier, chart_path=eff_chart_link)
             if style == "brief"
             else render_stock_dossier_markdown(dossier, chart_path=eff_chart_link)
         )
         pdf_meta = None
+        staged_pdf_path: Path | None = None
         if pdf_out is not None:
+            staged_pdf_path = stage_root / "staged_stock.pdf"
             pdf_meta = render_dossier_pdf(
                 md_text,
-                Path(pdf_out),
+                staged_pdf_path,
                 title=f"{code} {dossier['name']}｜UAnalyze 6.0 {'一頁核心結論' if style == 'brief' else '單股投委會深度檔案'}",
                 subtitle=f"商業模式：{dossier.get('bm_label') or '—'} ｜ 最新收盤：{fmt_num(dossier.get('close'), 2)} 元",
                 compact=(style == "brief"),
@@ -908,13 +986,22 @@ def compile_stock_dossier(
             dossier,
             require_ua=False,
             require_stage_b=hydrate,
-            require_chart_html=chart_path if render_html else None,
-            require_pdf_path=Path(pdf_out) if pdf_out is not None else None,
+            require_chart_html=staged_chart_path if render_html else None,
+            require_pdf_path=staged_pdf_path,
             max_pdf_pages=1 if style == "brief" else None,
             md_text=md_text,
         )
         if strict_quality:
             assert_dossier_quality(q_rep, strict_p1=False)
+
+        promote_stock_items: list[tuple[Path, Path]] = []
+        if staged_chart_path is not None and final_chart_path is not None and persist_html:
+            promote_stock_items.append((staged_chart_path, final_chart_path))
+        if staged_pdf_path is not None and pdf_out is not None:
+            promote_stock_items.append((staged_pdf_path, Path(pdf_out)))
+        _transactional_promote_batch(promote_stock_items)
+        if staged_pdf_path is not None and pdf_out is not None and pdf_meta is not None:
+            pdf_meta["path"] = str(Path(pdf_out))
 
         return {
             "ok": True,
@@ -922,7 +1009,7 @@ def compile_stock_dossier(
             "style": style,
             "code": code,
             "name": dossier["name"],
-            "chart_html": str(chart_path) if (chart_path and (out_dir is not None or not is_isolated_db)) else None,
+            "chart_html": str(final_chart_path) if (final_chart_path and persist_html) else None,
             "pdf_path": str(pdf_out) if pdf_out is not None else None,
             "pdf_meta": pdf_meta,
             "quality_gate": q_rep,
@@ -930,6 +1017,7 @@ def compile_stock_dossier(
             "markdown": md_text,
         }
     finally:
+        stage_ctx.cleanup()
         if empty_ua_ctx is not None:
             empty_ua_ctx.cleanup()
         if temp_out_ctx is not None:
@@ -1759,16 +1847,24 @@ def compile_portfolio_dossier(
         if hydrate and all_codes:
             hydrate_public_gaps(store, all_codes)
 
-        # 決定輸出與隔離目錄（若 render_html=False 或測試記憶體庫，使用暫存目錄絕不污染正式 private/）
+        # 決定輸出與隔離目錄；所有產物一律先寫入 stage_ctx 暫存區，通過品質閘門後才原子發佈至正式路徑
         is_isolated_db = (str(store.path) == ":memory:") or (Path(store.path).resolve() != DEFAULT_DB.resolve())
         temp_out_ctx = None
+        persist_dash = False
         if out_dir is not None:
-            dash_dir = Path(out_dir)
+            final_dash_dir = Path(out_dir)
+            persist_dash = render_html
         elif (not render_html) or is_isolated_db:
             temp_out_ctx = tempfile.TemporaryDirectory()
-            dash_dir = Path(temp_out_ctx.name) / slug
+            final_dash_dir = Path(temp_out_ctx.name) / slug
+            persist_dash = render_html
         else:
-            dash_dir = (OUT_ROOT / slug) if slug != "main" else (OUT_ROOT / "dossier_main")
+            final_dash_dir = (OUT_ROOT / slug) if slug != "main" else (OUT_ROOT / "dossier_main")
+            persist_dash = True
+
+        stage_ctx = tempfile.TemporaryDirectory()
+        stage_root = Path(stage_ctx.name)
+        stage_dash_dir = stage_root / "dash"
 
         empty_ua_ctx = None
         if not include_ua:
@@ -1796,9 +1892,16 @@ def compile_portfolio_dossier(
             nav_init = [{"name": "戰情總控台 (Hub)", "href": "hub.html"}] + (
                 [{"name": f"{c} 七圖", "href": f"chart_{c}.html"} for c in est_top_codes] if render_html else []
             )
+            prior_state_bytes: bytes | None = None
+            prior_state_file = final_dash_dir / "state.json"
+            if prior_state_file.is_file():
+                prior_state_bytes = prior_state_file.read_bytes()
+                stage_dash_dir.mkdir(parents=True, exist_ok=True)
+                (stage_dash_dir / "state.json").write_bytes(prior_state_bytes)
+
             dash_raw = build_mod.build(
                 store=store,
-                out=dash_dir,
+                out=stage_dash_dir,
                 ua_dir=eff_ua_dir,
                 holdings_csv=csv_p,
                 title=f"{slug} 持股總表",
@@ -1815,14 +1918,18 @@ def compile_portfolio_dossier(
             top_rows = sii_otc_ord[: max(1, int(top_n))]
             top_codes = [r["code"] for r in top_rows]
 
-            # 若實際權重排序與預估有差異，才補刷一次導覽列以確保 100% 精準對齊
+            # 若實際權重排序與預估有差異，才補刷一次導覽列以確保 100% 精準對齊（並還原暫存 state.json 防二次建構吃掉新營收警示）
             if render_html and top_codes and top_codes != est_top_codes:
+                if prior_state_bytes is not None:
+                    (stage_dash_dir / "state.json").write_bytes(prior_state_bytes)
+                else:
+                    (stage_dash_dir / "state.json").unlink(missing_ok=True)
                 nav_full = [{"name": "戰情總控台 (Hub)", "href": "hub.html"}] + [
                     {"name": f"{c} 七圖", "href": f"chart_{c}.html"} for c in top_codes
                 ]
                 dash_raw = build_mod.build(
                     store=store,
-                    out=dash_dir,
+                    out=stage_dash_dir,
                     ua_dir=eff_ua_dir,
                     holdings_csv=csv_p,
                     title=f"{slug} 持股總表",
@@ -1835,7 +1942,8 @@ def compile_portfolio_dossier(
             rc_by_c = {x["code"]: x for x in ((dash_raw.get("analytics") or {}).get("risk_contrib") or []) if x.get("code")}
             mx_by_c = {x["code"]: x for x in ((dash_raw.get("review") or {}).get("matrix") or []) if x.get("code")}
 
-            chart_files: list[str] = []
+            staged_chart_files: list[str] = []
+            final_chart_files: list[str] = []
             top_dossiers: list[dict[str, Any]] = []
             for r in top_rows:
                 c = r["code"]
@@ -1858,9 +1966,10 @@ def compile_portfolio_dossier(
                 top_dossiers.append(td)
                 if render_html:
                     cp = render_standalone_chart_html(
-                        store, c, out_dir=dash_dir, include_ua=(include_ua and not is_isolated_db)
+                        store, c, out_dir=stage_dash_dir, include_ua=(include_ua and not is_isolated_db)
                     )
-                    chart_files.append(str(cp))
+                    staged_chart_files.append(str(cp))
+                    final_chart_files.append(str(final_dash_dir / cp.name))
 
             frontier = compute_conditional_frontier(
                 rows,
@@ -1870,11 +1979,11 @@ def compile_portfolio_dossier(
             )
             us_snap = compute_us_customer_snapshot(store)
 
-            hub_path = None
+            staged_hub_path = None
             if render_html:
                 hub_html = render_portfolio_hub_html(dash_raw, top_dossiers, frontier, include_ua=(include_ua and not is_isolated_db))
-                hub_path = dash_dir / "hub.html"
-                hub_path.write_text(hub_html, encoding="utf-8")
+                staged_hub_path = stage_dash_dir / "hub.html"
+                staged_hub_path.write_text(hub_html, encoding="utf-8")
 
             eff_inc_ua = include_ua and not is_isolated_db
             if style == "brief":
@@ -1892,22 +2001,20 @@ def compile_portfolio_dossier(
                     top_dossiers,
                     frontier,
                     us_snap,
-                    dash_dir=dash_dir if render_html else None,
+                    dash_dir=final_dash_dir if render_html else None,
                     cash_target_pct=eff_cash_target,
                     include_ua=eff_inc_ua,
                 )
-            if report_out is not None:
-                rp = Path(report_out)
-                rp.parent.mkdir(parents=True, exist_ok=True)
-                rp.write_text(md_text, encoding="utf-8")
 
             pdf_meta = None
+            staged_pdf_path = None
             if pdf_out is not None:
+                staged_pdf_path = stage_root / "staged_portfolio.pdf"
                 port_meta = dash_raw.get("portfolio") or {}
                 an_meta = dash_raw.get("analytics") or {}
                 pdf_meta = render_dossier_pdf(
                     md_text,
-                    Path(pdf_out),
+                    staged_pdf_path,
                     title=f"{dash_raw.get('title') or slug}｜UAnalyze 6.0 {'一頁核心結論簡報' if style == 'brief' else '投委會深度報告'}",
                     subtitle=(
                         f"基準日 {dash_raw.get('last_trading_day') or '—'} ｜ 總市值 {port_meta.get('total_mv', 0):,} 元 ｜ "
@@ -1930,9 +2037,9 @@ def compile_portfolio_dossier(
                 "rows": rows,
                 "top_dossiers": top_dossiers,
                 "frontier": frontier,
-                "dashboard_html": str(dash_dir / "index.html") if render_html else None,
-                "hub_html": str(hub_path) if hub_path else None,
-                "chart_files": chart_files,
+                "dashboard_html": str(stage_dash_dir / "index.html") if render_html else None,
+                "hub_html": str(staged_hub_path) if staged_hub_path else None,
+                "chart_files": staged_chart_files,
                 "report_path": str(report_out) if report_out else None,
                 "pdf_path": str(pdf_out) if pdf_out is not None else None,
                 "pdf_meta": pdf_meta,
@@ -1944,14 +2051,34 @@ def compile_portfolio_dossier(
                 require_ua=False,
                 require_stage_b=hydrate,
                 require_html=render_html,
-                require_pdf_path=Path(pdf_out) if pdf_out is not None else None,
+                require_pdf_path=staged_pdf_path,
                 max_pdf_pages=1 if style == "brief" else None,
             )
             bundle["quality_gate"] = q_rep
             if strict_quality:
                 assert_dossier_quality(q_rep, strict_p1=False)
+
+            promote_port_items: list[tuple[Path, Path]] = []
+            if persist_dash:
+                for p in sorted(stage_dash_dir.rglob("*")):
+                    if p.is_file():
+                        promote_port_items.append((p, final_dash_dir / p.relative_to(stage_dash_dir)))
+            if report_out is not None:
+                staged_md_path = stage_root / "staged_portfolio.md"
+                staged_md_path.write_text(md_text, encoding="utf-8")
+                promote_port_items.append((staged_md_path, Path(report_out)))
+            if staged_pdf_path is not None and pdf_out is not None:
+                promote_port_items.append((staged_pdf_path, Path(pdf_out)))
+            _transactional_promote_batch(promote_port_items)
+            if persist_dash:
+                bundle["dashboard_html"] = str(final_dash_dir / "index.html")
+                bundle["hub_html"] = str(final_dash_dir / "hub.html") if staged_hub_path else None
+                bundle["chart_files"] = final_chart_files
+            if staged_pdf_path is not None and pdf_out is not None and pdf_meta is not None:
+                pdf_meta["path"] = str(Path(pdf_out))
             return bundle
         finally:
+            stage_ctx.cleanup()
             if empty_ua_ctx is not None:
                 empty_ua_ctx.cleanup()
             if temp_out_ctx is not None:
