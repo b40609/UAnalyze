@@ -14,6 +14,10 @@
 3. 路線 C（`C_strategy_lab_v1` 凍結規格，2026-11-28 起）：strategy_lab 實證中扣費後年化高於含息 0050 的
    「台股月營收創新高動能」與「歐夏尼西趨勢價值（近似）」季頻等權紙上帳本，對照含息 0050 與正 2
    （`holdings/strategy_paper.py`，帳本 `private/data/paper_ledgers/route_c_strategy_lab.json`）。
+4. 路線 C v2（`C_strategy_lab_v2_n2_monthly` 凍結規格，2026-12-08 起）：第三輪 2014 年前保留期唯一 A 級策略
+   `N2_price_newhigh_rev_confirm_fx`（股價創新高加營收確認・成交可行性口徑）之純本機月頻紙上帳本，
+   採「收盤漲停買不到留現金、跌停賣不掉順延」與歷史預期 7 折紀律追蹤至少 6 個月
+   （帳本 `private/data/paper_ledgers/route_c_v2_strategy_lab.json`）。
 
 用法（於 uanalyze-mcp 資料夾）：
   python -X utf8 -m holdings.paper_runner              # 每日收盤自動跑路線 A ＋ 檢查路線 B1 是否到換股日
@@ -36,12 +40,40 @@ from .portfolio import PRIVATE
 from .sources import MarketSource, PublicDataError
 from .stat_guard import build_negative_expectancy_alert, evaluate_return_series
 from .store import Store
-from .strategy_paper import ROUTE_C_LEDGER, run_route_c, summarize_route_c
+from .strategy_lab21 import EXEC_RULE as _R21_EXEC_RULE
+from .strategy_lab21 import META_FX as _R21_META_FX
+from .strategy_paper import (
+    ROUTE_C_LEDGER,
+    ROUTE_C_V2_LEDGER,
+    run_route_c,
+    summarize_route_c,
+)
+from .trial_ledger import params_hash
 
 LEDGER_DIR = PRIVATE / "data" / "paper_ledgers"
 ROUTE_A_LEDGER = LEDGER_DIR / "route_a_ledger.json"
 ROUTE_B1_SCRIPT = PRIVATE / "research" / "route_b1_monthly" / "paper_tracker.py"
 ROUTE_B1_LEDGER = PRIVATE / "research" / "route_b1_monthly" / "paper_ledger" / "b1_s5c_ledger.json"
+
+ROUTE_C_V2_STRATEGY = "N2_price_newhigh_rev_confirm_fx"
+# 路線 C v2 凍結規格（嚴禁事後修改；調整規則必須換 spec_id 另開帳本）
+SPEC_ROUTE_C_V2: dict[str, Any] = {
+    "spec_id": "C_strategy_lab_v2_n2_monthly",
+    "frozen_at": "2026-12-08",
+    "strategies": [ROUTE_C_V2_STRATEGY],
+    "benchmarks": ["0050", "00631L"],
+    "hold": "1M",
+    "picks_module": "holdings.strategy_lab21:live_picks_fx",
+    "stop_pct": {},
+    "exec_rule": list(_R21_EXEC_RULE),
+    "expectancy_discount": 0.70,
+    "min_oos_months": 6,
+    "source_report": "private/research/strategy_lab_r3_holdout_v2_20261207_run1.md",
+}
+SPEC_ROUTE_C_V2["rules_hash"] = params_hash({
+    **{k: v for k, v in SPEC_ROUTE_C_V2.items() if k != "source_report"},
+    ROUTE_C_V2_STRATEGY: _R21_META_FX[ROUTE_C_V2_STRATEGY]["desc"],
+})
 
 ENSEMBLE_MAS = (60, 80, 100, 120, 150)
 ENSEMBLE_BANDS = (0.00, 0.01, 0.02)
@@ -173,7 +205,6 @@ def compute_route_a_signals(
         return {"ok": False, "reason": f"0050 與 00631L 重疊交易日僅 {len(common)} 日（< 160）"}
 
     c50 = [m50[d]["tr_c"] for d in common]
-    c63 = [m63[d]["tr_c"] for d in common]
     n = len(common)
 
     # 計算 15 條均線投票
@@ -272,7 +303,7 @@ def compute_route_a_signals(
             "00631L_up": lock_up_63, "00631L_dn": lock_dn_63,
         },
         "ensemble_vote": round(v_now, 4),
-        "ensemble_votes_of_15": int(round(v_now * 15)),
+        "ensemble_votes_of_15": round(v_now * 15),
         "regime_label": regime,
         "ma_breakdown": ma_breakdown,
         "targets": {
@@ -482,6 +513,17 @@ def _bm_0050_period_ret_pct(store: Store, d0: str | None, d1: str) -> float | No
     return None
 
 
+def run_route_c_v2(
+    store: Store,
+    *,
+    today: dt.date,
+    ledger_path: Path = ROUTE_C_V2_LEDGER,
+    log=print,
+) -> dict[str, Any]:
+    """純本機月頻推進路線 C v2 紙上模擬帳本（N2_price_newhigh_rev_confirm_fx，絕不發送實盤委託）。"""
+    return run_route_c(store, today=today, ledger_path=ledger_path, spec=SPEC_ROUTE_C_V2, log=log)
+
+
 def run_daily(
     *,
     store: Store | None = None,
@@ -491,6 +533,7 @@ def run_daily(
     route_a_ledger_path: Path = ROUTE_A_LEDGER,
     route_b1_ledger_path: Path = ROUTE_B1_LEDGER,
     route_c_ledger_path: Path | None = None,
+    route_c_v2_ledger_path: Path | None = None,
     log=print,
 ) -> dict[str, Any]:
     today = today or dt.date.today()
@@ -590,8 +633,24 @@ def run_daily(
         except Exception as e:  # noqa: BLE001  路線 C 任何錯誤都要寫進結果並讓排程回非 0
             route_c_result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
             log(f"[路線 C 紙上追蹤] 失敗：{e}")
-    return {"sync": sync_info, "route_a": route_a_result, "route_b1": b1_result, "route_c": route_c_result,
-            "disclaimer": DISCLAIMER}
+
+    # 路線 C v2：R3 保留期唯一 A 級策略（N2_price_newhigh_rev_confirm_fx）月頻紙上帳本
+    route_c_v2_result: dict[str, Any] | None = None
+    if route_c_v2_ledger_path is not None:
+        try:
+            route_c_v2_result = run_route_c_v2(store, today=today, ledger_path=route_c_v2_ledger_path, log=log)
+        except Exception as e:  # noqa: BLE001  路線 C v2 任何錯誤都要寫進結果並讓排程回非 0
+            route_c_v2_result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            log(f"[路線 C v2 月頻紙上追蹤] 失敗：{e}")
+
+    return {
+        "sync": sync_info,
+        "route_a": route_a_result,
+        "route_b1": b1_result,
+        "route_c": route_c_result,
+        "route_c_v2": route_c_v2_result,
+        "disclaimer": DISCLAIMER,
+    }
 
 
 def _safe_finite_float(val: Any) -> float | None:
@@ -662,9 +721,10 @@ def evaluate_paper_expectancy(
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="路線 A（每日）＋ 路線 B1（每月 10～11 日）本地紙上模擬追蹤調度器（純 Mock）")
-    ap.add_argument("--status", action="store_true", help="零網路顯示路線 A 與 B1 最新紙上追蹤帳本狀態")
+    ap = argparse.ArgumentParser(description="路線 A（每日）＋ 路線 B1（每月 10～11 日）＋ 路線 C／C v2 本地紙上模擬追蹤調度器（純 Mock）")
+    ap.add_argument("--status", action="store_true", help="零網路顯示路線 A、B1、C 與 C v2 最新紙上追蹤帳本狀態")
     ap.add_argument("--no-sync", action="store_true", help="不連網同步最新 ETF 行情，只用本機現有資料計算")
+    ap.add_argument("--route-c-v2-only", action="store_true", help="零網路僅推進路線 C v2（N2 月頻）紙上帳本")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     a = ap.parse_args(argv)
 
@@ -672,11 +732,13 @@ def main(argv=None) -> int:
         ra = json.loads(ROUTE_A_LEDGER.read_text(encoding="utf-8")) if ROUTE_A_LEDGER.exists() else None
         rb = json.loads(ROUTE_B1_LEDGER.read_text(encoding="utf-8")) if ROUTE_B1_LEDGER.exists() else None
         rc = json.loads(ROUTE_C_LEDGER.read_text(encoding="utf-8")) if ROUTE_C_LEDGER.exists() else None
+        rc2 = json.loads(ROUTE_C_V2_LEDGER.read_text(encoding="utf-8")) if ROUTE_C_V2_LEDGER.exists() else None
         expectancy = evaluate_paper_expectancy(ra, rb)
         out = {
             "route_a": {"last_date": ra.get("last_date"), "nav_ntd": ra.get("nav_ntd"), "last_target": ra.get("last_target"), "pending_order": ra.get("pending_order")} if ra else None,
             "route_b1": {"spec_id": rb.get("spec_id"), "last_nav_ntd": rb.get("last_nav_ntd"), "positions": sorted((rb.get("positions") or {}).keys()), "history_count": len(rb.get("history") or [])} if rb else None,
             "route_c": summarize_route_c(rc),
+            "route_c_v2": summarize_route_c(rc2),
             "expectancy_audit": expectancy,
             "disclaimer": DISCLAIMER,
         }
@@ -689,10 +751,34 @@ def main(argv=None) -> int:
             print("路線 A：", out["route_a"] or "尚未初始化")
             print("路線 B1：", out["route_b1"] or "尚未初始化")
             print("路線 C：", out["route_c"] or "尚未初始化")
+            print("路線 C v2：", out["route_c_v2"] or "尚未初始化")
             print(DISCLAIMER)
         return 0
 
-    res = run_daily(do_sync=not a.no_sync, route_c_ledger_path=ROUTE_C_LEDGER)
+    if a.route_c_v2_only:
+        st_v2 = Store(readonly=True)
+        try:
+            res_v2 = run_route_c_v2(st_v2, today=dt.date.today(), ledger_path=ROUTE_C_V2_LEDGER)
+        except Exception as e:  # noqa: BLE001  單獨執行失敗回傳退出碼 1 並印清楚錯誤
+            err_payload = {"ok": False, "error": f"{type(e).__name__}: {e}", "disclaimer": DISCLAIMER}
+            if a.format == "json":
+                print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"[路線 C v2 月頻紙上追蹤] 執行失敗：{e}", file=sys.stderr)
+            return 1
+        finally:
+            st_v2.db.close()
+        if a.format == "json":
+            print(json.dumps({**res_v2, "disclaimer": DISCLAIMER}, ensure_ascii=False, indent=2))
+        else:
+            print(DISCLAIMER)
+        return 0 if res_v2.get("ok") else 1
+
+    res = run_daily(
+        do_sync=not a.no_sync,
+        route_c_ledger_path=ROUTE_C_LEDGER,
+        route_c_v2_ledger_path=ROUTE_C_V2_LEDGER,
+    )
     if a.format == "json":
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
@@ -712,7 +798,10 @@ def main(argv=None) -> int:
     rc_ok = bool((res.get("route_c") or {"ok": True}).get("ok"))
     if not rc_ok:
         print(f"[路線 C 紙上追蹤] 執行失敗：{(res.get('route_c') or {}).get('error')}", file=sys.stderr)
-    return 0 if (ra_ok and b1_ok and code_ok and rc_ok) else 1
+    rc2_ok = bool((res.get("route_c_v2") or {"ok": True}).get("ok"))
+    if not rc2_ok:
+        print(f"[路線 C v2 月頻紙上追蹤] 執行失敗：{(res.get('route_c_v2') or {}).get('error')}", file=sys.stderr)
+    return 0 if (ra_ok and b1_ok and code_ok and rc_ok and rc2_ok) else 1
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-﻿# 平日收盤後（19:00）自動更新路線 A（每日）、路線 B1（每月 10～11 日）與路線 C（季頻，strategy_lab 勝出候選）本地紙上模擬帳本（純 Mock，絕不發送真實委託）。
+﻿# 平日收盤後（19:00）自動更新路線 A（每日）、路線 B1（每月 10～11 日）、路線 C（季頻）與路線 C v2（月頻，N2 A 級策略）本地紙上模擬帳本（純 Mock，絕不發送真實委託）。
 # 手動執行：pwsh -NoProfile -File uanalyze-mcp\holdings\run_paper_daily.ps1
 $ErrorActionPreference = 'Continue'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

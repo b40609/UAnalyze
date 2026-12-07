@@ -7,12 +7,12 @@
        月頻持有 Stage 2 趨勢模板 × RS 前 10 強等權，單檔上限 15% 內生降倉轉泊 SHY（無大盤 SMA200 雙重滯後）
 - 雙引擎組合（MODE="blend_50_50"）：50% 2A-1 宏觀防守腿 ＋ 50% 2B-2 個股進攻腿
 
-QuantConnect 免費網頁版資源與設計說明：
-- 單檔程式碼維持精簡（< 16 KB）；QuantConnect 免費方案之檔案大小與委託筆數上限標註為待驗證（以官方方案頁面為準）。
-- 嚴格零前視與購買力防呆：每月首日開盤前 15 分鐘（BeforeMarketOpen）以截至前一日收盤之歷史日 K 計算目標權重，
+QuantConnect 免費網頁版官方規格與設計說明（2026-12-08 查證 quantconnect.com/pricing 與 docs）：
+- 官方 Free Tier 配額（$0）：B-MICRO 回測節點 1 顆、單檔上限 32 KB、單次回測委託＋Insight 上限 10,000 筆、回測 Log 上限 10 KB。本腳本約 19 KB、月頻 21.9 年約 2,000～3,000 筆委託，全數落在免費配額內。
+- 嚴格零前視與購買力防呆：每月首日開盤前 15 分鐘（BeforeMarketOpen，符合官方 MOO 需開盤前 >= 2 分鐘送出規範）以截至前一日收盤之歷史日 K 計算目標權重，
   先以 MarketOnOpenOrder 於開盤清倉退出標的釋放現金，再開盤後 1 分鐘（AfterMarketOpen +1m）依可用資金買進新標的，
-  並附加單邊 10 bps 固定滑價模型。
-- 除權息還原採 DataNormalizationMode.ADJUSTED（比例還原），與本機均線及 52 週高低點口徑一致。
+  並預留 FREE_CASH_BUFFER = 0.01（1% 隔夜跳空購買力緩衝，直接套用於股數計算並同步設定 free_portfolio_value_percentage）及單邊 10 bps 固定滑價。
+- 除權息還原採 DataNormalizationMode.ADJUSTED（官方標準向後比例還原），與本機均線及 52 週高低點口徑一致。
 - 注意：macro_dual_vol25 模式之 1.5x 槓桿於 QuantConnect 預設未扣除固定 3.5% 借貸利息，跨平台對照時須扣除超額借貸成本。
 
 免責聲明：本腳本僅供歷史公開市場資料之點時（Point-in-Time）量化方法論交叉驗證與研究對照，
@@ -64,6 +64,7 @@ DUAL_MAX_LEVERAGE = 1.50
 VOL_FLOOR = 0.08
 MACRO_REBAL_BAND = 0.10      # 10% 調倉緩衝帶，壓低無效換手與委託數
 SLIPPAGE_BPS = 10.0          # 單邊 10 bps（0.001）摩擦成本
+FREE_CASH_BUFFER = 0.01      # 1% 隔夜跳空購買力現金緩衝（實際套用於目標股數計算）
 
 
 # ── 純計算核心（可於 QuantConnect 執行，亦可於本機 100% 離線單元測試） ────────
@@ -215,9 +216,10 @@ class UAnalyzeDualEnginePITAlgorithm(QCAlgorithm):  # type: ignore[misc]
         self.set_end_date(END_YEAR, END_MONTH, END_DAY)
         self.set_cash(INITIAL_CASH)
 
-        # 統一使用比例除權息與分割還原口徑（ADJUSTED，確保百分比報酬與均線與本機一致）並掛載 10 bps 單邊滑價
+        # 統一使用比例除權息與分割還原口徑（ADJUSTED，確保百分比報酬與均線與本機一致）並設 1% 隔夜跳空購買力緩衝
         self.universe_settings.resolution = Resolution.DAILY
         self.universe_settings.data_normalization_mode = DataNormalizationMode.ADJUSTED
+        self.settings.free_portfolio_value_percentage = FREE_CASH_BUFFER
         self.set_security_initializer(self._init_security)
 
         self.spy = self.add_equity("SPY", Resolution.DAILY).symbol
@@ -382,7 +384,7 @@ class UAnalyzeDualEnginePITAlgorithm(QCAlgorithm):  # type: ignore[misc]
                 if sec is None or sec.price <= 0.0:
                     continue
                 cur_val = float(holding.holdings_value)
-                tgt_val = total_val * target_weights[sym]
+                tgt_val = total_val * (1.0 - FREE_CASH_BUFFER) * target_weights[sym]
                 if cur_val - tgt_val >= total_val * 0.015:
                     sell_qty = int((tgt_val - cur_val) / float(sec.price))
                     if sell_qty < 0:
@@ -405,7 +407,7 @@ class UAnalyzeDualEnginePITAlgorithm(QCAlgorithm):  # type: ignore[misc]
             if sec is None or sec.price <= 0.0:
                 continue
             cur_val = float(self.portfolio[sym].holdings_value) if sym in self.portfolio else 0.0
-            tgt_val = total_val * w
+            tgt_val = total_val * (1.0 - FREE_CASH_BUFFER) * w
             diff_val = tgt_val - cur_val
             if diff_val < total_val * 0.015:
                 continue
