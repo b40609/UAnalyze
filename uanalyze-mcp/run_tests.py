@@ -70,6 +70,8 @@ OFFLINE_TESTS: tuple[str, ...] = (
     "test_felix_p0_fixes.py",
     "test_r4_chip_backfill.py",
     "test_us_strategies.py",
+    "test_strategy_lab4.py",
+    "test_qc_algorithms.py",
 )
 
 # 不在必跑清單的 test_*.py，以及原因（會連外或是早期手動腳本）。新增檔案必須登記在上面或這裡。
