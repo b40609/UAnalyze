@@ -41,7 +41,9 @@ import re
 import sqlite3
 import sys
 import time
+import urllib.error
 import urllib.parse
+import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +64,29 @@ SP500_FILE = "S&P 500 Historical Components & Changes (Updated).csv"
 WIKI_API = "https://en.wikipedia.org/w/api.php"
 DJIA_PAGE = "Historical_components_of_the_Dow_Jones_Industrial_Average"
 SEC_INDEX_URL = "https://www.sec.gov/Archives/edgar/full-index/{year}/QTR{q}/master.gz"
+TIINGO_SUPPORTED_TICKERS_URL = "https://apimedia.tiingo.com/docs/tiingo/daily/supported_tickers.zip"
+TIINGO_PRICES_URL = "https://api.tiingo.com/tiingo/daily/{query_id}/prices"
+TIINGO_SEARCH_URL = "https://api.tiingo.com/tiingo/utilities/search"
+
+# 經核實之原公司存續純改名對照（舊 PIT 代號 → (現行查詢代號, 舊代號最晚適用日)）。
+# 僅在成員區間結束於最晚適用日（含）之前時生效，防止把重用同代號之新公司／ETF 張冠李戴。
+US_TICKER_ALIASES: dict[str, tuple[str, str]] = {
+    "FB": ("META", "2022-07-15"),
+    "CREE": ("WOLF", "2021-12-01"),
+    "CTRP": ("TCOM", "2020-01-15"),
+    "BRKS": ("AZTA", "2022-01-15"),
+    "DISCA": ("WBD", "2022-05-01"),
+    "SYMC": ("GEN", "2020-01-15"),
+    "NLOK": ("GEN", "2022-12-15"),
+    "WLTW": ("WTW", "2022-02-01"),
+    "SGH": ("PENG", "2024-11-15"),
+    "ERTS": ("EA", "2012-02-15"),
+    "ANTM": ("ELV", "2022-07-15"),
+    "ABC": ("COR", "2023-09-15"),
+    "HWP": ("HPQ", "2002-05-15"),
+    "KFT": ("MDLZ", "2012-10-15"),
+    "UTX": ("RTX", "2020-04-15"),
+}
 
 # 抓 Nasdaq 成分股的起點：比實測第一個非空月份早幾個月，讓抓取紀錄能證明更早是 0 筆。
 NASDAQ_INDEX_START = {"NDX": (2002, 7), "SOX": (2004, 6)}
@@ -177,6 +202,19 @@ CREATE TABLE IF NOT EXISTS us_sec_index_files (
     source_url TEXT NOT NULL, fetched_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS us_sources (
     item TEXT PRIMARY KEY, version TEXT, note TEXT, source_url TEXT NOT NULL, fetched_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS us_prices (
+    symbol TEXT NOT NULL, d TEXT NOT NULL,
+    open REAL, high REAL, low REAL, close REAL NOT NULL, adj_close REAL NOT NULL,
+    volume REAL, div_cash REAL, split_factor REAL,
+    source TEXT NOT NULL, query_id TEXT NOT NULL, fetched_at TEXT NOT NULL,
+    PRIMARY KEY (symbol, d));
+CREATE INDEX IF NOT EXISTS ix_us_prices_d ON us_prices (d);
+CREATE TABLE IF NOT EXISTS us_price_meta (
+    symbol TEXT NOT NULL, query_id TEXT NOT NULL, source TEXT NOT NULL,
+    entity_name TEXT, perma_ticker TEXT, first_date TEXT, last_date TEXT,
+    n_rows INTEGER NOT NULL, is_delisted INTEGER NOT NULL DEFAULT 0,
+    delist_date TEXT, fetched_at TEXT NOT NULL,
+    PRIMARY KEY (symbol, query_id, source));
 """
 
 
@@ -747,6 +785,572 @@ class CsvPriceProvider:
         return panel
 
 
+# ── Tiingo 免費 Starter EOD 轉接層（含下市股與 permaTicker 重複代號隔離） ────
+
+def _valid_nonneg_float(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv) or fv < 0.0:
+        return None
+    return fv
+
+
+def parse_tiingo_supported_tickers(raw_zip: bytes) -> dict[str, list[dict]]:
+    """解析 Tiingo 免金鑰公開 supported_tickers.zip，只留 USD 股票／ETF 並依 startDate 排序。"""
+    out: dict[str, list[dict]] = {}
+    with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+        csv_name = next((n for n in zf.namelist() if n.lower().endswith(".csv")), zf.namelist()[0])
+        with zf.open(csv_name) as f:
+            for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8")):
+                ticker = (row.get("ticker") or "").strip().upper()
+                ccy = (row.get("priceCurrency") or "").strip().upper()
+                atype = (row.get("assetType") or "").strip()
+                sd = (row.get("startDate") or "").strip()[:10]
+                ed = (row.get("endDate") or "").strip()[:10]
+                if not ticker or ccy != "USD" or atype.lower() not in ("stock", "etf", ""):
+                    continue
+                if not sd or not ed:
+                    continue
+                out.setdefault(ticker, []).append({
+                    "ticker": ticker,
+                    "exchange": (row.get("exchange") or "").strip(),
+                    "assetType": atype or "Stock",
+                    "startDate": sd,
+                    "endDate": ed,
+                })
+    for rows in out.values():
+        rows.sort(key=lambda r: (r["startDate"], r["endDate"]))
+    return out
+
+
+def _trim_trailing_stale_zero_volume(rows: list[dict]) -> list[dict]:
+    """裁切已下市股尾端連續「成交量=0 且收盤價與前日完全平盤」之停牌殭屍尾段，使最後一筆對齊真實最後交易日。"""
+    end = len(rows)
+    while end >= 2:
+        cur, prev = rows[end - 1], rows[end - 2]
+        if cur.get("volume") == 0.0 and cur["close"] == prev["close"]:
+            end -= 1
+        else:
+            break
+    return rows[:end]
+
+
+def parse_tiingo_prices(raw: bytes, *, trim_stale_tail: bool = True) -> list[dict]:
+    """解析 Tiingo /tiingo/daily/{id}/prices JSON，僅保留 close 與 adjClose 皆嚴格正數且有限的列。"""
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, list):
+        raise PublicDataError(f"Tiingo 價格回應格式非陣列：{str(data)[:160]}")
+    by_date: dict[str, dict] = {}
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        d = (row.get("date") or "").strip()[:10]
+        close = _valid_positive_float(row.get("close"))
+        adj_close = _valid_positive_float(row.get("adjClose"))
+        if not d or close is None or adj_close is None:
+            continue
+        by_date[d] = {
+            "d": d,
+            "open": _valid_positive_float(row.get("open")),
+            "high": _valid_positive_float(row.get("high")),
+            "low": _valid_positive_float(row.get("low")),
+            "close": close,
+            "adj_close": adj_close,
+            "volume": _valid_nonneg_float(row.get("volume")),
+            "div_cash": _valid_nonneg_float(row.get("divCash")) or 0.0,
+            "split_factor": _valid_positive_float(row.get("splitFactor")) or 1.0,
+        }
+    ordered = [by_date[k] for k in sorted(by_date)]
+    return _trim_trailing_stale_zero_volume(ordered) if trim_stale_tail else ordered
+
+
+def _tiingo_candidates(catalog: dict[str, list[dict]], sym: str) -> list[dict]:
+    u = sym.upper()
+    cands = catalog.get(u) or catalog.get(u.replace(".", "-")) or catalog.get(u.replace("-", ".")) or []
+    stocks = [c for c in cands if c["assetType"].lower() == "stock"]
+    return stocks or cands
+
+
+def _select_catalog_entry(cands: list[dict], need_start: str, need_end: str | None) -> tuple[dict | None, bool]:
+    """從同一代號的候選區段選出覆蓋成員期間者；回傳 (matched_entry, needs_perma_ticker)。"""
+    if not cands:
+        return None, False
+    # 剔除日取月初快照，可能比實際最後交易日晚 1~35 天；留 45 天容差比對覆蓋
+    if need_end is not None:
+        end_floor = (dt.date.fromisoformat(need_end) - dt.timedelta(days=45)).isoformat()
+    else:
+        end_floor = need_start
+    best = None
+    best_overlap = -1
+    for entry in cands:
+        es, ee = entry["startDate"], entry["endDate"]
+        if need_end is not None and es > need_end:
+            continue
+        if ee < end_floor:
+            continue
+        ov_lo = max(es, need_start)
+        ov_hi = min(ee, need_end or ee)
+        if ov_hi < ov_lo:
+            # 雖無直接日期重疊但仍在 45 天月底下市容差內（例如短命成分或 2016-01 起算）
+            ov_days = 0
+        else:
+            ov_days = (dt.date.fromisoformat(ov_hi) - dt.date.fromisoformat(ov_lo)).days + 1
+        if ov_days > best_overlap:
+            best_overlap = ov_days
+            best = entry
+    if best is None:
+        return None, False
+    # 同代號有多筆區段且命中者並非最晚結束那一筆（例如舊 SNDK、舊 ALTR）→ 必須透過 permaTicker 隔離
+    latest_end = max(c["endDate"] for c in cands)
+    needs_perma = len(cands) > 1 and best["endDate"] < latest_end
+    return best, needs_perma
+
+
+def _choose_perma_ticker(search_rows: list[dict], lookup_ticker: str, entity_name: str | None,
+                         *, expect_delisted: bool) -> dict | None:
+    """從 /tiingo/utilities/search 回應中挑出最吻合目標歷史實體的 permaTicker 紀錄。"""
+    lt = lookup_ticker.upper()
+    exact = [
+        r for r in search_rows
+        if isinstance(r, dict)
+        and (r.get("ticker") or "").strip().upper() == lt
+        and (r.get("countryCode") or "").strip().upper() == "US"
+        and (r.get("assetType") or "").strip().lower() in ("stock", "")
+        and (r.get("permaTicker") or "").strip()
+    ]
+    if not exact:
+        return None
+    target_tokens = {w for w in _norm_name(entity_name or "").split()
+                     if len(w) >= 3 and w not in ("inc", "corp", "corporation", "ltd", "llc", "plc", "group", "holdings")}
+
+    def score(item: dict) -> tuple[int, int, str]:
+        is_active = bool(item.get("isActive"))
+        status_match = 1 if (not is_active if expect_delisted else is_active) else 0
+        cand_tokens = set(_norm_name(item.get("name") or "").split())
+        name_overlap = len(target_tokens & cand_tokens) if target_tokens else 0
+        # 舊歷史實體在 Tiingo 系統的 permaTicker 數字序號較小，字串字典序反向作為 tie-breaker
+        pt = (item.get("permaTicker") or "").strip()
+        # 轉為反序鍵使較小序號排較前面：直接比較 (-status_match, -name_overlap, pt) 並取 min
+        return (-status_match, -name_overlap, pt)
+
+    return min(exact, key=score)
+
+
+def fetch_tiingo_catalog(http: PublicHttp, *, force_refresh: bool = False) -> dict[str, list[dict]]:
+    """下載並快取 Tiingo 免金鑰 supported_tickers.zip（7 天 TTL）。"""
+    raw, _meta = http.fetch(TIINGO_SUPPORTED_TICKERS_URL, ttl=7 * 86400, force_refresh=force_refresh)
+    return parse_tiingo_supported_tickers(raw)
+
+
+def plan_tiingo_sync(
+    conn: sqlite3.Connection,
+    catalog: dict[str, list[dict]],
+    index_codes: Iterable[str] = ("NDX", "SOX"),
+    *,
+    start: str = "2005-01-01",
+    end: str | None = None,
+    delisted_only: bool = False,
+    force_refresh: bool = False,
+) -> dict:
+    """離線規劃 Tiingo 同步任務（零付配額呼叫）：依每個實體區段比對公開清單、改名對照與本機已快取狀態。"""
+    end_d = end or dt.date.today().isoformat()
+    delist_cutoff = (dt.date.fromisoformat(end_d) - dt.timedelta(days=30)).isoformat()
+    codes = [c.strip().upper() for c in index_codes if c.strip()]
+    placeholders = ",".join("?" for _ in codes)
+    rows = conn.execute(
+        f"SELECT symbol, name, start_date, end_date FROM us_index_members "
+        f"WHERE index_code IN ({placeholders}) ORDER BY symbol, start_date",
+        codes,
+    ).fetchall()
+
+    # 讀取本機已快取中繼資訊
+    cached: dict[tuple[str, str], dict] = {}
+    for sym, qid, pt, f_d, l_d, n_r, is_dl in conn.execute(
+        "SELECT symbol, query_id, perma_ticker, first_date, last_date, n_rows, is_delisted "
+        "FROM us_price_meta WHERE source='tiingo'"
+    ):
+        cached[(sym, qid)] = {
+            "perma_ticker": pt, "first_date": f_d, "last_date": l_d, "n_rows": n_r, "is_delisted": bool(is_dl),
+        }
+
+    # 按 (symbol, lookup_ticker, catalog_start, catalog_end) 合併同實體的多段進出區間
+    grouped: dict[tuple[str, str, str, str], dict] = {}
+    unmatched: dict[str, dict] = {}
+    for sym, name, s_d, e_d in rows:
+        if e_d is not None and e_d < start:
+            continue
+        lookup = sym
+        via_alias = False
+        alias = US_TICKER_ALIASES.get(sym.upper())
+        if alias and e_d is not None and e_d <= alias[1]:
+            lookup = alias[0]
+            via_alias = True
+        cands = _tiingo_candidates(catalog, lookup)
+        entry, needs_perma = _select_catalog_entry(cands, max(s_d, start), e_d)
+        if entry is None and via_alias:
+            # 若改名後對照未命中，退回原代號再試一次
+            cands = _tiingo_candidates(catalog, sym)
+            entry, needs_perma = _select_catalog_entry(cands, max(s_d, start), e_d)
+            lookup = sym
+            via_alias = False
+        if entry is None:
+            u_rec = unmatched.setdefault(sym, {"symbol": sym, "name": name or "", "start": s_d, "end": e_d})
+            if name and not u_rec["name"]:
+                u_rec["name"] = name
+            u_rec["start"] = min(u_rec["start"], s_d)
+            u_rec["end"] = None if (u_rec["end"] is None or e_d is None) else max(u_rec["end"], e_d)
+            continue
+
+        is_delisted_series = entry["endDate"] < delist_cutoff
+        if delisted_only and not is_delisted_series and not via_alias:
+            continue
+
+        key = (sym, lookup, entry["startDate"], entry["endDate"])
+        g = grouped.get(key)
+        # 計算該實體實際應拉取的合法起訖日（回看均線 250 日需提前約 1 年緩衝，但不超出實體本身存續區間）
+        buf_start = max(
+            entry["startDate"],
+            (dt.date.fromisoformat(max(s_d, start)) - dt.timedelta(days=400)).isoformat(),
+        )
+        # 若成員已退出指數，收斂 fetch_end 至退出日後 60 天，避免吸進多年後重用同代號之新公司／ETF 報價
+        member_end_cap = (
+            (dt.date.fromisoformat(e_d) + dt.timedelta(days=60)).isoformat()
+            if e_d is not None else end_d
+        )
+        req_end = min(entry["endDate"], end_d, member_end_cap)
+        if via_alias and alias:
+            req_end = min(req_end, alias[1])
+        if g is None:
+            grouped[key] = {
+                "symbol": sym,
+                "lookup_ticker": lookup,
+                "via_alias": via_alias,
+                "entity_name": name or "",
+                "member_start": max(s_d, start),
+                "member_end": e_d,
+                "catalog_start": entry["startDate"],
+                "catalog_end": entry["endDate"],
+                "fetch_start": buf_start,
+                "fetch_end": req_end,
+                "is_delisted": is_delisted_series,
+                "needs_perma_ticker": needs_perma,
+            }
+        else:
+            if name and not g["entity_name"]:
+                g["entity_name"] = name
+            g["member_start"] = min(g["member_start"], max(s_d, start))
+            g["member_end"] = None if (g["member_end"] is None or e_d is None) else max(g["member_end"], e_d)
+            g["fetch_start"] = min(g["fetch_start"], buf_start)
+            g["fetch_end"] = max(g["fetch_end"], req_end)
+
+    tasks: list[dict] = []
+    skipped_cached = 0
+    for item in sorted(grouped.values(), key=lambda x: (not x["is_delisted"], x["symbol"], x["catalog_start"])):
+        # 檢查本機快取是否已涵蓋（下市股比對歷史終點、存續／改名股比對 fetch_end 容差）
+        already = False
+        if not force_refresh:
+            target_cut = (dt.date.fromisoformat(item["fetch_end"]) - dt.timedelta(days=10)).isoformat()
+            for (c_sym, _c_qid), meta in cached.items():
+                if c_sym != item["symbol"] or meta["n_rows"] <= 0 or not meta["last_date"]:
+                    continue
+                if item["is_delisted"]:
+                    # 已下市實體：最後交易日落於 catalog_end 鄰近或已涵蓋 member_end（容差 45 天內）即永久跳過
+                    ld = dt.date.fromisoformat(meta["last_date"])
+                    m_end = item.get("member_end")
+                    covers_member_end = (
+                        m_end is not None
+                        and (dt.date.fromisoformat(m_end) - dt.timedelta(days=45)).isoformat()
+                        <= meta["last_date"]
+                        <= item["fetch_end"]
+                    )
+                    if (
+                        abs((ld - dt.date.fromisoformat(item["catalog_end"])).days) <= 15
+                        or covers_member_end
+                    ):
+                        already = True
+                        break
+                elif item["via_alias"]:
+                    if abs((dt.date.fromisoformat(meta["last_date"]) - dt.date.fromisoformat(item["fetch_end"])).days) <= 15:
+                        already = True
+                        break
+                else:
+                    if meta["last_date"] >= target_cut:
+                        already = True
+                        break
+        if already:
+            skipped_cached += 1
+            continue
+        tasks.append(item)
+
+    est_requests = sum(2 if t["needs_perma_ticker"] else 1 for t in tasks)
+    return {
+        "indexes": codes,
+        "start": start,
+        "end": end_d,
+        "delisted_only": delisted_only,
+        "total_matched_entities": len(grouped),
+        "skipped_cached": skipped_cached,
+        "pending_tasks": len(tasks),
+        "pending_delisted": sum(1 for t in tasks if t["is_delisted"]),
+        "pending_recycled_perma": [t["symbol"] for t in tasks if t["needs_perma_ticker"]],
+        "pending_aliases": [f"{t['symbol']}->{t['lookup_ticker']}" for t in tasks if t["via_alias"]],
+        "estimated_requests": est_requests,
+        "unmatched_count": len(unmatched),
+        "unmatched_sample": sorted(unmatched)[:25],
+        "tasks": tasks,
+    }
+
+
+def _tiingo_token(api_key: str | None = None) -> str:
+    tok = (api_key or os.getenv("TIINGO_API_KEY") or os.getenv("TIINGO_API_TOKEN") or "").strip()
+    if not tok:
+        raise PublicDataError(
+            "缺少 Tiingo API Token：請設定環境變數 TIINGO_API_KEY（免費 Starter 方案 $0/月，免信用卡）"
+        )
+    return tok
+
+
+def sync_tiingo_prices(
+    conn: sqlite3.Connection,
+    http: PublicHttp,
+    *,
+    index_codes: Iterable[str] = ("NDX", "SOX"),
+    start: str = "2005-01-01",
+    end: str | None = None,
+    delisted_only: bool = False,
+    max_requests: int = 40,
+    api_key: str | None = None,
+    catalog: dict[str, list[dict]] | None = None,
+    force_refresh: bool = False,
+) -> dict:
+    """增量同步 Tiingo 免費 EOD 還原日 K 至 us_market.db（嚴守免費配額上限與 permaTicker 隔離）。"""
+    token = _tiingo_token(api_key)
+    auth_headers = {"Authorization": f"Token {token}", "Accept": "application/json"}
+    cat = catalog if catalog is not None else fetch_tiingo_catalog(http)
+    plan = plan_tiingo_sync(
+        conn, cat, index_codes, start=start, end=end, delisted_only=delisted_only, force_refresh=force_refresh,
+    )
+
+    req_used = 0
+    synced: list[dict] = []
+    empty_or_404: list[str] = []
+    rate_limited = False
+    remaining = len(plan["tasks"])
+
+    def _rows_cover_member(rows: list[dict], task: dict) -> bool:
+        if not rows:
+            return False
+        m_start = task.get("member_start")
+        m_end = task.get("member_end")
+        first_d, last_d = rows[0]["d"], rows[-1]["d"]
+        if m_end is not None and first_d > m_end:
+            return False
+        return not (m_start is not None and last_d < m_start)
+
+    def _resolve_perma(task: dict) -> tuple[dict | None, bool, str | None]:
+        nonlocal req_used
+        search_url = TIINGO_SEARCH_URL + "?" + urllib.parse.urlencode({
+            "query": task["lookup_ticker"],
+            "includeDelisted": "true",
+        })
+        req_used += 1
+        try:
+            raw_s, _ = http.fetch(search_url, ttl=None, store_cache=False, headers=auth_headers)
+            search_rows = json.loads(raw_s.decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                return None, True, None
+            return None, False, f"search_http_{e.code}"
+        picked = _choose_perma_ticker(
+            search_rows if isinstance(search_rows, list) else [],
+            task["lookup_ticker"],
+            task["entity_name"],
+            expect_delisted=task["is_delisted"],
+        )
+        if not picked:
+            return None, False, "perma_not_found"
+        return picked, False, None
+
+    def _fetch_prices(qid: str, task: dict) -> tuple[list[dict], dict | None, bool, str | None]:
+        nonlocal req_used
+        qs = urllib.parse.urlencode({"startDate": task["fetch_start"], "endDate": task["fetch_end"]})
+        url = TIINGO_PRICES_URL.format(query_id=urllib.parse.quote(qid, safe="")) + "?" + qs
+        req_used += 1
+        try:
+            raw_p, meta = http.fetch(url, ttl=None, store_cache=False, headers=auth_headers)
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                return [], None, True, None
+            return [], None, False, f"http_{e.code}"
+        rows = [
+            r for r in parse_tiingo_prices(raw_p)
+            if task["fetch_start"] <= r["d"] <= task["fetch_end"]
+        ]
+        return rows, meta, False, None
+
+    for task in plan["tasks"]:
+        needed = 2 if task["needs_perma_ticker"] else 1
+        if req_used + needed > max_requests:
+            break
+        sym = task["symbol"]
+        query_id = task["lookup_ticker"]
+        perma_ticker = None
+        entity_name = task["entity_name"] or None
+        used_perma = False
+
+        if task["needs_perma_ticker"]:
+            picked, rl, err = _resolve_perma(task)
+            if rl:
+                rate_limited = True
+                break
+            if err or not picked:
+                empty_or_404.append(f"{sym}:{err or 'perma_not_found'}")
+                remaining -= 1
+                continue
+            perma_ticker = picked["permaTicker"]
+            query_id = perma_ticker
+            used_perma = True
+            if picked.get("name"):
+                entity_name = picked["name"]
+
+        rows, meta, rl, err = _fetch_prices(query_id, task)
+        if rl:
+            rate_limited = True
+            break
+
+        # 隱性 Recycled Ticker / ETF 蓋台防呆：若直接以代號查回 0 筆或未覆蓋成員在榜期間，
+        # 自動退回 permaTicker 重試一次，絕不把錯實體報價寫入資料庫。
+        if (err or not _rows_cover_member(rows, task)) and not used_perma and (req_used + 2 <= max_requests):
+            picked, rl2, err2 = _resolve_perma(task)
+            if rl2:
+                rate_limited = True
+                break
+            if picked and not err2:
+                perma_ticker = picked["permaTicker"]
+                query_id = perma_ticker
+                used_perma = True
+                if picked.get("name"):
+                    entity_name = picked["name"]
+                rows, meta, rl3, err = _fetch_prices(query_id, task)
+                if rl3:
+                    rate_limited = True
+                    break
+
+        if err:
+            empty_or_404.append(f"{sym}({query_id}):{err}")
+            remaining -= 1
+            continue
+        if not rows:
+            empty_or_404.append(f"{sym}({query_id}):0_rows")
+            remaining -= 1
+            continue
+        if not _rows_cover_member(rows, task):
+            empty_or_404.append(f"{sym}({query_id}):range_mismatch")
+            remaining -= 1
+            continue
+
+        fat = meta["fetched_at"]
+
+        conn.executemany(
+            "INSERT OR REPLACE INTO us_prices VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(sym, r["d"], r["open"], r["high"], r["low"], r["close"], r["adj_close"],
+              r["volume"], r["div_cash"], r["split_factor"], "tiingo", query_id, fat) for r in rows],
+        )
+        first_d, last_d = rows[0]["d"], rows[-1]["d"]
+        is_dl = int(task["is_delisted"])
+        conn.execute(
+            "INSERT OR REPLACE INTO us_price_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (sym, query_id, "tiingo", entity_name, perma_ticker, first_d, last_d,
+             len(rows), is_dl, last_d if is_dl else None, fat),
+        )
+        conn.commit()
+        synced.append({
+            "symbol": sym,
+            "query_id": query_id,
+            "rows": len(rows),
+            "first": first_d,
+            "last": last_d,
+            "is_delisted": bool(is_dl),
+            "via_alias": task["via_alias"],
+        })
+        remaining -= 1
+        _log(f"Tiingo {sym}（query={query_id}）：{first_d} ～ {last_d}，{len(rows)} 筆"
+             + (" [已下市]" if is_dl else ""))
+
+    return {
+        "indexes": plan["indexes"],
+        "requests_used": req_used,
+        "max_requests": max_requests,
+        "rate_limited": rate_limited,
+        "synced_count": len(synced),
+        "synced": synced,
+        "skipped_cached": plan["skipped_cached"],
+        "empty_or_404": empty_or_404,
+        "remaining_planned": remaining,
+    }
+
+
+class TiingoPriceProvider:
+    """讀取本機 us_market.db 中 Tiingo EOD 還原日 K（100% 離線可用，符合 PriceProvider 介面）。"""
+    name = "tiingo"
+
+    def __init__(self, db_or_conn: Path | str | sqlite3.Connection = DEFAULT_DB):
+        self._conn = db_or_conn if isinstance(db_or_conn, sqlite3.Connection) else None
+        self._db_path = None if self._conn is not None else Path(db_or_conn)
+
+    def get_prices(self, symbols: Iterable[str] | None, start: str, end: str) -> PricePanel:
+        conn = self._conn if self._conn is not None else connect(self._db_path)
+        close_after = self._conn is None
+        try:
+            want = None if symbols is None else sorted({s.strip().upper() for s in symbols if s.strip()})
+            panel = PricePanel(source=f"tiingo:{self._db_path or ':memory:'}")
+            if want is not None and not want:
+                return panel
+            if want is None:
+                cur = conn.execute(
+                    "SELECT symbol, d, close, adj_close FROM us_prices "
+                    "WHERE source='tiingo' AND d>=? AND d<=? ORDER BY symbol, d",
+                    (start, end),
+                )
+                meta_cur = conn.execute(
+                    "SELECT symbol, delist_date, perma_ticker, entity_name FROM us_price_meta "
+                    "WHERE source='tiingo' AND is_delisted=1 AND delist_date>=? AND delist_date<=? "
+                    "ORDER BY symbol, last_date",
+                    (start, end),
+                )
+            else:
+                ph = ",".join("?" for _ in want)
+                cur = conn.execute(
+                    f"SELECT symbol, d, close, adj_close FROM us_prices "
+                    f"WHERE source='tiingo' AND symbol IN ({ph}) AND d>=? AND d<=? ORDER BY symbol, d",
+                    (*want, start, end),
+                )
+                meta_cur = conn.execute(
+                    f"SELECT symbol, delist_date, perma_ticker, entity_name FROM us_price_meta "
+                    f"WHERE source='tiingo' AND is_delisted=1 AND symbol IN ({ph}) "
+                    f"AND delist_date>=? AND delist_date<=? ORDER BY symbol, last_date",
+                    (*want, start, end),
+                )
+            for sym, d, close, adj_close in cur:
+                panel.prices.setdefault(sym, []).append((d, close, adj_close))
+            for sym, dl_date, pt, ename in meta_cur:
+                panel.delistings[sym] = {
+                    "delist_date": dl_date,
+                    "reason": "delisted_or_acquired",
+                    "delist_return": None,
+                    "perma_ticker": pt,
+                    "entity_name": ename,
+                }
+            return panel
+        finally:
+            if close_after:
+                conn.close()
+
+
 def survivorship_check(conn: sqlite3.Connection, index_code: str, panel: PricePanel, start: str, end: str,
                        *, tolerance_days: int = 10) -> dict:
     """被剔除的成分股中，有幾成在價格面板裡找得到價格（剔除前 tolerance_days 天內有報價才算找得到）。
@@ -807,7 +1411,8 @@ def djia_month_check(conn: sqlite3.Connection, *, from_ym: tuple[int, int] = DJI
 def status(conn: sqlite3.Connection, *, today: str | None = None) -> dict:
     out: dict = {"db": None, "tables": {}}
     for t in ("us_trading_days", "us_index_snapshots", "us_index_members", "us_index_fetch_log", "us_benchmarks",
-              "us_benchmark_meta", "us_sec_filings", "us_sec_companies", "us_sec_index_files", "us_sources"):
+              "us_benchmark_meta", "us_sec_filings", "us_sec_companies", "us_sec_index_files", "us_sources",
+              "us_prices", "us_price_meta"):
         n, fat = conn.execute(f"SELECT COUNT(*), MAX(fetched_at) FROM {t}").fetchone()
         out["tables"][t] = {"rows": n, "last_fetched": fat}
     d0, d1 = conn.execute("SELECT MIN(d), MAX(d) FROM us_trading_days").fetchone()
@@ -843,6 +1448,14 @@ def status(conn: sqlite3.Connection, *, today: str | None = None) -> dict:
     out["sec"] = {"filings": sec[0], "first_filed": sec[1], "last_filed": sec[2], "ciks": sec[3],
                   "avail_fallback": sec[4] or 0, "quarters": {"first": q[0], "last": q[1], "n": q[2], "complete": q[3]},
                   "forms": forms}
+    pr = conn.execute(
+        "SELECT COUNT(*), COUNT(DISTINCT symbol), MIN(d), MAX(d), MAX(fetched_at) FROM us_prices"
+    ).fetchone()
+    dl_n = conn.execute("SELECT COUNT(DISTINCT symbol) FROM us_price_meta WHERE is_delisted=1").fetchone()[0]
+    out["prices"] = {
+        "rows": pr[0], "symbols": pr[1], "delisted_symbols": dl_n,
+        "first": pr[2], "last": pr[3], "last_fetched": pr[4],
+    }
     return out
 
 
@@ -892,19 +1505,30 @@ def print_status(st: dict) -> None:
     print(f"- 可用日 = 申報日的下一個交易日；超出交易日曆尾端暫用下一個平日的：{s['avail_fallback']} 筆")
     if s["forms"]:
         print("- 表單分布：" + "、".join(f"{k} {v:,}" for k, v in list(s["forms"].items())[:12]))
+    pr = st.get("prices") or {}
+    if pr.get("rows"):
+        print("\n## 本機美股個股還原日 K（us_prices / Tiingo 免費 Starter）")
+        print(f"- 已快取 {pr['symbols']:,} 檔（其中已下市／併購 {pr['delisted_symbols']:,} 檔），"
+              f"共 {pr['rows']:,} 筆（{pr['first']} ～ {pr['last']}），最後抓取 {pr['last_fetched'] or '無'}")
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="美股回測資料轉接層：PIT 成分股、基準總報酬、SEC 財報可用日")
+    ap = argparse.ArgumentParser(description="美股回測資料轉接層：PIT 成分股、基準總報酬、SEC 財報可用日、Tiingo 免費日 K")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--sync", action="store_true", help="抓取資料寫進 private/data/us_market.db（免金鑰，溫和限流）")
     g.add_argument("--status", action="store_true", help="列出各表筆數、起訖、最後抓取時間與檢查結果")
     g.add_argument("--clean-benchmarks", action="store_true", help="清除 us_benchmarks 中非正或非有限異常列並重算中繼統計")
+    g.add_argument("--tiingo-plan", action="store_true", help="免金鑰比對 Tiingo 公開代號清單與本機缺口，列出待補檔數與估計請求數")
+    g.add_argument("--sync-tiingo", action="store_true", help="以 TIINGO_API_KEY（免費 Starter $0/月）增量補齊美股個股與已下市股日 K")
     ap.add_argument("--only", default="benchmarks,constituents,sec",
                     help="--sync 時只抓哪幾塊（逗號分隔：benchmarks、constituents、sec）；constituents 與 sec 需要先有 benchmarks 的交易日曆")
+    ap.add_argument("--index", default="NDX,SOX", help="--tiingo-plan / --sync-tiingo 目標指數（逗號分隔，預設 NDX,SOX）")
+    ap.add_argument("--start", default="2005-01-01", help="個股歷史起始日（預設 2005-01-01）")
+    ap.add_argument("--delisted-only", action="store_true", help="僅補已下市／併購與改名股（節省免費額度）")
+    ap.add_argument("--max-requests", type=int, default=40, help="單次 --sync-tiingo 最多送出幾次 HTTP 請求（免費每小時上限 50，預設 40）")
     ap.add_argument("--sec-from-year", type=int, default=1999, help="SEC 季度索引從哪一年開始（預設 1999）")
     ap.add_argument("--db", default=None, help="資料庫路徑（預設 private/data/us_market.db）")
-    ap.add_argument("--json", action="store_true", help="--status 以 JSON 輸出")
+    ap.add_argument("--json", action="store_true", help="以 JSON 輸出")
     a = ap.parse_args(argv)
 
     db = Path(a.db) if a.db else DEFAULT_DB
@@ -926,6 +1550,23 @@ def main(argv=None) -> int:
         if a.clean_benchmarks:
             res = clean_invalid_benchmarks(conn)
             print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if a.tiingo_plan:
+            http = PublicHttp()
+            cat = fetch_tiingo_catalog(http)
+            idxs = [x.strip().upper() for x in a.index.split(",") if x.strip()]
+            plan = plan_tiingo_sync(conn, cat, idxs, start=a.start, delisted_only=a.delisted_only)
+            out = {k: v for k, v in plan.items() if k != "tasks"}
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+        if a.sync_tiingo:
+            http = PublicHttp()
+            idxs = [x.strip().upper() for x in a.index.split(",") if x.strip()]
+            rep = sync_tiingo_prices(
+                conn, http, index_codes=idxs, start=a.start,
+                delisted_only=a.delisted_only, max_requests=a.max_requests,
+            )
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
             return 0
         st = status(conn)
         st["db"] = {"path": str(db), "mb": db.stat().st_size / 1e6 if db.exists() else 0.0}

@@ -45,9 +45,10 @@ ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
                  "www.twse.com.tw", "doc.twse.com.tw", "opendata.tdcc.com.tw", "fubon-ebrokerdj.fbs.com.tw",
                  "data.gov.tw", "ws.ndc.gov.tw", "openapi.taifex.com.tw", "www.taifex.com.tw",
                  "home.treasury.gov", "cdn.cboe.com", "data.sec.gov",
-                 # 美股回測資料轉接層（holdings/us_universe.py）：全部免金鑰
+                 # 美股回測資料轉接層（holdings/us_universe.py）：免金鑰公開資料＋Tiingo 免費 Starter EOD
                  "indexes.nasdaqomx.com", "query1.finance.yahoo.com", "en.wikipedia.org",
-                 "raw.githubusercontent.com", "api.github.com", "www.sec.gov"}
+                 "raw.githubusercontent.com", "api.github.com", "www.sec.gov",
+                 "api.tiingo.com", "apimedia.tiingo.com"}
 # www.twse.com.tw 常見說法是每 5 秒不超過 3 次【待驗證】，這裡取更保守的 3 秒一次。
 # doc.twse.com.tw：證交所電子書申報查詢。2026-11-28 實測 2.5 秒一次時第 13 次起回「查詢過量，請稍後再查詢!」，
 # 夜間批次呈「成功 12 次、被擋 12 次」交替（約每分鐘 12 次上限），改 6 秒一次（每分鐘 10 次）留餘裕。
@@ -60,7 +61,8 @@ HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "doc.tws
                      "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5, "data.sec.gov": 0.25,
                      # www.sec.gov 與 data.sec.gov 同屬 SEC Fair Access（上限 10 req/s）；Nasdaq 指數站個人低頻 1.5 秒一次
                      "www.sec.gov": 0.25, "indexes.nasdaqomx.com": 1.5, "en.wikipedia.org": 1.0,
-                     "raw.githubusercontent.com": 1.0, "api.github.com": 1.0}
+                     "raw.githubusercontent.com": 1.0, "api.github.com": 1.0,
+                     "api.tiingo.com": 1.0, "apimedia.tiingo.com": 1.0}
 DEFAULT_MIN_INTERVAL = 2.0
 SNAPSHOT_TTL = 12 * 3600
 # 單次讀取逾時、伺服器中途斷線與上游／Cloudflare 暫時性 5xx（如 525 SSL 握手失敗、502/503/504）的有限次退避重試。
@@ -215,16 +217,20 @@ class PublicHttp:
             raise urllib.error.URLError(f"curl.exe Schannel 讀取失敗 (exit {r.returncode}): {detail}")
         return out
 
-    def _request(self, url: str, host: str, body: bytes | None) -> bytes:
+    def _request(self, url: str, host: str, body: bytes | None,
+                 extra_headers: dict[str, str] | None = None) -> bytes:
         """送出一次請求；暫時性網路與 5xx 錯誤依 retry_delays 退避重試，每次重試仍經過同主機節流。"""
         use_curl = (not self._custom_opener) and self._mops_via_curl and host == "mopsov.twse.com.tw"
+        req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+        if extra_headers:
+            req_headers.update(extra_headers)
         attempt = 0
         while True:
             self._throttle(host)
             try:
                 if use_curl:
                     return self._schannel_curl_read(url, body, timeout=30)
-                req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+                req = urllib.request.Request(url, data=body, headers=req_headers,
                                              method="POST" if body else "GET")
                 tls_ctx = self._mops_ctx if host in ("mopsov.twse.com.tw", "doc.twse.com.tw") else self.ctx
                 with self._urlopen(req, context=tls_ctx, timeout=30) as resp:
@@ -264,10 +270,12 @@ class PublicHttp:
         *,
         force_refresh: bool = False,
         store_cache: bool = True,
+        headers: dict[str, str] | None = None,
     ) -> tuple[bytes, dict]:
         """回傳 (原始位元組, meta)。ttl=None 代表永久快取（已結束的期別）；force_refresh=True 強制重抓並覆寫快取。
 
-        store_cache=False：不讀也不寫本機快取（大檔一次性下載用，例如 SEC 季度索引，避免快取目錄堆到數百 MB）。"""
+        store_cache=False：不讀也不寫本機快取（大檔一次性下載用，例如 SEC 季度索引，避免快取目錄堆到數百 MB）。
+        headers 僅供本次 HTTP 請求使用（例如 Authorization），絕不寫入快取鍵值、meta 檔或日誌。"""
         host = self.check_host(url)
         body = urllib.parse.urlencode(data).encode("ascii") if data else None
         cf = self._cache_file(url, body)
@@ -279,7 +287,7 @@ class PublicHttp:
                 meta["from_cache"] = True
                 return cf.read_bytes(), meta
 
-        raw = self._request(url, host, body)
+        raw = self._request(url, host, body, extra_headers=headers)
         if not raw.strip():
             raise PublicDataError(f"來源回傳空白內容，不寫入快取：{url}")
         meta = {"url": url, "post": data or None, "fetched_at": _dt.datetime.now().isoformat(timespec="seconds")}

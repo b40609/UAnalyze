@@ -84,8 +84,8 @@ class FakeHttp:
         self.handler = handler
         self.calls: list[tuple[str, dict | None, dict]] = []
 
-    def fetch(self, url, data=None, ttl=None, *, force_refresh=False, store_cache=True):
-        self.calls.append((url, data, {"ttl": ttl, "store_cache": store_cache}))
+    def fetch(self, url, data=None, ttl=None, *, force_refresh=False, store_cache=True, headers=None):
+        self.calls.append((url, data, {"ttl": ttl, "store_cache": store_cache, "headers": headers}))
         return self.handler(url, data), {"url": url, "fetched_at": FAT, "from_cache": False}
 
 
@@ -426,13 +426,47 @@ class TestPriceProvider(unittest.TestCase):
 class TestPublicDataHosts(unittest.TestCase):
     def test_whitelist(self):
         for h in ("indexes.nasdaqomx.com", "query1.finance.yahoo.com", "en.wikipedia.org",
-                  "raw.githubusercontent.com", "api.github.com", "www.sec.gov"):
+                  "raw.githubusercontent.com", "api.github.com", "www.sec.gov",
+                  "api.tiingo.com", "apimedia.tiingo.com"):
             self.assertIn(h, pd_mod.ALLOWED_HOSTS)
             self.assertEqual(pd_mod.PublicHttp.check_host(f"https://{h}/x"), h)
         self.assertLessEqual(pd_mod.HOST_MIN_INTERVAL["www.sec.gov"], 0.25)
         self.assertGreaterEqual(pd_mod.HOST_MIN_INTERVAL["www.sec.gov"], 0.1)    # SEC 上限 10 req/s
         with self.assertRaises(pd_mod.PublicDataError):
             pd_mod.PublicHttp.check_host("https://www.uanalyze.com.tw/x")
+
+    def test_headers_sent_never_written_to_cache(self):
+        seen_headers = {}
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'[{"date":"2023-10-13T00:00:00.000Z","close":94.42,"adjClose":94.42}]'
+
+        def fake_open(req, context=None, timeout=None):
+            seen_headers.update(dict(req.header_items()))
+            return Resp()
+
+        with tempfile.TemporaryDirectory() as td:
+            http = pd_mod.PublicHttp(cache_dir=Path(td), opener=fake_open)
+            bak = dict(pd_mod.HOST_MIN_INTERVAL)
+            pd_mod.HOST_MIN_INTERVAL["api.tiingo.com"] = 0.0
+            try:
+                raw, _meta = http.fetch(
+                    "https://api.tiingo.com/tiingo/daily/ATVI/prices",
+                    headers={"Authorization": "Token TOP_SECRET_TOKEN_999"},
+                )
+                self.assertIn(b"94.42", raw)
+                self.assertEqual(seen_headers.get("Authorization"), "Token TOP_SECRET_TOKEN_999")
+                for f in Path(td).iterdir():
+                    self.assertNotIn("TOP_SECRET_TOKEN_999", f.read_text(encoding="utf-8", errors="ignore"))
+            finally:
+                pd_mod.HOST_MIN_INTERVAL.update(bak)
 
     def test_store_cache_false_writes_nothing(self):
         class Resp:
@@ -458,6 +492,213 @@ class TestPublicDataHosts(unittest.TestCase):
                 self.assertEqual(len(list(Path(td).iterdir())), 2)
             finally:
                 pd_mod.HOST_MIN_INTERVAL.update(bak)
+
+
+class TestTiingoAdapter(unittest.TestCase):
+    @staticmethod
+    def _make_catalog_zip() -> bytes:
+        import io
+        import zipfile
+        csv_text = (
+            "ticker,exchange,assetType,priceCurrency,startDate,endDate\n"
+            "ATVI,NASDAQ,Stock,USD,1993-10-25,2023-10-13\n"
+            "ALTR,NASDAQ,Stock,USD,1988-04-04,2017-10-31\n"
+            "ALTR,NASDAQ,Stock,USD,2017-11-01,2025-03-26\n"
+            "META,NASDAQ,Stock,USD,2012-05-18,2026-12-04\n"
+            "FB,BATS,ETF,USD,2025-06-26,2026-12-04\n"
+            "NVDA,NASDAQ,Stock,USD,1999-01-22,2026-12-04\n"
+            "0700,HKEX,Stock,HKD,2004-06-16,2026-12-04\n"
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("supported_tickers.csv", csv_text)
+        return buf.getvalue()
+
+    def test_parse_catalog_and_prices_filters_bad_values(self):
+        cat = u.parse_tiingo_supported_tickers(self._make_catalog_zip())
+        self.assertNotIn("0700", cat)
+        self.assertEqual([r["endDate"] for r in cat["ALTR"]], ["2017-10-31", "2025-03-26"])
+
+        raw = json.dumps([
+            {"date": "2023-10-12T00:00:00.000Z", "open": 94.0, "high": 94.5, "low": 93.8,
+             "close": 94.2, "adjClose": 94.2, "volume": 1000, "divCash": 0.0, "splitFactor": 1.0},
+            {"date": "2023-10-13T00:00:00.000Z", "close": 0.0, "adjClose": 94.42},
+            {"date": "2023-10-14T00:00:00.000Z", "close": 94.42, "adjClose": -1.0},
+            {"date": "2023-10-15T00:00:00.000Z", "close": "NaN", "adjClose": 94.42},
+            # 模擬下市後連續 0 成交量平盤殭屍尾段（應自動裁切至最後真實交易日）
+            {"date": "2023-10-16T00:00:00.000Z", "close": 94.2, "adjClose": 94.2, "volume": 0},
+            {"date": "2023-10-17T00:00:00.000Z", "close": 94.2, "adjClose": 94.2, "volume": 0},
+        ]).encode("utf-8")
+        rows = u.parse_tiingo_prices(raw)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["d"], "2023-10-12")
+        self.assertAlmostEqual(rows[0]["adj_close"], 94.2)
+
+    def test_plan_sync_perma_alias_cache_and_provider(self):
+        conn = u.connect(":memory:")
+        u.store_index(conn, "NDX", [
+            ("2013-01-02", ["ALTR", "ATVI", "CEPH", "FB", "NVDA"],
+             {"ALTR": "Altera Corp.", "ATVI": "Activision Blizzard", "CEPH": "Cephalon",
+              "FB": "FACEBOOK INC", "NVDA": "NVIDIA CORP"}, "s1", FAT),
+            ("2015-11-02", ["ATVI", "FB", "NVDA"],
+             {"ATVI": "Activision Blizzard", "FB": "FACEBOOK INC", "NVDA": "NVIDIA CORP"}, "s2", FAT),
+            ("2022-07-01", ["ATVI", "META", "NVDA"],
+             {"ATVI": "Activision Blizzard", "META": "META PLATFORMS", "NVDA": "NVIDIA CORP"}, "s3", FAT),
+            ("2023-11-01", ["META", "NVDA"], {"META": "META PLATFORMS", "NVDA": "NVIDIA CORP"}, "s4", FAT),
+        ])
+        cat = u.parse_tiingo_supported_tickers(self._make_catalog_zip())
+        plan = u.plan_tiingo_sync(conn, cat, ("NDX",), start="2010-01-01", end="2026-12-07", delisted_only=True)
+        self.assertEqual(plan["pending_recycled_perma"], ["ALTR"])
+        self.assertEqual(plan["pending_aliases"], ["FB->META"])
+        self.assertEqual(plan["unmatched_sample"], ["CEPH"])
+        self.assertEqual(plan["pending_tasks"], 3)        # ALTR (perma) + ATVI (delisted) + FB (alias)
+        self.assertEqual(plan["estimated_requests"], 4)   # ALTR 需要 search+prices 共 2 次
+
+        def handler(url, data):
+            self.assertNotIn("FAKE_TOK", url)             # token 絕不進 URL query string
+            if "/utilities/search" in url:
+                return json.dumps([
+                    {"name": "Altair Engineering Inc", "ticker": "ALTR", "permaTicker": "US000000083180",
+                     "assetType": "Stock", "isActive": False, "countryCode": "US"},
+                    {"name": "Altera Corp", "ticker": "ALTR", "permaTicker": "US000000000363",
+                     "assetType": "Stock", "isActive": False, "countryCode": "US"},
+                ]).encode("utf-8")
+            if "/daily/US000000000363/prices" in url:
+                return json.dumps([
+                    {"date": "2015-10-28T00:00:00.000Z", "close": 52.0, "adjClose": 52.0},
+                    {"date": "2017-10-31T00:00:00.000Z", "close": 53.96, "adjClose": 53.96},
+                ]).encode("utf-8")
+            if "/daily/ATVI/prices" in url:
+                return json.dumps([
+                    {"date": "2023-10-13T00:00:00.000Z", "close": 94.42, "adjClose": 94.42},
+                ]).encode("utf-8")
+            if "/daily/META/prices" in url:
+                return json.dumps([
+                    {"date": "2022-06-28T00:00:00.000Z", "close": 160.0, "adjClose": 160.0},
+                    {"date": "2022-07-15T00:00:00.000Z", "close": 164.7, "adjClose": 164.7},
+                    {"date": "2025-01-02T00:00:00.000Z", "close": 600.0, "adjClose": 600.0},
+                ]).encode("utf-8")
+            raise AssertionError(f"unexpected url: {url}")
+
+        http = FakeHttp(handler)
+        rep = u.sync_tiingo_prices(
+            conn, http, index_codes=("NDX",), start="2010-01-01", end="2026-12-07",
+            delisted_only=True, max_requests=10, api_key="FAKE_TOK", catalog=cat,
+        )
+        self.assertEqual(rep["synced_count"], 3)
+        self.assertEqual(rep["requests_used"], 4)
+        self.assertFalse(rep["rate_limited"])
+        self.assertTrue(all(c[2]["headers"]["Authorization"] == "Token FAKE_TOK" for c in http.calls))
+        self.assertTrue(all(c[2]["store_cache"] is False for c in http.calls))
+
+        # 第二次重跑：3 檔都已快取，應 0 請求全數跳過
+        http2 = FakeHttp(handler)
+        rep2 = u.sync_tiingo_prices(
+            conn, http2, index_codes=("NDX",), start="2010-01-01", end="2026-12-07",
+            delisted_only=True, max_requests=10, api_key="FAKE_TOK", catalog=cat,
+        )
+        self.assertEqual(rep2["requests_used"], 0)
+        self.assertEqual(rep2["skipped_cached"], 3)
+
+        # TiingoPriceProvider 離線讀取 + 改名不超區間 + survivorship_check
+        prov = u.TiingoPriceProvider(conn)
+        self.assertEqual(prov.name, "tiingo")
+        panel = prov.get_prices(None, "2010-01-01", "2026-12-07")
+        self.assertEqual(panel.prices["ALTR"][0], ("2015-10-28", 52.0, 52.0))
+        self.assertEqual(panel.delistings["ALTR"]["perma_ticker"], "US000000000363")
+        self.assertNotIn("FB", panel.delistings)          # 純改名不標成下市
+        self.assertTrue(all(d <= "2022-07-15" for d, _, _ in panel.prices["FB"]))
+        # 日期視窗只查 2024-2026 時，2017/2023 下市股不應出現在 delistings
+        panel_late = prov.get_prices(None, "2024-01-01", "2026-12-07")
+        self.assertEqual(panel_late.delistings, {})
+
+        chk = u.survivorship_check(conn, "NDX", panel, "2015-01-01", "2024-01-01", tolerance_days=25)
+        self.assertEqual(chk["removed"], 4)               # ALTR, ATVI, CEPH, FB
+        self.assertEqual(chk["found"], 3)                 # 除 CEPH 外全數命中
+
+    def test_hidden_etf_shadow_falls_back_to_perma_ticker(self):
+        """重現 CA / ARMH 真實案例：CSV 只有單一 Stock 列但 API 代號被新 ETF 蓋掉時，自動切 permaTicker 救回。"""
+        import io
+        import zipfile
+        csv_text = (
+            "ticker,exchange,assetType,priceCurrency,startDate,endDate\n"
+            "CA,NASDAQ,Stock,USD,1984-09-07,2018-11-06\n"
+            "ARMH,NYSE ARCA,Stock,USD,1998-04-17,2026-05-28\n"
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("supported_tickers.csv", csv_text)
+        cat = u.parse_tiingo_supported_tickers(buf.getvalue())
+
+        conn = u.connect(":memory:")
+        u.store_index(conn, "NDX", [
+            ("2013-01-02", ["CA", "ARMH"], {"CA": "CA INC", "ARMH": "ARM HOLDINGS"}, "s1", FAT),
+            ("2016-10-01", ["CA"], {"CA": "CA INC"}, "s2", FAT),
+            ("2018-12-03", ["NVDA"], {"NVDA": "NVIDIA"}, "s3", FAT),
+        ])
+
+        def handler(url, data):
+            if "/daily/CA/prices" in url:
+                return b"[]"  # 被同名債券 ETF 蓋台回 0 筆
+            if "/daily/ARMH/prices" in url:
+                # 假設回傳 2025 年新 ETF 價格（遠晚於 2016-10-01 成員結束日）
+                return json.dumps([{"date": "2025-04-01T00:00:00.000Z", "close": 100.0, "adjClose": 100.0}]).encode()
+            if "/utilities/search" in url and "query=CA" in url:
+                return json.dumps([
+                    {"name": "XTRACKERS CA MUNI ETF", "ticker": "CA", "permaTicker": "US000000112853",
+                     "assetType": "ETF", "isActive": False, "countryCode": "US"},
+                    {"name": "CA Inc", "ticker": "CA", "permaTicker": "US000000000517",
+                     "assetType": "Stock", "isActive": False, "countryCode": "US"},
+                ]).encode()
+            if "/utilities/search" in url and "query=ARMH" in url:
+                return json.dumps([
+                    {"name": "ARM HOLDINGS PLC", "ticker": "ARMH", "permaTicker": "US000000004916",
+                     "assetType": "Stock", "isActive": False, "countryCode": "US"},
+                ]).encode()
+            if "/daily/US000000000517/prices" in url:
+                return json.dumps([
+                    {"date": "2018-11-05T00:00:00.000Z", "close": 44.45, "adjClose": 44.45},
+                ]).encode()
+            if "/daily/US000000004916/prices" in url:
+                return json.dumps([
+                    {"date": "2016-09-02T00:00:00.000Z", "close": 67.1, "adjClose": 67.1},
+                ]).encode()
+            raise AssertionError(f"unexpected url: {url}")
+
+        rep = u.sync_tiingo_prices(
+            conn, FakeHttp(handler), index_codes=("NDX",), start="2013-01-01", end="2026-12-07",
+            delisted_only=True, max_requests=10, api_key="FAKE_TOK", catalog=cat,
+        )
+        self.assertEqual(rep["synced_count"], 2)
+        by_sym = {x["symbol"]: x for x in rep["synced"]}
+        self.assertEqual(by_sym["CA"]["query_id"], "US000000000517")
+        self.assertEqual(by_sym["ARMH"]["query_id"], "US000000004916")
+        panel = u.TiingoPriceProvider(conn).get_prices(["CA", "ARMH"], "2013-01-01", "2026-12-07")
+        self.assertEqual(panel.prices["CA"], [("2018-11-05", 44.45, 44.45)])
+        self.assertEqual(panel.prices["ARMH"], [("2016-09-02", 67.1, 67.1)])
+
+    def test_sync_stops_cleanly_on_429(self):
+        import urllib.error
+        conn = u.connect(":memory:")
+        u.store_index(conn, "NDX", [
+            ("2015-01-02", ["ATVI", "ALTR"], {"ALTR": "Altera Corp."}, "s1", FAT),
+            ("2024-01-02", ["NVDA"], None, "s2", FAT),
+        ])
+        cat = u.parse_tiingo_supported_tickers(self._make_catalog_zip())
+        calls = {"n": 0}
+
+        def handler(url, data):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", hdrs=None, fp=None)
+            return b"[]"
+
+        rep = u.sync_tiingo_prices(
+            conn, FakeHttp(handler), index_codes=("NDX",), start="2015-01-01", end="2026-12-07",
+            delisted_only=True, max_requests=10, api_key="FAKE_TOK", catalog=cat,
+        )
+        self.assertTrue(rep["rate_limited"])
+        self.assertEqual(rep["requests_used"], 1)
 
 
 class TestCli(unittest.TestCase):
