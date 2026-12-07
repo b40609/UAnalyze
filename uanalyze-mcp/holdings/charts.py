@@ -29,6 +29,7 @@ from typing import Any
 
 from .card import latest_ua
 from .os_ui import inject_os_ui
+from .phase2_views import build_kline_layers
 from .portfolio import PRIVATE
 from .source_tier import TIER_UA_DATA, tag_record
 from .stock_brief import build_stock_brief
@@ -38,6 +39,7 @@ from .ua_tables import MARKET_TABLES_DIR, compute_eps_growth_cagr, load_market_t
 HERE = Path(__file__).resolve().parent
 VENDOR_ECHARTS = HERE / "vendor" / "echarts-charts.min.js"
 VENDOR_LWC = HERE / "vendor" / "lightweight-charts.standalone.min.js"
+VENDOR_KLINECHARTS = HERE / "vendor" / "klinecharts.min.js"
 OUT_DIR = PRIVATE / "dashboard"
 
 _VALID_CODE_RE = re.compile(r"^[0-9A-Za-z]{4,6}$")
@@ -548,6 +550,7 @@ def _build_kline_chip_chart(
                 "high": cf,
                 "low": cf,
                 "close": cf,
+                "volume": round(float(p.get("volume") or 0.0), 1),
                 "src": "market_quotes",
             })
             continue
@@ -564,6 +567,7 @@ def _build_kline_chip_chart(
             "high": round(hf, 2),
             "low": round(lf, 2),
             "close": round(cf, 2),
+            "volume": round(float(p.get("volume") or 0.0), 1),
             "src": str(p.get("src") or ""),
         })
 
@@ -595,7 +599,7 @@ def _build_kline_chip_chart(
         has_real_ohlc = any((b["high"] != b["low"] or b["open"] != b["close"]) for b in sliced)
         ohlc_source = "prices_ohlc" if has_real_ohlc else "market_quotes_close_only"
         src_tables = ["prices" if has_real_ohlc else "market_quotes", "crash_adj", "insti"]
-    bars = [{k: b[k] for k in ("time", "open", "high", "low", "close")} for b in sliced]
+    bars = [{k: b[k] for k in ("time", "open", "high", "low", "close", "volume")} for b in sliced]
 
     bar_dates = {b["time"] for b in bars}
     insti_rows = store.series("insti", code, days + 60)
@@ -669,12 +673,24 @@ def build_stock_chart_pack(
     else:
         name, market = code, ""
     inv_c, cl_c, cf_c = _build_inventory_and_cl_charts(store, code)
+    kc = _build_kline_chip_chart(store, code, days=kline_days, public_only=public_only)
+    k_layers = build_kline_layers(
+        store,
+        code,
+        kc.get("bars") or [],
+        kc.get("ma20") or [],
+        kc.get("ma60") or [],
+        kc.get("ma240") or [],
+        ohlc_source=str(kc.get("ohlc_source") or "market_quotes_close_only"),
+        public_only=public_only,
+    )
     out_pack: dict[str, Any] = {
         "code": code,
         "name": name,
         "market": market,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
-        "kline_chip": _build_kline_chip_chart(store, code, days=kline_days, public_only=public_only),
+        "kline_chip": kc,
+        "kline_layers": k_layers,
         "river": _build_river(store, code, max_points=river_points, public_only=public_only),
         "revenue": _build_revenue_chart(store, code),
         "margins": _build_margins_chart(store, code),
@@ -690,7 +706,18 @@ def build_stock_chart_pack(
     if not public_only:
         has_priv_px = store.db.execute("SELECT 1 FROM prices WHERE code=? LIMIT 1", (code,)).fetchone() is not None
         if has_priv_px:
-            out_pack["_public_kline_chip"] = _build_kline_chip_chart(store, code, days=kline_days, public_only=True)
+            pub_kc = _build_kline_chip_chart(store, code, days=kline_days, public_only=True)
+            out_pack["_public_kline_chip"] = pub_kc
+            out_pack["_public_kline_layers"] = build_kline_layers(
+                store,
+                code,
+                pub_kc.get("bars") or [],
+                pub_kc.get("ma20") or [],
+                pub_kc.get("ma60") or [],
+                pub_kc.get("ma240") or [],
+                ohlc_source="market_quotes_close_only",
+                public_only=True,
+            )
             out_pack["_public_river"] = _build_river(store, code, max_points=river_points, public_only=True)
             out_pack["_public_brief"] = build_stock_brief(store, code, public_only=True, name=name)
     return out_pack
@@ -746,6 +773,13 @@ def load_lwc_vendor_js() -> str:
     return ""
 
 
+def load_klinecharts_vendor_js() -> str:
+    """讀取本機離線 Apache-2.0 KLineChart v10 UMD JS（供雙圖層專業覆盤 K 線內嵌）。"""
+    if VENDOR_KLINECHARTS.exists():
+        return VENDOR_KLINECHARTS.read_text(encoding="utf-8")
+    return ""
+
+
 def render_standalone_chart_html(
     store: Store,
     code: str,
@@ -756,6 +790,7 @@ def render_standalone_chart_html(
     """針對全市場任意個股產出單檔離線互動 7 圖網頁（private/dashboard/chart_<代號>.html）。"""
     pack = build_stock_chart_pack(store, code, include_ua=include_ua, river_points=180, kline_days=180)
     pack.pop("_public_kline_chip", None)
+    pack.pop("_public_kline_layers", None)
     pack.pop("_public_river", None)
     pack.pop("_public_brief", None)
     out_dir = Path(out_dir)
@@ -765,6 +800,7 @@ def render_standalone_chart_html(
         raise ValueError(f"輸出路徑超出目標目錄：{out_path}")
     echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
     lwc_js = load_lwc_vendor_js().replace("</script>", "<\\/script>")
+    klc_js = load_klinecharts_vendor_js().replace("</script>", "<\\/script>")
     pack_json = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
     esc_code = html_lib.escape(str(pack["code"]))
     esc_name = html_lib.escape(str(pack["name"]))
@@ -810,6 +846,7 @@ footer{{margin-top:20px;font-size:12px;color:var(--muted);border-top:1px solid v
 </style>
 <script>/*__ECHARTS_VENDOR__*/</script>
 <script>/*__LWC_VENDOR__*/</script>
+<script>/*__KLINECHARTS_VENDOR__*/</script>
 </head>
 <body>
 <div class="wrap">
@@ -828,7 +865,12 @@ footer{{margin-top:20px;font-size:12px;color:var(--muted);border-top:1px solid v
   <div class="grid">
     <section class="card wide" id="briefCard" aria-label="個股四問決策總覽"></section>
     <div class="card wide">
-      <h2><span>1. 還原日 K 線＋MA20／MA60／MA240＋外資／投信籌碼副圖聯動</span><span class="tag" id="tKline"></span></h2>
+      <h2><span>1. 還原日 K 線＋MA20／MA60／MA240＋雙圖層覆盤／法人副圖</span><span class="tag" id="tKline"></span></h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        <button class="btn" id="btnKlineEngine" aria-pressed="true">KLineChart v10 雙圖層</button>
+        <button class="btn" id="btnKlLevels" aria-pressed="true">層 1：價位上還在的</button>
+        <button class="btn" id="btnKlEvents" aria-pressed="true">層 2：已經發生的</button>
+      </div>
       <div class="lwc-legend">
         <span><i class="lwc-dot" style="background:var(--chart-ma20,#d97706)"></i>MA20</span>
         <span><i class="lwc-dot" style="background:var(--chart-ma60,#2563eb)"></i>MA60</span>
@@ -852,13 +894,22 @@ footer{{margin-top:20px;font-size:12px;color:var(--muted);border-top:1px solid v
 const P = /*__CHART_PACK__*/null;
 let riverMode = 'pe';
 let chart6Mode = 'eps';
+let klineEngine = 'klc';
+let klShowLevels = true;
+let klShowEvents = true;
 let charts = [];
 let lwcChart = null;
+let klcChart = null;
+let klcEl = null;
 function css(v, fb){{return (window.UAOS && window.UAOS.color(v, fb)) || getComputedStyle(document.documentElement).getPropertyValue(v).trim() || fb || '';}}
+function isoToUtcMs(s){{const p=String(s||'').split('-');return p.length===3?Date.UTC(+p[0],+p[1]-1,+p[2]):NaN;}}
 function drawKline(){{
+  if (klcEl && window.klinecharts) {{ try{{window.klinecharts.dispose(klcEl);}}catch{{}} }}
+  klcEl = null; klcChart = null;
   if (lwcChart) {{ try{{lwcChart.remove();}}catch{{}} lwcChart = null; }}
   const el = document.getElementById('cKline');
   const kc = P.kline_chip || {{}};
+  const kl = P.kline_layers || {{}};
   const pkEl = document.getElementById('pKline');
   if (pkEl && kc.provenance) {{
     const pv = kc.provenance;
@@ -867,12 +918,12 @@ function drawKline(){{
       + '｜樣本：' + pv.sample_days + ' 交易日（' + pv.date_from + ' ～ ' + pv.date_to + '；法人 ' + pv.insti_days + ' 日）';
   }}
   if (!el) return;
-  if (!kc.ready || !window.LightweightCharts || !kc.bars || !kc.bars.length) {{
+  if (!kc.ready || !kc.bars || !kc.bars.length) {{
     el.innerHTML = '<div class="empty">本機尚無足夠日 K 線資料</div>';
     return;
   }}
   el.innerHTML = '';
-  const bg = css('--surface'), tc = css('--text'), mc = css('--muted'), lc = css('--line'), up = css('--up', '#ef4444'), dn = css('--down', '#10b981');
+  const bg = css('--surface'), raised = css('--raised'), tc = css('--text'), mc = css('--muted'), lc = css('--line'), ac = css('--accent'), acFg = css('--accent-fg', '#ffffff'), gc = css('--good'), bc = css('--bad'), wc = css('--warn'), up = css('--up', '#ef4444'), dn = css('--down', '#10b981');
   const tEl = document.getElementById('tKline');
   if (tEl) {{
     const f20 = kc.foreign_20d != null ? ('外資20D ' + (kc.foreign_20d > 0 ? '+' : '') + Math.round(kc.foreign_20d).toLocaleString() + '張') : '無外資日資料';
@@ -885,6 +936,52 @@ function drawKline(){{
     sInsti.className = 'priv-mask';
     sInsti.textContent = f20 + (t20 ? ' · ' + t20 : '');
     tEl.append('截至 ' + String(kc.last_date ?? '—') + ' 收盤 ', sClose, '｜', sInsti);
+  }}
+  if (klineEngine === 'klc' && window.klinecharts) {{
+    const bars = kc.bars.map(b => ({{timestamp: isoToUtcMs(b.time), open: +b.open, high: +b.high, low: +b.low, close: +b.close, volume: +(b.volume || 0)}})).filter(b => isFinite(b.timestamp));
+    klcChart = window.klinecharts.init(el);
+    klcEl = el;
+    if (klcChart) {{
+      klcChart.setStyles({{
+        grid: {{show:true, horizontal:{{color:lc,style:'dashed'}}, vertical:{{color:lc,style:'dashed'}}}},
+        candle: {{type: kc.ohlc_source === 'market_quotes_close_only' ? 'area' : 'candle_solid', bar:{{upColor:up,downColor:dn,noChangeColor:mc,upBorderColor:up,downBorderColor:dn,upWickColor:up,downWickColor:dn}}, tooltip:{{showRule:'follow_cross',text:{{color:tc,size:11}}}}}},
+        indicator: {{lines:[{{color:css('--chart-ma20','#d97706'),size:1.4}},{{color:css('--chart-ma60','#2563eb'),size:1.6}},{{color:css('--chart-ma240','#7c3aed'),size:1.8}}], tooltip:{{showRule:'follow_cross',text:{{color:mc,size:10}}}}}},
+        xAxis:{{axisLine:{{color:lc}},tickText:{{color:mc,size:10}}}}, yAxis:{{axisLine:{{color:lc}},tickText:{{color:mc,size:10}}}},
+        crosshair:{{show:true, horizontal:{{line:{{color:mc,style:'dashed'}},text:{{color:tc,backgroundColor:raised,size:10}}}}, vertical:{{line:{{color:ac,style:'dashed'}},text:{{color:acFg,backgroundColor:ac,size:10}}}}}}
+      }});
+      klcChart.setSymbol({{ticker: String(P.code || ''), pricePrecision: 2, volumePrecision: 0}});
+      klcChart.setPeriod({{type: 'day', span: 1}});
+      klcChart.setDataLoader({{getBars: ({{callback}}) => callback(bars, false)}});
+      try {{ klcChart.createIndicator({{name:'MA',calcParams:[20,60,240],paneId:'candle_pane'}}, true); }} catch {{}}
+      try {{ klcChart.createIndicator({{name:'VOL'}}, false, {{height:84}}); }} catch {{}}
+      const tsMap = new Map();
+      kc.bars.forEach(b => {{ const t = isoToUtcMs(b.time); if (isFinite(t)) tsMap.set(b.time, t); }});
+      const darkInk = '#101114';
+      if (klShowLevels && kl.ready && kl.active_levels) {{
+        (kl.active_levels.levels || []).forEach(lv => {{
+          if (lv.kind === 'ma' || lv.id === 'high_20d' || lv.id === 'low_20d') return;
+          const lc2 = lv.kind === 'resistance' ? up : (lv.kind === 'support' ? dn : wc);
+          const tc2 = lv.kind === 'atr_ref' ? darkInk : '#ffffff';
+          try {{ klcChart.createOverlay({{name:'priceLine',lock:true,points:[{{timestamp:tsMap.get(lv.date)||bars[0].timestamp,value:+lv.price}}],styles:{{line:{{color:lc2,size:1,style:'dashed'}},text:{{color:tc2,backgroundColor:lc2,size:10}}}}}}); }} catch {{}}
+        }});
+      }}
+      if (klShowEvents && kl.ready && kl.historical_events) {{
+        const cmap = {{filing:ac, ex_div:gc, conference:wc, insider:bc, vol_spike:mc}};
+        const tmap = {{filing:acFg, ex_div:darkInk, conference:darkInk, insider:'#ffffff', vol_spike:darkInk}};
+        (kl.historical_events.events || []).slice(-24).forEach(ev => {{
+          const t = tsMap.get(ev.date);
+          if (!t || ev.price == null) return;
+          const ec = cmap[ev.kind] || ac;
+          const et = tmap[ev.kind] || '#ffffff';
+          try {{ klcChart.createOverlay({{name:'simpleAnnotation',lock:true,extendData:ev.short_tag||ev.kind,points:[{{timestamp:t,value:+(ev.high??ev.price)}}],styles:{{line:{{color:ec,size:1}},symbol:{{color:ec,size:5}},text:{{color:et,backgroundColor:ec,size:10,paddingLeft:4,paddingRight:4,paddingTop:2,paddingBottom:2,borderRadius:3}}}}}}); }} catch {{}}
+        }});
+      }}
+      return;
+    }}
+  }}
+  if (!window.LightweightCharts) {{
+    el.innerHTML = '<div class="empty">未載入離線 K 線腳本</div>';
+    return;
   }}
   lwcChart = LightweightCharts.createChart(el, {{
     width: el.clientWidth || 800,
@@ -1119,6 +1216,17 @@ try{{ if (localStorage.getItem('ua_privacy_mode') === '1') setPrivacy(true); }}c
 document.getElementById('btnPrivacy').onclick = () => setPrivacy(document.documentElement.getAttribute('data-privacy') !== '1');
 document.getElementById('btnRiverMode').onclick = () => {{ riverMode = riverMode === 'pe' ? 'pb' : 'pe'; drawAll(); }};
 document.getElementById('btnChart6Mode').onclick = () => {{ chart6Mode = chart6Mode === 'eps' ? 'cf' : 'eps'; drawAll(); }};
+const btnEng = document.getElementById('btnKlineEngine');
+const btnLv = document.getElementById('btnKlLevels');
+const btnEv = document.getElementById('btnKlEvents');
+if (btnEng) btnEng.onclick = () => {{
+  klineEngine = klineEngine === 'klc' ? 'lwc' : 'klc';
+  btnEng.textContent = klineEngine === 'klc' ? 'KLineChart v10 雙圖層' : 'Lightweight Charts 籌碼副圖';
+  btnEng.setAttribute('aria-pressed', klineEngine === 'klc' ? 'true' : 'false');
+  drawKline();
+}};
+if (btnLv) btnLv.onclick = () => {{ klShowLevels = !klShowLevels; btnLv.setAttribute('aria-pressed', klShowLevels ? 'true' : 'false'); drawKline(); }};
+if (btnEv) btnEv.onclick = () => {{ klShowEvents = !klShowEvents; btnEv.setAttribute('aria-pressed', klShowEvents ? 'true' : 'false'); drawKline(); }};
 // 切換底色／輔色／漲跌慣例時，canvas 圖表從 CSS 變數重新取色重畫（DOM 元件走 CSS 變數不必重畫）
 window.addEventListener('ua-os-change', () => drawAll());
 (function () {{
@@ -1131,6 +1239,7 @@ window.addEventListener('resize', () => {{
   charts.forEach(c => c.resize());
   const el = document.getElementById('cKline');
   if (lwcChart && el) lwcChart.applyOptions({{ width: el.clientWidth }});
+  if (klcChart) klcChart.resize();
 }});
 drawAll();
 </script>
@@ -1142,6 +1251,7 @@ drawAll();
         inject_os_ui(html)
         .replace("/*__ECHARTS_VENDOR__*/", echarts_js)
         .replace("/*__LWC_VENDOR__*/", lwc_js)
+        .replace("/*__KLINECHARTS_VENDOR__*/", klc_js)
         .replace("/*__CHART_PACK__*/null", pack_json)
     )
     out_path.write_text(html, encoding="utf-8")

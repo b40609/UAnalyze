@@ -182,7 +182,7 @@ html[data-privacy="1"] .priv-mask::after{content:"••••";color:var(--mute
 
 footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
 @media (max-width:960px),(hover:none) and (pointer:coarse){
-  .nav-tab,.btn,.btn.sm,.link-pill,.chip,label.chk{min-height:44px}
+  .nav-tab,.btn,.btn.sm,.link-pill,.chip,label.chk,.p2-seg button,.p2-toggle{min-height:44px}
   input,select,textarea{font-size:16px!important;min-height:44px}
   input[type=checkbox]{min-height:20px;width:20px;height:20px}
   input[type=range]{min-height:36px}
@@ -192,9 +192,65 @@ footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--line);font-si
   .wrap{padding:12px 12px 44px}
   .grid-4,.grid-5{grid-template-columns:1fr}
 }
+
+/* ── Phase 2 差異化進階分析視圖（Operate 精確工具層，全部走 OS 動態 token） ── */
+.p2-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;margin-bottom:8px;border:1px solid var(--line);border-radius:9px;background:var(--raised)}
+.p2-bar-grp{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.p2-seg{display:inline-flex;flex-wrap:wrap;max-width:100%;padding:2px;border-radius:8px;border:1px solid var(--line2);background:var(--surface);gap:2px}
+.p2-seg button{border:0;background:transparent;color:var(--text2);padding:5px 10px;min-height:30px;border-radius:6px;font:600 12px/1.2 var(--sans);cursor:pointer;white-space:nowrap;flex:1 1 auto}
+.p2-seg button:hover{color:var(--text)}
+.p2-seg button[aria-pressed="true"]{background:var(--accent-weak);color:var(--accent)}
+.p2-seg button:focus-visible,.p2-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.p2-toggle{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;min-height:32px;border-radius:8px;border:1px solid var(--line2);background:var(--surface);color:var(--text2);font:500 12px/1.2 var(--sans);cursor:pointer;white-space:nowrap}
+.p2-toggle:hover{border-color:var(--accent);color:var(--text)}
+.p2-toggle[aria-pressed="true"]{border-color:var(--accent);background:var(--accent-weak);color:var(--accent);font-weight:600}
+.p2-toggle svg,.p2-ico{width:14px;height:14px;flex:none}
+.p2-cnt{font-family:var(--mono);font-size:11px;padding:1px 5px;border-radius:99px;background:var(--raised);color:var(--muted)}
+.p2-toggle[aria-pressed="true"] .p2-cnt{background:var(--accent);color:var(--accent-fg,#fff)}
+.p2-kl-strips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:10px}
+@media (max-width:900px){.p2-kl-strips{grid-template-columns:1fr}}
+.p2-strip-card{border:1px solid var(--line);border-radius:9px;background:var(--raised);padding:10px 12px;min-width:0}
+.p2-strip-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.p2-strip-head h4{margin:0;font-size:12.5px;font-weight:700;color:var(--text)}
+.p2-lvl-list,.p2-ev-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:190px;overflow-y:auto;overscroll-behavior:contain}
+.p2-lvl-row,.p2-ev-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:5px 7px;border-radius:6px;background:var(--surface);border:1px solid var(--line);font-size:12px}
+.p2-ev-row{flex-wrap:wrap}
+.p2-ev-main{min-width:0;flex:1;overflow-wrap:anywhere}
+
+/* 供應鏈多層拓撲視圖 */
+.p2-topo-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:10px 0 12px;align-items:start}
+@media (max-width:1180px){.p2-topo-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.p2-topo-grid{grid-template-columns:1fr}}
+.p2-topo-col{border:1px solid var(--line);border-radius:10px;background:var(--raised);padding:10px;min-width:0;display:flex;flex-direction:column;gap:8px}
+.p2-topo-col-h{display:flex;justify-content:space-between;align-items:baseline;gap:6px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+.p2-topo-col-h h4{margin:0;font-size:12.5px;font-weight:700;display:inline-flex;align-items:center;gap:5px}
+.p2-topo-meta{font-family:var(--mono);font-size:11px;color:var(--muted)}
+.p2-node{border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:8px 9px;min-width:0}
+.p2-node:hover{border-color:var(--line2)}
+.p2-node-top{display:flex;justify-content:space-between;align-items:baseline;gap:6px;margin-bottom:3px}
+.p2-node-role{font-size:11px;color:var(--muted);margin-bottom:5px;overflow-wrap:anywhere}
+.p2-node-nums{display:flex;gap:8px;flex-wrap:wrap;font-family:var(--mono);font-size:11.5px;font-variant-numeric:tabular-nums;margin-bottom:6px}
+.p2-node-acts{display:flex;gap:5px;flex-wrap:wrap}
+.p2-flow-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--text2);margin-bottom:8px;padding:6px 10px;border-radius:8px;background:var(--raised);border:1px solid var(--line)}
+
+/* 交易計畫審計與相關矩陣 */
+.p2-audit-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:14px;align-items:start}
+@media (max-width:960px){.p2-audit-grid{grid-template-columns:1fr}}
+.p2-audit-in{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+@media (max-width:460px){.p2-audit-in{grid-template-columns:1fr}}
+.p2-audit-in .wide{grid-column:1/-1}
+.p2-spot-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.p2-spot{padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--raised);font-size:12.5px;line-height:1.5;overflow-wrap:anywhere}
+.p2-spot-h{display:flex;align-items:center;gap:6px;margin-bottom:3px;font-size:11.5px;font-weight:700}
+.p2-corr-tbl th,.p2-corr-tbl td{padding:7px 8px;text-align:center;font-family:var(--mono);font-size:12px;font-variant-numeric:tabular-nums}
+.p2-corr-tbl th:first-child,.p2-corr-tbl td:first-child{text-align:left;position:sticky;left:0;background:var(--surface);z-index:1}
+.p2-corr-tbl thead th:first-child{background:var(--raised);z-index:3}
+.p2-corr-diag{background:var(--raised);color:var(--muted)}
+.p2-corr-na{color:var(--muted);opacity:.65}
 </style>
 <script>/*__ECHARTS_VENDOR__*/</script>
 <script>/*__LWC_VENDOR__*/</script>
+<script>/*__KLINECHARTS_VENDOR__*/</script>
 </head>
 <body>
 <div class="wrap" id="root">載入 UAnalyze 6.0 全市場資料底座中...</div>
@@ -259,6 +315,23 @@ const state = {
   chartCode: '3017',
   chartRiverMode: 'pe',
   chart6Mode: 'eps',
+  klineEngine: 'klc', // klc (KLineChart v10 雙圖層) | lwc (Lightweight Charts 籌碼三副圖)
+  klShowLevels: true,
+  klShowEvents: true,
+  klEventKind: 'all',
+  // Phase 2: 跨資產相關矩陣與交易計畫審計
+  corrWindow: '60',
+  auditCode: '3017',
+  auditCapital: '1000000',
+  auditEntry: '',
+  auditRiskExit: '',
+  auditProfitExit: '',
+  auditWinRate: '48',
+  auditRiskPct: '1.5',
+  auditFeeDiscount: '0.6',
+  auditMinFee: '20',
+  auditTradeType: 'stock',
+  auditThesis: '',
   // 6.0 Local Live Engine & Universal Sim Lab & Trade Review
   localLive: false,
   loadingCode: '',
@@ -302,6 +375,21 @@ function initMaps() {
   if (cpKeys.length && !((D.chart_packs || {})[state.chartCode])) {
     state.chartCode = cpKeys[0];
   }
+  if (!STOCK_MAP.has(state.auditCode)) {
+    state.auditCode = state.dcfCode || (D.stocks && D.stocks[0] ? D.stocks[0].c : '');
+  }
+  try {
+    const savedAudit = localStorage.getItem('ua_plan_audit_v1');
+    if (savedAudit) {
+      const pa = JSON.parse(savedAudit);
+      if (pa && typeof pa === 'object') {
+        for (const k of ['auditCode','auditCapital','auditEntry','auditRiskExit','auditProfitExit','auditWinRate','auditRiskPct','auditFeeDiscount','auditMinFee','auditTradeType','auditThesis']) {
+          if (typeof pa[k] === 'string') state[k] = pa[k];
+        }
+      }
+    }
+  } catch {}
+  syncAuditPricesIfEmpty(state.auditCode);
   try {
     const saved = localStorage.getItem('uanalyze_5_local_ledger');
     if (saved) {
@@ -705,6 +793,7 @@ function renderScreenTab() {
         <button class="btn sm" data-act="jumpChart" data-arg="${esc(s.c)}">看圖</button>
         <button class="btn sm" data-act="jumpDcf" data-arg="${esc(s.c)}">估值</button>
         <button class="btn sm" data-act="jumpDebate" data-arg="${esc(s.c)}">思辨</button>
+        <button class="btn sm" data-act="jumpAudit" data-arg="${esc(s.c)}">審計</button>
       </td>
     </tr>
   `).join('') || '<tr><td colspan="13" class="left muted">目前門檻下 0 檔符合，請放寬上方篩選條件或切換其他策略。</td></tr>';
@@ -1006,6 +1095,79 @@ function renderPkDcfTab() {
         return `<div class="crux-box" style="margin-bottom:10px">
           <div style="font-size:12px;font-weight:700;color:var(--accent);margin-bottom:4px">美股領先客戶校準（SEC EDGAR）｜${esc(cs.regime || '—')}（四大 CSP 單季 CAPEX $${cs.latest_capex_sum_usd_bn ?? '—'}B，YoY ${fmt(cs.yoy_pct, '%', true)}）</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">${pills}</div>
+        </div>`;
+      })()}
+      ${(() => {
+        const topoRoot = D.supply_chain_topology;
+        if (!pkChain || !topoRoot || !topoRoot.ready || !topoRoot.chains || !topoRoot.chains[pkChain.id]) return '';
+        const tp = topoRoot.chains[pkChain.id];
+        const arrowSvg = '<svg class="p2-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>';
+        const anchorCards = (tp.us_anchors || []).length
+          ? tp.us_anchors.map(u => {
+              const metric = u.group === 'csp'
+                ? 'CAPEX ' + (u.capex_q_usd_bn != null ? 'USD ' + u.capex_q_usd_bn + 'B' : '—') + ' (' + fmt(u.capex_yoy_pct, '%', true) + ')'
+                : '營收YoY ' + fmt(u.rev_yoy_pct, '%', true) + ' · 毛利 ' + fmt(u.gross_margin_pct, '%');
+              const sub = u.group === 'csp'
+                ? '領先資本支出錨點'
+                : ('存銷比 ' + (u.inv_to_sales_ratio != null ? u.inv_to_sales_ratio : '—') + (u.inv_signal ? ' · ' + u.inv_signal : ''));
+              return `<div class="p2-node">
+                <div class="p2-node-top"><b>${esc(u.ticker)}</b><span class="badge neu">${esc(u.fiscal_label || 'SEC')}</span></div>
+                <div class="p2-node-role">${esc(u.name)}</div>
+                <div class="p2-node-nums"><span>${esc(metric)}</span></div>
+                <div class="muted" style="font-size:11px">${esc(sub)}</div>
+              </div>`;
+            }).join('')
+          : '<div class="muted" style="font-size:12px">此鏈屬區域內需／航運，無單一美股 CSP 領先錨點。</div>';
+
+        const layerDefs = [
+          ['upstream', '上游｜材料・設備・IP'],
+          ['midstream', '中游｜零組件・製造'],
+          ['downstream', '下游｜系統・整機・應用'],
+        ];
+        const layerCols = layerDefs.map(([lk, lbl]) => {
+          const items = (tp.layers && tp.layers[lk]) || [];
+          const st = (tp.layer_stats && tp.layer_stats[lk]) || {};
+          const cards = items.length ? items.map(it => {
+            const tCls = it.tier === '龍頭' ? 'accent' : (it.tier === '一線核心' ? 'ok' : 'neu');
+            return `<div class="p2-node">
+              <div class="p2-node-top">
+                <span><b>${esc(it.code)}</b> ${esc(it.name)}</span>
+                <span class="badge ${tCls}">${esc(it.tier || it.layer_raw)}</span>
+              </div>
+              <div class="p2-node-role">${esc(it.layer_raw)} · ${esc(it.role)}</div>
+              <div class="p2-node-nums">
+                <span class="${clsNum(it.cum_yoy)}">YoY ${fmt(it.cum_yoy, '%', true)}</span>
+                <span>毛利 ${fmt(it.gm, '%')}</span>
+                <span>隱含 ${fmt(it.ig, '%')}</span>
+              </div>
+              <div class="p2-node-acts">
+                <button type="button" class="btn sm" data-act="jumpChart" data-arg="${esc(it.code)}">7圖</button>
+                <button type="button" class="btn sm" data-act="selectDcf" data-arg="${esc(it.code)}">DCF</button>
+                <button type="button" class="btn sm" data-act="jumpAudit" data-arg="${esc(it.code)}">審計</button>
+              </div>
+            </div>`;
+          }).join('') : '<div class="muted" style="font-size:12px">本細分鏈此層未配置代表股。</div>';
+          return `<section class="p2-topo-col" aria-label="${esc(lbl)}">
+            <div class="p2-topo-col-h">
+              <h4>${esc(lbl)}</h4>
+              <span class="p2-topo-meta">${st.count || 0} 檔｜均YoY ${fmt(st.avg_cum_yoy, '%', true)}</span>
+            </div>
+            ${cards}
+          </section>`;
+        }).join('');
+
+        return `<div id="supplyTopologyPanel" style="margin-bottom:12px">
+          <div class="p2-flow-bar">
+            <b>台美股供應鏈多層拓撲</b>
+            <span>美股領先客戶錨點</span>${arrowSvg}<span>上游材料／設備</span>${arrowSvg}<span>中游零組件／製造</span>${arrowSvg}<span>下游系統／應用</span>
+          </div>
+          <div class="p2-topo-grid">
+            <section class="p2-topo-col" aria-label="美股領先客戶錨點">
+              <div class="p2-topo-col-h"><h4>美股領先客戶</h4><span class="p2-topo-meta">${(tp.us_anchors || []).length} 家 SEC</span></div>
+              ${anchorCards}
+            </section>
+            ${layerCols}
+          </div>
         </div>`;
       })()}
       <div class="table-scroll">
@@ -1450,12 +1612,158 @@ function renderBenchmarkHeatPanel() {
     </div>`;
 }
 
+function syncAuditPricesIfEmpty(code, force) {
+  const s = STOCK_MAP.get(code);
+  if (!s || !s.p || s.p <= 0) return;
+  if (force || !state.auditEntry) state.auditEntry = String(s.p);
+  if (force || !state.auditRiskExit) state.auditRiskExit = String(+(s.p * 0.92).toFixed(2));
+  if (force || !state.auditProfitExit) state.auditProfitExit = String(+(s.p * 1.20).toFixed(2));
+}
+
+function saveAuditState() {
+  try {
+    localStorage.setItem('ua_plan_audit_v1', JSON.stringify({
+      auditCode: state.auditCode,
+      auditCapital: state.auditCapital,
+      auditEntry: state.auditEntry,
+      auditRiskExit: state.auditRiskExit,
+      auditProfitExit: state.auditProfitExit,
+      auditWinRate: state.auditWinRate,
+      auditRiskPct: state.auditRiskPct,
+      auditFeeDiscount: state.auditFeeDiscount,
+      auditMinFee: state.auditMinFee,
+      auditTradeType: state.auditTradeType,
+      auditThesis: state.auditThesis,
+    }));
+  } catch {}
+}
+
+function _buildAuditStockCtx(code) {
+  const s = STOCK_MAP.get(code);
+  if (!s) return null;
+  const ctx = { ...s, pledgePct: null, nearEvent: '' };
+  const gv = D.governance || {};
+  const plHits = (gv.high_pledge || []).filter(x => x.code === code);
+  if (plHits.length) ctx.pledgePct = plHits[0].max_pledge_pct;
+  const evs = [...(gv.conferences || []), ...(gv.ex_dividends || [])].filter(x => x.code === code);
+  if (evs.length) ctx.nearEvent = (evs[0].event_date || '') + ' ' + (evs[0].title || evs[0].event_type || '');
+  return ctx;
+}
+
+function renderPlanAuditPanel() {
+  const M = window.UAPlanAudit;
+  const RM = window.UARiskMath;
+  const code = String(state.auditCode || '').trim();
+  const stockCtx = _buildAuditStockCtx(code);
+  const tradeTypes = RM && RM.TRADE_TYPE_LABELS ? Object.keys(RM.TRADE_TYPE_LABELS) : ['stock'];
+  const plan = {
+    capital: state.auditCapital,
+    entry: state.auditEntry,
+    riskExit: state.auditRiskExit,
+    profitExit: state.auditProfitExit,
+    winRatePct: state.auditWinRate,
+    riskPerTradePct: state.auditRiskPct,
+    feeDiscount: state.auditFeeDiscount,
+    minFee: state.auditMinFee,
+    tradeType: state.auditTradeType,
+    thesis: state.auditThesis,
+  };
+  const res = M ? M.auditTradePlan(plan, stockCtx) : { ok: false, errors: ['審計模組未載入'] };
+
+  let outHtml = '';
+  if (!res.ok) {
+    outHtml = `<div class="trap-box">${(res.errors || ['輸入格式有誤']).map(esc).join('<br>')}</div>`;
+  } else {
+    const r = res.riskPlan;
+    const gCls = res.grade === 'A' ? 'ok' : (res.grade === 'B' ? 'accent' : (res.grade === 'C' ? 'warn' : 'bad'));
+    const stBadge = st => st === 'pass' ? '<span class="badge ok">通過</span>'
+      : (st === 'warn' ? '<span class="badge warn">留意</span>'
+      : (st === 'fail' ? '<span class="badge bad">警訊</span>' : '<span class="badge neu">缺值</span>'));
+    const fRows = (res.factors || []).map(f => `
+      <tr>
+        <td class="left"><b>${esc(f.name)}</b><div class="muted" style="font-size:11px;white-space:normal;max-width:240px">${esc(f.detail)}</div></td>
+        <td class="num">${f.score != null ? f.score + '/' + f.maxScore : '—'}</td>
+        <td class="num">${esc(f.actual)}</td>
+        <td class="left muted" style="font-size:11.5px;white-space:normal;max-width:160px">${esc(f.benchmark)}</td>
+        <td class="left">${stBadge(f.status)}</td>
+      </tr>`).join('');
+    const sevBadge = sv => sv === 'high' ? '<span class="badge bad">高優先反駁</span>'
+      : (sv === 'medium' ? '<span class="badge warn">中度留意</span>' : '<span class="badge neu">常態提醒</span>');
+    const spotsHtml = (res.blindSpots || []).map(sp => `
+      <li class="p2-spot">
+        <div class="p2-spot-h">${sevBadge(sp.severity)}<span>${esc(sp.category)}</span></div>
+        <div>${esc(sp.text)}</div>
+      </li>`).join('');
+
+    outHtml = `
+      <div class="grid-4" style="margin-bottom:10px">
+        <div class="kpi"><div class="k-l">確定性結構分數</div><div class="k-v"><span class="badge ${gCls}" style="font-size:13px">${res.score} / 100 · ${esc(res.gradeLabel)}</span></div><div class="k-s">有效檢核 ${res.scoredCount} / ${res.totalFactors} 因子</div></div>
+        <div class="kpi"><div class="k-l">含成本損平勝率門檻</div><div class="k-v">${r.breakEvenNetPct.toFixed(1)}%</div><div class="k-s">填入勝率邊際 <span class="${clsJudge(res.breakEvenMarginPp)}">${res.breakEvenMarginPp >= 0 ? '+' : ''}${res.breakEvenMarginPp.toFixed(1)} 點</span></div></div>
+        <div class="kpi"><div class="k-l">含成本淨賠率 / 期望值</div><div class="k-v ${clsJudge(r.expectancyR)}">${r.rewardRiskNet.toFixed(2)} R</div><div class="k-s">每筆期望 ${r.expectancyR >= 0 ? '+' : ''}${r.expectancyR.toFixed(3)} R｜半凱利 ${r.halfKellyPct.toFixed(1)}%</div></div>
+        <div class="kpi"><div class="k-l">換算股數與部位佔比</div><div class="k-v"><span class="priv-mask">${r.sizing.shares.toLocaleString()}</span> 股</div><div class="k-s">佔資金 ${r.sizing.positionPctOfCapital.toFixed(1)}%｜風險出場距 -${res.stopDistPct}%</div></div>
+      </div>
+      <h3>8 因子確定性檢核明細${stockCtx ? '（已載入 ' + esc(stockCtx.c) + ' ' + esc(stockCtx.n) + ' 公開財報與籌碼）' : '（僅算術檢核；輸入 4 碼代號可載入基本面）'}</h3>
+      <div class="table-scroll" style="margin-bottom:12px">
+        <table>
+          <thead><tr><th class="left nosort">檢核因子</th><th class="nosort">得分</th><th class="nosort">實際數據</th><th class="left nosort">檢核基準</th><th class="left nosort">狀態</th></tr></thead>
+          <tbody>${fRows}</tbody>
+        </table>
+      </div>
+      <h3>反駁盲點清單（Devil's Audit：優先呈現潛在失效點）</h3>
+      <ul class="p2-spot-list" style="margin-bottom:10px">${spotsHtml}</ul>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        ${stockCtx ? `<button type="button" class="btn primary sm" data-act="saveAuditToLedger">寫入研究論點時光機</button>` : ''}
+        ${stockCtx ? `<button type="button" class="btn sm" data-act="jumpChart" data-arg="${esc(stockCtx.c)}">檢視該股 7 圖</button>` : ''}
+        ${stockCtx ? `<button type="button" class="btn sm" data-act="jumpDebate" data-arg="${esc(stockCtx.c)}">進入紅藍軍思辨</button>` : ''}
+      </div>
+      <div class="muted" style="font-size:11.5px;margin-top:8px">${esc(res.disclaimer)}</div>`;
+  }
+
+  return `<div class="panel" id="planAuditPanel">
+    <div class="panel-head">
+      <h2>結構化交易計畫審計（確定性 8 因子計分 × 損平勝率門檻 × 反駁盲點）</h2>
+      <span class="badge neu">規則先行 · 非投資推介 · 本機即時演算</span>
+    </div>
+    <div class="p2-audit-grid">
+      <div>
+        <div class="p2-audit-in">
+          <div class="field wide">
+            <label for="auditCodeInp">台股 4 碼代號（帶入本機基本面、估值、質押與事件）</label>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <input id="auditCodeInp" type="text" style="width:120px" value="${esc(state.auditCode)}" placeholder="如 3017" oninput="setAuditField('auditCode',this.value.trim())">
+              <button type="button" class="btn sm" data-act="auditLoadStockPrice">帶入現價試算(-8%/+20%)</button>
+              <button type="button" class="btn sm" data-act="auditSyncFromRisk">同步上方計算器數值</button>
+            </div>
+            ${stockCtx ? `<span class="muted" style="font-size:11.5px">${esc(stockCtx.c)} ${esc(stockCtx.n)}（${esc(stockCtx.i)}）｜收盤 <span class="priv-mask">${fmt(stockCtx.p)}</span>｜累計YoY ${fmt(stockCtx.cy, '%', true)}｜PE ${fmt(stockCtx.pe)}</span>` : '<span class="muted" style="font-size:11.5px">查無此代號時僅執行前 4 項算術與紀律審計</span>'}
+          </div>
+          <div class="field"><label for="auditCapInp">總資金（元）</label><input id="auditCapInp" type="text" inputmode="decimal" value="${esc(state.auditCapital)}" oninput="setAuditField('auditCapital',this.value)"></div>
+          <div class="field"><label for="auditRiskPctInp">每筆風險比例（%）</label><input id="auditRiskPctInp" type="text" inputmode="decimal" value="${esc(state.auditRiskPct)}" oninput="setAuditField('auditRiskPct',this.value)"></div>
+          <div class="field"><label for="auditEntryInp">計畫進場價</label><input id="auditEntryInp" type="text" inputmode="decimal" value="${esc(state.auditEntry)}" oninput="setAuditField('auditEntry',this.value)"></div>
+          <div class="field"><label for="auditRiskExitInp">風險出場價（失效線）</label><input id="auditRiskExitInp" type="text" inputmode="decimal" value="${esc(state.auditRiskExit)}" oninput="setAuditField('auditRiskExit',this.value)"></div>
+          <div class="field"><label for="auditProfitExitInp">獲利出場價（情境目標）</label><input id="auditProfitExitInp" type="text" inputmode="decimal" value="${esc(state.auditProfitExit)}" oninput="setAuditField('auditProfitExit',this.value)"></div>
+          <div class="field"><label for="auditWinRateInp">自估勝率（%）</label><input id="auditWinRateInp" type="text" inputmode="decimal" value="${esc(state.auditWinRate)}" oninput="setAuditField('auditWinRate',this.value)"></div>
+          <div class="field"><label for="auditFeeDiscInp">手續費折扣</label><input id="auditFeeDiscInp" type="text" inputmode="decimal" value="${esc(state.auditFeeDiscount)}" oninput="setAuditField('auditFeeDiscount',this.value)"></div>
+          <div class="field"><label for="auditTradeTypeSel">交易型態</label>
+            <select id="auditTradeTypeSel" onchange="setAuditField('auditTradeType',this.value)">
+              ${tradeTypes.map(t => `<option value="${esc(t)}" ${state.auditTradeType === t ? 'selected' : ''}>${esc(RM ? RM.TRADE_TYPE_LABELS[t] : t)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field wide"><label for="auditThesisInp">核心假設與證偽條件（建議 >= 12 字）</label>
+            <textarea id="auditThesisInp" rows="2" placeholder="例：觀察單季毛利率站穩 32% 以上且累計營收年增維持雙位數；若連續 2 月營收轉負即證偽" oninput="setAuditField('auditThesis',this.value)">${esc(state.auditThesis)}</textarea>
+          </div>
+        </div>
+      </div>
+      <div>${outHtml}</div>
+    </div>
+  </div>`;
+}
+
 function renderToolsTab() {
   const calc = (window.UAOS && window.UAOS.renderRiskCalc) ? window.UAOS.renderRiskCalc() : '<div class="muted">計算器模組沒有載入。</div>';
   return `<div class="panel" id="riskCalcPanel">
       <div class="panel-head"><h2>五合一風險與凱利計算器（台股現股成本）</h2><span class="badge neu">純前端算術 · 不連網 · 不送出任何資料</span></div>
       ${calc}
-    </div>`;
+    </div>` + renderPlanAuditPanel();
 }
 
 function renderFactorLabTab() {
@@ -2024,13 +2332,112 @@ function renderUsEventsTab() {
       </div>`;
   }
 
-  return usHtml + uaRadarHtml + trReviewHtml + radarHtml + govHtml + healthHtml;
+function renderEventAttributionPanel() {
+  const ea = D.event_attribution;
+  if (!ea || !ea.groups || !ea.groups.length) return '';
+  const fmtCell = obj => {
+    if (!obj || !obj.ready) return `<span class="muted">樣本不足 (n=${obj ? obj.n : 0})</span>`;
+    return `<b class="${clsNum(obj.median)}">${fmt(obj.median, '%', true)}</b><div class="muted" style="font-size:11px">均 ${fmt(obj.mean, '%', true)} · 勝率 ${fmt(obj.win_rate, '%')} (n=${obj.n})</div>`;
+  };
+  const rows = ea.groups.map(g => `
+    <tr>
+      <td class="left"><b>${esc(g.label)}</b><div class="muted" style="font-size:11px;white-space:normal;max-width:260px">${esc(g.desc)}</div></td>
+      <td class="num">${g.matched_events || 0}<div class="muted" style="font-size:10.5px">${esc(g.date_from || '—')}～${esc(g.date_to || '—')}</div></td>
+      <td class="num">${g.pre_5d && g.pre_5d.ready ? `<span class="${clsNum(g.pre_5d.median)}">${fmt(g.pre_5d.median, '%', true)}</span>` : '<span class="muted">—</span>'}</td>
+      <td class="num">${fmtCell(g.post_1d)}</td>
+      <td class="num">${fmtCell(g.post_5d)}</td>
+      <td class="num">${fmtCell(g.post_20d)}</td>
+    </tr>`).join('');
+  const pv = ea.provenance || {};
+  return `<div class="panel" id="eventAttrPanel">
+    <div class="panel-head">
+      <h2>公開事件影響歸因統計（季報申報 × 法說會 × 除權息還原報酬）</h2>
+      <span class="badge accent">截至 ${esc(ea.as_of || '—')} · 樣本門檻 n >= ${ea.min_samples || 5}</span>
+    </div>
+    <div class="table-scroll">
+      <table>
+        <thead><tr>
+          <th class="left nosort">事件群組與分層口徑</th>
+          <th class="nosort">有效事件數</th>
+          <th class="nosort">事件前 -5D 中位數</th>
+          <th class="nosort">事件後 +1D（中位／勝率）</th>
+          <th class="nosort">事件後 +5D（中位／勝率）</th>
+          <th class="nosort">事件後 +20D（中位／勝率）</th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <details class="prov"><summary>事件研究口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(pv.formula || '')} ｜ 來源表：${esc((pv.source_tables || []).join(', '))}</div></details>
+  </div>`;
 }
 
-// ── Tab: 7 大離線互動圖表（Chart Studio：LWC v5 日 K 均線籌碼聯動 ＋ 6 大基本面） ──
+function renderCrossAssetCorrPanel() {
+  const cc = D.cross_asset_corr;
+  if (!cc || !cc.ready || !(cc.assets || []).length) return '';
+  const winKey = (cc.windows && cc.windows[state.corrWindow]) ? state.corrWindow : Object.keys(cc.windows || {})[0];
+  const wData = (cc.windows || {})[winKey];
+  if (!wData) return '';
+  const assets = cc.assets;
+  const mat = wData.matrix || [];
+  const ovs = wData.overlaps || [];
+  const winBtns = Object.keys(cc.windows || {}).map(k =>
+    `<button type="button" class="btn sm" data-act="corrWindow" data-arg="${esc(k)}" aria-pressed="${k === winKey ? 'true' : 'false'}">${esc(k)} 交易日</button>`
+  ).join('');
+
+  const headCols = assets.map(a => `<th class="nosort" title="${esc(a.label)}（${esc(a.unit)}，${a.obs}日）">${esc(a.id)}</th>`).join('');
+  const bodyRows = assets.map((ai, i) => {
+    const tds = assets.map((aj, j) => {
+      const val = mat[i] ? mat[i][j] : null;
+      const ov = ovs[i] ? ovs[i][j] : 0;
+      if (i === j) return `<td class="p2-corr-diag" title="${esc(ai.label)} 自相關">1.00</td>`;
+      if (val === null || val === undefined) {
+        return `<td class="p2-corr-na" title="${esc(ai.label)} vs ${esc(aj.label)}：共同交易日僅 ${ov} 日（門檻 >= ${cc.min_overlap || 20}）">不足</td>`;
+      }
+      const alpha = Math.min(58, Math.round(Math.abs(val) * 58));
+      const bgStyle = val >= 0
+        ? `background:color-mix(in srgb,var(--accent) ${alpha}%,transparent)`
+        : `background:color-mix(in srgb,var(--warn) ${alpha}%,transparent)`;
+      const t = `${ai.label} vs ${aj.label}：r = ${val.toFixed(2)}（共同 ${ov} 交易日）`;
+      return `<td style="${bgStyle}" title="${esc(t)}">${val > 0 ? '+' : ''}${val.toFixed(2)}</td>`;
+    }).join('');
+    return `<tr><td><b>${esc(ai.id)}</b> <span class="muted" style="font-size:11px">${esc(ai.label)}</span></td>${tds}</tr>`;
+  }).join('');
+
+  const fmtPair = p => `<span class="badge neu">${esc(p.a)}×${esc(p.b)} <b class="num">${p.r > 0 ? '+' : ''}${p.r.toFixed(2)}</b> <span class="muted">(n=${p.n})</span></span>`;
+  const pv = cc.provenance || {};
+  return `<div class="panel" id="crossCorrPanel">
+    <div class="panel-head">
+      <h2>跨資產滾動相關性矩陣（台股指數 × 核心權值 × VIX × 美債10Y × 匯率）</h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap" role="group" aria-label="相關視窗切換">${winBtns}</div>
+    </div>
+    <div class="table-scroll" style="margin-bottom:10px">
+      <table class="p2-corr-tbl">
+        <thead><tr><th class="nosort">資產（${esc(winKey)}D）</th>${headCols}</tr></thead>
+        <tbody>${bodyRows}</tbody>
+      </table>
+    </div>
+    <div class="grid-2">
+      <div class="kpi"><div class="k-l">最強同向共振 Top 4（正相關）</div><div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${(wData.top_positive || []).map(fmtPair).join('') || '<span class="muted">無</span>'}</div></div>
+      <div class="kpi"><div class="k-l">最強逆向避險分散 Top 4（負相關）</div><div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${(wData.top_negative || []).map(fmtPair).join('') || '<span class="muted">無顯著負相關資產對</span>'}</div></div>
+    </div>
+    <details class="prov"><summary>相關性計算口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(pv.formula || '')} ｜ 來源表：${esc((pv.source_tables || []).join(', '))} ｜ 基準日：${esc(pv.as_of || '—')}</div></details>
+  </div>`;
+}
+
+  return usHtml + renderCrossAssetCorrPanel() + renderEventAttributionPanel() + uaRadarHtml + trReviewHtml + radarHtml + govHtml + healthHtml;
+}
+
+// ── Tab: 7 大離線互動圖表（Chart Studio：KLineChart v10 雙圖層 ／ LWC v5 籌碼聯動 ＋ 6 大基本面） ──
 let __uaCharts = [];
 let __uaLwcChart = null;
+let __uaKlcEl = null;
+let __uaKlcChart = null;
 function disposeChartStudio() {
+  if (__uaKlcEl && window.klinecharts) {
+    try { window.klinecharts.dispose(__uaKlcEl); } catch {}
+  }
+  __uaKlcEl = null;
+  __uaKlcChart = null;
   if (__uaLwcChart) {
     try { __uaLwcChart.remove(); } catch {}
     __uaLwcChart = null;
@@ -2039,6 +2446,11 @@ function disposeChartStudio() {
     try { inst.dispose(); } catch {}
   }
   __uaCharts = [];
+}
+
+function _evKindLabel(k) {
+  const m = { filing: '財報申報', ex_div: '除權息', conference: '法說會', insider: '內部人轉讓', vol_spike: '爆量異常' };
+  return m[k] || k;
 }
 
 function renderChartsTab() {
@@ -2055,7 +2467,7 @@ function renderChartsTab() {
     <div class="panel">
       <div class="panel-head">
         <h2>7 大離線互動圖表工作檯（Chart Studio）</h2>
-        <span class="badge ok">100% 本機官方公開資料 · Lightweight Charts v5 ＋ Apache ECharts · 零外網請求</span>
+        <span class="badge ok">100% 本機官方公開資料 · KLineChart v10 ＋ Lightweight Charts v5 ＋ Apache ECharts · 零外網請求</span>
       </div>
       <div class="filters">
         <div class="field" style="min-width:210px">
@@ -2074,7 +2486,7 @@ function renderChartsTab() {
           <label>圖 7 視角</label>
           <button class="btn sm" data-act="chart6Mode" data-arg="${state.chart6Mode === 'cf' ? 'eps' : 'cf'}">${state.chart6Mode === 'cf' ? '目前：CAPEX／FCF（切 EPS）' : '目前：年度 EPS（切 CAPEX／FCF）'}</button>
         </div>
-        ${STOCK_MAP.has(curCode) ? `<div class="field"><label>快速跳轉</label><div style="display:flex;gap:6px"><button class="btn sm" data-act="jumpDcf" data-arg="${esc(curCode)}">估值滑桿</button><button class="btn sm" data-act="jumpDebate" data-arg="${esc(curCode)}">紅藍思辨</button></div></div>` : ''}
+        ${STOCK_MAP.has(curCode) ? `<div class="field"><label>快速跳轉</label><div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn sm" data-act="jumpDcf" data-arg="${esc(curCode)}">估值滑桿</button><button class="btn sm" data-act="jumpDebate" data-arg="${esc(curCode)}">紅藍思辨</button><button class="btn sm" data-act="jumpAudit" data-arg="${esc(curCode)}">計畫審計</button></div></div>` : ''}
       </div>
     </div>`;
 
@@ -2127,9 +2539,73 @@ function renderChartsTab() {
   }
 
   const kcPv = (pack.kline_chip && pack.kline_chip.provenance) || null;
+  const kl = pack.kline_layers || {};
+  const al = kl.active_levels || {};
+  const he = kl.historical_events || {};
+  const lvlList = al.levels || [];
+  const gapList = al.gaps || [];
+  const evList = he.events || [];
+  const filtEvs = state.klEventKind === 'all' ? evList : evList.filter(e => e.kind === state.klEventKind);
+  const layersSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>';
+  const calSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>';
+  const resetSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
+  const useKlc = state.klineEngine === 'klc' && typeof window.klinecharts !== 'undefined';
+
+  const klToolbar = `
+    <div class="p2-bar" id="klineLayerBar">
+      <div class="p2-bar-grp">
+        <div class="p2-seg" role="group" aria-label="K 線引擎切換">
+          <button type="button" data-act="klineEngine" data-arg="klc" aria-pressed="${useKlc ? 'true' : 'false'}">KLineChart 雙圖層</button>
+          <button type="button" data-act="klineEngine" data-arg="lwc" aria-pressed="${!useKlc ? 'true' : 'false'}">LWC 籌碼副圖</button>
+        </div>
+        ${useKlc ? `
+        <button type="button" class="p2-toggle" data-act="toggleKlLevels" aria-pressed="${state.klShowLevels ? 'true' : 'false'}">
+          ${layersSvg}<span>價位上還在的</span><span class="p2-cnt">${lvlList.length + gapList.length}</span>
+        </button>
+        <button type="button" class="p2-toggle" data-act="toggleKlEvents" aria-pressed="${state.klShowEvents ? 'true' : 'false'}">
+          ${calSvg}<span>已經發生的</span><span class="p2-cnt">${evList.length}</span>
+        </button>` : ''}
+      </div>
+      ${useKlc ? `<button type="button" class="btn sm" data-act="resetKlcView" title="回到最新一根 K 棒">${resetSvg}<span>重置視角</span></button>` : ''}
+    </div>`;
+
+  const evFilterChips = ['all', 'filing', 'ex_div', 'conference', 'insider', 'vol_spike'].map(k => {
+    const cnt = k === 'all' ? evList.length : ((he.counts && he.counts[k]) || 0);
+    if (k !== 'all' && !cnt) return '';
+    const lbl = k === 'all' ? '全部' : _evKindLabel(k);
+    return `<button type="button" class="btn sm" data-act="klEventKind" data-arg="${esc(k)}" aria-pressed="${state.klEventKind === k ? 'true' : 'false'}">${lbl} (${cnt})</button>`;
+  }).filter(Boolean).join('');
+
+  const klStripsHtml = (kl.ready && useKlc) ? `
+    <div class="p2-kl-strips" id="klineLayerStrips">
+      <div class="p2-strip-card">
+        <div class="p2-strip-head">
+          <h4>層 1｜價位上還在的（支撐・壓力・均線・2×ATR・未補缺口）</h4>
+          <span class="muted num" style="font-size:11px">ATR14 ${al.atr14 != null ? al.atr14 + ' (' + fmt(al.atr_pct, '%') + ')' : '—'}</span>
+        </div>
+        <ul class="p2-lvl-list">
+          ${lvlList.map(lv => `<li class="p2-lvl-row"><span>${esc(lv.label)} <span class="muted num" style="font-size:11px">${esc(lv.date || '')}</span></span><span class="num"><b><span class="priv-mask">${fmt(lv.price)}</span></b> <span class="${clsNum(lv.distance_pct)}">(${fmt(lv.distance_pct, '%', true)})</span></span></li>`).join('')}
+          ${gapList.map(g => `<li class="p2-lvl-row"><span><span class="badge ${g.direction === 'up' ? 'ok' : 'warn'}">${g.direction === 'up' ? '向上缺口' : '向下缺口'}</span> ${esc(g.date)}</span><span class="num"><span class="priv-mask">${fmt(g.bottom)}～${fmt(g.top)}</span> (${fmt(g.gap_pct, '%', true)})</span></li>`).join('')}
+        </ul>
+      </div>
+      <div class="p2-strip-card">
+        <div class="p2-strip-head">
+          <h4>層 2｜已經發生的（財報申報・除權息・法說・轉讓・爆量）</h4>
+          <div style="display:flex;gap:4px;flex-wrap:wrap">${evFilterChips}</div>
+        </div>
+        <ul class="p2-ev-list">
+          ${filtEvs.length ? filtEvs.slice().reverse().map(ev => {
+            const bCls = ev.kind === 'filing' ? 'accent' : (ev.kind === 'ex_div' ? 'ok' : (ev.kind === 'insider' ? 'bad' : (ev.kind === 'conference' ? 'warn' : 'neu')));
+            return `<li class="p2-ev-row"><span class="badge ${bCls}">${esc(_evKindLabel(ev.kind))}</span><span class="num muted" style="font-size:11px">${esc(ev.date)}</span><span class="p2-ev-main"><b>${esc(ev.label)}</b> <span class="muted">${esc(ev.detail || '')}</span></span><span class="num"><span class="priv-mask">${fmt(ev.price)}</span></span></li>`;
+          }).join('') : '<li class="muted" style="font-size:12px;padding:6px 2px">此顯示區間尚無該類公開事件紀錄。</li>'}
+        </ul>
+      </div>
+    </div>` : '';
+
   const rvPv = (pack.river && pack.river.provenance) || null;
+  const klPv = (kl && kl.provenance) || null;
   const kcProvHtml = kcPv
-    ? `<details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(kcPv.formula)} ｜ 來源表：${esc((kcPv.source_tables || []).join(', '))} ｜ 口徑：${(!D.public_only && !D.shared && kcPv.ohlc_source === 'prices_ohlc') ? '真實開高低收日 K' : '全市場收盤價序列'} ｜ 樣本：${kcPv.sample_days} 交易日（${esc(kcPv.date_from)} ～ ${esc(kcPv.date_to)}；法人 ${kcPv.insti_days} 日）。</div></details>`
+    ? `<details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(kcPv.formula)} ｜ 來源表：${esc((kcPv.source_tables || []).join(', '))} ｜ 口徑：${(!D.public_only && !D.shared && kcPv.ohlc_source === 'prices_ohlc') ? '真實開高低收日 K' : '全市場收盤價序列'} ｜ 樣本：${kcPv.sample_days} 交易日（${esc(kcPv.date_from)} ～ ${esc(kcPv.date_to)}；法人 ${kcPv.insti_days} 日）。${klPv ? ' 雙圖層來源：' + esc((klPv.source_tables || []).join(', ')) + '。' : ''}</div></details>`
     : '';
   const rvProvHtml = rvPv
     ? `<details class="prov"><summary>口徑與來源（Provenance）</summary><div class="prov-body">公式：${esc(rvPv.formula)} ｜ 來源表：${esc((rvPv.source_tables || []).join(', '))} ｜ 月頻樣本：${rvPv.sample_months} 月（有效 PE ${rvPv.pe_valid_months} 月／PB ${rvPv.pb_valid_months} 月；${esc(rvPv.date_from)} ～ ${esc(rvPv.date_to)}）。</div></details>`
@@ -2140,15 +2616,16 @@ function renderChartsTab() {
   return headHtml + briefHtml + `
     <div class="grid-2" id="chartStudioGrid" data-code="${esc(curCode)}" data-rmode="${esc(state.chartRiverMode)}">
       <div class="panel span-2">
-        <div class="panel-head"><h3>1. 還原日 K 線＋MA20／MA60／MA240＋外資／投信籌碼副圖聯動</h3><span class="badge neu" id="csTagKline">—</span></div>
+        <div class="panel-head"><h3>1. 還原日 K 線專業覆盤（雙圖層疊加 ＋ 均線 ＋ 量能／法人副圖）</h3><span class="badge neu" id="csTagKline">—</span></div>
+        ${klToolbar}
         <div class="lwc-legend">
           <span><i class="lwc-dot" style="background:var(--chart-ma20,#d97706)"></i>MA20</span>
           <span><i class="lwc-dot" style="background:var(--chart-ma60,#2563eb)"></i>MA60</span>
           <span><i class="lwc-dot" style="background:var(--chart-ma240,#7c3aed)"></i>MA240</span>
-          <span>副圖 1：外資日買賣超（張）</span>
-          <span>副圖 2：投信日買賣超（張）</span>
+          <span>${useKlc ? '副圖：日成交量（滾輪縮放／拖曳平移／十字準線）' : '副圖 1：外資日買賣超（張） · 副圖 2：投信日買賣超（張）'}</span>
         </div>
         <div class="lwc-box" data-chart-id="kline_chip" id="csChartKline"></div>
+        ${klStripsHtml}
         ${kcProvHtml}
       </div>
       <div class="panel">
@@ -2180,30 +2657,213 @@ function renderChartsTab() {
     </div>`;
 }
 
+function _isoToUtcMs(s) {
+  const parts = String(s || '').split('-');
+  if (parts.length !== 3) return NaN;
+  return Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+}
+
+function mountKLineChartV10(kEl, pack, cols) {
+  const kc = pack.kline_chip || {};
+  const kl = pack.kline_layers || {};
+  const klcBars = (kc.bars || []).map(b => ({
+    timestamp: _isoToUtcMs(b.time),
+    open: Number(b.open),
+    high: Number(b.high),
+    low: Number(b.low),
+    close: Number(b.close),
+    volume: Number(b.volume || 0),
+  })).filter(b => Number.isFinite(b.timestamp) && Number.isFinite(b.close));
+  if (!klcBars.length) return false;
+
+  kEl.innerHTML = '';
+  const chart = window.klinecharts.init(kEl);
+  if (!chart) return false;
+  __uaKlcEl = kEl;
+  __uaKlcChart = chart;
+
+  const isCloseOnly = kc.ohlc_source === 'market_quotes_close_only';
+  chart.setStyles({
+    grid: {
+      show: true,
+      horizontal: { show: true, size: 1, color: cols.lc, style: 'dashed', dashedValue: [2, 2] },
+      vertical: { show: true, size: 1, color: cols.lc, style: 'dashed', dashedValue: [2, 2] },
+    },
+    candle: {
+      type: isCloseOnly ? 'area' : 'candle_solid',
+      bar: {
+        upColor: cols.upC, downColor: cols.dnC, noChangeColor: cols.mc,
+        upBorderColor: cols.upC, downBorderColor: cols.dnC, noChangeBorderColor: cols.mc,
+        upWickColor: cols.upC, downWickColor: cols.dnC, noChangeWickColor: cols.mc,
+      },
+      area: {
+        lineSize: 2,
+        lineColor: cols.ac,
+        value: 'close',
+        backgroundColor: [{ offset: 0, color: cols.acWeak }, { offset: 1, color: 'transparent' }],
+      },
+      priceMark: {
+        show: true,
+        high: { show: true, color: cols.mc, textSize: 10 },
+        low: { show: true, color: cols.mc, textSize: 10 },
+        last: { show: true, upColor: cols.upC, downColor: cols.dnC, noChangeColor: cols.mc, line: { show: true, style: 'dashed', size: 1 }, text: { show: true, size: 10, color: '#ffffff' } },
+      },
+      tooltip: {
+        showRule: 'follow_cross',
+        text: { color: cols.tc, size: 11 },
+      },
+    },
+    indicator: {
+      bars: [{ style: 'fill', borderStyle: 'solid', borderSize: 1, upColor: cols.upC, downColor: cols.dnC, noChangeColor: cols.mc }],
+      lines: [
+        { style: 'solid', smooth: false, size: 1.4, color: cols.ma20 },
+        { style: 'solid', smooth: false, size: 1.6, color: cols.ma60 },
+        { style: 'solid', smooth: false, size: 1.8, color: cols.ma240 },
+      ],
+      tooltip: { showRule: 'follow_cross', text: { color: cols.mc, size: 10 } },
+    },
+    xAxis: { axisLine: { color: cols.lc }, tickText: { color: cols.mc, size: 10 }, tickLine: { color: cols.lc } },
+    yAxis: { axisLine: { color: cols.lc }, tickText: { color: cols.mc, size: 10 }, tickLine: { color: cols.lc } },
+    crosshair: {
+      show: true,
+      horizontal: { show: true, line: { show: true, style: 'dashed', color: cols.mc, size: 1 }, text: { show: true, color: cols.tc, backgroundColor: cols.raised, size: 10 } },
+      vertical: { show: true, line: { show: true, style: 'dashed', color: cols.ac, size: 1 }, text: { show: true, color: cols.acFg, backgroundColor: cols.ac, size: 10 } },
+    },
+  });
+
+  chart.setSymbol({ ticker: String(pack.code || ''), pricePrecision: 2, volumePrecision: 0 });
+  chart.setPeriod({ type: 'day', span: 1 });
+  chart.setDataLoader({
+    getBars: ({ callback }) => { callback(klcBars, false); },
+  });
+  try { chart.createIndicator({ name: 'MA', calcParams: [20, 60, 240], paneId: 'candle_pane' }, true); } catch {}
+  try { chart.createIndicator({ name: 'VOL' }, false, { height: 84 }); } catch {}
+
+  const tsByIso = new Map();
+  for (let i = 0; i < (kc.bars || []).length; i++) {
+    const t = _isoToUtcMs(kc.bars[i].time);
+    if (Number.isFinite(t)) tsByIso.set(kc.bars[i].time, t);
+  }
+  const firstTs = klcBars[0].timestamp;
+  const darkInk = '#101114';
+
+  // 層 1：「價位上還在的」水平參考線（區間高／低、2xATR 上下緣）與未回補缺口標記
+  if (state.klShowLevels && kl.ready && kl.active_levels) {
+    const levels = kl.active_levels.levels || [];
+    for (const lv of levels) {
+      if (lv.kind === 'ma') continue; // 均線已由主圖 MA 指標繪製
+      if (lv.id === 'high_20d' || lv.id === 'low_20d') continue; // 保持圖面清爽，20日高低在下方層 1 列表呈現
+      const lCol = lv.kind === 'resistance' ? cols.upC : (lv.kind === 'support' ? cols.dnC : cols.wc);
+      const tCol = lv.kind === 'atr_ref' ? darkInk : '#ffffff';
+      try {
+        chart.createOverlay({
+          name: 'priceLine',
+          lock: true,
+          points: [{ timestamp: tsByIso.get(lv.date) || firstTs, value: Number(lv.price) }],
+          styles: {
+            line: { color: lCol, size: 1, style: 'dashed', dashedValue: [4, 4] },
+            text: { color: tCol, backgroundColor: lCol, size: 10 },
+          },
+        });
+      } catch {}
+    }
+    const gaps = kl.active_levels.gaps || [];
+    for (const g of gaps) {
+      const gTs = tsByIso.get(g.date);
+      if (!gTs) continue;
+      const gCol = g.direction === 'up' ? cols.gc : cols.wc;
+      try {
+        chart.createOverlay({
+          name: 'simpleAnnotation',
+          lock: true,
+          extendData: g.direction === 'up' ? '缺口↑' : '缺口↓',
+          points: [{ timestamp: gTs, value: Number(g.bottom) }],
+          styles: {
+            line: { color: gCol, size: 1 },
+            symbol: { color: gCol, size: 5 },
+            text: { color: darkInk, backgroundColor: gCol, size: 10, paddingLeft: 4, paddingRight: 4, paddingTop: 2, paddingBottom: 2, borderRadius: 3 },
+          },
+        });
+      } catch {}
+    }
+  }
+
+  // 層 2：「已經發生的」公開事件標記（7 個日曆日內同類事件於圖面合併為單一標籤避免擁擠，下方列表維持全展開）
+  if (state.klShowEvents && kl.ready && kl.historical_events) {
+    const rawEvs = (kl.historical_events.events || []).filter(e => state.klEventKind === 'all' || e.kind === state.klEventKind);
+    const merged = [];
+    for (const ev of rawEvs) {
+      const eTs = tsByIso.get(ev.date);
+      if (!eTs || ev.price == null) continue;
+      const prev = merged.length ? merged[merged.length - 1] : null;
+      if (prev && prev.kind === ev.kind && (eTs - prev.ts) <= 7 * 86400000) {
+        prev.count += 1;
+        prev.ts = eTs;
+        prev.val = Math.max(prev.val, Number(ev.high != null ? ev.high : ev.price));
+      } else {
+        merged.push({
+          kind: ev.kind,
+          ts: eTs,
+          val: Number(ev.high != null ? ev.high : ev.price),
+          tag: ev.short_tag || _evKindLabel(ev.kind),
+          count: 1,
+        });
+      }
+    }
+    const kindColors = { filing: cols.ac, ex_div: cols.gc, conference: cols.wc, insider: cols.bc, vol_spike: cols.mc };
+    const kindText = { filing: cols.acFg, ex_div: darkInk, conference: darkInk, insider: '#ffffff', vol_spike: darkInk };
+    for (const ev of merged.slice(-24)) {
+      const eCol = kindColors[ev.kind] || cols.ac;
+      const eTxt = kindText[ev.kind] || '#ffffff';
+      const txt = ev.count > 1 ? ev.tag + '×' + ev.count : ev.tag;
+      try {
+        chart.createOverlay({
+          name: 'simpleAnnotation',
+          lock: true,
+          extendData: txt,
+          points: [{ timestamp: ev.ts, value: ev.val }],
+          styles: {
+            line: { color: eCol, size: 1 },
+            symbol: { color: eCol, size: 5 },
+            text: { color: eTxt, backgroundColor: eCol, size: 10, paddingLeft: 4, paddingRight: 4, paddingTop: 2, paddingBottom: 2, borderRadius: 3 },
+          },
+        });
+      } catch {}
+    }
+  }
+  return true;
+}
+
 function mountChartStudio() {
   disposeChartStudio();
   if (state.tab !== 'charts') return;
   const pack = (D.chart_packs || {})[state.chartCode];
   if (!pack) return;
   const css = (v, fb) => (window.UAOS && window.UAOS.color(v, fb)) || getComputedStyle(document.documentElement).getPropertyValue(v).trim() || fb || '';
-  const bg = css('--surface'), tc = css('--text'), mc = css('--muted'), lc = css('--line'), ac = css('--accent'), gc = css('--good'), bc = css('--bad'), wc = css('--warn');
+  const bg = css('--surface'), raised = css('--raised'), tc = css('--text'), mc = css('--muted'), lc = css('--line'), ac = css('--accent'), acFg = css('--accent-fg', '#ffffff'), acWeak = css('--accent-weak', 'rgba(6,182,212,0.14)'), gc = css('--good'), bc = css('--bad'), wc = css('--warn');
   const upC = css('--up', '#ef4444'), dnC = css('--down', '#10b981');
+  const ma20 = css('--chart-ma20', '#d97706'), ma60 = css('--chart-ma60', '#2563eb'), ma240 = css('--chart-ma240', '#7c3aed');
   const setTag = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
   const empty = (id, msg) => {
     const el = document.getElementById(id);
     if (el) el.innerHTML = `<div class="chart-empty">${esc(msg)}</div>`;
   };
 
-  // 1. 還原日 K 線＋均線＋外資／投信副圖聯動（Apache-2.0 Lightweight Charts v5.3.0）
+  // 1. 還原日 K 線專業覆盤（KLineChart v10 雙圖層 ／ Lightweight Charts v5 籌碼三副圖）
   const kc = pack.kline_chip || {};
   const kEl = document.getElementById('csChartKline');
   if (kEl) {
-    if (kc.ready && window.LightweightCharts && kc.bars && kc.bars.length) {
+    const f20 = kc.foreign_20d != null ? `外資20D ${kc.foreign_20d > 0 ? '+' : ''}${Math.round(kc.foreign_20d).toLocaleString()}張` : '無外資日資料';
+    const t20 = kc.trust_20d != null ? ` · 投信20D ${kc.trust_20d > 0 ? '+' : ''}${Math.round(kc.trust_20d).toLocaleString()}張` : '';
+    const kTag = document.getElementById('csTagKline');
+    if (kTag && kc.ready) kTag.innerHTML = `截至 ${esc(kc.last_date)} 收盤 <span class="priv-mask">${esc(kc.last_close)}</span>｜<span class="priv-mask">${esc(f20 + t20)}</span>`;
+
+    const useKlc = state.klineEngine === 'klc' && window.klinecharts && kc.ready && kc.bars && kc.bars.length;
+    if (useKlc) {
+      const ok = mountKLineChartV10(kEl, pack, { bg, raised, tc, mc, lc, ac, acFg, acWeak, gc, bc, wc, upC, dnC, ma20, ma60, ma240 });
+      if (!ok) empty('csChartKline', 'KLineChart 初始化失敗');
+    } else if (kc.ready && window.LightweightCharts && kc.bars && kc.bars.length) {
       kEl.innerHTML = '';
-      const f20 = kc.foreign_20d != null ? `外資20D ${kc.foreign_20d > 0 ? '+' : ''}${Math.round(kc.foreign_20d).toLocaleString()}張` : '無外資日資料';
-      const t20 = kc.trust_20d != null ? ` · 投信20D ${kc.trust_20d > 0 ? '+' : ''}${Math.round(kc.trust_20d).toLocaleString()}張` : '';
-      const kTag = document.getElementById('csTagKline');
-      if (kTag) kTag.innerHTML = `截至 ${esc(kc.last_date)} 收盤 <span class="priv-mask">${esc(kc.last_close)}</span>｜<span class="priv-mask">${esc(f20 + t20)}</span>`;
       const lwc = window.LightweightCharts.createChart(kEl, {
         width: kEl.clientWidth || 720,
         height: 420,
@@ -2219,9 +2879,9 @@ function mountChartStudio() {
         upColor: upC, downColor: dnC, borderUpColor: upC, borderDownColor: dnC, wickUpColor: upC, wickDownColor: dnC,
       }, 0);
       candle.setData(kc.bars);
-      if (kc.ma20 && kc.ma20.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: css('--chart-ma20', '#d97706'), lineWidth: 1.4, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma20);
-      if (kc.ma60 && kc.ma60.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: css('--chart-ma60', '#2563eb'), lineWidth: 1.6, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma60);
-      if (kc.ma240 && kc.ma240.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: css('--chart-ma240', '#7c3aed'), lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma240);
+      if (kc.ma20 && kc.ma20.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: ma20, lineWidth: 1.4, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma20);
+      if (kc.ma60 && kc.ma60.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: ma60, lineWidth: 1.6, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma60);
+      if (kc.ma240 && kc.ma240.length) lwc.addSeries(window.LightweightCharts.LineSeries, { color: ma240, lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false }, 0).setData(kc.ma240);
       let paneIdx = 1;
       if (kc.foreign && kc.foreign.length) {
         const fSer = lwc.addSeries(window.LightweightCharts.HistogramSeries, { priceLineVisible: false, title: '外資(張)' }, paneIdx);
@@ -2240,7 +2900,7 @@ function mountChartStudio() {
       lwc.timeScale().fitContent();
       __uaLwcChart = lwc;
     } else {
-      empty('csChartKline', window.LightweightCharts ? '本機尚無足夠日 K 線資料' : '未內嵌離線 Lightweight Charts 腳本');
+      empty('csChartKline', window.LightweightCharts ? '本機尚無足夠日 K 線資料' : '未內嵌離線 K 線腳本');
     }
   }
 
@@ -2468,7 +3128,7 @@ function render() {
     ['regime', '全景體制與輪動', D.routing ? D.routing.primary_id : '—'],
     ['factor', '實證勝率實驗室', flCnt],
     ['us_events', '美股連動 × 開獎與治理', usCnt],
-    ['tools', '風險與凱利計算器', '工具'],
+    ['tools', '風險計算 × 計畫審計', '工具'],
   ].map(([k, lbl, cnt]) =>
     `<button class="nav-tab ${state.tab === k ? 'active' : ''}" data-tab="${esc(k)}" data-act="tab" data-arg="${esc(k)}">${lbl}<span class="cnt">${cnt}</span></button>`
   ).join('');
@@ -2850,6 +3510,61 @@ async function probeLocalLiveServer() {
 }
 function setChartRiverMode(m) { state.chartRiverMode = m === 'pb' ? 'pb' : 'pe'; render(); }
 function setChart6Mode(m) { state.chart6Mode = m === 'cf' ? 'cf' : 'eps'; render(); }
+function setKlineEngine(eng) { state.klineEngine = eng === 'lwc' ? 'lwc' : 'klc'; render(); }
+function setAuditField(k, v) {
+  state[k] = v;
+  if (k === 'auditCode' && STOCK_MAP.has(v)) syncAuditPricesIfEmpty(v, true);
+  saveAuditState();
+  render();
+}
+function jumpToAudit(c) {
+  if (c && STOCK_MAP.has(c)) {
+    state.auditCode = c;
+    syncAuditPricesIfEmpty(c, true);
+    saveAuditState();
+  }
+  state.tab = 'tools';
+  render();
+  window.scrollTo(0, 0);
+}
+function syncAuditFromRiskCalc() {
+  try {
+    const raw = localStorage.getItem('ua_risk_calc_v1');
+    const saved = raw ? JSON.parse(raw) : null;
+    if (saved && typeof saved === 'object') {
+      if (saved.capital) state.auditCapital = saved.capital;
+      if (saved.entry) state.auditEntry = saved.entry;
+      if (saved.riskExit) state.auditRiskExit = saved.riskExit;
+      if (saved.profitExit) state.auditProfitExit = saved.profitExit;
+      if (saved.winRatePct) state.auditWinRate = saved.winRatePct;
+      if (saved.riskPerTradePct) state.auditRiskPct = saved.riskPerTradePct;
+      if (saved.feeDiscount) state.auditFeeDiscount = saved.feeDiscount;
+      if (saved.minFee) state.auditMinFee = saved.minFee;
+      if (saved.tradeType) state.auditTradeType = saved.tradeType;
+      saveAuditState();
+      render();
+    }
+  } catch {}
+}
+function saveAuditToLedger() {
+  const c = String(state.auditCode || '').trim();
+  const s = STOCK_MAP.get(c);
+  if (!s) return;
+  const th = String(state.auditThesis || '').trim() || ('計畫進場 ' + state.auditEntry + '／風險出場 ' + state.auditRiskExit + '／獲利出場 ' + state.auditProfitExit);
+  state.localLedger.unshift({
+    id: Math.random().toString(36).slice(2, 10),
+    created_at: new Date().toISOString().slice(0, 10),
+    code: s.c, name: s.n, stance: '計畫審計', thesis: th,
+    entry_price: Number(state.auditEntry) || s.p,
+    entry_cy: s.cy, entry_gm: s.gm,
+    ks_cy: (s.cy !== null && s.cy >= 25) ? 5 : 0,
+    ks_gm: (s.gm !== null && s.gm > 5) ? +(s.gm - 3).toFixed(1) : null,
+  });
+  saveLocalLedger();
+  state.tab = 'debate';
+  render();
+  window.scrollTo(0, 0);
+}
 function jumpToDebate(c) { state.debCodeA = c; state.debateMode = 'single'; state.chResult = null; state.tab = 'debate'; render(); window.scrollTo(0, 0); }
 function setDebMode(m) { state.debateMode = m; state.chResult = null; render(); }
 function runChallenge() {
@@ -3086,6 +3801,7 @@ window.addEventListener('resize', () => {
   for (const c of __uaCharts) { try { c.resize(); } catch {} }
   const kEl = document.getElementById('csChartKline');
   if (__uaLwcChart && kEl) { try { __uaLwcChart.applyOptions({ width: kEl.clientWidth }); } catch {} }
+  if (__uaKlcChart) { try { __uaKlcChart.resize(); } catch {} }
 });
 
 // 統一事件委派（消除所有動態 onclick 字串插值 XSS 風險）
@@ -3102,8 +3818,18 @@ document.getElementById('root').addEventListener('click', (ev) => {
   else if (act === 'jumpChart') jumpToChart(arg);
   else if (act === 'chartRiverMode') setChartRiverMode(arg);
   else if (act === 'chart6Mode') setChart6Mode(arg);
+  else if (act === 'klineEngine') setKlineEngine(arg);
+  else if (act === 'toggleKlLevels') { state.klShowLevels = !state.klShowLevels; render(); }
+  else if (act === 'toggleKlEvents') { state.klShowEvents = !state.klShowEvents; render(); }
+  else if (act === 'klEventKind') { state.klEventKind = arg || 'all'; render(); }
+  else if (act === 'resetKlcView') { if (__uaKlcChart && __uaKlcChart.scrollToRealTime) { try { __uaKlcChart.scrollToRealTime(150); } catch {} } }
   else if (act === 'jumpDcf') jumpToDcf(arg);
   else if (act === 'jumpDebate') jumpToDebate(arg);
+  else if (act === 'jumpAudit') jumpToAudit(arg);
+  else if (act === 'auditLoadStockPrice') { syncAuditPricesIfEmpty(state.auditCode, true); saveAuditState(); render(); }
+  else if (act === 'auditSyncFromRisk') syncAuditFromRiskCalc();
+  else if (act === 'saveAuditToLedger') saveAuditToLedger();
+  else if (act === 'corrWindow') { state.corrWindow = arg || '60'; render(); }
   else if (act === 'pkChain') setPkChain(arg);
   else if (act === 'selectDcf') selectDcf(arg);
   else if (act === 'debMode') setDebMode(arg);

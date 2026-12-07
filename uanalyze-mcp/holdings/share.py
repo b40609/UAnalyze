@@ -35,9 +35,15 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from .build import HERE, UA_DIR, build
 from .debate import build_data_draft
 from .os_ui import inject_os_ui
-from .stock_brief import build_stock_brief
 from .portfolio import PRIVATE, other_portfolios
-from .source_tier import PUBLIC_ONLY_TIERS, TIER_PUBLIC, TIER_UA_DATA, assert_no_private_leak, strip_non_public
+from .source_tier import (
+    PUBLIC_ONLY_TIERS,
+    TIER_PUBLIC,
+    TIER_UA_DATA,
+    assert_no_private_leak,
+    strip_non_public,
+)
+from .stock_brief import build_stock_brief
 from .store import Store
 from .win_security import find_secret_leaks, set_protected_owner_dacl
 from .workbench import build_research_payload
@@ -273,6 +279,28 @@ def sanitize_research_for_share(
                         t for t in (kc["provenance"].get("source_tables") or []) if t != "prices"
                     ]
 
+            # 必須在 kline_chip 壓平收盤價之後處理 kline_layers，避免 store=None 備援分支殘留私有 OHLC 數值
+            if "_public_kline_layers" in pack:
+                pack["kline_layers"] = pack.pop("_public_kline_layers")
+            elif store is not None:
+                from .phase2_views import build_kline_layers
+                kc_pub = pack.get("kline_chip") or {}
+                pack["kline_layers"] = build_kline_layers(
+                    store, str(code_k), kc_pub.get("bars") or [], kc_pub.get("ma20") or [],
+                    kc_pub.get("ma60") or [], kc_pub.get("ma240") or [],
+                    ohlc_source="market_quotes_close_only", public_only=True,
+                )
+            elif "kline_layers" in pack:
+                from .phase2_views import sanitize_kline_layers_close_only
+                kc_pub = pack.get("kline_chip") or {}
+                pack["kline_layers"] = sanitize_kline_layers_close_only(
+                    pack.get("kline_layers"),
+                    kc_pub.get("bars") or [],
+                    kc_pub.get("ma20") or [],
+                    kc_pub.get("ma60") or [],
+                    kc_pub.get("ma240") or [],
+                )
+
             rv = pack.get("river")
             if isinstance(rv, dict) and isinstance(rv.get("provenance"), dict):
                 rv["provenance"]["source_tables"] = [
@@ -314,26 +342,38 @@ def sanitize_research_for_share(
     assert_no_private_leak(d, allowed_tiers=PUBLIC_ONLY_TIERS, context="sanitize_research_for_share")
     for code_k, pack in (d.get("chart_packs") or {}).items():
         kc = (pack or {}).get("kline_chip") or {}
+        kl = (pack or {}).get("kline_layers") or {}
         rv = (pack or {}).get("river") or {}
         if kc.get("ohlc_source") == "prices_ohlc":
             raise ValueError(f"sanitize_research_for_share 偵測到 {code_k} 殘留 prices_ohlc 持股側通道")
-        for sec_name, sec in (("kline_chip", kc), ("river", rv)):
+        for sec_name, sec in (("kline_chip", kc), ("kline_layers", kl), ("river", rv)):
             stbls = ((sec.get("provenance") or {}).get("source_tables")) or []
             if "prices" in stbls:
                 raise ValueError(f"sanitize_research_for_share 偵測到 {code_k}.{sec_name} 殘留 prices 來源表")
+        if kl.get("ready"):
+            kl_al = kl.get("active_levels") or {}
+            kl_pv = kl.get("provenance") or {}
+            if kl_pv.get("ohlc_mode") == "ohlc" or kl_al.get("atr_basis") == "true_range_14d" or (kl_al.get("gaps") or []):
+                raise ValueError(f"sanitize_research_for_share 偵測到 {code_k}.kline_layers 殘留私有 OHLC 雙圖層資訊")
     return d
 
 
 def render_research_html(payload: dict) -> str:
     """將清理後之 5.0 研究工作檯載荷塞入 research_workbench.html 模板，回傳完整單檔 HTML。"""
-    from .charts import load_echarts_vendor_js, load_lwc_vendor_js
+    from .charts import (
+        load_echarts_vendor_js,
+        load_klinecharts_vendor_js,
+        load_lwc_vendor_js,
+    )
     tpl = inject_os_ui((HERE / "research_workbench.html").read_text(encoding="utf-8"))
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
     echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
     lwc_js = load_lwc_vendor_js().replace("</script>", "<\\/script>")
+    klc_js = load_klinecharts_vendor_js().replace("</script>", "<\\/script>")
     return (
         tpl.replace("/*__ECHARTS_VENDOR__*/", echarts_js)
         .replace("/*__LWC_VENDOR__*/", lwc_js)
+        .replace("/*__KLINECHARTS_VENDOR__*/", klc_js)
         .replace("/*__WORKBENCH_DATA__*/null", blob)
     )
 

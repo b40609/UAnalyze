@@ -185,7 +185,7 @@ def os_head_html() -> str:
     meta = json.dumps(os_meta(), ensure_ascii=False, separators=(",", ":")).replace("<", "\u003c")
     css = build_token_css() + "\n" + _read("os_ui.css")
     boot = _read("os_boot.js").replace("/*__UA_OS_META__*/null", meta)
-    js = "\n".join((boot, _read("risk_math.js"), _read("os_ui.js")))
+    js = "\n".join((boot, _read("risk_math.js"), _read("plan_audit.js"), _read("os_ui.js")))
     return (f'<style id="ua-os-css">\n{css}\n</style>\n'
             f'<script id="ua-os-js">\n{_script_safe(js)}\n</script>\n')
 

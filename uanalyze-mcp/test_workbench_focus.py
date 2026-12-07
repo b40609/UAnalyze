@@ -211,20 +211,31 @@ class TestWorkbenchInputsSurviveRerender(unittest.TestCase):
         self.page.click("[data-tab=screen]")
 
     def test_4b_charts_to_pk_dcf_preserves_right_pane(self):
-        """切進 Chart Studio 渲染滿載 ECharts＋LWC 再切到 pk_dcf，右側 DCF 結果與 provenance 不得被 dispose() 清空（F-02）。"""
+        """切進 Chart Studio 渲染滿載 ECharts＋KLineChart／LWC 再切到 pk_dcf，兩條路徑右側 DCF 與 provenance 皆不得被清空（F-02）。"""
+        def _assert_pk_dcf_intact(via: str) -> None:
+            self.page.click("[data-tab=pk_dcf]")
+            self.page.wait_for_selector("[data-view=pk_dcf]")
+            kpi_cnt = self.page.locator(".kpi").count()
+            prov_cnt = self.page.locator("details.prov").count()
+            main_txt = self.page.locator("main").inner_text()
+            self.assertGreaterEqual(kpi_cnt, 3, f"由 {via} 切回 pk_dcf 後 .kpi 被清空，剩 {kpi_cnt} 個")
+            self.assertGreaterEqual(prov_cnt, 1, f"由 {via} 切回 pk_dcf 後 details.prov 被清空，剩 {prov_cnt} 個")
+            self.assertIn("軌道 A", main_txt, f"由 {via} 切回 pk_dcf 後右側缺少『軌道 A』估值區塊")
+
+        # 路徑 1：預設 KLineChart v10 掛著時直接切到 pk_dcf
         self.page.click("[data-tab=charts]")
         self.page.wait_for_selector("#chartStudioGrid")
-        mounted = self.page.evaluate("({ec: __uaCharts.length, lwc: __uaLwcChart !== null})")
+        mounted = self.page.evaluate("({ec: __uaCharts.length, klc: __uaKlcChart !== null, lwc: __uaLwcChart !== null})")
         self.assertGreaterEqual(mounted["ec"], 6, f"charts 分頁未掛滿 6 個 ECharts 實例：{mounted}")
-        self.assertTrue(mounted["lwc"], "charts 分頁未建立 Lightweight Charts 實例")
-        self.page.click("[data-tab=pk_dcf]")
-        self.page.wait_for_selector("[data-view=pk_dcf]")
-        kpi_cnt = self.page.locator(".kpi").count()
-        prov_cnt = self.page.locator("details.prov").count()
-        main_txt = self.page.locator("main").inner_text()
-        self.assertGreaterEqual(kpi_cnt, 3, f"切回 pk_dcf 後 .kpi 被清空，剩 {kpi_cnt} 個")
-        self.assertGreaterEqual(prov_cnt, 1, f"切回 pk_dcf 後 details.prov 被清空，剩 {prov_cnt} 個")
-        self.assertIn("軌道 A", main_txt, "切回 pk_dcf 後右側缺少『軌道 A』估值區塊")
+        self.assertTrue(mounted["klc"], f"charts 分頁預設未建立 KLineChart 實例：{mounted}")
+        _assert_pk_dcf_intact("KLineChart")
+
+        # 路徑 2：切回 charts 改掛 Lightweight Charts 後再切到 pk_dcf
+        self.page.click("[data-tab=charts]")
+        self.page.wait_for_selector("#chartStudioGrid")
+        self.page.click('button[data-act="klineEngine"][data-arg="lwc"]')
+        self.assertTrue(self.page.evaluate("__uaLwcChart !== null"), "切換至 LWC 後未建立 Lightweight Charts 實例")
+        _assert_pk_dcf_intact("LightweightCharts")
         self.page.click("[data-tab=screen]")
 
     def test_5_no_page_errors(self):

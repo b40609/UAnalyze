@@ -23,16 +23,35 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .charts import build_workbench_chart_packs, load_echarts_vendor_js, load_lwc_vendor_js
+from .charts import (
+    build_workbench_chart_packs,
+    load_echarts_vendor_js,
+    load_klinecharts_vendor_js,
+    load_lwc_vendor_js,
+)
 from .data_integrity import build_data_health_card, check_table_freshness
 from .factor_lab import run_factor_lab
-from .fundamentals import STRATEGIES, compute_market_fundamentals, screen_market_fundamentals
+from .fundamentals import (
+    STRATEGIES,
+    compute_market_fundamentals,
+    screen_market_fundamentals,
+)
 from .monthly_returns import benchmark_monthly_matrix
 from .os_ui import inject_os_ui
 from .peers import COMMODITY_SENSITIVITY_PROFILES, load_supply_chains
+from .phase2_views import (
+    build_cross_asset_corr,
+    build_event_attribution,
+    build_supply_chain_topology,
+)
 from .portfolio import PRIVATE, has_holdings_csv
 from .regime import compute_regime_snapshot
-from .research_lab import DISCLAIMER, THESIS_LEDGER_PATH, audit_thesis_ledger, compute_ic_scorecard
+from .research_lab import (
+    DISCLAIMER,
+    THESIS_LEDGER_PATH,
+    audit_thesis_ledger,
+    compute_ic_scorecard,
+)
 from .router import PLAYBOOKS, route_playbooks
 from .source_tier import TIER_PUBLIC, TIER_UA_DATA, tag_record
 from .store import Store
@@ -402,7 +421,10 @@ def build_research_payload(
     earnings_radar = None
     governance_events = None
     try:
-        from .deep_events import compute_earnings_night_radar, query_governance_and_events
+        from .deep_events import (
+            compute_earnings_night_radar,
+            query_governance_and_events,
+        )
         earnings_radar = compute_earnings_night_radar(store, limit=15)
         governance_events = query_governance_and_events(store, today=today, days_ahead=30, limit=15)
     except Exception:
@@ -493,7 +515,11 @@ def build_research_payload(
     try:
         mq_days = int(store.db.execute("SELECT COUNT(DISTINCT date) FROM market_quotes").fetchone()[0])
         if mq_days >= 40:
-            from .sim_engine import load_market_panel, run_backtest, run_stock_event_study
+            from .sim_engine import (
+                load_market_panel,
+                run_backtest,
+                run_stock_event_study,
+            )
             from .trial_ledger import default_ledger_path
             panel_sim = load_market_panel(store, start_date="2015-01-01", public_only=public_only)
             for p_key in ("monthly_rev_quality", "three_margins_up", "roic_moat"):
@@ -530,6 +556,17 @@ def build_research_payload(
         except Exception:
             consensus_radar = None
 
+    # 6.0 Phase 2 差異化進階分析視圖：台美股供應鏈拓撲、公開事件影響歸因、跨資產滾動相關性矩陣
+    supply_chain_topology = build_supply_chain_topology(chains_slim, slim_stocks, us_customers)
+    try:
+        event_attribution = build_event_attribution(store, today=today)
+    except (sqlite3.Error, ValueError, KeyError, TypeError):
+        event_attribution = {"ready": False, "groups": []}
+    try:
+        cross_asset_corr = build_cross_asset_corr(store)
+    except (sqlite3.Error, ValueError, KeyError, TypeError):
+        cross_asset_corr = {"ready": False, "assets": [], "windows": {}}
+
     return {
         "version": "6.0.0",
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -546,9 +583,12 @@ def build_research_payload(
                        for k, v in STRATEGIES.items()},
         "highlights": highlights,
         "chains": chains_slim,
+        "supply_chain_topology": supply_chain_topology,
         "us_customers": us_customers,
         "earnings_radar": earnings_radar,
         "governance": governance_events,
+        "event_attribution": event_attribution,
+        "cross_asset_corr": cross_asset_corr,
         "consensus_radar": consensus_radar,
         "q_revs": _collect_share_map(store),
         "ind_growth": ind_growth,
@@ -584,6 +624,7 @@ def build_research_workbench(
     for pk in (payload.get("chart_packs") or {}).values():
         if isinstance(pk, dict):
             pk.pop("_public_kline_chip", None)
+            pk.pop("_public_kline_layers", None)
             pk.pop("_public_river", None)
             pk.pop("_public_brief", None)
     if isinstance(payload.get("freshness"), dict):
@@ -594,9 +635,11 @@ def build_research_workbench(
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("</", "<\\/")
     echarts_js = load_echarts_vendor_js().replace("</script>", "<\\/script>")
     lwc_js = load_lwc_vendor_js().replace("</script>", "<\\/script>")
+    klc_js = load_klinecharts_vendor_js().replace("</script>", "<\\/script>")
     html_text = (
         tpl.replace("/*__ECHARTS_VENDOR__*/", echarts_js)
         .replace("/*__LWC_VENDOR__*/", lwc_js)
+        .replace("/*__KLINECHARTS_VENDOR__*/", klc_js)
         .replace("/*__WORKBENCH_DATA__*/null", blob)
     )
     out_html = out_dir / "research.html"
