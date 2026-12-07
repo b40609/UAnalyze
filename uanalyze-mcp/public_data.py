@@ -61,6 +61,7 @@ HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "doc.tws
                      "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5, "data.sec.gov": 0.25,
                      # www.sec.gov 與 data.sec.gov 同屬 SEC Fair Access（上限 10 req/s）；Nasdaq 指數站個人低頻 1.5 秒一次
                      "www.sec.gov": 0.25, "indexes.nasdaqomx.com": 1.5, "en.wikipedia.org": 1.0,
+                     "query1.finance.yahoo.com": 0.15,
                      "raw.githubusercontent.com": 1.0, "api.github.com": 1.0,
                      "api.tiingo.com": 1.0, "apimedia.tiingo.com": 1.0}
 DEFAULT_MIN_INTERVAL = 2.0

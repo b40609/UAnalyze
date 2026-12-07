@@ -7,6 +7,7 @@ import datetime as dt
 import io
 import json
 import math
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -246,6 +247,110 @@ class TestUsStrategiesInvariants(unittest.TestCase):
             with redirect_stdout(buf2):
                 self.assertEqual(us.main(["--run-pit", "--db", str(db_p)]), 0)
             self.assertEqual(json.loads(buf2.getvalue())["status"], "insufficient_local_us_prices")
+
+    def test_06_dual_source_tiingo_priority_carver_ibs_combo_and_pit_suite(self) -> None:
+        """驗證：1) Carver+IBS 正交合體零前視且嚴格 <= 1.0x；2) 雙源同日 tiingo 優先；3) --run-pit 輸出 FIP/RS、-30% 壓測與 survivorship_check。"""
+        dates = _make_calendar_dates("2021-01-04", 340)
+        closes = [100.0 * (1.0007 ** i) for i in range(340)]
+        opens = [c * 0.998 for c in closes]
+        highs = [c * 1.012 for c in closes]
+        lows = [c * 0.988 for c in closes]
+        # 製造一個多頭回檔超賣日觸發 IBS < 0.15
+        closes[290] = closes[289] * 0.985
+        lows[290] = closes[290] * 0.999
+        highs[290] = closes[289] * 1.01
+
+        bars_full = us.PriceBars("SPY", dates, closes, opens=opens, highs=highs, lows=lows)
+        bars_shock = us.PriceBars(
+            "SPY",
+            dates,
+            closes[:310] + [c * 0.4 for c in closes[310:]],
+            opens=opens[:310] + [o * 0.4 for o in opens[310:]],
+            highs=highs[:310] + [h * 0.4 for h in highs[310:]],
+            lows=lows[:310] + [lo * 0.4 for lo in lows[310:]],
+        )
+        w_combo_a = us.weights_carver_ibs_combo(bars_full, target_vol=0.16, max_leverage=1.0)
+        w_combo_b = us.weights_carver_ibs_combo(bars_shock, target_vol=0.16, max_leverage=1.0)
+        self.assertEqual(w_combo_a[:310], w_combo_b[:310])
+        self.assertTrue(all(0.0 <= w <= 1.0 for w in w_combo_a))
+        self.assertAlmostEqual(w_combo_a[290], 1.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "dual_us.db"
+            conn = uu.connect(db_p)
+            try:
+                for i, d in enumerate(dates):
+                    conn.execute(
+                        "INSERT INTO us_benchmarks VALUES (?,?,?,?,?)",
+                        ("SP500TR", d, closes[i], "test", "2026-12-08"),
+                    )
+                    conn.execute(
+                        "INSERT INTO us_benchmarks VALUES (?,?,?,?,?)",
+                        ("XNDX", d, closes[i] * 1.05, "test", "2026-12-08"),
+                    )
+                    conn.execute(
+                        "INSERT INTO us_prices VALUES (?,?,?,?,?,?,?,?,?,?,'yahoo','SPY','2026-12-08')",
+                        ("SPY", d, opens[i], highs[i], lows[i], closes[i], closes[i], 1000.0, 0.0, 1.0),
+                    )
+                    conn.execute(
+                        "INSERT INTO us_prices VALUES (?,?,?,?,?,?,?,?,?,?,'yahoo','QQQ','2026-12-08')",
+                        ("QQQ", d, opens[i], highs[i], lows[i], closes[i], closes[i], 1000.0, 0.0, 1.0),
+                    )
+
+                syms = [f"S{k:02d}" for k in range(12)]
+                uu.store_index(
+                    conn,
+                    "NDX",
+                    [
+                        (dates[0], syms, None, "src1", "2026-12-08"),
+                        (dates[300], syms[:-1], None, "src2", "2026-12-08"),  # S11 於 dates[300] 被剔除
+                    ],
+                )
+                for k, sym in enumerate(syms):
+                    src = "tiingo" if sym == "S11" else "yahoo"
+                    max_i = 305 if sym == "S11" else len(dates)
+                    for i in range(max_i):
+                        px = 50.0 * ((1.0008 + k * 0.00005) ** i)
+                        conn.execute(
+                            "INSERT INTO us_prices VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (sym, dates[i], px * 0.999, px * 1.01, px * 0.99, px, px, 500.0, 0.0, 1.0, src, sym, "2026-12-08"),
+                        )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # 驗證單表內若透過自訂查詢存在同日雙源，load_us_price_bars 嚴格以 tiingo 優先
+            mem = sqlite3.connect(":memory:")
+            mem.execute(
+                "CREATE TABLE us_prices (symbol TEXT, d TEXT, open REAL, high REAL, low REAL, close REAL, adj_close REAL, source TEXT)"
+            )
+            mem.execute("INSERT INTO us_prices VALUES ('DUP','2024-01-02',10,11,9,10,10,'yahoo')")
+            mem.execute("INSERT INTO us_prices VALUES ('DUP','2024-01-02',50,55,45,50,50,'tiingo')")
+            dup_bars = us.load_us_price_bars(mem, "DUP")
+            assert dup_bars is not None
+            self.assertEqual(dup_bars.closes, [50.0])
+            mem.close()
+
+            buf_bm = io.StringIO()
+            with redirect_stdout(buf_bm):
+                self.assertEqual(us.main(["--run-benchmarks", "--db", str(db_p)]), 0)
+            bm_out = json.loads(buf_bm.getvalue())
+            self.assertIn("SPY_QUANTITATIVO_IBS", bm_out)
+            self.assertIn("SPY_CARVER_IBS_COMBO_1X", bm_out)
+            self.assertIn("QQQ_CARVER_IBS_COMBO_1X", bm_out)
+
+            buf_pit = io.StringIO()
+            with redirect_stdout(buf_pit):
+                self.assertEqual(us.main(["--run-pit", "--index", "NDX", "--start", dates[260], "--db", str(db_p)]), 0)
+            pit_out = json.loads(buf_pit.getvalue())
+            self.assertEqual(pit_out["status"], "ok")
+            self.assertIn("fip_rotation", pit_out)
+            self.assertIn("fip_rotation_haircut_30pct", pit_out)
+            self.assertIn("rs_rotation", pit_out)
+            self.assertIn("rs_rotation_haircut_30pct", pit_out)
+            self.assertIn("NDX", pit_out["survivorship_check"])
+            self.assertEqual(pit_out["survivorship_check"]["NDX"]["removed"], 1)
+            self.assertEqual(pit_out["survivorship_check"]["NDX"]["found"], 1)
 
 
 if __name__ == "__main__":

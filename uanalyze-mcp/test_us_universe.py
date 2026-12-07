@@ -701,6 +701,198 @@ class TestTiingoAdapter(unittest.TestCase):
         self.assertEqual(rep["requests_used"], 1)
 
 
+class TestYahooSyncAndCombinedProvider(unittest.TestCase):
+    @staticmethod
+    def _yahoo_ohlc_json(
+        rows: list[tuple[str, float | None, float | None, float | None, float | None, float | None, float | None]],
+        *,
+        divs: list[tuple[str, float]] = (),
+        splits: list[tuple[str, float, float]] = (),
+    ) -> bytes:
+        ts, ops, his, los, cls, adjs, vols = [], [], [], [], [], [], []
+        for d, op, hi, lo, cl, ad, vol in rows:
+            ts.append(int(dt.datetime.fromisoformat(d + "T14:30:00+00:00").timestamp()))
+            ops.append(op)
+            his.append(hi)
+            los.append(lo)
+            cls.append(cl)
+            adjs.append(ad)
+            vols.append(vol)
+        events: dict = {}
+        if divs:
+            events["dividends"] = {
+                str(i): {
+                    "date": int(dt.datetime.fromisoformat(d + "T14:30:00+00:00").timestamp()),
+                    "amount": amt,
+                }
+                for i, (d, amt) in enumerate(divs)
+            }
+        if splits:
+            events["splits"] = {
+                str(i): {
+                    "date": int(dt.datetime.fromisoformat(d + "T14:30:00+00:00").timestamp()),
+                    "numerator": num,
+                    "denominator": den,
+                }
+                for i, (d, num, den) in enumerate(splits)
+            }
+        payload = {
+            "chart": {
+                "result": [
+                    {
+                        "meta": {"gmtoffset": -18000},
+                        "timestamp": ts,
+                        "events": events,
+                        "indicators": {
+                            "quote": [{"open": ops, "high": his, "low": los, "close": cls, "volume": vols}],
+                            "adjclose": [{"adjclose": adjs}],
+                        },
+                    }
+                ]
+            }
+        }
+        return json.dumps(payload).encode("utf-8")
+
+    def test_parse_yahoo_ohlc_clamps_bounds_and_events(self):
+        raw = self._yahoo_ohlc_json(
+            [
+                # 故意讓 high 低於 close、low 高於 open，驗證自動夾緊 low <= open,close <= high
+                ("2025-03-03", 100.0, 99.0, 101.0, 105.0, 104.0, 5000.0),
+                # 非正 close 或 adj_close 必須過濾
+                ("2025-03-04", 100.0, 102.0, 99.0, 0.0, 100.0, 100.0),
+                ("2025-03-05", 100.0, 102.0, 99.0, 101.0, -5.0, 100.0),
+            ],
+            divs=[("2025-03-03", 0.75)],
+            splits=[("2025-03-03", 2.0, 1.0)],
+        )
+        rows = u.parse_yahoo_ohlc(raw)
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r["d"], "2025-03-03")
+        self.assertEqual((r["open"], r["high"], r["low"], r["close"], r["adj_close"]), (100.0, 105.0, 99.0, 105.0, 104.0))
+        self.assertAlmostEqual(r["div_cash"], 0.75)
+        self.assertAlmostEqual(r["split_factor"], 2.0)
+
+    def test_sync_yahoo_never_overwrites_tiingo_and_blocks_recycled_shells(self):
+        conn = u.connect(":memory:")
+        # SNDK: 2010-2016 舊實體退出後於 2025 重新入榜；OLDT: 已下市且 Tiingo 已覆蓋；SHELL: 2015 退出但 Yahoo 只有 2025 新 ETF
+        u.store_index(
+            conn,
+            "SOX",
+            [
+                ("2010-01-04", ["SNDK", "OLDT", "SHELL", "NVDA"], None, "s1", FAT),
+                ("2016-06-01", ["NVDA"], None, "s2", FAT),
+                ("2025-03-03", ["NVDA", "SNDK"], None, "s3", FAT),
+            ],
+        )
+        # 預先寫入 Tiingo 權威舊段（含重疊日 2016-05-10 close=75.5）與 OLDT 下市紀錄
+        conn.executemany(
+            "INSERT INTO us_prices VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("SNDK", "2016-05-10", 75.0, 76.0, 74.8, 75.5, 75.5, 1000.0, 0.0, 1.0, "tiingo", "US0001", FAT),
+                ("OLDT", "2015-12-01", 20.0, 21.0, 19.5, 20.5, 20.5, 500.0, 0.0, 1.0, "tiingo", "OLDT", FAT),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO us_price_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("SNDK", "US0001", "tiingo", "SanDisk Old", "US0001", "2016-05-10", "2016-05-10", 1, 1, "2016-05-10", FAT),
+                ("OLDT", "OLDT", "tiingo", "Old Tech", None, "2015-12-01", "2015-12-01", 1, 1, "2015-12-01", FAT),
+            ],
+        )
+        conn.commit()
+
+        def handler(url, data):
+            self.assertNotIn("/OLDT?", url, "Tiingo 已覆蓋之舊剔除股不得再向 Yahoo 發送請求")
+            if "/SNDK?" in url:
+                # 故意包含 2016-05-10 假價格 999.0，驗證絕不覆蓋 source='tiingo'
+                return self._yahoo_ohlc_json(
+                    [
+                        ("2016-05-10", 999.0, 999.0, 999.0, 999.0, 999.0, 10.0),
+                        ("2025-03-04", 48.0, 51.0, 47.5, 50.0, 50.0, 8000.0),
+                    ]
+                )
+            if "/SHELL?" in url:
+                # 2016-06 早已退出指數，Yahoo 首筆卻在 2025-08（借殼重用新 ETF），必須拒收
+                return self._yahoo_ohlc_json([("2025-08-01", 25.0, 25.5, 24.8, 25.2, 25.2, 200.0)])
+            if "/NVDA?" in url or "/SPY?" in url:
+                return self._yahoo_ohlc_json([("2025-03-04", 120.0, 122.0, 119.0, 121.0, 121.0, 9999.0)])
+            raise AssertionError(f"unexpected url: {url}")
+
+        rep = u.sync_yahoo_prices(
+            conn,
+            FakeHttp(handler),
+            index_codes=("SOX",),
+            etfs=("SPY",),
+            start="2010-01-01",
+            end="2026-12-07",
+            fresh_ttl_seconds=0,
+        )
+        self.assertEqual(rep["skipped_tiingo_covered"], 1)  # OLDT
+        self.assertEqual(len(rep["rejected_recycled"]), 1)  # SHELL
+        self.assertTrue(rep["rejected_recycled"][0].startswith("SHELL@"))
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM us_prices WHERE symbol='SHELL'").fetchone()[0], 0)
+
+        # 驗證 SNDK 2016-05-10 維持 tiingo 75.5 未被 Yahoo 999.0 覆蓋，且 2025-03-04 Yahoo 50.0 分區共存
+        sndk_rows = conn.execute(
+            "SELECT d, close, source FROM us_prices WHERE symbol='SNDK' ORDER BY d"
+        ).fetchall()
+        self.assertEqual(sndk_rows, [("2016-05-10", 75.5, "tiingo"), ("2025-03-04", 50.0, "yahoo")])
+
+        comb = u.CombinedUsPriceProvider(conn).get_prices(None, "2010-01-01", "2026-12-07")
+        self.assertEqual(comb.prices["SNDK"], [("2016-05-10", 75.5, 75.5), ("2025-03-04", 50.0, 50.0)])
+        self.assertIn("OLDT", comb.delistings)
+
+    def test_incremental_dividend_drift_triggers_full_yahoo_refresh_preserving_tiingo(self):
+        conn = u.connect(":memory:")
+        u.store_index(conn, "NDX", [("2020-01-02", ["AAPL"], None, "s1", FAT)])
+        # 先塞入 1 筆早期 tiingo + 265 筆舊版 yahoo（未除息前 adj_close = 100.0）
+        conn.execute(
+            "INSERT INTO us_prices VALUES ('AAPL','2019-12-31',70,71,69,70,70,100,0,1,'tiingo','AAPL',?)",
+            (FAT,),
+        )
+        base_days = weekdays("2024-01-02", "2025-03-05")[:265]
+        conn.executemany(
+            "INSERT INTO us_prices VALUES (?,?,?,?,?,?,?,?,?,?,'yahoo','AAPL',?)",
+            [("AAPL", d, 100.0, 101.0, 99.0, 100.0, 100.0, 1000.0, 0.0, 1.0, "2025-03-05T00:00:00") for d in base_days],
+        )
+        conn.execute(
+            "INSERT INTO us_price_meta VALUES ('AAPL','AAPL','yahoo','Apple',NULL,?,?,265,0,NULL,'2025-03-05T00:00:00')",
+            (base_days[0], base_days[-1]),
+        )
+        conn.commit()
+
+        calls: list[str] = []
+
+        def handler(url, data):
+            calls.append(url)
+            # 模擬新配息後 Yahoo 回溯把全部歷史 adj_close 下修 2%（98.0），外加新一天 2025-03-06
+            all_d = [*base_days, "2025-03-06"]
+            return self._yahoo_ohlc_json(
+                [(d, 100.0, 101.0, 99.0, 100.0, 98.0, 1000.0) for d in all_d]
+            )
+
+        rep = u.sync_yahoo_prices(
+            conn,
+            FakeHttp(handler),
+            index_codes=("NDX",),
+            etfs=(),
+            start="2020-01-01",
+            end="2025-03-10",
+            active_only=True,
+            fresh_ttl_seconds=0,
+        )
+        # 第一次增量請求偵測到重疊日 adj_close 偏移 2% > 1e-4，自動發第二次全段請求重刷
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(rep["synced_count"], 1)
+        self.assertFalse(rep["synced"][0]["incremental"])
+        # 早期第一天 Yahoo adj_close 已同步更新為 98.0，無斷層；且 2019-12-31 tiingo 列毫髮無傷
+        first_y = conn.execute("SELECT adj_close FROM us_prices WHERE symbol='AAPL' AND d=?", (base_days[0],)).fetchone()[0]
+        self.assertAlmostEqual(first_y, 98.0)
+        tiingo_row = conn.execute("SELECT adj_close, source FROM us_prices WHERE symbol='AAPL' AND d='2019-12-31'").fetchone()
+        self.assertEqual(tiingo_row, (70.0, "tiingo"))
+
+
 class TestCli(unittest.TestCase):
     def test_status_on_empty_db(self):
         import contextlib

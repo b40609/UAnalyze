@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import us_universe as _uu
+
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_US_DB = (
     Path(os.environ["UANALYZE_US_DB_PATH"])
@@ -407,6 +409,35 @@ def weights_quantitativo_ibs(
     return pos
 
 
+def weights_carver_ibs_combo(
+    bars: PriceBars,
+    *,
+    target_vol: float = 0.16,
+    max_leverage: float = 1.0,
+    inertia_band: float = 0.10,
+    sma_len: int = 200,
+    ibs_entry_max: float = 0.15,
+    max_hold_days: int = 5,
+) -> list[float]:
+    """Rob Carver 四速連續 EWMAC × 波動目標 ＋ Quantitativo IBS < 0.15 正交合體（上限 max_leverage 無槓桿）。
+
+    長波段順勢趨勢倉位與上升體制極短線超賣均值回歸正交疊加，總曝險嚴格封頂於 max_leverage（預設 1.0x）。
+    """
+    w_carver = weights_carver_ewmac_vol(
+        bars.closes,
+        target_vol=target_vol,
+        max_leverage=max_leverage,
+        inertia_band=inertia_band,
+    )
+    w_ibs = weights_quantitativo_ibs(
+        bars,
+        sma_len=sma_len,
+        ibs_entry_max=ibs_entry_max,
+        max_hold_days=max_hold_days,
+    )
+    return [min(max_leverage, wc + wi) for wc, wi in zip(w_carver, w_ibs, strict=True)]
+
+
 # ---------------------------------------------------------------------------
 # 4. Robot Wealth / Quantpedia: Turn-of-the-Month (TOM) Institutional Flow
 # ---------------------------------------------------------------------------
@@ -466,6 +497,92 @@ def calc_fip_metrics(closes: list[float], idx: int) -> tuple[float, float] | Non
     sgn = 1.0 if pret >= 0.0 else -1.0
     id_val = sgn * ((neg_days - pos_days) / total)
     return pret, id_val
+
+
+def select_pit_rotation_targets(
+    as_of_date: str,
+    pit_intervals: dict[str, list[tuple[str, str]]],
+    stock_bars: dict[str, PriceBars],
+    *,
+    top_n: int = 10,
+    use_fip_quality: bool = True,
+    require_stage2: bool = True,
+    max_single_weight: float = 0.15,
+    date_maps: dict[str, dict[str, int]] | None = None,
+    sma50_m: dict[str, list[float | None]] | None = None,
+    sma150_m: dict[str, list[float | None]] | None = None,
+    sma200_m: dict[str, list[float | None]] | None = None,
+) -> dict[str, float]:
+    """計算指定交易日收盤之 PIT 成分股截面目標權重（回測與紙上帳本共用單一實作，零前視偏差）。"""
+    dmaps = date_maps if date_maps is not None else {
+        sym: {d: idx for idx, d in enumerate(b.dates)} for sym, b in stock_bars.items()
+    }
+    pit_today = [
+        sym
+        for sym, spans in pit_intervals.items()
+        if any(s_d <= as_of_date < e_d for s_d, e_d in spans)
+    ]
+    fip_pool: list[tuple[float, float, str]] = []
+    rs_pool: list[tuple[float, str]] = []
+
+    for sym in pit_today:
+        sb = stock_bars.get(sym)
+        if sb is None:
+            continue
+        dm = dmaps.get(sym)
+        idx = dm.get(as_of_date) if dm is not None else None
+        if idx is None or idx < 252:
+            continue
+        if require_stage2:
+            c_v = sb.closes[idx]
+            if sma50_m is not None and sma150_m is not None and sma200_m is not None:
+                s50 = sma50_m[sym][idx]
+                s150 = sma150_m[sym][idx]
+                s200 = sma200_m[sym][idx]
+                s200_p = sma200_m[sym][idx - 20]
+            else:
+                s50 = sum(sb.closes[idx - 49 : idx + 1]) / 50.0
+                s150 = sum(sb.closes[idx - 149 : idx + 1]) / 150.0
+                s200 = sum(sb.closes[idx - 199 : idx + 1]) / 200.0
+                s200_p = sum(sb.closes[idx - 219 : idx - 19]) / 200.0
+            if s50 is None or s150 is None or s200 is None or s200_p is None:
+                continue
+            h_seq = sb.highs if sb.highs is not None else sb.closes
+            l_seq = sb.lows if sb.lows is not None else sb.closes
+            hi252 = max(h_seq[idx - 251 : idx + 1])
+            lo252 = min(l_seq[idx - 251 : idx + 1])
+            if not (c_v > s50 > s150 > s200 > s200_p and c_v >= 1.25 * lo252 and c_v >= 0.75 * hi252):
+                continue
+
+        if use_fip_quality:
+            fm = calc_fip_metrics(sb.closes, idx)
+            if fm is not None and fm[0] > 0.0:
+                fip_pool.append((fm[0], fm[1], sym))
+        else:
+            sc = (
+                0.4 * (sb.closes[idx] / sb.closes[idx - 63] - 1.0)
+                + 0.2 * (sb.closes[idx] / sb.closes[idx - 126] - 1.0)
+                + 0.2 * (sb.closes[idx] / sb.closes[idx - 189] - 1.0)
+                + 0.2 * (sb.closes[idx] / sb.closes[idx - 252] - 1.0)
+            )
+            if sc > 0.0:
+                rs_pool.append((sc, sym))
+
+    if use_fip_quality:
+        # 第一階段依 12-1M 動能取前段班，第二階段依 ID 由小到大（最平滑優先）取 top_n
+        fip_pool.sort(key=lambda x: (-x[0], x[2]))
+        pre_k = max(top_n * 2, int(len(fip_pool) * 0.50))
+        shortlist = fip_pool[:pre_k]
+        shortlist.sort(key=lambda x: (x[1], -x[0], x[2]))
+        chosen = [sym for _p, _id, sym in shortlist[:top_n]]
+    else:
+        rs_pool.sort(key=lambda x: (-x[0], x[1]))
+        chosen = [sym for _sc, sym in rs_pool[:top_n]]
+
+    if not chosen:
+        return {}
+    w_each = min(max_single_weight, 1.0 / len(chosen))
+    return dict.fromkeys(chosen, w_each)
 
 
 def simulate_pit_fip_momentum_rotation(
@@ -581,67 +698,19 @@ def simulate_pit_fip_momentum_rotation(
 
         if (t - last_rebal_t) >= rebal_every_days:
             last_rebal_t = t
-            # B1 嚴守 us_universe 契約：end_date 為首次消失日，當天不算成員（s_d <= d < e_d）
-            pit_today = [
-                sym
-                for sym, spans in pit_intervals.items()
-                if any(s_d <= d < e_d for s_d, e_d in spans)
-            ]
-            fip_pool: list[tuple[float, float, str]] = []
-            rs_pool: list[tuple[float, str]] = []
-
-            for sym in pit_today:
-                sb = stock_bars.get(sym)
-                if sb is None:
-                    continue
-                idx = date_maps[sym].get(d)
-                if idx is None or idx < 252:
-                    continue
-                if require_stage2:
-                    c_v = sb.closes[idx]
-                    s50 = sma50_m[sym][idx]
-                    s150 = sma150_m[sym][idx]
-                    s200 = sma200_m[sym][idx]
-                    s200_p = sma200_m[sym][idx - 20]
-                    if s50 is None or s150 is None or s200 is None or s200_p is None:
-                        continue
-                    h_seq = sb.highs if sb.highs is not None else sb.closes
-                    l_seq = sb.lows if sb.lows is not None else sb.closes
-                    hi252 = max(h_seq[idx - 251 : idx + 1])
-                    lo252 = min(l_seq[idx - 251 : idx + 1])
-                    if not (c_v > s50 > s150 > s200 > s200_p and c_v >= 1.25 * lo252 and c_v >= 0.75 * hi252):
-                        continue
-
-                if use_fip_quality:
-                    fm = calc_fip_metrics(sb.closes, idx)
-                    if fm is not None and fm[0] > 0.0:
-                        fip_pool.append((fm[0], fm[1], sym))
-                else:
-                    sc = (
-                        0.4 * (sb.closes[idx] / sb.closes[idx - 63] - 1.0)
-                        + 0.2 * (sb.closes[idx] / sb.closes[idx - 126] - 1.0)
-                        + 0.2 * (sb.closes[idx] / sb.closes[idx - 189] - 1.0)
-                        + 0.2 * (sb.closes[idx] / sb.closes[idx - 252] - 1.0)
-                    )
-                    if sc > 0.0:
-                        rs_pool.append((sc, sym))
-
-            if use_fip_quality:
-                # 第一階段依 12-1M 動能取前段班，第二階段依 ID 由小到大（最平滑優先）取 top_n
-                fip_pool.sort(key=lambda x: x[0], reverse=True)
-                pre_k = max(top_n * 2, int(len(fip_pool) * 0.50))
-                shortlist = fip_pool[:pre_k]
-                shortlist.sort(key=lambda x: x[1])
-                chosen = [sym for _p, _id, sym in shortlist[:top_n]]
-            else:
-                rs_pool.sort(key=lambda x: x[0], reverse=True)
-                chosen = [sym for _sc, sym in rs_pool[:top_n]]
-
-            if not chosen:
-                pending_target = {}
-            else:
-                w_each = min(max_single_weight, 1.0 / len(chosen))
-                pending_target = dict.fromkeys(chosen, w_each)
+            pending_target = select_pit_rotation_targets(
+                d,
+                pit_intervals,
+                stock_bars,
+                top_n=top_n,
+                use_fip_quality=use_fip_quality,
+                require_stage2=require_stage2,
+                max_single_weight=max_single_weight,
+                date_maps=date_maps,
+                sma50_m=sma50_m,
+                sma150_m=sma150_m,
+                sma200_m=sma200_m,
+            )
 
     return summarize_daily_returns(daily_rets, exps, rebals)
 
@@ -771,10 +840,66 @@ def load_benchmark_bars(conn: sqlite3.Connection, series: str) -> PriceBars:
     return PriceBars(name=series, dates=[str(r[0]) for r in rows], closes=[float(r[1]) for r in rows])
 
 
+def _scaled_ohlc(
+    o_r: float | None,
+    h_r: float | None,
+    l_r: float | None,
+    c_r: float,
+    a_r: float,
+) -> tuple[float, float, float, float]:
+    """以 adj_close / close 等比例縮放日內開高低收，保留日內相對位置（如 IBS）並對齊總報酬路徑。"""
+    scale = float(a_r) / float(c_r)
+    c_v = float(a_r)
+    o_v = float(o_r) * scale if o_r is not None and o_r > 0 else c_v
+    h_raw = float(h_r) * scale if h_r is not None and h_r > 0 else max(o_v, c_v)
+    l_raw = float(l_r) * scale if l_r is not None and l_r > 0 else min(o_v, c_v)
+    return o_v, max(h_raw, o_v, c_v), min(l_raw, o_v, c_v), c_v
+
+
+def load_us_price_bars(
+    conn: sqlite3.Connection,
+    symbol: str,
+    *,
+    sources: tuple[str, ...] = ("tiingo", "yahoo"),
+) -> PriceBars | None:
+    """自 us_prices 載入單一標的（如 SPY / QQQ）之雙源合併還原 OHLC（同日 tiingo 優先）。"""
+    if not sources:
+        return None
+    ph = ",".join("?" for _ in sources)
+    rows = conn.execute(
+        f"SELECT d, open, high, low, close, adj_close FROM us_prices "
+        f"WHERE symbol = ? AND source IN ({ph}) AND close > 0 AND adj_close > 0 "
+        f"ORDER BY d, CASE WHEN source='tiingo' THEN 0 ELSE 1 END",
+        (symbol.strip().upper(), *sources),
+    ).fetchall()
+    seen: set[str] = set()
+    pts: list[tuple[str, float, float, float, float]] = []
+    for d, o_r, h_r, l_r, c_r, a_r in rows:
+        ds = str(d)
+        if ds in seen:
+            continue
+        seen.add(ds)
+        o_v, h_v, l_v, c_v = _scaled_ohlc(o_r, h_r, l_r, float(c_r), float(a_r))
+        pts.append((ds, o_v, h_v, l_v, c_v))
+    if not pts:
+        return None
+    return PriceBars(
+        name=symbol.strip().upper(),
+        dates=[x[0] for x in pts],
+        opens=[x[1] for x in pts],
+        highs=[x[2] for x in pts],
+        lows=[x[3] for x in pts],
+        closes=[x[4] for x in pts],
+    )
+
+
 def load_pit_stock_data(
     conn: sqlite3.Connection,
     index_codes: tuple[str, ...] = ("NDX", "SOX"),
+    *,
+    sources: tuple[str, ...] = ("tiingo", "yahoo"),
 ) -> tuple[dict[str, list[tuple[str, str]]], dict[str, PriceBars]]:
+    """載入指定指數 PIT 成員區間與 us_prices（tiingo + yahoo 雙源合併，同日 tiingo 優先）還原 OHLC。"""
     ph = ",".join("?" for _ in index_codes)
     m_rows = conn.execute(
         f"SELECT symbol, start_date, COALESCE(end_date, '9999-12-31') "
@@ -785,18 +910,24 @@ def load_pit_stock_data(
     for sym, s_d, e_d in m_rows:
         intervals.setdefault(str(sym).upper(), []).append((str(s_d), str(e_d)))
 
+    if not sources:
+        return intervals, {}
+    src_ph = ",".join("?" for _ in sources)
     p_rows = conn.execute(
-        "SELECT symbol, d, open, high, low, close, adj_close FROM us_prices "
-        "WHERE close > 0 AND adj_close > 0 ORDER BY symbol, d"
+        f"SELECT symbol, d, open, high, low, close, adj_close FROM us_prices "
+        f"WHERE source IN ({src_ph}) AND close > 0 AND adj_close > 0 "
+        f"ORDER BY symbol, d, CASE WHEN source='tiingo' THEN 0 ELSE 1 END",
+        sources,
     ).fetchall()
     grouped: dict[str, list[tuple[str, float, float, float, float]]] = {}
+    seen_day: set[tuple[str, str]] = set()
     for sym, d, o_r, h_r, l_r, c_r, a_r in p_rows:
-        scale = float(a_r) / float(c_r)
-        c_v = float(a_r)
-        o_v = float(o_r) * scale if o_r is not None and o_r > 0 else c_v
-        h_v = float(h_r) * scale if h_r is not None and h_r > 0 else c_v
-        l_v = float(l_r) * scale if l_r is not None and l_r > 0 else c_v
-        grouped.setdefault(str(sym).upper(), []).append((str(d), o_v, h_v, l_v, c_v))
+        key = (str(sym).upper(), str(d))
+        if key in seen_day:
+            continue
+        seen_day.add(key)
+        o_v, h_v, l_v, c_v = _scaled_ohlc(o_r, h_r, l_r, float(c_r), float(a_r))
+        grouped.setdefault(key[0], []).append((key[1], o_v, h_v, l_v, c_v))
 
     bars: dict[str, PriceBars] = {}
     for sym, pts in grouped.items():
@@ -921,9 +1052,9 @@ def run_benchmark_suite(conn: sqlite3.Connection) -> dict[str, Any]:
     sp_aligned = PriceBars("SP500TR", common_dates, aligned["SP500TR"])
     nd_aligned = PriceBars("XNDX", common_dates, aligned["XNDX"])
 
-    return {
+    out: dict[str, Any] = {
         "span": f"{common_dates[260]} ~ {common_dates[-1]} ({len(common_dates) - 260} trading days)",
-        "note_ibs": "Quantitativo IBS 需高低價 OHLC，請對具備 OHLC 之 PriceBars（如 us_prices ETF）呼叫 weights_quantitativo_ibs",
+        "note_ibs": "Quantitativo IBS 需高低價 OHLC，請先執行 us_universe --sync-yahoo 載入 SPY/QQQ OHLC",
         "BH_SP500TR": evaluate_weight_series(sp_aligned, [1.0] * len(common_dates), execution="t1_close", cost_one_way=0.0),
         "BH_XNDX": evaluate_weight_series(nd_aligned, [1.0] * len(common_dates), execution="t1_close", cost_one_way=0.0),
         "ROB_CARVER_EWMAC_VOL18_SP500": evaluate_weight_series(
@@ -949,14 +1080,166 @@ def run_benchmark_suite(conn: sqlite3.Connection) -> dict[str, Any]:
         ),
     }
 
+    etf_ohlc_results: dict[str, Any] = {}
+    for etf_sym, t_vol in (("SPY", 0.16), ("QQQ", 0.22)):
+        eb = load_us_price_bars(conn, etf_sym)
+        if eb is None or len(eb.dates) <= 265:
+            continue
+        etf_ohlc_results[etf_sym] = {
+            "span": f"{eb.dates[260]} ~ {eb.dates[-1]} ({len(eb.dates) - 260} trading days)",
+            "BUY_AND_HOLD": evaluate_weight_series(
+                eb, [1.0] * len(eb.dates), execution="t1_open", cost_one_way=0.0
+            ),
+            "QUANTITATIVO_IBS_LT_015": evaluate_weight_series(
+                eb, weights_quantitativo_ibs(eb), execution="t1_open", cost_one_way=0.0005
+            ),
+            "ROB_CARVER_EWMAC_VOL": evaluate_weight_series(
+                eb,
+                weights_carver_ewmac_vol(eb.closes, target_vol=t_vol, max_leverage=1.0),
+                execution="t1_open",
+                cost_one_way=0.0005,
+            ),
+            "CARVER_EWMAC_PLUS_IBS_1X": evaluate_weight_series(
+                eb,
+                weights_carver_ibs_combo(eb, target_vol=t_vol, max_leverage=1.0),
+                execution="t1_open",
+                cost_one_way=0.0005,
+            ),
+        }
+    if etf_ohlc_results:
+        out["note_ibs"] = f"已自 us_prices 載入真實 OHLC 實算 Quantitativo IBS 與 Carver+IBS 合體版：{sorted(etf_ohlc_results)}"
+        out["etf_ohlc_strategies"] = etf_ohlc_results
+        if "SPY" in etf_ohlc_results:
+            out["SPY_QUANTITATIVO_IBS"] = etf_ohlc_results["SPY"]["QUANTITATIVO_IBS_LT_015"]
+            out["SPY_CARVER_IBS_COMBO_1X"] = etf_ohlc_results["SPY"]["CARVER_EWMAC_PLUS_IBS_1X"]
+        if "QQQ" in etf_ohlc_results:
+            out["QQQ_QUANTITATIVO_IBS"] = etf_ohlc_results["QQQ"]["QUANTITATIVO_IBS_LT_015"]
+            out["QQQ_CARVER_IBS_COMBO_1X"] = etf_ohlc_results["QQQ"]["CARVER_EWMAC_PLUS_IBS_1X"]
+    return out
+
+
+def run_pit_suite(
+    conn: sqlite3.Connection,
+    index_codes: tuple[str, ...] = ("NDX", "SOX"),
+    *,
+    start_date: str = "2005-01-03",
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """於 us_market.db 雙源合併（Tiingo 下市股優先 ＋ Yahoo 存活股）執行 FIP 與 RS 兩套 PIT 輪動、-30% 壓力測試與無倖存者覆蓋檢核。"""
+    intervals, bars = load_pit_stock_data(conn, index_codes)
+    pit_syms = set(intervals.keys())
+    covered_pit = len(pit_syms & set(bars.keys()))
+    if covered_pit < 10:
+        return {
+            "status": "insufficient_local_us_prices",
+            "total_pit_symbols": len(pit_syms),
+            "priced_pit_symbols": covered_pit,
+            "coverage_pct": round((covered_pit / max(1, len(pit_syms))) * 100.0, 1),
+            "hint": "請先執行 us_universe --sync-yahoo 與 --sync-tiingo 補入個股日 K，或使用 --emit-qc 於 QuantConnect 免費網頁版驗證",
+        }
+
+    spy_bars = load_us_price_bars(conn, "SPY")
+    nd = load_benchmark_bars(conn, "XNDX")
+    cal_dates = sorted(set(nd.dates) | (set(spy_bars.dates) if spy_bars is not None else set()))
+    if not cal_dates:
+        cal_dates = sorted({d for b in bars.values() for d in b.dates})
+    eff_end = end_date or cal_dates[-1]
+
+    # 統計真實 PIT 股日覆蓋率與雙源來源組成
+    bar_date_sets = {sym: set(b.dates) for sym, b in bars.items()}
+    pit_total_sd = 0
+    pit_cov_sd = 0
+    eval_dates = [d for d in cal_dates if start_date <= d <= eff_end]
+    for d in eval_dates:
+        for sym, spans in intervals.items():
+            if any(s_d <= d < e_d for s_d, e_d in spans):
+                pit_total_sd += 1
+                if sym in bar_date_sets and d in bar_date_sets[sym]:
+                    pit_cov_sd += 1
+
+    source_counts = {
+        str(src): int(cnt)
+        for src, cnt in conn.execute(
+            "SELECT source, COUNT(DISTINCT symbol) FROM us_prices GROUP BY source ORDER BY source"
+        ).fetchall()
+    }
+
+    import datetime as _dt
+
+    panel_start = (_dt.date.fromisoformat(start_date) - _dt.timedelta(days=60)).isoformat()
+    provider = _uu.CombinedUsPriceProvider(conn)
+    panel = provider.get_prices(sorted(pit_syms), panel_start, eff_end)
+    surv_reports: dict[str, Any] = {}
+    for idx_code in index_codes:
+        chk = _uu.survivorship_check(conn, idx_code, panel, start_date, eff_end, tolerance_days=45)
+        surv_reports[idx_code] = {
+            "removed": chk["removed"],
+            "found": chk["found"],
+            "ratio": round(chk["ratio"], 4) if chk["ratio"] is not None else None,
+            "missing_count": len(chk["missing"]),
+            "missing_sample": chk["missing"][:15],
+            "panel_dead": chk["panel_dead"],
+            "panel_delistings": chk["panel_delistings"],
+            "warnings": chk["warnings"],
+        }
+
+    fip_base = simulate_pit_fip_momentum_rotation(
+        cal_dates, intervals, bars, use_fip_quality=True, terminal_haircut=0.10,
+        start_date=start_date, end_date=eff_end,
+    )
+    fip_m30 = simulate_pit_fip_momentum_rotation(
+        cal_dates, intervals, bars, use_fip_quality=True, terminal_haircut=0.30,
+        start_date=start_date, end_date=eff_end,
+    )
+    rs_base = simulate_pit_fip_momentum_rotation(
+        cal_dates, intervals, bars, use_fip_quality=False, terminal_haircut=0.10,
+        start_date=start_date, end_date=eff_end,
+    )
+    rs_m30 = simulate_pit_fip_momentum_rotation(
+        cal_dates, intervals, bars, use_fip_quality=False, terminal_haircut=0.30,
+        start_date=start_date, end_date=eff_end,
+    )
+
+    bm_xndx = None
+    if nd.dates:
+        nd_sub_idx = [i for i, d in enumerate(nd.dates) if start_date <= d <= eff_end]
+        if len(nd_sub_idx) > 10:
+            nd_sub = PriceBars(
+                "XNDX",
+                [nd.dates[i] for i in nd_sub_idx],
+                [nd.closes[i] for i in nd_sub_idx],
+            )
+            bm_xndx = evaluate_weight_series(
+                nd_sub, [1.0] * len(nd_sub.dates), execution="t1_close", cost_one_way=0.0, start_idx=2
+            )
+
+    return {
+        "status": "ok",
+        "indexes": list(index_codes),
+        "span": f"{eval_dates[0]} ~ {eval_dates[-1]}" if eval_dates else f"{start_date} ~ {eff_end}",
+        "total_pit_symbols": len(pit_syms),
+        "priced_pit_symbols": covered_pit,
+        "coverage_pct": round((covered_pit / max(1, len(pit_syms))) * 100.0, 1),
+        "pit_stock_day_coverage_pct": round((pit_cov_sd / max(1, pit_total_sd)) * 100.0, 2),
+        "source_symbol_counts": source_counts,
+        "survivorship_check": surv_reports,
+        "benchmark_xndx": bm_xndx,
+        "fip_rotation": fip_base,
+        "fip_rotation_haircut_30pct": fip_m30,
+        "rs_rotation": rs_base,
+        "rs_rotation_haircut_30pct": rs_m30,
+    }
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="UAnalyze 美股一線實戰派策略實證與 QC 對照引擎")
     g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--run-benchmarks", action="store_true", help="於本機 us_market.db 執行美股宏觀實戰派策略對決")
-    g.add_argument("--run-pit", action="store_true", help="於本機 us_market.db us_prices 執行 PIT 個股 FIP 連續動能輪動")
+    g.add_argument("--run-benchmarks", action="store_true", help="於本機 us_market.db 執行美股宏觀實戰派策略對決（含 SPY/QQQ IBS 與 Carver 合體版）")
+    g.add_argument("--run-pit", action="store_true", help="於本機 us_market.db us_prices（Tiingo+Yahoo 雙源）執行 PIT 個股 FIP 與 RS 輪動")
     g.add_argument("--emit-qc", action="store_true", help="輸出 QuantConnect 免費網頁版即貼即跑含下市股驗證腳本")
     ap.add_argument("--index", default="NDX,SOX", help="搭配 --run-pit 指定指數宇宙（預設 NDX,SOX）")
+    ap.add_argument("--start", default="2005-01-03", help="搭配 --run-pit 指定回測起始日（預設 2005-01-03）")
+    ap.add_argument("--end", default=None, help="搭配 --run-pit 指定回測結束日（預設最新可用交易日）")
     ap.add_argument("--db", default=None, help="指定 us_market.db 路徑")
     args = ap.parse_args(argv)
 
@@ -972,39 +1255,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
         idx_tuple = tuple(x.strip().upper() for x in str(args.index).split(",") if x.strip())
-        intervals, bars = load_pit_stock_data(conn, idx_tuple)
-        pit_syms = set(intervals.keys())
-        covered_pit = len(pit_syms & set(bars.keys()))
-        nd = load_benchmark_bars(conn, "XNDX")
-        if covered_pit < 10:
-            print(
-                json.dumps(
-                    {
-                        "status": "insufficient_local_us_prices",
-                        "total_pit_symbols": len(pit_syms),
-                        "priced_pit_symbols": covered_pit,
-                        "coverage_pct": round((covered_pit / max(1, len(pit_syms))) * 100.0, 1),
-                        "hint": "請先執行 us_universe --sync-tiingo 補入個股日 K，或使用 --emit-qc 於 QuantConnect 免費網頁版驗證",
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return 0
-        res = simulate_pit_fip_momentum_rotation(nd.dates, intervals, bars)
-        print(
-            json.dumps(
-                {
-                    "indexes": list(idx_tuple),
-                    "total_pit_symbols": len(pit_syms),
-                    "priced_pit_symbols": covered_pit,
-                    "coverage_pct": round((covered_pit / max(1, len(pit_syms))) * 100.0, 1),
-                    "fip_rotation": res,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        out = run_pit_suite(conn, idx_tuple, start_date=args.start, end_date=args.end)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     finally:
         conn.close()

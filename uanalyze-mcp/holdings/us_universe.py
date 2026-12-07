@@ -24,6 +24,7 @@
 CLI（於 uanalyze-mcp/ 執行）：
     python -X utf8 -m holdings.us_universe --sync              # 抓三塊資料（溫和限流，沿用 public_data 白名單）
     python -X utf8 -m holdings.us_universe --sync --only benchmarks,constituents
+    python -X utf8 -m holdings.us_universe --sync-yahoo        # 免金鑰抓 NDX,SOX 存活股與 SPY,QQQ OHLC（絕不覆蓋 tiingo）
     python -X utf8 -m holdings.us_universe --status            # 各表筆數、起訖、最後抓取時間、道瓊每月 30 檔檢查
 """
 from __future__ import annotations
@@ -364,6 +365,81 @@ def parse_yahoo_chart(raw: bytes, field_name: str = "close") -> list[tuple[str, 
         d = dt.datetime.fromtimestamp(t + off, tz=dt.UTC).date().isoformat()
         out[d] = fv
     return sorted(out.items())
+
+
+def parse_yahoo_ohlc(raw: bytes) -> list[dict]:
+    """解析 Yahoo v8 chart JSON 之完整日 K（open, high, low, close, adj_close, volume, div_cash, split_factor）。
+
+    僅保留 close 與 adj_close 皆嚴格大於 0 且有限的交易日，並強制夾緊 low <= open,close <= high 確保日內區間合法。
+    """
+    data = json.loads(raw.decode("utf-8"))
+    res = (data.get("chart") or {}).get("result") or []
+    if not res:
+        raise PublicDataError(f"Yahoo chart 回傳空結果：{(data.get('chart') or {}).get('error')}")
+    r = res[0]
+    off = int((r.get("meta") or {}).get("gmtoffset") or 0)
+    ts = r.get("timestamp") or []
+    ind = r.get("indicators") or {}
+    quote = (ind.get("quote") or [{}])[0]
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    closes = quote.get("close") or []
+    volumes = quote.get("volume") or []
+    adj_list = (ind.get("adjclose") or [{}])[0].get("adjclose")
+    adjs = adj_list if adj_list else closes
+
+    events = r.get("events") or {}
+    divs_by_d: dict[str, float] = {}
+    for dv in (events.get("dividends") or {}).values():
+        if not isinstance(dv, dict):
+            continue
+        dt_ts = dv.get("date")
+        amt = _valid_nonneg_float(dv.get("amount"))
+        if isinstance(dt_ts, (int, float)) and amt is not None:
+            dd = dt.datetime.fromtimestamp(int(dt_ts) + off, tz=dt.UTC).date().isoformat()
+            divs_by_d[dd] = divs_by_d.get(dd, 0.0) + amt
+
+    splits_by_d: dict[str, float] = {}
+    for sp in (events.get("splits") or {}).values():
+        if not isinstance(sp, dict):
+            continue
+        dt_ts = sp.get("date")
+        num = _valid_positive_float(sp.get("numerator"))
+        den = _valid_positive_float(sp.get("denominator"))
+        if isinstance(dt_ts, (int, float)) and num is not None and den is not None:
+            dd = dt.datetime.fromtimestamp(int(dt_ts) + off, tz=dt.UTC).date().isoformat()
+            splits_by_d[dd] = splits_by_d.get(dd, 1.0) * (num / den)
+
+    by_date: dict[str, dict] = {}
+    n = len(ts)
+    for idx in range(n):
+        t = ts[idx]
+        if not isinstance(t, (int, float)):
+            continue
+        cl = _valid_positive_float(closes[idx] if idx < len(closes) else None)
+        ad = _valid_positive_float(adjs[idx] if idx < len(adjs) else None)
+        if cl is None or ad is None:
+            continue
+        op = _valid_positive_float(opens[idx] if idx < len(opens) else None) or cl
+        hi_raw = _valid_positive_float(highs[idx] if idx < len(highs) else None) or max(op, cl)
+        lo_raw = _valid_positive_float(lows[idx] if idx < len(lows) else None) or min(op, cl)
+        hi = max(hi_raw, lo_raw, op, cl)
+        lo = min(hi_raw, lo_raw, op, cl)
+        vol = _valid_nonneg_float(volumes[idx] if idx < len(volumes) else None)
+        d = dt.datetime.fromtimestamp(int(t) + off, tz=dt.UTC).date().isoformat()
+        by_date[d] = {
+            "d": d,
+            "open": op,
+            "high": hi,
+            "low": lo,
+            "close": cl,
+            "adj_close": ad,
+            "volume": vol,
+            "div_cash": round(divs_by_d.get(d, 0.0), 6),
+            "split_factor": round(splits_by_d.get(d, 1.0), 6),
+        }
+    return [by_date[k] for k in sorted(by_date)]
 
 
 def parse_sp500_csv(text: str) -> list[tuple[str, list[str]]]:
@@ -1351,6 +1427,383 @@ class TiingoPriceProvider:
                 conn.close()
 
 
+# ── Yahoo Finance 免金鑰存活股／ETF OHLC 同步與雙源合併提供者 ──────────────
+
+_UPSERT_YAHOO_SQL = """
+INSERT INTO us_prices (
+    symbol, d, open, high, low, close, adj_close,
+    volume, div_cash, split_factor, source, query_id, fetched_at
+) VALUES (?,?,?,?,?,?,?,?,?,?,'yahoo',?,?)
+ON CONFLICT(symbol, d) DO UPDATE SET
+    open=excluded.open,
+    high=excluded.high,
+    low=excluded.low,
+    close=excluded.close,
+    adj_close=excluded.adj_close,
+    volume=excluded.volume,
+    div_cash=excluded.div_cash,
+    split_factor=excluded.split_factor,
+    source='yahoo',
+    query_id=excluded.query_id,
+    fetched_at=excluded.fetched_at
+WHERE us_prices.source != 'tiingo'
+"""
+
+
+def _yahoo_ohlc_url(query_sym: str, *, start_date: str = "1993-01-01", end_date: str | None = None) -> str:
+    p1 = max(0, int(dt.datetime.fromisoformat(f"{start_date}T00:00:00+00:00").timestamp()))
+    if end_date:
+        p2 = int(dt.datetime.fromisoformat(f"{end_date}T23:59:59+00:00").timestamp()) + 86400
+    else:
+        p2 = int(time.time()) + 86400
+    return (
+        YAHOO_CHART_URL.format(sym=urllib.parse.quote(query_sym, safe=""))
+        + f"?period1={p1}&period2={p2}&interval=1d&events=div%2Csplit"
+    )
+
+
+def _trim_after_long_gap(rows: list[dict], *, max_gap_days: int = 180) -> list[dict]:
+    """對早已退出指數之歷史代號，若中間出現超過 max_gap_days 之停牌斷層（下市後多年被借殼重用），截斷於斷層前。"""
+    if len(rows) <= 1:
+        return rows
+    for i in range(1, len(rows)):
+        d_prev = dt.date.fromisoformat(rows[i - 1]["d"])
+        d_cur = dt.date.fromisoformat(rows[i]["d"])
+        if (d_cur - d_prev).days > max_gap_days:
+            return rows[:i]
+    return rows
+
+
+def sync_yahoo_prices(
+    conn: sqlite3.Connection,
+    http: PublicHttp,
+    *,
+    index_codes: Iterable[str] = ("NDX", "SOX"),
+    etfs: Iterable[str] = ("SPY", "QQQ"),
+    start: str = "2005-01-01",
+    end: str | None = None,
+    active_only: bool = False,
+    force_refresh: bool = False,
+    fresh_ttl_seconds: int = 1800,
+) -> dict:
+    """免金鑰透過 PublicHttp 白名單與節流同步 Yahoo Finance 存活股／墮落天使與 ETF 日 K 至 us_prices。
+
+    防呆契約：
+    1. 絕不覆蓋 `source='tiingo'` 之已下市／改名實體列（如 SNDK 舊段 1995-2016 為 Tiingo、新段 2025-2026 為 Yahoo 可依日期分區共存）。
+    2. 已退出指數且不在現行名單之舊代號：若 Tiingo 已有紀錄或屬純改名舊代號則直接跳過；若 Yahoo 首筆日期晚於退出日（同名新 ETF／新殼股）則整檔拒收。
+    3. 已有 Yahoo 底倉（>= 260 筆）時預設先增量抓近 20 天；若重疊日 adj_close 比例變動 > 1e-4（新除息或拆股）自動重抓全段刷新 source='yahoo'。
+    """
+    end_d = end or dt.date.today().isoformat()
+    stock_buf_start = (dt.date.fromisoformat(start) - dt.timedelta(days=400)).isoformat()
+    etf_list = sorted({s.strip().upper() for s in etfs if s and s.strip()})
+    etf_set = set(etf_list)
+    codes = [c.strip().upper() for c in index_codes if c and c.strip()]
+
+    member_info: dict[str, dict] = {}
+    if codes:
+        ph = ",".join("?" for _ in codes)
+        for sym_raw, name, s_d, e_d in conn.execute(
+            f"SELECT symbol, name, start_date, end_date FROM us_index_members "
+            f"WHERE index_code IN ({ph}) ORDER BY symbol, start_date",
+            codes,
+        ):
+            sym = str(sym_raw).strip().upper()
+            if not sym or sym.startswith("UNMAPPED:"):
+                continue
+            info = member_info.setdefault(
+                sym,
+                {"is_active": False, "min_start": s_d, "max_end": e_d, "entity_name": name or ""},
+            )
+            info["min_start"] = min(info["min_start"], s_d)
+            if e_d is None:
+                info["is_active"] = True
+                info["max_end"] = None
+            elif not info["is_active"] and info["max_end"] is not None:
+                info["max_end"] = max(info["max_end"], e_d)
+            if name:
+                info["entity_name"] = name
+
+    tiingo_covered = {
+        str(r[0]).upper()
+        for r in conn.execute("SELECT DISTINCT symbol FROM us_price_meta WHERE source='tiingo' AND n_rows > 0")
+    }
+    yahoo_meta: dict[str, dict] = {}
+    for sym_r, qid_r, f_d, l_d, n_r, fat_r in conn.execute(
+        "SELECT symbol, query_id, first_date, last_date, n_rows, fetched_at FROM us_price_meta WHERE source='yahoo'"
+    ):
+        yahoo_meta[str(sym_r).upper()] = {
+            "query_id": qid_r,
+            "first_date": f_d,
+            "last_date": l_d,
+            "n_rows": int(n_r or 0),
+            "fetched_at": fat_r or "",
+        }
+
+    targets: list[dict] = []
+    for esym in etf_list:
+        targets.append(
+            {
+                "symbol": esym,
+                "query_id": esym.replace(".", "-"),
+                "is_etf": True,
+                "is_active": True,
+                "max_end": None,
+                "entity_name": f"ETF {esym}",
+                "full_start": "1993-01-01",
+            }
+        )
+
+    skipped_tiingo_covered = 0
+    skipped_alias_retired = 0
+    for sym in sorted(member_info):
+        if sym in etf_set:
+            continue
+        inf = member_info[sym]
+        if active_only and not inf["is_active"]:
+            continue
+        if not inf["is_active"]:
+            max_end = inf["max_end"] or ""
+            if max_end < start:
+                continue
+            if sym in tiingo_covered:
+                skipped_tiingo_covered += 1
+                continue
+            alias = US_TICKER_ALIASES.get(sym)
+            if alias and max_end <= alias[1]:
+                skipped_alias_retired += 1
+                continue
+        targets.append(
+            {
+                "symbol": sym,
+                "query_id": sym.replace(".", "-"),
+                "is_etf": False,
+                "is_active": bool(inf["is_active"]),
+                "max_end": inf["max_end"],
+                "entity_name": inf["entity_name"] or sym,
+                "full_start": stock_buf_start,
+            }
+        )
+
+    now_dt = dt.datetime.now()
+    req_used = 0
+    synced: list[dict] = []
+    skipped_fresh = 0
+    rejected_recycled: list[str] = []
+    empty_or_404: list[str] = []
+    rate_limited = False
+
+    def _fetch_yahoo_rows(qid: str, s_from: str) -> tuple[list[dict], str | None, bool, str | None]:
+        nonlocal req_used
+        url = _yahoo_ohlc_url(qid, start_date=s_from, end_date=end_d)
+        req_used += 1
+        try:
+            raw_y, meta_y = http.fetch(url, ttl=None, store_cache=False)
+            rows_y = [r for r in parse_yahoo_ohlc(raw_y) if s_from <= r["d"] <= end_d]
+            return rows_y, meta_y["fetched_at"], False, None
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                return [], None, True, None
+            return [], None, False, f"http_{e.code}"
+        except PublicDataError as e:
+            return [], None, False, f"empty:{str(e)[:60]}"
+
+    for item in targets:
+        sym = item["symbol"]
+        qid = item["query_id"]
+        ym = yahoo_meta.get(sym)
+        if not force_refresh and ym and ym["n_rows"] > 0 and fresh_ttl_seconds > 0 and ym["fetched_at"]:
+            try:
+                age = (now_dt - dt.datetime.fromisoformat(ym["fetched_at"])).total_seconds()
+                if 0 <= age < fresh_ttl_seconds:
+                    skipped_fresh += 1
+                    continue
+            except ValueError:
+                pass
+
+        do_incremental = (
+            not force_refresh
+            and ym is not None
+            and ym["n_rows"] >= 260
+            and bool(ym["last_date"])
+        )
+        need_full_wipe_yahoo = force_refresh
+
+        if do_incremental:
+            assert ym is not None
+            inc_start = (dt.date.fromisoformat(ym["last_date"]) - dt.timedelta(days=20)).isoformat()
+            rows, fat, rl, err = _fetch_yahoo_rows(qid, inc_start)
+            if rl:
+                rate_limited = True
+                break
+            if not err and rows:
+                existing_adj = dict(
+                    conn.execute(
+                        "SELECT d, adj_close FROM us_prices WHERE symbol=? AND source='yahoo' AND d>=?",
+                        (sym, inc_start),
+                    ).fetchall()
+                )
+                adj_drifted = False
+                for r in rows:
+                    old_adj = existing_adj.get(r["d"])
+                    if old_adj and old_adj > 0 and abs(r["adj_close"] / float(old_adj) - 1.0) > 1e-4:
+                        adj_drifted = True
+                        break
+                if adj_drifted:
+                    # 偵測到新除息或股票分割導致 Yahoo 歷史 adj_close 重算 → 全段重刷 source='yahoo'
+                    rows, fat, rl, err = _fetch_yahoo_rows(qid, item["full_start"])
+                    if rl:
+                        rate_limited = True
+                        break
+                    need_full_wipe_yahoo = True
+        else:
+            rows, fat, rl, err = _fetch_yahoo_rows(qid, item["full_start"])
+            if rl:
+                rate_limited = True
+                break
+
+        if err:
+            empty_or_404.append(f"{sym}({qid}):{err}")
+            continue
+        if not rows:
+            empty_or_404.append(f"{sym}({qid}):0_rows")
+            continue
+
+        if not item["is_active"] and not item["is_etf"] and item["max_end"]:
+            if rows[0]["d"] > item["max_end"]:
+                rejected_recycled.append(f"{sym}@{rows[0]['d']}>{item['max_end']}")
+                continue
+            rows = _trim_after_long_gap(rows, max_gap_days=180)
+
+        fat_str = fat or _now()
+        if need_full_wipe_yahoo:
+            conn.execute("DELETE FROM us_prices WHERE symbol=? AND source='yahoo'", (sym,))
+
+        conn.executemany(
+            _UPSERT_YAHOO_SQL,
+            [
+                (
+                    sym,
+                    r["d"],
+                    r["open"],
+                    r["high"],
+                    r["low"],
+                    r["close"],
+                    r["adj_close"],
+                    r["volume"],
+                    r["div_cash"],
+                    r["split_factor"],
+                    qid,
+                    fat_str,
+                )
+                for r in rows
+            ],
+        )
+        y_first, y_last, y_cnt = conn.execute(
+            "SELECT MIN(d), MAX(d), COUNT(*) FROM us_prices WHERE symbol=? AND source='yahoo'",
+            (sym,),
+        ).fetchone()
+        if y_cnt and y_cnt > 0:
+            conn.execute(
+                "INSERT OR REPLACE INTO us_price_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (sym, qid, "yahoo", item["entity_name"], None, y_first, y_last, int(y_cnt), 0, None, fat_str),
+            )
+        conn.commit()
+        synced.append(
+            {
+                "symbol": sym,
+                "query_id": qid,
+                "upserted_rows": len(rows),
+                "total_yahoo_rows": int(y_cnt or 0),
+                "first": y_first,
+                "last": y_last,
+                "incremental": do_incremental and not need_full_wipe_yahoo,
+            }
+        )
+
+    _log(
+        f"Yahoo 同步完成：寫入 {len(synced)} 檔（請求 {req_used} 次，近期快取略過 {skipped_fresh} 檔，"
+        f"Tiingo 已涵蓋舊股略過 {skipped_tiingo_covered} 檔，拒收借殼重用 {len(rejected_recycled)} 檔）"
+    )
+    return {
+        "indexes": codes,
+        "etfs": etf_list,
+        "active_only": active_only,
+        "requests_used": req_used,
+        "rate_limited": rate_limited,
+        "synced_count": len(synced),
+        "synced": synced,
+        "skipped_fresh": skipped_fresh,
+        "skipped_tiingo_covered": skipped_tiingo_covered,
+        "skipped_alias_retired": skipped_alias_retired,
+        "rejected_recycled": rejected_recycled,
+        "empty_or_404": empty_or_404,
+    }
+
+
+class CombinedUsPriceProvider:
+    """讀取本機 us_market.db 中 Tiingo + Yahoo 雙源合併日 K（同日 Tiingo 優先，100% 離線可用）。"""
+    name = "tiingo+yahoo"
+
+    def __init__(self, db_or_conn: Path | str | sqlite3.Connection = DEFAULT_DB):
+        self._conn = db_or_conn if isinstance(db_or_conn, sqlite3.Connection) else None
+        self._db_path = None if self._conn is not None else Path(db_or_conn)
+
+    def get_prices(self, symbols: Iterable[str] | None, start: str, end: str) -> PricePanel:
+        conn = self._conn if self._conn is not None else connect(self._db_path)
+        close_after = self._conn is None
+        try:
+            want = None if symbols is None else sorted({s.strip().upper() for s in symbols if s.strip()})
+            panel = PricePanel(source=f"tiingo+yahoo:{self._db_path or ':memory:'}")
+            if want is not None and not want:
+                return panel
+            if want is None:
+                cur = conn.execute(
+                    "SELECT symbol, d, close, adj_close, source FROM us_prices "
+                    "WHERE source IN ('tiingo', 'yahoo') AND d>=? AND d<=? "
+                    "ORDER BY symbol, d, CASE WHEN source='tiingo' THEN 0 ELSE 1 END",
+                    (start, end),
+                )
+                meta_cur = conn.execute(
+                    "SELECT symbol, delist_date, perma_ticker, entity_name FROM us_price_meta "
+                    "WHERE is_delisted=1 AND delist_date>=? AND delist_date<=? "
+                    "ORDER BY symbol, last_date",
+                    (start, end),
+                )
+            else:
+                ph = ",".join("?" for _ in want)
+                cur = conn.execute(
+                    f"SELECT symbol, d, close, adj_close, source FROM us_prices "
+                    f"WHERE source IN ('tiingo', 'yahoo') AND symbol IN ({ph}) AND d>=? AND d<=? "
+                    f"ORDER BY symbol, d, CASE WHEN source='tiingo' THEN 0 ELSE 1 END",
+                    (*want, start, end),
+                )
+                meta_cur = conn.execute(
+                    f"SELECT symbol, delist_date, perma_ticker, entity_name FROM us_price_meta "
+                    f"WHERE is_delisted=1 AND symbol IN ({ph}) "
+                    f"AND delist_date>=? AND delist_date<=? ORDER BY symbol, last_date",
+                    (*want, start, end),
+                )
+            seen_day: set[tuple[str, str]] = set()
+            for sym, d, close, adj_close, _src in cur:
+                key = (str(sym).upper(), str(d))
+                if key in seen_day:
+                    continue
+                seen_day.add(key)
+                panel.prices.setdefault(key[0], []).append((key[1], close, adj_close))
+            for sym, dl_date, pt, ename in meta_cur:
+                panel.delistings[str(sym).upper()] = {
+                    "delist_date": dl_date,
+                    "reason": "delisted_or_acquired",
+                    "delist_return": None,
+                    "perma_ticker": pt,
+                    "entity_name": ename,
+                }
+            return panel
+        finally:
+            if close_after:
+                conn.close()
+
+
 def survivorship_check(conn: sqlite3.Connection, index_code: str, panel: PricePanel, start: str, end: str,
                        *, tolerance_days: int = 10) -> dict:
     """被剔除的成分股中，有幾成在價格面板裡找得到價格（剔除前 tolerance_days 天內有報價才算找得到）。
@@ -1452,9 +1905,22 @@ def status(conn: sqlite3.Connection, *, today: str | None = None) -> dict:
         "SELECT COUNT(*), COUNT(DISTINCT symbol), MIN(d), MAX(d), MAX(fetched_at) FROM us_prices"
     ).fetchone()
     dl_n = conn.execute("SELECT COUNT(DISTINCT symbol) FROM us_price_meta WHERE is_delisted=1").fetchone()[0]
+    by_src = {}
+    for src_name, cnt_r, sym_r, f_r, l_r, fat_r in conn.execute(
+        "SELECT source, COUNT(*), COUNT(DISTINCT symbol), MIN(d), MAX(d), MAX(fetched_at) "
+        "FROM us_prices GROUP BY source ORDER BY source"
+    ):
+        by_src[src_name] = {
+            "rows": cnt_r,
+            "symbols": sym_r,
+            "first": f_r,
+            "last": l_r,
+            "last_fetched": fat_r,
+        }
     out["prices"] = {
         "rows": pr[0], "symbols": pr[1], "delisted_symbols": dl_n,
         "first": pr[2], "last": pr[3], "last_fetched": pr[4],
+        "by_source": by_src,
     }
     return out
 
@@ -1507,22 +1973,28 @@ def print_status(st: dict) -> None:
         print("- 表單分布：" + "、".join(f"{k} {v:,}" for k, v in list(s["forms"].items())[:12]))
     pr = st.get("prices") or {}
     if pr.get("rows"):
-        print("\n## 本機美股個股還原日 K（us_prices / Tiingo 免費 Starter）")
-        print(f"- 已快取 {pr['symbols']:,} 檔（其中已下市／併購 {pr['delisted_symbols']:,} 檔），"
+        print("\n## 本機美股個股與 ETF 還原日 K（us_prices：Tiingo 下市股 ＋ Yahoo 免金鑰存活股／ETF）")
+        print(f"- 合計已快取 {pr['symbols']:,} 檔（其中已下市／併購 {pr['delisted_symbols']:,} 檔），"
               f"共 {pr['rows']:,} 筆（{pr['first']} ～ {pr['last']}），最後抓取 {pr['last_fetched'] or '無'}")
+        for src_k, sv in (pr.get("by_source") or {}).items():
+            print(f"  - source={src_k}：{sv['symbols']:,} 檔、{sv['rows']:,} 筆（{sv['first']} ～ {sv['last']}），最後抓取 {sv['last_fetched']}")
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="美股回測資料轉接層：PIT 成分股、基準總報酬、SEC 財報可用日、Tiingo 免費日 K")
+    ap = argparse.ArgumentParser(description="美股回測資料轉接層：PIT 成分股、基準總報酬、SEC 財報可用日、Tiingo＋Yahoo 雙源日 K")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--sync", action="store_true", help="抓取資料寫進 private/data/us_market.db（免金鑰，溫和限流）")
     g.add_argument("--status", action="store_true", help="列出各表筆數、起訖、最後抓取時間與檢查結果")
     g.add_argument("--clean-benchmarks", action="store_true", help="清除 us_benchmarks 中非正或非有限異常列並重算中繼統計")
     g.add_argument("--tiingo-plan", action="store_true", help="免金鑰比對 Tiingo 公開代號清單與本機缺口，列出待補檔數與估計請求數")
     g.add_argument("--sync-tiingo", action="store_true", help="以 TIINGO_API_KEY（免費 Starter $0/月）增量補齊美股個股與已下市股日 K")
+    g.add_argument("--sync-yahoo", action="store_true", help="免金鑰同步 Yahoo Finance 存活股／墮落天使與 SPY/QQQ OHLC（絕不覆蓋 source='tiingo'）")
     ap.add_argument("--only", default="benchmarks,constituents,sec",
                     help="--sync 時只抓哪幾塊（逗號分隔：benchmarks、constituents、sec）；constituents 與 sec 需要先有 benchmarks 的交易日曆")
-    ap.add_argument("--index", default="NDX,SOX", help="--tiingo-plan / --sync-tiingo 目標指數（逗號分隔，預設 NDX,SOX）")
+    ap.add_argument("--index", default="NDX,SOX", help="--tiingo-plan / --sync-tiingo / --sync-yahoo 目標指數（逗號分隔，預設 NDX,SOX）")
+    ap.add_argument("--etfs", default="SPY,QQQ", help="--sync-yahoo 同步之基準 ETF 清單（逗號分隔，預設 SPY,QQQ）")
+    ap.add_argument("--active-only", action="store_true", help="--sync-yahoo 僅同步現行在榜成分股與指定 ETF（供日常紙上帳本快速增量更新）")
+    ap.add_argument("--force-refresh", action="store_true", help="忽略近期快取強制重抓全段（仍嚴格保護 source='tiingo' 不被覆蓋）")
     ap.add_argument("--start", default="2005-01-01", help="個股歷史起始日（預設 2005-01-01）")
     ap.add_argument("--delisted-only", action="store_true", help="僅補已下市／併購與改名股（節省免費額度）")
     ap.add_argument("--max-requests", type=int, default=40, help="單次 --sync-tiingo 最多送出幾次 HTTP 請求（免費每小時上限 50，預設 40）")
@@ -1565,6 +2037,17 @@ def main(argv=None) -> int:
             rep = sync_tiingo_prices(
                 conn, http, index_codes=idxs, start=a.start,
                 delisted_only=a.delisted_only, max_requests=a.max_requests,
+                force_refresh=a.force_refresh,
+            )
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+            return 0
+        if a.sync_yahoo:
+            http = PublicHttp()
+            idxs = [x.strip().upper() for x in a.index.split(",") if x.strip()]
+            etf_syms = [x.strip().upper() for x in a.etfs.split(",") if x.strip()]
+            rep = sync_yahoo_prices(
+                conn, http, index_codes=idxs, etfs=etf_syms, start=a.start,
+                active_only=a.active_only, force_refresh=a.force_refresh,
             )
             print(json.dumps(rep, ensure_ascii=False, indent=2))
             return 0
