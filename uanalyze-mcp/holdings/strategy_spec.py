@@ -2112,6 +2112,7 @@ def run_custom_event_study(
         px_entry = open_src if open_src is not None else np.full((T, N), np.nan, dtype=np.float64)
     else:
         px_entry = panel.close if spec.price_basis == "raw_close" else tri_obs
+    px_exit = panel.close if spec.price_basis == "raw_close" else tri_obs
     locked_up = panel.open_locked_up if panel.open_locked_up is not None else (panel.daily_ret >= 0.095)
     bm = panel.bm_0050_tri
 
@@ -2151,7 +2152,7 @@ def run_custom_event_study(
             if x_t >= t_end:
                 continue
             ep = float(px_entry[e_t, j])
-            xp = float(tri_obs[x_t, j])
+            xp = float(px_exit[x_t, j])
             if not (math.isfinite(ep) and ep > 0 and math.isfinite(xp) and xp > 0):
                 continue
             r = (xp / ep - 1.0) * 100.0

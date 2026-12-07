@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from threading import Thread
+from unittest.mock import patch
 
 import numpy as np
 
@@ -535,6 +536,96 @@ class TestPhase3LivingKnowledge(unittest.TestCase):
             self.assertEqual(len(batch_bm), 1)
             # 3017 +15.0% vs 0050 (180->189 = +5.0%) => 超額 +10.0%
             self.assertAlmostEqual(float(batch_bm[0]["excess_pct"]), 10.0, places=1)
+
+            # R3-3：跨日平倉但出場日缺 0050 報價時，不可命中進場同日報價而算出 0% 假基準
+            st_bm.upsert("market_quotes", [{"code": "3017", "date": "2026-09-02", "market": "sii", "close": 660.0, "src": "test"}])
+            recs_no_ex_bm = [
+                {"date": "2026-09-01", "code": "3017", "side": "BUY", "shares": 1000.0, "price": 600.0, "fee": 0.0, "tax": 0.0},
+                {"date": "2026-09-02", "code": "3017", "side": "SELL", "shares": 1000.0, "price": 660.0, "fee": 0.0, "tax": 0.0},
+            ]
+            rep_no_bm = tr_mod.analyze_trade_records(recs_no_ex_bm, store=st_bm, ledger_path=lp, n_bootstrap=32)
+            self.assertIsNone(rep_no_bm["closed_lots"][0]["bm_0050_ret_pct"])
+            self.assertIsNone(tr_mod.derive_rule_evidence_from_review(rep_no_bm)[0]["excess_pct"])
+
+            # R3-4：語法合法但結構損壞之 JSON 帳本（缺 id 規則、缺 entries 鍵）須 fail-closed 拒寫並保留原資料
+            bad_struct_r = tdp / "bad_struct_r.json"
+            bad_struct_r.write_text('{"rules":[{"name":"recover_me","history":[1]}]}', encoding="utf-8")
+            self.assertFalse(rl.add_living_rule(name="x", rule_text="x", source_quote="q", rule_id="r", path=bad_struct_r)["ok"])
+            self.assertIn("recover_me", bad_struct_r.read_text(encoding="utf-8"))
+
+            bad_struct_t = tdp / "bad_struct_t.json"
+            bad_struct_t.write_text('{"entry":[{"id":"recover_me"}]}', encoding="utf-8")
+            self.assertFalse(rl.add_thesis_entry(st_bm, code="3017", thesis="x", path=bad_struct_t)["ok"])
+            self.assertIn("recover_me", bad_struct_t.read_text(encoding="utf-8"))
+
+            # R3-5：IC 同步單次原子寫入，寫入中斷失敗後重試絕不重複計數（12 期仍是 12 期）
+            retry_p = tdp / "retry_atomic.json"
+            rl.add_living_rule(name="r", rule_text="r", source_quote="q", rule_id="r", linked_factor="x", path=retry_p)
+            real_write = rl._atomic_write_json
+
+            def _fail_on_sync(p_w: Path, data_w: dict) -> None:
+                if data_w["rules"][0].get("last_synced_ic_key"):
+                    raise OSError("disk full")
+                real_write(p_w, data_w)
+
+            card_12 = {"factors": [{"factor": "x", "periods": 12, "mean_ic": -0.05, "icir": -0.3}]}
+            with patch.object(rl, "_atomic_write_json", _fail_on_sync), self.assertRaises(OSError):
+                rl.sync_ic_scorecard_to_rules(card_12, path=retry_p)
+            self.assertEqual(rl.load_living_rules(retry_p)[0]["proof_count"], 0)
+            rl.sync_ic_scorecard_to_rules(card_12, path=retry_p)
+            self.assertEqual(rl.load_living_rules(retry_p)[0]["proof_count"], 12)
+            self.assertEqual(rl.load_living_rules(retry_p)[0]["decay_state"], "active")
+
+            # R3-6：純文字備忘（neutral memo）不得借用舊量化數據重複推進衰退狀態
+            memo_p = tdp / "memo_safe.json"
+            rl.add_living_rule(name="r", rule_text="r", source_quote="q", rule_id="r", linked_factor="x", path=memo_p)
+            rl.sync_ic_scorecard_to_rules({"factors": [{"factor": "x", "periods": 15, "mean_ic": -0.05, "icir": -0.3}]}, path=memo_p)
+            self.assertEqual(rl.load_living_rules(memo_p)[0]["decay_state"], "monitoring")
+            for _ in range(3):
+                rl.record_rule_evidence("r", evidence_quote="純人工觀察備忘", path=memo_p)
+            self.assertEqual(rl.load_living_rules(memo_p)[0]["decay_state"], "monitoring")
+
+            # R3-7：舊版帳本誤將 icir 寫入 rolling_sharpe 時，同步計分卡須自動清回 None 並遷移為 rolling_icir
+            leg_p = tdp / "legacy_icir.json"
+            leg_p.write_text(json.dumps({
+                "rules": [{
+                    "id": "factor_x", "name": "舊版因子", "category": "screening", "rule_text": "x",
+                    "source_quote": "legacy", "evidence_type": "EXTRACTED", "linked_factor": "x",
+                    "proof_count": 15, "wins": 0, "losses": 0, "rolling_ic": -0.05, "rolling_sharpe": -0.3,
+                    "consecutive_weak": 1, "confidence": 0.5, "decay_state": "monitoring",
+                    "last_synced_ic_key": "x:15:-0.05:-0.3", "last_synced_ic_periods": 15,
+                    "history": [{"source": "ic_scorecard", "rolling_ic": -0.05, "rolling_sharpe": -0.3}],
+                }]
+            }, ensure_ascii=False), encoding="utf-8")
+            rl.sync_ic_scorecard_to_rules({"factors": [{"factor": "x", "periods": 15, "mean_ic": -0.05, "icir": -0.3}]}, path=leg_p)
+            m0 = rl.load_living_rules(leg_p)[0]
+            self.assertEqual(m0["rolling_icir"], -0.3)
+            self.assertIsNone(m0["rolling_sharpe"])
+            rl.sync_ic_scorecard_to_rules({"factors": [{"factor": "x", "periods": 16, "mean_ic": 0.06, "icir": 0.8}]}, path=leg_p)
+            m1 = rl.load_living_rules(leg_p)[0]
+            self.assertEqual(m1["rolling_icir"], 0.8)
+            self.assertIsNone(m1["rolling_sharpe"])
+            self.assertEqual(m1["decay_state"], "active")
+
+            # R3-8：sync_backtest_to_rule 須準確區分 0 筆交易（+0）與 sim_engine.trade_summary.closed_trades
+            zero_sig = ss_mod.run_custom_signals(panel, np.zeros_like(m), spec, include_cost_stress=False, n_boot=32)
+            z_p = tdp / "zero_bt.json"
+            rl.add_living_rule(name="z", rule_text="z", source_quote="q", rule_id="z", path=z_p)
+            rl.sync_backtest_to_rule("z", zero_sig, path=z_p)
+            self.assertEqual(rl.load_living_rules(z_p)[0]["proof_count"], 0)
+
+            sim_bt_p = tdp / "sim_bt.json"
+            rl.add_living_rule(name="sb", rule_text="sb", source_quote="q", rule_id="sb", path=sim_bt_p)
+            panel.rev_yoy[:] = 30.0
+            sim_spec = sim_mod.SimSpec(
+                preset="custom", start_date=panel.dates[0], end_date=panel.dates[-1],
+                rebalance="weekly", min_avg_turnover_m=0.0, take_profit_pct=1.0,
+            )
+            bt_res = sim_mod.run_backtest(st_c, sim_spec, panel=panel, include_stress_gates=False, include_robustness_scan=False)
+            closed_n = int(bt_res["trade_summary"]["closed_trades"])
+            self.assertGreater(closed_n, 1)
+            rl.sync_backtest_to_rule("sb", bt_res, path=sim_bt_p)
+            self.assertEqual(rl.load_living_rules(sim_bt_p)[0]["proof_count"], min(closed_n, 200))
             st_c.db.close()
             st_bm.db.close()
 

@@ -1597,9 +1597,19 @@ def analyze_trade_records(
             lot_c["bm_0050_ret_pct"] = None
             lot_c["excess_ret_pct"] = None
             continue
-        d0_bm, p0_bm = _lookup_0050_on_or_before(str(lot_c.get("entry_date") or ""))
-        d1_bm, p1_bm = _lookup_0050_on_or_before(str(lot_c.get("exit_date") or ""))
-        if d0_bm and d1_bm and p0_bm and p1_bm and p0_bm > 0 and p1_bm > 0 and d1_bm >= d0_bm:
+        en_d = str(lot_c.get("entry_date") or "")[:10]
+        ex_d = str(lot_c.get("exit_date") or "")[:10]
+        d0_bm, p0_bm = _lookup_0050_on_or_before(en_d)
+        d1_bm, p1_bm = _lookup_0050_on_or_before(ex_d)
+        # 跨日持有時，出場基準報價日必須嚴格晚於進場基準報價日（防止出場日缺 0050 時退回進場同日報價而算出 0% 假基準）；
+        # 當日沖銷（ex_d == en_d）僅於該日真有 0050 報價時成立。
+        bm_dates_valid = bool(
+            d0_bm and d1_bm and (
+                (ex_d > en_d and d1_bm > d0_bm)
+                or (ex_d == en_d and d0_bm == en_d and d1_bm == ex_d)
+            )
+        )
+        if bm_dates_valid and p0_bm and p1_bm and p0_bm > 0 and p1_bm > 0:
             m50 = 1.0
             for ev_d, ev_f in adj50_events:
                 if d0_bm < ev_d <= d1_bm:

@@ -995,7 +995,13 @@ def compute_dealer_smart_money(rows: list[dict[str, Any]]) -> dict[str, Any]:
     - 避險（Hedging）：權證 Delta 對沖與 ETF 次級市場申贖造市流量。
     """
     ordered_rows = sorted(
-        (r for r in rows if r.get("sii_dealer_prop_bn") is not None or r.get("sii_dealer_hedge_bn") is not None),
+        (
+            r for r in rows
+            if any(
+                r.get(k) is not None
+                for k in ("sii_dealer_prop_bn", "sii_dealer_hedge_bn", "otc_dealer_prop_bn", "otc_dealer_hedge_bn")
+            )
+        ),
         key=lambda x: str(x.get("date") or ""),
     )
     if not ordered_rows:

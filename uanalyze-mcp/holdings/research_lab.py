@@ -674,13 +674,21 @@ def load_thesis_ledger(path: Path = THESIS_LEDGER_PATH, *, strict: bool = False)
             raise ValueError(f"論點帳本檔案損壞或無法解析，已拒絕操作以保護原檔：{path}") from exc
         return []
     if isinstance(raw, dict):
-        entries = raw.get("entries", [])
+        if "entries" not in raw:
+            if strict and raw:
+                raise ValueError(f"論點帳本結構異常（缺少 entries 欄位）：{path}")
+            return []
+        entries = raw["entries"]
         if not isinstance(entries, list):
             if strict:
                 raise ValueError(f"論點帳本結構異常（entries 非清單）：{path}")
             return []
+        if strict and any(not (isinstance(e, dict) and e.get("code")) for e in entries):
+            raise ValueError(f"論點帳本包含缺少 code 之無效條目，已拒絕操作以保護原檔：{path}")
         return entries
     if isinstance(raw, list):
+        if strict and any(not (isinstance(e, dict) and e.get("code")) for e in raw):
+            raise ValueError(f"論點帳本包含缺少 code 之無效條目，已拒絕操作以保護原檔：{path}")
         return raw
     if strict:
         raise ValueError(f"論點帳本頂層結構異常：{path}")
@@ -1128,10 +1136,12 @@ def load_living_rules(path: Path = LIVING_RULES_PATH, *, strict: bool = True) ->
             raise ValueError(f"活規則帳本檔案損壞或無法解析，已拒絕讀寫以免覆蓋原始資料：{path}") from exc
         return []
     if isinstance(raw, dict):
-        rows = raw.get("rules")
-        if rows is None:
-            rows = []
-        elif not isinstance(rows, list):
+        if "rules" not in raw:
+            if strict and raw:
+                raise ValueError(f"活規則帳本結構異常（缺少 rules 欄位）：{path}")
+            return []
+        rows = raw["rules"]
+        if not isinstance(rows, list):
             if strict:
                 raise ValueError(f"活規則帳本結構異常（rules 欄位非清單）：{path}")
             return []
@@ -1141,7 +1151,9 @@ def load_living_rules(path: Path = LIVING_RULES_PATH, *, strict: bool = True) ->
         if strict:
             raise ValueError(f"活規則帳本頂層結構異常：{path}")
         return []
-    return [r for r in rows if isinstance(r, dict) and r.get("id")]
+    if strict and any(not (isinstance(r, dict) and str(r.get("id") or "").strip()) for r in rows):
+        raise ValueError(f"活規則帳本包含缺少 id 之損壞規則條目，已拒絕讀寫以保護原始資料：{path}")
+    return [r for r in rows if isinstance(r, dict) and str(r.get("id") or "").strip()]
 
 
 def save_living_rules(rules: list[dict[str, Any]], path: Path = LIVING_RULES_PATH) -> None:
@@ -1437,6 +1449,7 @@ def record_rule_evidence(
     sample_increment: int = 1,
     advance_weak_streak: bool = True,
     advance_state: bool = True,
+    extra_rule_fields: dict[str, Any] | None = None,
     ref_date: str | None = None,
     min_samples: int = MIN_DECAY_SAMPLES,
     path: Path = LIVING_RULES_PATH,
@@ -1528,19 +1541,26 @@ def record_rule_evidence(
         if is_substantive and ev_type == "EXTRACTED":
             rule["evidence_type"] = "EXTRACTED"
 
+        if extra_rule_fields:
+            for fk_ex, fv_ex in extra_rule_fields.items():
+                rule[fk_ex] = fv_ex
+
+        # 僅具實質勝負或量化數據且允許推進時才重推衰退狀態；純文字備忘只留痕不推進衰退或扣信心
+        should_advance = bool(advance_state and is_substantive)
         ev_res = evaluate_rule_decay(rule, ref_date=ref_iso, min_samples=min_samples)
         prev_state = str(rule.get("decay_state") or "active")
-        if advance_state:
+        if should_advance:
             rule["decay_state"] = ev_res["next_state"]
             rule["confidence"] = ev_res["next_confidence"]
         rule["needs_manual_review"] = ev_res["needs_manual_review"]
         rule["last_evaluated_at"] = ref_iso
         rule["updated_at"] = ref_iso
 
+        ev_kind = "evidence" if should_advance else ("memo" if not is_substantive else "metric_revision")
         hist = list(rule.get("history") or [])
         hist.append({
             "date": ref_iso,
-            "event": "evidence" if advance_state else "metric_revision",
+            "event": ev_kind,
             "outcome": out_k,
             "source": str(source or "").strip() or "manual",
             "evidence_type": ev_type if is_substantive else "INFERRED",
@@ -1678,12 +1698,29 @@ def sync_ic_scorecard_to_rules(
 
             for r in matched:
                 sync_key = f"{fk}:{periods}:{round(float(mean_ic), 4)}:{icir}"
-                if r.get("last_synced_ic_key") == sync_key:
+                # 偵測舊版帳本（曾誤將 icir 寫入 rolling_sharpe 而缺 rolling_icir）：須於同步時單次原子清回 None 並遷移為 rolling_icir
+                hist_rows = r.get("history") or []
+                has_ic_sh = any(h.get("source") == "ic_scorecard" and h.get("rolling_sharpe") is not None for h in hist_rows)
+                has_real_sh = any(h.get("source") != "ic_scorecard" and h.get("rolling_sharpe") is not None for h in hist_rows)
+                needs_legacy_sh_clean = bool(
+                    r.get("rolling_icir") is None
+                    and r.get("rolling_sharpe") is not None
+                    and has_ic_sh
+                    and not has_real_sh
+                )
+                if r.get("last_synced_ic_key") == sync_key and not needs_legacy_sh_clean:
                     skipped.append(str(r["id"]))
                     continue
                 prev_periods = int(r.get("last_synced_ic_periods") or 0)
                 has_new_periods = periods > prev_periods
                 inc = (periods - prev_periods) if has_new_periods else 0
+                extra_fields: dict[str, Any] = {
+                    "last_synced_ic_key": sync_key,
+                    "last_synced_ic_periods": max(prev_periods, periods),
+                }
+                if needs_legacy_sh_clean:
+                    extra_fields["rolling_sharpe"] = None
+                # 單次原子落盤：證據與 last_synced_ic_key / last_synced_ic_periods 同批寫入，消除中斷重試重複計數風險
                 res = record_rule_evidence(
                     str(r["id"]),
                     outcome="metric_update",
@@ -1695,18 +1732,12 @@ def sync_ic_scorecard_to_rules(
                     sample_increment=inc,
                     advance_weak_streak=has_new_periods,
                     advance_state=has_new_periods,
+                    extra_rule_fields=extra_fields,
                     ref_date=ref_iso,
                     min_samples=min_samples,
                     path=path,
                 )
                 if res.get("ok"):
-                    cur_rules = load_living_rules(path, strict=True)
-                    for item in cur_rules:
-                        if item.get("id") == r["id"]:
-                            item["last_synced_ic_key"] = sync_key
-                            item["last_synced_ic_periods"] = max(prev_periods, periods)
-                            break
-                    save_living_rules(cur_rules, path)
                     updated.append({
                         "rule_id": r["id"],
                         "factor": fk,
@@ -1728,7 +1759,8 @@ def sync_backtest_to_rule(
     """將 sim_engine / strategy_spec（含 run_custom_signals / run_custom_weights）回測結果確定性灌入指定活規則。"""
     perf = backtest_res.get("metrics") or backtest_res.get("primary_portfolio") or {}
     tstats = backtest_res.get("trade_stats") or {}
-    if not perf and not tstats:
+    tsum = backtest_res.get("trade_summary") or {}
+    if not perf and not tstats and not tsum:
         return {"ok": False, "error": "回測結果缺少 metrics / primary_portfolio / trade_stats 欄位，無法建立規則實證紀錄。"}
 
     sharpe = _opt_finite_float(perf.get("sharpe"), "sharpe")
@@ -1748,14 +1780,24 @@ def sync_backtest_to_rule(
     if sharpe is None and excess_pct is None:
         return {"ok": False, "error": "回測結果缺少有效的 sharpe 或超額報酬數據，無法寫入規則實證。"}
 
-    trades_n = int(
-        perf.get("accepted_trades")
-        or tstats.get("trades")
-        or perf.get("trades_count")
-        or perf.get("rebalance_count")
-        or 1
-    )
-    sample_inc = max(1, min(trades_n, 200))
+    # 顯式 is not None 優先序讀取真實樣本數（保留 0 筆成交不誤退回 1，並支援 sim_engine.trade_summary.closed_trades）
+    raw_trades: Any = None
+    for cand in (
+        tsum.get("closed_trades"),
+        perf.get("accepted_trades"),
+        tstats.get("trades"),
+        perf.get("trades_count"),
+        perf.get("rebalance_count"),
+    ):
+        if cand is not None:
+            raw_trades = cand
+            break
+    if raw_trades is None:
+        sample_inc = 1
+    else:
+        sample_inc = max(0, min(int(raw_trades), 200))
+    has_samples = sample_inc > 0
+
     sg = backtest_res.get("stat_guard") or perf.get("stat_guard") or {}
     dsr_val = sg.get("dsr") if sg.get("dsr") is not None else (sg.get("deflated_sharpe") or {}).get("dsr")
     preset_name = str(
@@ -1773,12 +1815,26 @@ def sync_backtest_to_rule(
     return record_rule_evidence(
         rule_id,
         outcome="metric_update",
-        excess_pct=excess_pct,
-        rolling_sharpe=sharpe,
+        excess_pct=excess_pct if has_samples else None,
+        rolling_sharpe=sharpe if has_samples else None,
         evidence_quote=quote,
         source=f"backtest:{preset_name}",
         evidence_type="EXTRACTED",
         sample_increment=sample_inc,
+        advance_weak_streak=has_samples,
+        advance_state=has_samples,
+        ref_date=ref_date,
+        min_samples=min_samples,
+        path=path,
+    ) if has_samples else record_rule_evidence(
+        rule_id,
+        outcome="neutral",
+        evidence_quote=f"{quote}（0 筆交易，僅留紀錄不累加實證次數）",
+        source=f"backtest:{preset_name}",
+        evidence_type="INFERRED",
+        sample_increment=0,
+        advance_weak_streak=False,
+        advance_state=False,
         ref_date=ref_date,
         min_samples=min_samples,
         path=path,

@@ -478,6 +478,17 @@ class TestPdfExportGuardsAndBridge(unittest.TestCase):
             ss_mod._apply_condition(np.array([parsed_m["sii_margin_amt"]]), ss_mod.ConditionSpec("m", "market", "sii_margin_amt", ">=", 1_000_000, "twd")).tolist(),
             [True],
         )
+
+        # R3-1：raw_close 事件研究出場價須使用原始收盤價而非 tri_obs，尺度一致不翻號
+        p_raw = sim_mod.load_market_panel(st, start_date="2024-01-02", include_ohlc=True, use_cache=False)
+        sp_raw_ev = ss_mod.CustomStrategySpec(
+            name="raw_ev", start_date=p_raw.dates[70], end_date=p_raw.dates[85],
+            exec_timing="next_open", price_basis="raw_close", respect_limit_locks=False,
+            max_slots=1, compare_slots=(1,),
+        )
+        h_ev = ss_mod.run_custom_event_study(p_raw, m, sp_raw_ev, horizons=(1,))["horizons"]["T+1"]
+        expected_r = round(100.0 * (float(p_raw.close[82, 0]) / float(p_raw.open_px[81, 0]) - 1.0), 2)
+        self.assertAlmostEqual(float(h_ev["mean_ret_pct"]), expected_r, places=2)
         st.db.close()
 
 

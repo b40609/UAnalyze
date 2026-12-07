@@ -471,6 +471,24 @@ class TestPhase2BrokerPatternsAndDisposition(unittest.TestCase):
         self.assertIsNone(d21["hedge_20d_bn"])
         self.assertNotEqual(d21["basis"], "上市＋上櫃合計")
 
+        # R3-2：末日僅有上櫃資料、上市兩欄皆缺時，仍須以該末日為基準日，不得刪列而往前借前一天
+        rows_20 = [
+            {
+                "date": f"2026-11-{i:02d}",
+                "sii_dealer_prop_bn": 1.0,
+                "sii_dealer_hedge_bn": 2.0,
+                "otc_dealer_prop_bn": 1.0,
+                "otc_dealer_hedge_bn": 1.0,
+            }
+            for i in range(1, 21)
+        ]
+        d_otc_only = regime.compute_dealer_smart_money(rows_20 + [{"date": "2026-11-21", "otc_dealer_prop_bn": 1.0}])
+        self.assertEqual(d_otc_only["date"], "2026-11-21")
+        self.assertIsNone(d_otc_only["hedge_1d_bn"])
+        self.assertIsNone(d_otc_only["hedge_5d_bn"])
+        self.assertIsNone(d_otc_only["hedge_20d_bn"])
+        self.assertNotEqual(d_otc_only["basis"], "上市＋上櫃合計")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
