@@ -174,13 +174,14 @@ def sync_regime_data(
     except Exception as e:
         errors.append(f"cboe_vix: {e}")
 
-    # 4. 上市／上櫃大盤信用交易合計（近 20 個交易日）與全市場收盤價寬度底座（近 width_days 個交易日）
-    log(f"[4/5] 同步全市場近期寬度收盤（最多 {width_days} 交易日）與大盤信用交易統計...")
+    # 4. 上市／上櫃大盤信用交易合計、自營商雙軌買賣超（自行 vs 避險，近 20 個交易日）與全市場收盤價寬度底座
+    log(f"[4/5] 同步全市場近期寬度收盤（最多 {width_days} 交易日）、大盤信用交易與自營商雙軌金額...")
     target_quote_days = recent_tdays[-width_days:] if recent_tdays else []
     target_margin_days = recent_tdays[-20:] if recent_tdays else []
 
     pending_q: dict[str, list[str]] = {"sii": [], "otc": []}
     pending_m: dict[str, list[str]] = {"sii": [], "otc": []}
+    pending_d: dict[str, list[str]] = {"sii": [], "otc": []}
     for mkt in ("sii", "otc"):
         for d_iso in target_quote_days:
             if d_iso != today.isoformat() and store.fetched("mquotes", mkt, d_iso):
@@ -190,9 +191,13 @@ def sync_regime_data(
             if d_iso != today.isoformat() and store.fetched("mstats_m", mkt, d_iso):
                 continue
             pending_m[mkt].append(d_iso)
+        for d_iso in target_margin_days:
+            if d_iso != today.isoformat() and store.fetched("mstats_dealer", mkt, d_iso):
+                continue
+            pending_d[mkt].append(d_iso)
 
     def _worker(mkt: str) -> dict[str, Any]:
-        q_out, m_out, errs = [], [], []
+        q_out, m_out, d_out, errs = [], [], [], []
         for idx, d_iso in enumerate(pending_q[mkt], start=1):
             try:
                 rows = src.day("quotes", mkt, dt.date.fromisoformat(d_iso))
@@ -208,7 +213,14 @@ def sync_regime_data(
                     m_out.append((d_iso, ms))
             except Exception as e:
                 errs.append(f"{mkt} margin_summary {d_iso}: {e}")
-        return {"mkt": mkt, "quotes": q_out, "margin": m_out, "errors": errs}
+        for d_iso in pending_d[mkt]:
+            try:
+                ds = src.twse_bfi82u(dt.date.fromisoformat(d_iso)) if mkt == "sii" else src.tpex_insti_summary(dt.date.fromisoformat(d_iso))
+                if ds:
+                    d_out.append((d_iso, ds))
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"{mkt} dealer_summary {d_iso}: {e}")
+        return {"mkt": mkt, "quotes": q_out, "margin": m_out, "dealer": d_out, "errors": errs}
 
     with ThreadPoolExecutor(max_workers=2) as ex:
         w_res = [f.result() for f in [ex.submit(_worker, m) for m in ("sii", "otc")]]
@@ -232,6 +244,10 @@ def sync_regime_data(
             _put(d_iso, ms)
             if d_iso != today.isoformat():
                 store.mark("mstats_m", mkt, d_iso, 1)
+        for d_iso, ds in res["dealer"]:
+            _put(d_iso, ds)
+            if d_iso != today.isoformat():
+                store.mark("mstats_dealer", mkt, d_iso, 1)
 
     # 補今年官方除權息還原係數（供 6～9 月除權息假破線修正）
     if target_quote_days:
@@ -250,12 +266,19 @@ def sync_regime_data(
 
     stats_n = _merge_market_stats(store, stats_patch)
 
+    # 4.5 同步期交所 TXO 選擇權造市商 GEX 與官方 TWVIX（100% 免費公開端點，失敗不擋主流程）
+    try:
+        from .options_gex import sync_txo_gex_to_store
+        sync_txo_gex_to_store(store, http=src.http, today=today, save_snapshot=False)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"options_gex: {e}")
+
     # 5. 若本機尚無最新月營收則順手補齊
     rev_n = 0
     if not store.latest_date("revenue"):
         try:
             rev_n = store.upsert("revenue", src.revenue())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             errors.append(f"revenue: {e}")
 
     log(f"[5/5] 全景同步完成：TAIEX +{taiex_n}、TPEx +{tpex_n}、國發會 {ndc_n} 月、市場統計 {stats_n} 日、寬度行情 {mq_n} 筆。")
@@ -917,6 +940,11 @@ def compute_leverage_sentiment(store: Store) -> dict[str, Any]:
     else:
         vix_level = "低波動樂觀區（VIX < 15）"
 
+    from .options_gex import load_latest_gex_from_store
+
+    options_gex = load_latest_gex_from_store(store)
+    dealer_smart = compute_dealer_smart_money(rows)
+
     return {
         "margin": margin_info,
         "taifex_foreign_net_oi": {
@@ -930,14 +958,129 @@ def compute_leverage_sentiment(store: Store) -> dict[str, Any]:
             "volume_ratio_pct": pcr_rows[-1][1] if pcr_rows else None,
             "oi_ratio_pct": pcr_rows[-1][2] if pcr_rows else None,
         },
+        "options_gex": options_gex,
+        "dealer_smart_money": dealer_smart,
         "vix": {
             "available": vix_now is not None,
             "date": vix_date,
             "close": vix_now,
             "peak_5d": vix_peak_5d,
+            "twvix": options_gex.get("twvix") if options_gex.get("available") else None,
             "level": vix_level,
-            "source_note": "CBOE 官方 VIX 收盤（免費公開端點；期交所台指 VIX 未開放免費 OpenAPI）",
+            "source_note": "CBOE 官方 VIX 收盤；期交所官方 TWVIX 透過官網免費日誌檔同步於 options_gex",
         },
+    }
+
+
+def _rolling_sum_zscore(vals: list[float], sum_win: int, lookback: int = 60, min_obs: int = 15) -> float | None:
+    """對日序列先做 sum_win 日滾動加總，再計算最新值相對過去最多 lookback 日之 Z-Score。"""
+    if len(vals) < max(sum_win, min_obs):
+        return None
+    roll = [sum(vals[i - sum_win + 1:i + 1]) for i in range(sum_win - 1, len(vals))]
+    sample = roll[-lookback:]
+    if len(sample) < min_obs:
+        return None
+    mu = statistics.mean(sample)
+    sd = statistics.pstdev(sample)
+    if sd <= 1e-9:
+        return 0.0
+    return round((sample[-1] - mu) / sd, 2)
+
+
+def compute_dealer_smart_money(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """計算台股自營商雙軌聰明錢（自行買賣 vs 權證／ETF 避險）累計金額與滾動 Z-Score。
+
+    解決被動式 ETF 買盤鈍化投信訊號後的內資籌碼盲區：
+    - 自行買賣（Proprietary）：券商自有資金每日盯市 VaR 風控與內資真實風險偏好。
+    - 避險（Hedging）：權證 Delta 對沖與 ETF 次級市場申贖造市流量。
+    """
+    prop_series: list[tuple[str, float]] = []
+    hedge_series: list[tuple[str, float]] = []
+    both_otc = 0
+    for r in rows:
+        sp = r.get("sii_dealer_prop_bn")
+        sh = r.get("sii_dealer_hedge_bn")
+        op = r.get("otc_dealer_prop_bn")
+        oh = r.get("otc_dealer_hedge_bn")
+        if sp is not None:
+            tot_p = float(sp) + (float(op) if op is not None else 0.0)
+            prop_series.append((r["date"], tot_p))
+            if op is not None:
+                both_otc += 1
+        if sh is not None:
+            tot_h = float(sh) + (float(oh) if oh is not None else 0.0)
+            hedge_series.append((r["date"], tot_h))
+
+    if not prop_series and not hedge_series:
+        return {
+            "available": False,
+            "note": "尚未累積自營商雙軌（自行／避險）金額資料（執行 regime --update 同步 TWSE BFI82U 與 TPEx 三大法人明細）",
+        }
+
+    p_vals = [v for _, v in prop_series]
+    h_vals = [v for _, v in hedge_series]
+    asof = (prop_series[-1][0] if prop_series else hedge_series[-1][0])
+    basis = "上市＋上櫃合計" if (both_otc >= max(1, len(prop_series) // 2)) else "上市口徑（TWSE BFI82U）"
+
+    prop_1d = round(p_vals[-1], 2) if p_vals else None
+    prop_5d = round(sum(p_vals[-5:]), 2) if len(p_vals) >= 1 else None
+    prop_20d = round(sum(p_vals[-20:]), 2) if len(p_vals) >= 10 else None
+    hedge_1d = round(h_vals[-1], 2) if h_vals else None
+    hedge_5d = round(sum(h_vals[-5:]), 2) if len(h_vals) >= 1 else None
+    hedge_20d = round(sum(h_vals[-20:]), 2) if len(h_vals) >= 10 else None
+
+    prop_z5 = _rolling_sum_zscore(p_vals, 5, lookback=60, min_obs=15)
+    hedge_z5 = _rolling_sum_zscore(h_vals, 5, lookback=60, min_obs=15)
+    prop_z20 = _rolling_sum_zscore(p_vals, 20, lookback=60, min_obs=25)
+    hedge_z20 = _rolling_sum_zscore(h_vals, 20, lookback=60, min_obs=25)
+
+    # 綜合雙軌 Z-Score（自行 55% ＋ 避險 45%，對應 30:25 權重比）
+    z_parts = []
+    if prop_z5 is not None:
+        z_parts.append((prop_z5, 0.55))
+    if hedge_z5 is not None:
+        z_parts.append((hedge_z5, 0.45))
+    comp_z = round(sum(v * w for v, w in z_parts) / sum(w for _, w in z_parts), 2) if z_parts else None
+
+    if comp_z is not None:
+        if comp_z >= 1.2:
+            state = "內資自營商雙軌明顯偏多（風險偏好與造市對沖共振）"
+        elif comp_z >= -0.5:
+            state = "內資自營商動能中性溫和"
+        elif comp_z > -1.5:
+            state = "內資自營商溫和收縮（風險偏好轉保守）"
+        else:
+            state = "內資自營商顯著緊縮警戒（Z <= -1.5，流動性收斂壓力）"
+    else:
+        state = f"日數累積中（已有 {max(len(p_vals), len(h_vals))} 日，滿 15 日計算滾動 Z-Score）"
+
+    divergence_note = None
+    if prop_5d is not None and hedge_5d is not None:
+        if prop_5d >= 10.0 and hedge_5d <= -30.0:
+            divergence_note = "結構分歧：自營商自行買賣近 5 日偏多，但避險盤明顯調節（可能受權證獲利了結或 ETF 申贖對沖影響）。"
+        elif prop_5d <= -10.0 and hedge_5d >= 30.0:
+            divergence_note = "結構分歧：自營商自行買賣近 5 日轉保守，但避險盤受權證／ETF 被動需求推升。"
+
+    return {
+        "available": True,
+        "date": asof,
+        "days_available": max(len(p_vals), len(h_vals)),
+        "basis": basis,
+        "z_available": comp_z is not None,
+        "prop_1d_bn": prop_1d,
+        "prop_5d_bn": prop_5d,
+        "prop_20d_bn": prop_20d,
+        "prop_z5": prop_z5,
+        "prop_z20": prop_z20,
+        "hedge_1d_bn": hedge_1d,
+        "hedge_5d_bn": hedge_5d,
+        "hedge_20d_bn": hedge_20d,
+        "hedge_z5": hedge_z5,
+        "hedge_z20": hedge_z20,
+        "composite_z": comp_z,
+        "state": state,
+        "divergence_note": divergence_note,
+        "source": "TWSE BFI82U + TPEx 三大法人買賣金額彙總表",
     }
 
 
@@ -1317,6 +1460,18 @@ def compute_regime_snapshot(
     if mg_5d is not None and mg_5d <= -4.0:
         reasons.append(f"近 5 日全市場融資餘額減幅達 {mg_5d:+.2f}%（籌碼加速清洗訊號）")
 
+    gex_info = dim3_sent.get("options_gex") or {}
+    if gex_info.get("available") and gex_info.get("regime") == "NEGATIVE_GAMMA":
+        reasons.append(
+            f"TXO 選擇權造市商處負 Gamma 體制（Net GEX {gex_info['net_gex_100m']:+.2f} 億，"
+            f"Zero Gamma {gex_info.get('zero_gamma_level') or '—'}，Put Wall {gex_info.get('put_wall') or '—'}），短線波動放大機率升高"
+        )
+    dlr_info = dim3_sent.get("dealer_smart_money") or {}
+    if dlr_info.get("available") and dlr_info.get("composite_z") is not None and dlr_info["composite_z"] <= -1.5:
+        reasons.append(
+            f"自營商雙軌聰明錢綜合 Z-Score 降至 {dlr_info['composite_z']:+.2f}（自行 5D {dlr_info.get('prop_5d_bn')} 億／避險 5D {dlr_info.get('hedge_5d_bn')} 億），內資流動性收縮"
+        )
+
     if dim6_trend.get("available"):
         reasons.append(
             f"長期趨勢燈號：{dim6_trend['source']} 處「{dim6_trend['state_label']}」（距 {dim6_trend['ma_days']} 日均線 "
@@ -1445,6 +1600,22 @@ def format_regime_markdown(snap: dict[str, Any]) -> str:
         L.append(f"- **外資臺股期貨（TX）淨未平倉（{fut['date']}）**：**{fut['contracts']:+,} 口**")
     if pcr.get("available"):
         L.append(f"- **臺指選擇權 Put/Call Ratio（{pcr['date']}）**：成交量比 {na(pcr['volume_ratio_pct'], '%')}｜未平倉比 {na(pcr['oi_ratio_pct'], '%')}")
+    gex_info = d3.get("options_gex") or {}
+    if gex_info.get("available"):
+        L.append(
+            f"- **TXO 造市商 Gamma 曝險（{gex_info['date']}）**：**{gex_info['regime_zh']}**｜Net GEX `{gex_info['net_gex_100m']:+.2f}` 億｜"
+            f"Zero Gamma `{na(gex_info.get('zero_gamma_level'))}`｜Put Wall `{na(gex_info.get('put_wall'))}`｜Call Wall `{na(gex_info.get('call_wall'))}`｜"
+            f"Max Pain `{na(gex_info.get('max_pain'))}`｜TWVIX `{na(gex_info.get('twvix'), '%')}`"
+        )
+    dlr_info = d3.get("dealer_smart_money") or {}
+    if dlr_info.get("available"):
+        z_s = f"綜合 Z `{dlr_info['composite_z']:+.2f}`（自行 Z `{na(dlr_info.get('prop_z5'))}`／避險 Z `{na(dlr_info.get('hedge_z5'))}`）" if dlr_info.get("z_available") else f"累積 {dlr_info['days_available']} 日"
+        L.append(
+            f"- **自營商雙軌聰明錢（{dlr_info['date']}，{dlr_info['basis']}）**：自行買賣 5D `{na(dlr_info.get('prop_5d_bn'), ' 億')}`｜"
+            f"避險 5D `{na(dlr_info.get('hedge_5d_bn'), ' 億')}`｜{z_s}（{dlr_info['state']}）"
+        )
+        if dlr_info.get("divergence_note"):
+            L.append(f"  - {dlr_info['divergence_note']}")
     if vx.get("available"):
         L.append(f"- **CBOE VIX 恐慌指標（{vx['date']}）**：收 **{vx['close']}**（近 5 日高點 {vx['peak_5d']}；{vx['level']}）")
 

@@ -20,6 +20,8 @@ THRESHOLDS = {
     "key_branch_x": 2.0,          # 而且是該分點平常每日成交的 2 倍以上（關鍵分點幾乎天天進前 15 大，不設門檻會洗版）
     "conc_big": 20.0,             # 權證小哥：一日籌碼集中度 20% 以上大買、-20% 以下大賣
     "big1000_wchg": -3.0,         # 千張大戶比例單週減 3 個百分點（權證小哥：一週掉 3% 算大）
+    "overnight_buy_pct": 30.0,    # 122 家分點性格庫：隔日沖佔前 15 大買超達 30% 以上預警
+    "overnight_vol_pct": 8.0,     # 隔日沖買超佔當日總成交量達 8% 以上預警
 }
 
 
@@ -138,6 +140,34 @@ def evaluate(h: dict, t: dict = THRESHOLDS) -> list[dict]:
         out.append(_a(h, "flip_key_sell", "change",
                       f"隔日沖型分點買（{'、'.join(a['name'] for a in flips)}）＋關鍵分點賣（{'、'.join(a['name'] for a in keysell)}）",
                       "權證小哥：隔日沖買、關鍵賣，隔天容易收黑", flips[0]["date"], flips[0]["src"]))
+
+    # 11b. 122 家分點性格標籤庫：隔日沖倒貨預警（無須一年逐日分點即可觸發）
+    bstyle = m.get("branch_style") or {}
+    ov_pct = bstyle.get("overnight_buy_pct") or 0.0
+    ov_vol = bstyle.get("overnight_vol_ratio_pct")
+    ov_brokers = bstyle.get("overnight_brokers") or []
+    if ov_brokers and (
+        ov_pct >= t.get("overnight_buy_pct", 30.0)
+        or (ov_vol is not None and ov_vol >= t.get("overnight_vol_pct", 8.0))
+    ):
+        v_note = f"（佔當日成交量約 {ov_vol}%）" if ov_vol is not None else ""
+        out.append(_a(
+            h, "branch_overnight_warn", "change",
+            f"隔日沖分點集中買超：{'、'.join(ov_brokers[:3])} 佔前 15 大買超 {ov_pct}%{v_note}",
+            "122 家券商分點性格資料庫（隔日沖分點次日開盤具短線了結賣壓特徵）",
+            bstyle.get("date"), bstyle.get("src"),
+        ))
+
+    # 12. 處置股（分盤交易）與注意累計警戒
+    disp = m.get("disposition") or {}
+    d_code = disp.get("flag_code")
+    if d_code in ("active", "upcoming", "expiring_today", "attention_accum"):
+        out.append(_a(
+            h, "disposition_status", "change",
+            f"處置／注意狀態：{disp.get('status')}",
+            "TWSE／TPEx 官方處置有價證券與注意股累計 OpenAPI",
+            disp.get("date"), disp.get("src"),
+        ))
 
     # 9. 新月營收公布
     rv = m.get("revenue")

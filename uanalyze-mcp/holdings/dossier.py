@@ -307,6 +307,9 @@ def _extract_stock_dossier_from_card(
         "deep": deep,
         "fin_card": fn,
         "gov": gov,
+        "disposition_status": gov.get("disposition_status"),
+        "disposition_flag_code": gov.get("disposition_flag_code"),
+        "branch_style": m.get("branch_style") if isinstance(m, dict) else None,
         "peers": pk,
         "chain_info": chain_info,
         "us_anchor": us_anchor,
@@ -590,6 +593,14 @@ def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None 
     ]
     if pl.get("max_pledge_pct") is not None:
         L.append(f"- **公司治理設質**：董監最高設質 `{fmt_num(pl.get('max_pledge_pct'), 1, '%')}`（{gov.get('pledge_flag') or '—'}）")
+    if d.get("disposition_flag_code") and d["disposition_flag_code"] != "normal":
+        L.append(f"- **處置／注意交易警戒**：**{d.get('disposition_status')}**")
+    bstyle = d.get("branch_style") or {}
+    if bstyle.get("alerts"):
+        L.append(
+            f"- **分點交易性格預警（{bstyle.get('date') or '—'}）**：隔日沖買超 `{bstyle.get('overnight_buy_pct', 0)}%`｜"
+            f"波段 `{bstyle.get('position_buy_pct', 0)}%`｜{'；'.join(bstyle['alerts'][:2])}"
+        )
     if _is_financial_model(c, d.get("bm_id"), d.get("industry")):
         L.append(f"- **金融／租賃資本指標**：TTM ROE `{fmt_num(d.get('roe'), 1, '%')}`｜PB `{fmt_num(d.get('pb'), 2)}x`（不適用製造業存貨與合約負債表）")
     else:
@@ -1277,6 +1288,11 @@ def render_portfolio_brief_markdown(
         pl = (d.get("gov") or {}).get("pledge") or {}
         if pl.get("max_pledge_pct") is not None and float(pl["max_pledge_pct"]) >= 60.0:
             tag_reasons.append(f"高設質{float(pl['max_pledge_pct']):.0f}%")
+        dfc = d.get("disposition_flag_code")
+        if dfc in ("active", "upcoming", "expiring_today"):
+            tag_reasons.append("處置分盤")
+        elif dfc == "attention_accum":
+            tag_reasons.append("注意累計")
         if tag_reasons:
             red_flags.append(f"**{d['code']}{d['name']}**（{'、'.join(tag_reasons[:2])}）")
         if d.get("gap_vs_b") is not None and float(d["gap_vs_b"]) >= 15.0:
@@ -1319,6 +1335,10 @@ def render_portfolio_brief_markdown(
             sb_cell = f"存銷`{fmt_num(inv_s.get('inv_to_sales'),2)}` 合負`{fmt_num(inv_s.get('contract_liab_to_rev_pct'),1,'%')}` {fcf_s}"
         if pl_short:
             sb_cell += f" ⚠{pl_short}"
+        if d.get("disposition_flag_code") in ("active", "upcoming", "expiring_today"):
+            sb_cell += " ⚠處置"
+        elif d.get("disposition_flag_code") == "attention_accum":
+            sb_cell += " ⚠注意累計"
 
         pk = d["peers"] or {}
         if pk.get("ok"):

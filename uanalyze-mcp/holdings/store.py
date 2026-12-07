@@ -52,7 +52,11 @@ SCHEMA = {
     "market_stats": "date TEXT, taiex_turnover REAL, taiex_vol REAL, sii_margin_amt REAL, sii_margin_shares REAL, "
                     "sii_short_shares REAL, otc_margin_amt REAL, otc_margin_shares REAL, "
                     "taifex_foreign_net_oi REAL, taifex_pcr_vol REAL, taifex_pcr_oi REAL, "
-                    "usdtwd REAL, us10y REAL, us2y REAL, vix REAL, src TEXT",
+                    "usdtwd REAL, us10y REAL, us2y REAL, vix REAL, "
+                    "txo_net_gex_100m REAL, txo_zero_gamma REAL, txo_call_wall REAL, txo_put_wall REAL, "
+                    "txo_max_pain REAL, txo_charm_txf REAL, twvix REAL, "
+                    "sii_dealer_prop_bn REAL, sii_dealer_hedge_bn REAL, "
+                    "otc_dealer_prop_bn REAL, otc_dealer_hedge_bn REAL, src TEXT",
     "macro_ndc": "ym TEXT, score INTEGER, light TEXT, lead_idx REAL, lead_notrend REAL, "
                  "coinc_idx REAL, coinc_notrend REAL, lag_idx REAL, lag_notrend REAL, "
                  "export_order_idx REAL, semi_equip_import REAL, mfg_inventory REAL, exports_bn REAL, src TEXT",
@@ -130,6 +134,16 @@ class Store:
         for col_name in ("curr_year", "next_year"):
             if col_name not in uah_cols:
                 self.db.execute(f"ALTER TABLE ua_consensus_history ADD COLUMN {col_name} TEXT")
+                created_any = True
+        ms_cols = {r[1] for r in self.db.execute("PRAGMA table_info(market_stats)")}
+        for col_name in (
+            "txo_net_gex_100m", "txo_zero_gamma", "txo_call_wall", "txo_put_wall",
+            "txo_max_pain", "txo_charm_txf", "twvix",
+            "sii_dealer_prop_bn", "sii_dealer_hedge_bn",
+            "otc_dealer_prop_bn", "otc_dealer_hedge_bn",
+        ):
+            if col_name not in ms_cols:
+                self.db.execute(f"ALTER TABLE market_stats ADD COLUMN {col_name} REAL")
                 created_any = True
         existing_idx = {
             r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='index'")

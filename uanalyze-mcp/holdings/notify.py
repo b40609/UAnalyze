@@ -149,6 +149,11 @@ def build_watchlist_traffic_lights(
             parts.append(f"累計營收 {cy:+.1f}%")
         if vs240 is not None:
             parts.append(f"距年線 {vs240:+.1f}%")
+        disp_m = m.get("disposition") if isinstance(m.get("disposition"), dict) else {}
+        if disp_m.get("flag_code") in ("active", "upcoming", "expiring_today"):
+            parts.append("處置中")
+        elif disp_m.get("flag_code") == "attention_accum":
+            parts.append("注意累計")
         summary = "｜".join(parts) if parts else "常態追蹤"
         lines.append(f"{lamp} {name} {code}：{summary}")
         if len(lines) >= max_items:

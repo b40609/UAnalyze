@@ -29,6 +29,213 @@ from .sources import num  # noqa: E402
 
 E01 = "https://fubon-ebrokerdj.fbs.com.tw"
 PERIODS = {1: "1d", 2: "5d", 3: "10d", 4: "20d", 5: "40d", 6: "60d", 7: "120d", 8: "240d"}
+BROKER_PATTERNS_PATH = Path(__file__).resolve().parent / "broker_patterns.json"
+
+_PATTERNS_CACHE: dict | None = None
+_PATTERNS_LOOKUP: dict[str, dict] = {}
+_PATTERNS_NORM_LOOKUP: dict[str, dict] = {}
+
+
+def normalize_broker_name(s: str) -> str:
+    """將台股分點常見寫法（全半形、連字號、證券商全名等）正規化以利性格資料庫比對。"""
+    if not s:
+        return ""
+    t = str(s).strip()
+    t = re.sub(r"[\s\-－—_]+", "", t)
+    t = t.replace("證券", "").replace("總公司", "")
+    if t.startswith(("美商", "港商", "新加坡商")):
+        t = t.replace("商", "", 1)
+    if t.startswith("群益金鼎"):
+        t = "群益" + t[4:]
+    if t.startswith("華南永昌"):
+        t = "華南" + t[4:]
+    if t.startswith("國泰綜合"):
+        t = "國泰" + t[4:]
+    if t.startswith(("臺灣企銀", "台灣企銀")):
+        t = "台企銀" + t[4:]
+    if t.startswith(("台灣摩根士丹利", "摩根士丹利")):
+        t = "台灣摩根"
+    if t.startswith(("美商摩根大通", "摩根大通")):
+        t = "摩根大通"
+    if "台中港" in t:
+        t = t.replace("台中港", "中港")
+    return t
+
+
+def load_broker_patterns(*, reload: bool = False) -> dict:
+    """載入內建 122 家台灣券商分點交易性格資料庫（純本機 JSON，零連網）。"""
+    global _PATTERNS_CACHE, _PATTERNS_LOOKUP, _PATTERNS_NORM_LOOKUP
+    if _PATTERNS_CACHE is not None and not reload:
+        return _PATTERNS_CACHE
+    if not BROKER_PATTERNS_PATH.exists():
+        _PATTERNS_CACHE = {"brokers": []}
+        _PATTERNS_LOOKUP = {}
+        _PATTERNS_NORM_LOOKUP = {}
+        return _PATTERNS_CACHE
+    data = json.loads(BROKER_PATTERNS_PATH.read_text(encoding="utf-8"))
+    lookup: dict[str, dict] = {}
+    norm_lookup: dict[str, dict] = {}
+    for b in data.get("brokers") or []:
+        nm = b.get("name") or ""
+        if not nm:
+            continue
+        lookup[nm] = b
+        norm_lookup[normalize_broker_name(nm)] = b
+        for alias in b.get("aliases") or []:
+            lookup[alias] = b
+            norm_lookup[normalize_broker_name(alias)] = b
+    _PATTERNS_CACHE = data
+    _PATTERNS_LOOKUP = lookup
+    _PATTERNS_NORM_LOOKUP = norm_lookup
+    return _PATTERNS_CACHE
+
+
+def get_broker_profile(broker_name: str) -> dict | None:
+    """查詢單一券商分點性格設定（精準／別名／正規化比對）；未收錄回傳 None。"""
+    if not broker_name:
+        return None
+    load_broker_patterns()
+    name = str(broker_name).strip()
+    if name in _PATTERNS_LOOKUP:
+        return _PATTERNS_LOOKUP[name]
+    norm = normalize_broker_name(name)
+    return _PATTERNS_NORM_LOOKUP.get(norm)
+
+
+def tag_broker(broker_name: str) -> list[str]:
+    """回傳分點交易性格標籤清單（如 ['當沖', '隔日沖']）；未收錄回傳空清單。"""
+    prof = get_broker_profile(broker_name)
+    return list(prof.get("patterns") or []) if prof else []
+
+
+def analyze_branch_styles(
+    branch_list: list[dict],
+    *,
+    side: str = "buy",
+    period_volume_lots: float | None = None,
+) -> dict:
+    """統計買超或賣超前 N 大分點群的交易性格張數、佔比與客觀微結構風險提醒（零買賣禁語）。"""
+    total_net = sum(abs(float(b.get("net") or 0.0)) for b in branch_list)
+    style_lots: dict[str, float] = {
+        "當沖": 0.0, "隔日沖": 0.0, "短線": 0.0,
+        "波段": 0.0, "散戶": 0.0, "避險造市": 0.0, "未分類": 0.0,
+    }
+    tagged: list[dict] = []
+    overnight_brokers: list[str] = []
+    retail_brokers: list[str] = []
+    position_brokers: list[str] = []
+    hedging_brokers: list[str] = []
+
+    for b in branch_list:
+        broker = str(b.get("name") or b.get("broker") or "").strip()
+        net = abs(float(b.get("net") or 0.0))
+        prof = get_broker_profile(broker)
+        patterns = list(prof.get("patterns") or []) if prof else []
+        row = dict(b)
+        row["name"] = broker
+        row["patterns"] = patterns
+        row["tier"] = prof.get("tier", "統計歸納級") if prof else "未收錄"
+        row["market_feature"] = prof.get("market_feature", "") if prof else ""
+        tagged.append(row)
+
+        if patterns:
+            for p in patterns:
+                if p in style_lots:
+                    style_lots[p] += net
+            if "隔日沖" in patterns:
+                overnight_brokers.append(broker)
+            if "散戶" in patterns:
+                retail_brokers.append(broker)
+            if "波段" in patterns:
+                position_brokers.append(broker)
+            if "避險造市" in patterns:
+                hedging_brokers.append(broker)
+        else:
+            style_lots["未分類"] += net
+
+    style_pct = {
+        k: round(v / total_net * 100.0, 1) if total_net > 0 else 0.0
+        for k, v in style_lots.items()
+    }
+    vol_ratio = (
+        round(style_lots["隔日沖"] / period_volume_lots * 100.0, 1)
+        if (period_volume_lots and period_volume_lots > 0)
+        else None
+    )
+
+    alerts: list[str] = []
+    if side == "buy" and total_net > 0:
+        ov_pct = style_pct["隔日沖"]
+        top1_core_ov = bool(
+            tagged
+            and "隔日沖" in (tagged[0].get("patterns") or [])
+            and tagged[0].get("tier") == "核心指標級"
+            and abs(float(tagged[0].get("net") or 0.0)) / total_net >= 0.20
+        )
+        if ov_pct >= 30.0 or (vol_ratio is not None and vol_ratio >= 8.0) or top1_core_ov:
+            names_s = "、".join(overnight_brokers[:3]) or "隔日沖分點"
+            v_msg = f"（佔當日成交量約 {vol_ratio}%）" if vol_ratio is not None else ""
+            alerts.append(
+                f"隔日沖倒貨預警：買超前列含知名隔日沖分點（{names_s}），"
+                f"佔買超前 15 大達 {ov_pct}%{v_msg}，須留意次日開盤短線獲利了結賣壓。"
+            )
+        if retail_brokers and (style_pct["散戶"] >= 5.0 or (tagged and "散戶" in (tagged[0].get("patterns") or []))):
+            alerts.append(
+                f"散戶集散地偏熱：買超前列出現散戶指標分點（{'、'.join(retail_brokers[:3])}，佔 {style_pct['散戶']}%），籌碼趨向分散。"
+            )
+        if hedging_brokers and style_pct["避險造市"] >= 5.0:
+            alerts.append(
+                f"權證避險盤干擾：買超包含權證造市席位（{'、'.join(hedging_brokers[:3])}，佔 {style_pct['避險造市']}%），多屬衍生品 Delta 對沖單，非純基本面方向流量。"
+            )
+        if style_pct["波段"] >= 35.0:
+            alerts.append(
+                f"波段主力集中：買超前列以波段分點（{'、'.join(position_brokers[:3])}）為主，佔比達 {style_pct['波段']}%。"
+            )
+    elif side == "sell" and total_net > 0:
+        if retail_brokers and style_pct["散戶"] >= 5.0:
+            alerts.append(
+                f"散戶指標賣超：散戶集散地（{'、'.join(retail_brokers[:3])}，佔賣超 {style_pct['散戶']}%）出現明顯減碼，可對照買方承接結構觀察浮額沉澱情形。"
+            )
+        if style_pct["波段"] >= 35.0:
+            alerts.append(
+                f"波段分點調節：賣超前列中波段分點（{'、'.join(position_brokers[:3])}）佔比達 {style_pct['波段']}%。"
+            )
+
+    return {
+        "side": side,
+        "total_net_lots": round(total_net, 1),
+        "style_lots": {k: round(v, 1) for k, v in style_lots.items()},
+        "style_pct": style_pct,
+        "overnight_vol_ratio_pct": vol_ratio,
+        "overnight_brokers": overnight_brokers[:5],
+        "retail_brokers": retail_brokers[:5],
+        "position_brokers": position_brokers[:5],
+        "hedging_brokers": hedging_brokers[:5],
+        "alerts": alerts,
+        "tagged": tagged,
+    }
+
+
+def analyze_top_branch_styles(
+    buy_rows: list[dict],
+    sell_rows: list[dict],
+    *,
+    volume_lots: float | None = None,
+) -> dict:
+    """同時剖析買超與賣超前 15 大分點之交易性格佔比與風險提醒。"""
+    buy_res = analyze_branch_styles(buy_rows, side="buy", period_volume_lots=volume_lots)
+    sell_res = analyze_branch_styles(sell_rows, side="sell", period_volume_lots=volume_lots)
+    return {
+        "buy": buy_res,
+        "sell": sell_res,
+        "overnight_buy_pct": buy_res["style_pct"]["隔日沖"],
+        "overnight_vol_ratio_pct": buy_res["overnight_vol_ratio_pct"],
+        "overnight_brokers": buy_res["overnight_brokers"],
+        "position_buy_pct": buy_res["style_pct"]["波段"],
+        "retail_buy_pct": buy_res["style_pct"]["散戶"],
+        "hedging_buy_pct": buy_res["style_pct"]["避險造市"],
+        "alerts": buy_res["alerts"] + sell_res["alerts"],
+    }
 
 
 def _decode(raw: bytes) -> str:
@@ -212,7 +419,16 @@ def find_key_branches(by_branch: dict[str, list[dict]], names: dict[str, str], p
         if not a or (a.get("share_pct") or 0) < min_share:
             continue
         name = names.get(bid, bid)
-        a.update(branch_id=bid, name=name, type=classify(a), score=score(a), foreign=is_foreign(name))
+        prof = get_broker_profile(name)
+        a.update(
+            branch_id=bid,
+            name=name,
+            type=classify(a),
+            score=score(a),
+            foreign=is_foreign(name),
+            known_patterns=list(prof.get("patterns") or []) if prof else [],
+            known_tier=prof.get("tier") if prof else None,
+        )
         out.append(a)
     out.sort(key=lambda x: -x["score"])
     key = [x for x in out if x["type"] != "隔日沖型" and x["score"] > 0][:top_n]

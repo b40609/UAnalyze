@@ -63,6 +63,14 @@ TWSE_INSIDER_TRANSFER = f"{TWSE_OPENAPI}/t187ap12_L"
 TPEX_INSIDER_TRANSFER = f"{TPEX_OPENAPI}/mopsfin_t187ap12_O"
 TWSE_EXDIV_PREANNOUNCE = "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL"
 TPEX_EXDIV_PREANNOUNCE = f"{TPEX_OPENAPI}/tpex_exright_prepost"
+# 免費官方處置有價證券與注意股累計 OpenAPI（2026-12-07 實機探測驗證）
+TWSE_DISPOSITION = "https://openapi.twse.com.tw/v1/announcement/punish"
+TWSE_ATTENTION_NOTICE = "https://openapi.twse.com.tw/v1/announcement/notice"
+TWSE_ATTENTION_ACCUM = "https://openapi.twse.com.tw/v1/announcement/notetrans"
+TPEX_DISPOSITION = f"{TPEX_OPENAPI}/tpex_disposal_information"
+TPEX_ESB_DISPOSITION = f"{TPEX_OPENAPI}/tpex_esb_disposal_information"
+TPEX_ATTENTION_NOTICE = f"{TPEX_OPENAPI}/tpex_trading_warning_information"
+TPEX_ATTENTION_ACCUM = f"{TPEX_OPENAPI}/tpex_trading_warning_note"
 
 
 def _roc_compact_to_iso(s: str | None) -> str | None:
@@ -291,6 +299,335 @@ def parse_exdiv_preannounce(raw: bytes, market: str, src: str) -> list[dict[str,
     return out
 
 
+def classify_security_type(code: str, name: str) -> str:
+    """判定證券種類：stock（普通股）、cb（可轉債）、warrant（權證）、other。"""
+    c = (code or "").strip().rstrip("*")
+    n = (name or "").strip()
+    if re.search(r"[購售牛熊]", n) or (len(c) == 6 and c.isdigit()):
+        return "warrant"
+    if (
+        re.search(r"(國內|海外)?.*[一二三四五六七八九十]+.*(擔保|轉換|CB)", n)
+        or (len(c) == 5 and c.isdigit() and c[-1] in "123456789")
+        or (len(c) == 5 and any(n.endswith(ch) for ch in "一二三四五六七八九十"))
+    ):
+        return "cb"
+    if len(c) == 4 and c.isdigit():
+        return "stock"
+    return "other" if len(c) >= 5 else "stock"
+
+
+def extract_disposition_measures(measures_text: str, detail_text: str) -> dict[str, str]:
+    """從官方處置公告文字萃取撮合週期、預收款券規則與信用交易限制。"""
+    text = f"{measures_text or ''} {detail_text or ''}"
+    interval = "約每5分鐘"
+    if re.search(r"(每二十分鐘|每20分鐘)", text):
+        interval = "約每20分鐘"
+    elif re.search(r"(每二分鐘|每2分鐘)", text):
+        interval = "約每2分鐘"
+    elif re.search(r"(每十分鐘|每10分鐘)", text):
+        interval = "約每10分鐘"
+    elif re.search(r"(每五分鐘|每5分鐘)", text):
+        interval = "約每5分鐘"
+
+    if re.search(r"(單筆.*(10|十)|累積.*(30|三十))", text):
+        pre_coll = "單筆10張或累積30張預收"
+    elif re.search(r"(所有投資人|所有委託|收取全部之買進價金或賣出證券)", text):
+        pre_coll = "全額預收款券"
+    else:
+        pre_coll = "一般處置預收"
+
+    margin = "應收足融資自備款或融券保證金" if ("信用交易" in text or "融資自備款" in text or "融券保證金" in text) else "正常"
+    return {"matching_interval": interval, "pre_collection": pre_coll, "margin": margin}
+
+
+def _parse_period_range(period_str: str) -> tuple[str | None, str | None]:
+    parts = [p.strip() for p in re.split(r"[～~至\-]", period_str or "") if p.strip()]
+    s_iso = _roc_compact_to_iso(parts[0]) if len(parts) >= 1 else None
+    e_iso = _roc_compact_to_iso(parts[1]) if len(parts) >= 2 else None
+    return s_iso, e_iso
+
+
+def parse_twse_disposition(raw: bytes, src: str) -> list[dict[str, Any]]:
+    """解析 TWSE OpenAPI announcement/punish（集中市場處置股票）。"""
+    rows = json.loads(raw.decode("utf-8-sig", errors="replace"))
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw_r in rows:
+        if not isinstance(raw_r, dict):
+            continue
+        code = str(raw_r.get("Code") or "").strip()
+        if not re.fullmatch(r"\d{4,6}[A-Za-z*]?", code):
+            continue
+        name = str(raw_r.get("Name") or code).strip()
+        period_raw = str(raw_r.get("DispositionPeriod") or "").strip()
+        s_iso, e_iso = _parse_period_range(period_raw)
+        announce_iso = _roc_compact_to_iso(raw_r.get("Date"))
+        ev_date = s_iso or announce_iso
+        if not ev_date:
+            continue
+        reason = str(raw_r.get("ReasonsOfDisposition") or "").strip()
+        measures_raw = str(raw_r.get("DispositionMeasures") or "").strip()
+        detail_raw = str(raw_r.get("Detail") or "").strip()
+        meas = extract_disposition_measures(measures_raw, detail_raw)
+        sec_type = classify_security_type(code, name)
+        title = f"上市處置（{meas['matching_interval']}，{s_iso or ev_date}~{e_iso or '?'}）"
+        detail = f"{reason}｜{meas['pre_collection']}" + (f"｜{measures_raw}" if measures_raw else "")
+        out.append({
+            "code": code.rstrip("*"),
+            "event_date": ev_date,
+            "event_type": "disposition",
+            "name": name,
+            "title": title,
+            "detail": detail[:240],
+            "extra": json.dumps({
+                "market": "sii", "sec_type": sec_type, "announce_date": announce_iso,
+                "start_date": s_iso, "end_date": e_iso, "period_raw": period_raw,
+                "reason": reason, **meas,
+            }, ensure_ascii=False),
+            "src": src,
+        })
+    return out
+
+
+def parse_tpex_disposition(raw: bytes, src: str, *, market: str = "otc") -> list[dict[str, Any]]:
+    """解析 TPEx 上櫃（tpex_disposal_information）與興櫃（tpex_esb_disposal_information）處置有價證券。"""
+    rows = json.loads(raw.decode("utf-8-sig", errors="replace"))
+    if not isinstance(rows, list):
+        return []
+    mkt_lbl = "興櫃" if market == "esb" else "上櫃"
+    out: list[dict[str, Any]] = []
+    for raw_r in rows:
+        if not isinstance(raw_r, dict):
+            continue
+        code = str(raw_r.get("SecuritiesCompanyCode") or raw_r.get("證券代號") or "").strip()
+        if not re.fullmatch(r"\d{4,6}[A-Za-z*]?", code):
+            continue
+        name = str(raw_r.get("CompanyName") or raw_r.get("證券名稱") or code).strip()
+        period_raw = str(raw_r.get("DispositionPeriod") or raw_r.get("處置起訖時間") or "").strip()
+        s_iso, e_iso = _parse_period_range(period_raw)
+        announce_iso = _roc_compact_to_iso(raw_r.get("Date") or raw_r.get("公布日期"))
+        ev_date = s_iso or announce_iso
+        if not ev_date:
+            continue
+        reason = str(raw_r.get("DispositionReasons") or raw_r.get("處置原因") or "").strip()
+        cond = str(raw_r.get("DisposalCondition") or raw_r.get("處置內容") or "").strip()
+        meas = extract_disposition_measures("", cond)
+        sec_type = classify_security_type(code, name)
+        title = f"{mkt_lbl}處置（{meas['matching_interval']}，{s_iso or ev_date}~{e_iso or '?'}）"
+        detail = f"{reason}｜{meas['pre_collection']}"
+        out.append({
+            "code": code.rstrip("*"),
+            "event_date": ev_date,
+            "event_type": "disposition",
+            "name": name,
+            "title": title,
+            "detail": detail[:240],
+            "extra": json.dumps({
+                "market": market, "sec_type": sec_type, "announce_date": announce_iso,
+                "start_date": s_iso, "end_date": e_iso, "period_raw": period_raw,
+                "reason": reason, **meas,
+            }, ensure_ascii=False),
+            "src": src,
+        })
+    return out
+
+
+def parse_twse_attention(raw: bytes, src: str) -> list[dict[str, Any]]:
+    """解析 TWSE OpenAPI announcement/notice（集中市場當日公布注意股票；自動過濾空哨兵列）。"""
+    rows = json.loads(raw.decode("utf-8-sig", errors="replace"))
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        code = str(r.get("Code") or "").strip()
+        if not re.fullmatch(r"\d{4,6}", code):
+            continue
+        ev_date = _roc_compact_to_iso(r.get("Date"))
+        if not ev_date:
+            continue
+        name = str(r.get("Name") or code).strip()
+        info = str(r.get("TradingInfoForAttention") or "").strip()
+        cnt = str(r.get("NumberOfAnnouncement") or "").strip()
+        out.append({
+            "code": code,
+            "event_date": ev_date,
+            "event_type": "attention_notice",
+            "name": name,
+            "title": f"上市注意股（累計第 {cnt or '?'} 次）",
+            "detail": info[:240],
+            "extra": json.dumps({
+                "market": "sii", "count": cnt,
+                "close_price": to_number(r.get("ClosingPrice")),
+                "pe": to_number(r.get("PE")),
+            }, ensure_ascii=False),
+            "src": src,
+        })
+    return out
+
+
+def parse_twse_attention_accum(raw: bytes, src: str, *, asof: str | None = None) -> list[dict[str, Any]]:
+    """解析 TWSE OpenAPI announcement/notetrans（上市注意累計次數可能達處置標準）。"""
+    rows = json.loads(raw.decode("utf-8-sig", errors="replace"))
+    if not isinstance(rows, list):
+        return []
+    fallback_date = asof or dt.date.today().isoformat()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        code = str(r.get("Code") or "").strip()
+        if not re.fullmatch(r"\d{4,6}", code):
+            continue
+        name = str(r.get("Name") or code).strip()
+        crit = str(r.get("RecentlyMetAttentionSecuritiesCriteria") or "").strip()
+        # 嘗試從「115年12月3日至115年12月4日」擷取最後一個民國日期作為事件日
+        dates_found = re.findall(r"(\d{2,3})年(\d{1,2})月(\d{1,2})日", crit)
+        ev_date = fallback_date
+        if dates_found:
+            y, mo, da = dates_found[-1]
+            try:
+                ev_date = dt.date(int(y) + 1911, int(mo), int(da)).isoformat()
+            except ValueError:
+                ev_date = fallback_date
+        out.append({
+            "code": code,
+            "event_date": ev_date,
+            "event_type": "attention_accum",
+            "name": name,
+            "title": "上市注意累計警戒（逼近處置標準）",
+            "detail": crit[:240] or "累計注意次數可能達處置標準",
+            "extra": json.dumps({"market": "sii", "accumulation": crit}, ensure_ascii=False),
+            "src": src,
+        })
+    return out
+
+
+def parse_tpex_attention(raw: bytes, src: str) -> list[dict[str, Any]]:
+    """解析 TPEx OpenAPI tpex_trading_warning_information（上櫃當日公布注意股票）。"""
+    rows = json.loads(raw.decode("utf-8-sig", errors="replace"))
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        code = str(r.get("SecuritiesCompanyCode") or "").strip()
+        if not re.fullmatch(r"\d{4,6}", code):
+            continue
+        ev_date = _roc_compact_to_iso(r.get("Date"))
+        if not ev_date:
+            continue
+        name = str(r.get("CompanyName") or code).strip()
+        info = str(r.get("TradingInformation") or "").strip()
+        out.append({
+            "code": code,
+            "event_date": ev_date,
+            "event_type": "attention_notice",
+            "name": name,
+            "title": "上櫃注意股公告",
+            "detail": info[:240],
+            "extra": json.dumps({
+                "market": "otc",
+                "close_price": to_number(r.get("ClosePrice")),
+                "pe": to_number(r.get("PriceEarningRatio")),
+            }, ensure_ascii=False),
+            "src": src,
+        })
+    return out
+
+
+def parse_tpex_attention_accum(raw: bytes, src: str, *, asof: str | None = None) -> list[dict[str, Any]]:
+    """解析 TPEx OpenAPI tpex_trading_warning_note（上櫃注意累計次數異常資訊）。"""
+    rows = json.loads(raw.decode("utf-8-sig", errors="replace"))
+    if not isinstance(rows, list):
+        return []
+    fallback_date = asof or dt.date.today().isoformat()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        code = str(r.get("SecuritiesCompanyCode") or "").strip()
+        if not re.fullmatch(r"\d{4,6}", code):
+            continue
+        name = str(r.get("CompanyName") or code).strip()
+        ev_date = _roc_compact_to_iso(r.get("Date")) or fallback_date
+        sit = str(r.get("AccumulationSituation") or "").strip()
+        out.append({
+            "code": code,
+            "event_date": ev_date,
+            "event_type": "attention_accum",
+            "name": name,
+            "title": "上櫃注意累計警戒（逼近處置標準）",
+            "detail": sit[:240] or "累計注意次數異常",
+            "extra": json.dumps({"market": "otc", "accumulation": sit}, ensure_ascii=False),
+            "src": src,
+        })
+    return out
+
+
+def classify_disposition_records(ev_rows: list[dict[str, Any]], ref_date: dt.date) -> dict[str, list[dict[str, Any]]]:
+    """依基準日將 `corporate_events` 的處置紀錄分類為 upcoming / new_today / active / expiring_today / expired_recent。"""
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "upcoming": [], "new_today": [], "active": [], "expiring_today": [], "expired_recent": [],
+    }
+    for row in ev_rows:
+        if row.get("event_type") != "disposition":
+            continue
+        try:
+            ex = json.loads(row.get("extra") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            ex = {}
+        s_str = ex.get("start_date") or row.get("event_date")
+        e_str = ex.get("end_date")
+        if not s_str or not e_str:
+            continue
+        try:
+            s_d = dt.date.fromisoformat(s_str)
+            e_d = dt.date.fromisoformat(e_str)
+        except ValueError:
+            continue
+        days_left = max((e_d - ref_date).days, 0)
+        item = {
+            "code": row["code"],
+            "name": row.get("name") or row["code"],
+            "market": ex.get("market") or "",
+            "sec_type": ex.get("sec_type") or "stock",
+            "start_date": s_str,
+            "end_date": e_str,
+            "days_left": days_left,
+            "matching_interval": ex.get("matching_interval") or "約每5分鐘",
+            "pre_collection": ex.get("pre_collection") or "",
+            "margin": ex.get("margin") or "",
+            "reason": ex.get("reason") or "",
+            "title": row.get("title") or "",
+            "detail": row.get("detail") or "",
+            "src": row.get("src") or "",
+        }
+        if s_d > ref_date:
+            item["status"] = "upcoming"
+            buckets["upcoming"].append(item)
+        elif s_d == ref_date:
+            item["status"] = "new_today"
+            buckets["new_today"].append(item)
+            buckets["active"].append(item)
+            if e_d == ref_date:
+                buckets["expiring_today"].append(item)
+        elif s_d < ref_date <= e_d:
+            item["status"] = "expiring_today" if e_d == ref_date else "active"
+            buckets["active"].append(item)
+            if e_d == ref_date:
+                buckets["expiring_today"].append(item)
+        elif 0 < (ref_date - e_d).days <= 3:
+            item["status"] = "expired_recent"
+            buckets["expired_recent"].append(item)
+    for items in buckets.values():
+        items.sort(key=lambda x: (x["code"], x["start_date"]))
+    return buckets
+
+
 def sync_governance_and_events(
     store: Store | None = None,
     *,
@@ -303,7 +640,11 @@ def sync_governance_and_events(
     store = store or Store()
     today = today or dt.date.today()
     http = http or PublicHttp()
-    stats = {"pledge": 0, "transfer": 0, "conference": 0, "ex_dividend": 0, "errors": []}
+    stats = {
+        "pledge": 0, "transfer": 0, "conference": 0, "ex_dividend": 0,
+        "disposition": 0, "attention_notice": 0, "attention_accum": 0,
+        "errors": [],
+    }
 
     # 1. 董監持股與質押（上市＋上櫃）
     for mkt, url in (("sii", TWSE_INSIDER_PLEDGE), ("otc", TPEX_INSIDER_PLEDGE)):
@@ -357,9 +698,31 @@ def sync_governance_and_events(
                 stats["errors"].append(f"conf_{mkt}_{yr}{mo:02d}: {e}")
                 log(f"[行事曆] 法說會 {mkt} {yr}-{mo:02d} 失敗：{e}")
 
+    # 5. 全市場處置有價證券（上市／上櫃／興櫃）與注意股／注意累計警戒（100% 免費官方 OpenAPI）
+    asof_iso = today.isoformat()
+    disp_specs = (
+        ("disposition_sii", TWSE_DISPOSITION, lambda raw, u: parse_twse_disposition(raw, u), "disposition"),
+        ("disposition_otc", TPEX_DISPOSITION, lambda raw, u: parse_tpex_disposition(raw, u, market="otc"), "disposition"),
+        ("disposition_esb", TPEX_ESB_DISPOSITION, lambda raw, u: parse_tpex_disposition(raw, u, market="esb"), "disposition"),
+        ("attention_sii", TWSE_ATTENTION_NOTICE, lambda raw, u: parse_twse_attention(raw, u), "attention_notice"),
+        ("attention_otc", TPEX_ATTENTION_NOTICE, lambda raw, u: parse_tpex_attention(raw, u), "attention_notice"),
+        ("accum_sii", TWSE_ATTENTION_ACCUM, lambda raw, u: parse_twse_attention_accum(raw, u, asof=asof_iso), "attention_accum"),
+        ("accum_otc", TPEX_ATTENTION_ACCUM, lambda raw, u: parse_tpex_attention_accum(raw, u, asof=asof_iso), "attention_accum"),
+    )
+    for label, url, parser_fn, stat_key in disp_specs:
+        try:
+            raw, meta = http.fetch(url, ttl=ttl)
+            parsed = parser_fn(raw, meta.get("url") or url)
+            if parsed:
+                stats[stat_key] += store.upsert("corporate_events", parsed)
+        except Exception as e:  # noqa: BLE001
+            stats["errors"].append(f"{label}: {e}")
+            log(f"[處置注意] {label} 失敗：{e}")
+
     log(
         f"[治理與行事曆] 同步完成：董監質押 {stats['pledge']} 檔｜內部人轉讓 {stats['transfer']} 筆｜"
-        f"法說會 {stats['conference']} 場｜除權息預告 {stats['ex_dividend']} 檔"
+        f"法說會 {stats['conference']} 場｜除權息預告 {stats['ex_dividend']} 檔｜"
+        f"處置股 {stats['disposition']} 筆｜注意股 {stats['attention_notice']} 筆｜注意累計警戒 {stats['attention_accum']} 筆"
     )
     return stats
 
@@ -394,6 +757,45 @@ def query_governance_and_events(
                 (c, t0),
             )
         ]
+        # 處置股窗口最長可達 10～12 個營業日（約 21 日曆日），往前查 30 天確保涵蓋進行中之處置
+        t_disp = (today - dt.timedelta(days=30)).isoformat()
+        disp_raw = [
+            dict(r) for r in store.db.execute(
+                "SELECT * FROM corporate_events WHERE code=? AND event_type='disposition' AND event_date>=? ORDER BY event_date DESC",
+                (c, t_disp),
+            )
+        ]
+        disp_buckets = classify_disposition_records(disp_raw, today)
+        att_rows = [
+            dict(r) for r in store.db.execute(
+                "SELECT * FROM corporate_events WHERE code=? AND event_type IN ('attention_notice','attention_accum') "
+                "AND event_date>=? ORDER BY event_date DESC LIMIT 10",
+                (c, (today - dt.timedelta(days=14)).isoformat()),
+            )
+        ]
+        accum_recent = [r for r in att_rows if r.get("event_type") == "attention_accum"]
+        disp_status = "正常"
+        disp_flag_code = "normal"
+        if disp_buckets["expiring_today"]:
+            it = disp_buckets["expiring_today"][0]
+            disp_status = f"處置最後一日（{it['matching_interval']}，次日解禁出關，迄 {it['end_date']}）"
+            disp_flag_code = "expiring_today"
+        elif disp_buckets["active"]:
+            it = disp_buckets["active"][0]
+            disp_status = f"處置中（{it['matching_interval']}，剩 {it['days_left']} 天，迄 {it['end_date']}）"
+            disp_flag_code = "active"
+        elif disp_buckets["upcoming"]:
+            it = disp_buckets["upcoming"][0]
+            disp_status = f"即將處置（{it['start_date']} 生效，{it['matching_interval']}，迄 {it['end_date']}）"
+            disp_flag_code = "upcoming"
+        elif accum_recent:
+            disp_status = f"注意累計警戒（{accum_recent[0].get('detail') or '逼近處置標準'}）"
+            disp_flag_code = "attention_accum"
+        elif disp_buckets["expired_recent"]:
+            it = disp_buckets["expired_recent"][0]
+            disp_status = f"剛解禁出關（{it['end_date']} 結束處置）"
+            disp_flag_code = "expired_recent"
+
         pl = pl_rows[0] if pl_rows else None
         pledge_flag = "無資料"
         if pl:
@@ -411,6 +813,10 @@ def query_governance_and_events(
             "pledge": pl,
             "pledge_flag": pledge_flag,
             "pledge_scope_note": "僅彙總董監／內部人本人持股與設質（不含配偶及未成年子女等關係人持股）",
+            "disposition_status": disp_status,
+            "disposition_flag_code": disp_flag_code,
+            "dispositions": disp_buckets,
+            "attention_events": att_rows,
             "events": ev_rows,
             "disclaimer": DISCLAIMER,
         }
@@ -452,6 +858,30 @@ def query_governance_and_events(
             (today.isoformat(), t1, limit),
         )
     ]
+    t_disp = (today - dt.timedelta(days=30)).isoformat()
+    disp_all = [
+        dict(r) for r in store.db.execute(
+            "SELECT * FROM corporate_events WHERE event_type='disposition' AND event_date>=? ORDER BY event_date DESC",
+            (t_disp,),
+        )
+    ]
+    disp_b = classify_disposition_records(disp_all, today)
+    stock_only = lambda items: [x for x in items if x.get("sec_type") == "stock"][:limit]
+    disp_summary = {
+        "active_stocks": stock_only(disp_b["active"]),
+        "upcoming_stocks": stock_only(disp_b["upcoming"]),
+        "new_today_stocks": stock_only(disp_b["new_today"]),
+        "expiring_today_stocks": stock_only(disp_b["expiring_today"]),
+        "expired_recent_stocks": stock_only(disp_b["expired_recent"]),
+        "counts": {k: sum(1 for x in v if x.get("sec_type") == "stock") for k, v in disp_b.items()},
+    }
+    accum_alerts = [
+        dict(r) for r in store.db.execute(
+            "SELECT * FROM corporate_events WHERE event_type='attention_accum' AND event_date>=? "
+            "ORDER BY event_date DESC, code ASC LIMIT ?",
+            (t0, limit),
+        )
+    ]
     return {
         "ok": True,
         "mode": "market",
@@ -461,6 +891,8 @@ def query_governance_and_events(
         "upcoming_conferences": upcoming_confs,
         "recent_insider_transfers": recent_transfers,
         "upcoming_ex_dividends": upcoming_exdiv,
+        "disposition_summary": disp_summary,
+        "attention_accum_alerts": accum_alerts,
         "disclaimer": DISCLAIMER,
     }
 
@@ -535,7 +967,7 @@ def sync_stock_deep_fin(
                 store.upsert("fin_detail", det_rows)
             synced += 1
             log(f"[深剖] {c} 同步完成（{len(det_rows)} 季，折舊攤銷 TTM={fcf.get('dep_amort_ttm')} 千元）")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             errors.append(f"{c}: {e}")
             log(f"[深剖] {c} 同步失敗：{e}")
     return {"synced_codes": synced, "errors": errors}
@@ -966,11 +1398,17 @@ def format_governance_markdown(res: dict[str, Any]) -> str:
         L = [
             f"# UAnalyze 5.5 治理質押與事件行事曆｜{res['code']} {res['name']}",
             f"- **董監質押狀態**：**{res['pledge_flag']}**",
+            f"- **處置／注意狀態**：**{res.get('disposition_status') or '正常'}**",
         ]
         if pl:
             L.append(
                 f"  - 期別 `{pl['ym']}`｜平均設質比例 `{pl['avg_pledge_pct']}%`｜最高個人設質 `{pl['max_pledge_pct']}%`（{pl['max_pledge_role'] or '內部人'}）｜高設質(>=50%)人數 `{pl['high_pledge_count']}`"
             )
+        att_evs = res.get("attention_events") or []
+        if att_evs:
+            L.append("\n## 近期注意／處置前哨紀錄（近 14 日）")
+            for a in att_evs[:6]:
+                L.append(f"- `{a['event_date']}` [{a['event_type']}] **{a['title']}** — {a['detail']}")
         L.append("\n## 近期公司事件（法說會／內部人轉讓／除權息）")
         if res["events"]:
             for e in res["events"]:
@@ -1004,6 +1442,21 @@ def format_governance_markdown(res: dict[str, Any]) -> str:
     if not res["recent_insider_transfers"]:
         L.append("- 近 7 日無內部人事前轉讓申報紀錄。")
 
+    ds = res.get("disposition_summary") or {}
+    L += ["", "## 四、處置股（分盤交易）與注意累計警戒"]
+    cnts = ds.get("counts") or {}
+    L.append(
+        f"- 處置中普通股 `{cnts.get('active', 0)}` 檔｜即將生效 `{cnts.get('upcoming', 0)}` 檔｜"
+        f"處置最後一日（即將出關）`{cnts.get('expiring_today', 0)}` 檔｜近 3 日剛出關 `{cnts.get('expired_recent', 0)}` 檔"
+    )
+    for label, key in (("即將生效處置", "upcoming_stocks"), ("處置最後一日（次日出關）", "expiring_today_stocks"), ("現行處置中", "active_stocks")):
+        items = ds.get(key) or []
+        if items:
+            L.append(f"- **{label}**：" + "、".join(f"{x['code']} {x['name']}({x['matching_interval']}，迄 {x['end_date']})" for x in items[:8]))
+    accums = res.get("attention_accum_alerts") or []
+    if accums:
+        L.append("- **注意累計逼近處置**：" + "、".join(f"{a['code']} {a['name']}({a['detail']})" for a in accums[:8]))
+
     L += ["", f"*{res.get('disclaimer', DISCLAIMER)}*"]
     return "\n".join(L)
 
@@ -1014,8 +1467,9 @@ def main(argv=None) -> int:
     ap.add_argument("--radar", action="store_true", help="輸出開獎夜去季節性 Z-Score 與族群共振轉折榜")
     ap.add_argument("--deep", help="查詢指定股票 Stage B 財報結構深剖（存貨×折舊時滯），如 2330")
     ap.add_argument("--fetch", action="store_true", help="搭配 --deep 時先由 MOPS 按需補抓該股精細財報")
-    ap.add_argument("--gov", action="store_true", help="查詢全市場或 --code 指定個股之治理質押與行事曆")
-    ap.add_argument("--code", help="搭配 --gov 查詢單一股代號")
+    ap.add_argument("--gov", action="store_true", help="查詢全市場或 --code 指定個股之治理質押、處置注意與行事曆")
+    ap.add_argument("--disposition", action="store_true", help="查詢全市場或 --code 指定個股之處置股與注意累計追蹤")
+    ap.add_argument("--code", help="搭配 --gov 或 --disposition 查詢單一股代號")
     ap.add_argument("--format", choices=("markdown", "json"), default="markdown")
     a = ap.parse_args(argv)
 
@@ -1028,7 +1482,7 @@ def main(argv=None) -> int:
                 sync_stock_deep_fin(store, [a.deep], log=print if a.format == "markdown" else (lambda *_: None))
             res = analyze_stock_deep_structure(store, a.deep)
             print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_deep_structure_markdown(res))
-        elif a.gov:
+        elif a.gov or a.disposition:
             res = query_governance_and_events(store, code=a.code)
             print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_governance_markdown(res))
         else:

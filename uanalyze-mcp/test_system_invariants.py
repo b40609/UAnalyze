@@ -442,13 +442,13 @@ class TestLayer1CrossModuleContracts(unittest.TestCase):
             st.db.close()
 
     def test_public_provider_contract_canaries(self) -> None:
-        """S-UA-1：7 大免金鑰公開資料源欄位契約金絲雀探針（正向通過 ＋ 結構漂移突變必拋 ContractDriftError）。"""
+        """S-UA-1：12 大免金鑰公開資料源欄位契約金絲雀探針（正向通過 ＋ 結構漂移突變必拋 ContractDriftError）。"""
         from holdings import contract_canary
 
         rep = contract_canary.run_offline_canary()
         self.assertTrue(rep["ok"], f"公開端點契約金絲雀失敗：{rep['failures']}")
-        self.assertEqual(rep["total"], 7)
-        self.assertEqual(rep["passed"], 7)
+        self.assertEqual(rep["total"], 12)
+        self.assertEqual(rep["passed"], 12)
 
     def test_dossier_upstream_schema_contracts(self) -> None:
         """鎖死 dossier.py 與上游引擎（sim_engine / peers / regime）之真實鍵名雙向契約，防靜默猜鍵退化。"""

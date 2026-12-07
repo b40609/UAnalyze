@@ -208,12 +208,25 @@ def handle_request():
                 L = [f"# {code} {nm} 關鍵分點與籌碼集中度", "",
                      f"- 1 日集中度：{c1 if c1 is not None else '—'}%｜20 日集中度：{c20 if c20 is not None else '—'}%",
                      f"- 關鍵分點分析基準日：{bm.get('key_asof') or '尚未計算'}", ""]
+                bstyle = bm.get("branch_style")
+                if isinstance(bstyle, dict):
+                    L.append(
+                        f"## 分點交易性格剖析（{bstyle.get('date') or '—'} 買超前 15 大，122 家性格庫）"
+                    )
+                    L.append(
+                        f"- 隔日沖 `{bstyle.get('overnight_buy_pct', 0)}%`（佔當日成交量 `{bstyle.get('overnight_vol_ratio_pct') if bstyle.get('overnight_vol_ratio_pct') is not None else '—'}%`）｜"
+                        f"波段 `{bstyle.get('position_buy_pct', 0)}%`｜散戶 `{bstyle.get('retail_buy_pct', 0)}%`｜避險造市 `{bstyle.get('hedging_buy_pct', 0)}%`"
+                    )
+                    for al_msg in (bstyle.get("alerts") or []):
+                        L.append(f"- **微結構警示**：{al_msg}")
+                    L.append("")
                 kbs = bm.get("key_branches") or []
                 if kbs:
-                    L += ["| 分點 | 角色 | 型態 | 淨買賣(張) | 買均價 | 賣均價 | 價差% | 擇時% | 佔量% |",
-                          "| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+                    L += ["| 分點 | 角色 | 型態 | 性格標籤 | 淨買賣(張) | 買均價 | 賣均價 | 價差% | 擇時% | 佔量% |",
+                          "| :--- | :---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
                     for k in kbs:
-                        L.append(f"| {k['name']}{' (外資)' if k.get('foreign') else ''} | {k['role']} | {k['type']} | {k['net']:+,} | {k.get('buy_avg') or '—'} | {k.get('sell_avg') or '—'} | {k.get('spread_pct') if k.get('spread_pct') is not None else '—'}% | {k.get('timing_pct') if k.get('timing_pct') is not None else '—'}% | {k.get('share_pct') or '—'}% |")
+                        tags_s = "/".join(k.get("known_patterns") or []) or "—"
+                        L.append(f"| {k['name']}{' (外資)' if k.get('foreign') else ''} | {k['role']} | {k['type']} | {tags_s} | {k['net']:+,} | {k.get('buy_avg') or '—'} | {k.get('sell_avg') or '—'} | {k.get('spread_pct') if k.get('spread_pct') is not None else '—'}% | {k.get('timing_pct') if k.get('timing_pct') is not None else '—'}% | {k.get('share_pct') or '—'}% |")
                 else:
                     L.append("目前本機尚無此股的一年逐日關鍵分點紀錄。")
                 print("\n".join(L))

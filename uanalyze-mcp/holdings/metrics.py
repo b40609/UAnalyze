@@ -172,8 +172,8 @@ def ua_metrics(ua: dict | None, prev: dict | None, close: float | None, today: d
 
 
 def branch_metrics(code: str, store, keyinfo: dict | None, prices: list[dict]) -> dict:
-    """分點：籌碼集中度（1 日、20 日）、關鍵分點與隔日沖型分點今天的動作。"""
-    from .branches import concentration
+    """分點：籌碼集中度（1 日、20 日）、122 家分點交易性格預警，以及關鍵／隔日沖分點今日動作。"""
+    from .branches import analyze_top_branch_styles, concentration, get_broker_profile
     out = {}
     vols = [p.get("volume") or 0 for p in prices]
     for period, n in (("1d", 1), ("20d", 20)):
@@ -183,23 +183,51 @@ def branch_metrics(code: str, store, keyinfo: dict | None, prices: list[dict]) -
             r = dict(r)
             out[f"conc_{period}"] = _v(concentration(r, sum(vols[-n:])), r["date"], r["src"],
                                        "(前 15 大買超合計 − 前 15 大賣超合計) ÷ 期間成交量")
+
+    # 最新一日前 15 大買賣超分點性格剖析（免依賴一年逐日 br_daily，有 br_top 即可啟用隔日沖倒貨預警）
+    r_d = store.db.execute("SELECT MAX(date) FROM br_top WHERE code=? AND period='1d'", (code,)).fetchone()
+    today_top = r_d[0] if r_d else None
+    top_rows_today: list[dict] = []
+    if today_top:
+        top_rows_today = [
+            dict(x) for x in store.db.execute(
+                "SELECT * FROM br_top WHERE code=? AND period='1d' AND date=? ORDER BY side, rank",
+                (code, today_top),
+            )
+        ]
+        buy_top = [x for x in top_rows_today if x["side"] == "buy"]
+        sell_top = [x for x in top_rows_today if x["side"] == "sell"]
+        vol_day = next((p.get("volume") for p in reversed(prices) if p.get("date") == today_top), None)
+        if vol_day is None and vols:
+            vol_day = vols[-1]
+        style = analyze_top_branch_styles(buy_top, sell_top, volume_lots=vol_day)
+        style["date"] = today_top
+        style["src"] = top_rows_today[0].get("src") if top_rows_today else None
+        out["branch_style"] = style
+
     if not keyinfo:
         return out
-    out["key_branches"] = keyinfo.get("branches", [])
+    kbs = []
+    for k in keyinfo.get("branches", []):
+        kd = dict(k)
+        if "known_patterns" not in kd:
+            prof = get_broker_profile(kd.get("name") or "")
+            kd["known_patterns"] = list(prof.get("patterns") or []) if prof else []
+            kd["known_tier"] = prof.get("tier") if prof else None
+        kbs.append(kd)
+    out["key_branches"] = kbs
     out["key_asof"] = keyinfo.get("asof")
-    r = store.db.execute("SELECT MAX(date) FROM br_top WHERE code=? AND period='1d'", (code,)).fetchone()
-    today = r[0] if r else None
     acts = []
-    if today:
-        top = {x["branch_id"]: dict(x) for x in store.db.execute(
-            "SELECT * FROM br_top WHERE code=? AND period='1d' AND date=?", (code, today))}
+    if today_top and top_rows_today:
+        top = {x["branch_id"]: x for x in top_rows_today}
         for k in out["key_branches"]:
             t = top.get(k["branch_id"])
             if t:
                 net = t["net"] if t["side"] == "buy" else -t["net"]
                 avg = (k.get("buy", 0) + k.get("sell", 0)) / max(1, k.get("days", 1))  # 這個分點平常每日成交（張）
                 acts.append({"branch_id": k["branch_id"], "name": k["name"], "role": k["role"], "type": k["type"],
+                             "known_patterns": k.get("known_patterns") or [],
                              "net": net, "pct": t["pct"], "x": round(abs(net) / avg, 1) if avg else None,
-                             "date": today, "src": t["src"]})
+                             "date": today_top, "src": t["src"]})
     out["branch_today"] = acts
     return out

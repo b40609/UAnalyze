@@ -909,6 +909,35 @@ class MarketSource:
         raw, _ = self.http.fetch(CBOE_VIX_CSV, ttl=12 * 3600)
         return parse_cboe_vix_csv(raw, CBOE_VIX_CSV)
 
+    def twse_bfi82u(self, d: dt.date) -> dict | None:
+        """TWSE 三大法人買賣金額統計表（BFI82U）：取出自營商(自行買賣)與自營商(避險)日淨買賣超（億元）。"""
+        url = f"{TWSE}/fund/BFI82U?response=json&dayDate={ymd(d)}"
+        raw, meta = self._get(url, d)
+        res = parse_twse_bfi82u(raw, d.isoformat(), url)
+        if res is None:
+            refreshed = self._refresh_empty_cache_if_stale(url, d, meta)
+            if refreshed is not None:
+                res = parse_twse_bfi82u(refreshed[0], d.isoformat(), url)
+        return res
+
+    def tpex_insti_summary(self, d: dt.date) -> dict | None:
+        """TPEx 上櫃三大法人買賣金額彙總表：取出自營商(自行買賣)與自營商(避險)日淨買賣超（億元）。"""
+        url = f"{TPEX}/insti/summary?type=Daily&date={slash(d)}&response=json"
+        iso = d.isoformat()
+
+        def _parse(raw_bytes: bytes) -> dict | None:
+            if not self._tpex_date_matches(raw_bytes, iso):
+                return None
+            return parse_tpex_insti_summary(raw_bytes, iso, url)
+
+        raw, meta = self._get(url, d)
+        res = _parse(raw)
+        if res is None:
+            refreshed = self._refresh_empty_cache_if_stale(url, d, meta)
+            if refreshed is not None:
+                res = _parse(refreshed[0])
+        return res
+
 
 # ── 解析：4.0 全景體制、總經與情緒公開資料（純函式，離線可測） ───────────────
 
@@ -1179,12 +1208,94 @@ def parse_cboe_vix_csv(raw: bytes, src: str) -> list[dict]:
     return out
 
 
+def parse_twse_bfi82u(raw: bytes, date: str, src: str) -> dict | None:
+    """解析 TWSE fund/BFI82U 三大法人買賣金額統計表：拆出「自營商(自行買賣)」與「自營商(避險)」買賣差額（億元）。"""
+    j = _json(raw)
+    if j.get("stat") != "OK":
+        return None
+    fields = j.get("fields") or []
+    idx_net = fields.index("買賣差額") if "買賣差額" in fields else 3
+    prop_val = None
+    hedge_val = None
+    for r in j.get("data") or []:
+        if len(r) <= idx_net:
+            continue
+        label = str(r[0]).replace(" ", "").replace("\u3000", "")
+        net_ntd = num(r[idx_net])
+        if net_ntd is None:
+            continue
+        net_bn = round(net_ntd / 1e8, 4)
+        if "自營商(自行買賣)" in label:
+            prop_val = net_bn
+        elif "自營商(避險)" in label:
+            hedge_val = net_bn
+    if prop_val is None and hedge_val is None:
+        return None
+    return {
+        "date": date,
+        "sii_dealer_prop_bn": prop_val,
+        "sii_dealer_hedge_bn": hedge_val,
+        "src": src,
+    }
+
+
+def parse_tpex_insti_summary(raw: bytes, date: str, src: str) -> dict | None:
+    """解析 TPEx 上櫃三大法人買賣金額彙總表（相容 RWD tables[0] 與 OpenAPI tpex_3insti_summary 陣列）。"""
+    j = json.loads(raw.decode("utf-8-sig"))
+    prop_val = None
+    hedge_val = None
+    resolved_date = date
+    if isinstance(j, list):
+        for r in j:
+            if not isinstance(r, dict):
+                continue
+            label = str(r.get("Investor") or "").replace(" ", "").replace("\u3000", "")
+            net_ntd = num(r.get("Net"))
+            if net_ntd is None:
+                continue
+            if r.get("Date") and not resolved_date:
+                try:
+                    resolved_date = _date_any(str(r["Date"]))
+                except ValueError:
+                    pass
+            net_bn = round(net_ntd / 1e8, 4)
+            if "自營商(自行買賣)" in label:
+                prop_val = net_bn
+            elif "自營商(避險)" in label:
+                hedge_val = net_bn
+    elif isinstance(j, dict):
+        t = _tpex_table(raw)
+        if not t:
+            return None
+        for r in t.get("data") or []:
+            if len(r) < 4:
+                continue
+            label = str(r[0]).replace(" ", "").replace("\u3000", "")
+            net_ntd = num(r[3])
+            if net_ntd is None:
+                continue
+            net_bn = round(net_ntd / 1e8, 4)
+            if "自營商(自行買賣)" in label:
+                prop_val = net_bn
+            elif "自營商(避險)" in label:
+                hedge_val = net_bn
+    if prop_val is None and hedge_val is None:
+        return None
+    return {
+        "date": resolved_date,
+        "otc_dealer_prop_bn": prop_val,
+        "otc_dealer_hedge_bn": hedge_val,
+        "src": src,
+    }
+
+
 __all__ = [
     "MarketSource", "PublicDataError", "num", "roc_to_iso",
     "parse_twse_taiex", "parse_twse_exright", "parse_tpex_exright",
     "parse_twse_capred", "parse_tpex_capred",
     "parse_tpex_index", "parse_twse_fmtqik",
     "parse_twse_margin_summary", "parse_tpex_margin_summary",
+    "parse_twse_bfi82u", "parse_tpex_insti_summary",
     "parse_ndc_zip", "parse_taifex_insti_futures",
     "parse_taifex_pcr", "parse_taifex_fx",
     "parse_us_treasury_csv", "parse_cboe_vix_csv",

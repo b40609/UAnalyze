@@ -43,7 +43,7 @@ USER_AGENT = (
 )
 ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
                  "www.twse.com.tw", "doc.twse.com.tw", "opendata.tdcc.com.tw", "fubon-ebrokerdj.fbs.com.tw",
-                 "data.gov.tw", "ws.ndc.gov.tw", "openapi.taifex.com.tw",
+                 "data.gov.tw", "ws.ndc.gov.tw", "openapi.taifex.com.tw", "www.taifex.com.tw",
                  "home.treasury.gov", "cdn.cboe.com", "data.sec.gov",
                  # 美股回測資料轉接層（holdings/us_universe.py）：全部免金鑰
                  "indexes.nasdaqomx.com", "query1.finance.yahoo.com", "en.wikipedia.org",
@@ -55,7 +55,8 @@ ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
 # data.sec.gov：SEC Fair Access Policy 上限 10 req/s，這裡取保守 0.25 秒一次。
 HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "doc.twse.com.tw": 6.0,
                      "fubon-ebrokerdj.fbs.com.tw": 3.0,
-                     "data.gov.tw": 1.0, "ws.ndc.gov.tw": 1.0, "openapi.taifex.com.tw": 1.5,
+                     "data.gov.tw": 1.0, "ws.ndc.gov.tw": 1.0,
+                     "openapi.taifex.com.tw": 1.5, "www.taifex.com.tw": 1.5,
                      "home.treasury.gov": 1.5, "cdn.cboe.com": 1.5, "data.sec.gov": 0.25,
                      # www.sec.gov 與 data.sec.gov 同屬 SEC Fair Access（上限 10 req/s）；Nasdaq 指數站個人低頻 1.5 秒一次
                      "www.sec.gov": 0.25, "indexes.nasdaqomx.com": 1.5, "en.wikipedia.org": 1.0,
@@ -90,29 +91,35 @@ class PublicDataError(Exception):
 
 # ── HTTP：白名單、節流、快取 ──────────────────────────────────────────
 
+def relaxed_ssl_ctx(*, legacy_server_connect: bool = False) -> ssl.SSLContext:
+    """建立統一的台灣官方公開端點相容 TLS Context（憑證鏈與主機名驗證 100% 維持開啟）。
+
+    TWSE/TPEx/TAIFEX 憑證常缺 Subject Key Identifier，Python 3.13+ 預設 X509 嚴格模式會拒絕；
+    OpenSSL 3.5+ 預設 SECLEVEL=2 拒絕 mopsov.twse.com.tw 的 TLSv1.2 靜態 RSA，
+    且舊式 HTTP/1.1 Connection: close 未送 TLS close_notify 會觸發 UNEXPECTED_EOF。
+    OP_LEGACY_SERVER_CONNECT 僅在 legacy_server_connect=True（如 MOPS／電子書）啟用。
+    """
+    ctx = ssl.create_default_context()
+    ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    if legacy_server_connect:
+        ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0)
+    try:
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+    except ssl.SSLError:
+        pass
+    return ctx
+
+
 class PublicHttp:
     _last_request: dict[str, float] = {}
     _lock = threading.Lock()
 
     def __init__(self, cache_dir: Path = CACHE_DIR, opener=None):
         self.cache_dir = Path(cache_dir)
-        self.ctx = ssl.create_default_context()
-        # TWSE 憑證缺 Subject Key Identifier，Python 3.13+ 預設的 X509 嚴格模式會拒絕。
-        # OpenSSL 3.5+ 預設 SECLEVEL=2 拒絕 mopsov.twse.com.tw 的 TLSv1.2 靜態 RSA（AES256-GCM-SHA384），
-        # 且舊式 HTTP/1.1 Connection: close 未送 TLS close_notify 會觸發 UNEXPECTED_EOF。
-        # 以下僅放寬嚴格擴充、允許 TLS 1.2 RSA cipher 與忽略無 close_notify 斷線；憑證鏈與主機名驗證 100% 維持開啟。
-        self.ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
-        self.ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+        self.ctx = relaxed_ssl_ctx(legacy_server_connect=False)
         # OP_LEGACY_SERVER_CONNECT 僅套用於 MOPS／電子書專屬 TLS context，其餘公開主機（TWSE/TPEx/SEC/Nasdaq）維持完整 RFC 5746 保護
-        self._mops_ctx = ssl.create_default_context()
-        self._mops_ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
-        self._mops_ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
-        self._mops_ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0)
-        for _c in (self.ctx, self._mops_ctx):
-            try:
-                _c.set_ciphers("DEFAULT:@SECLEVEL=1")
-            except ssl.SSLError:
-                pass
+        self._mops_ctx = relaxed_ssl_ctx(legacy_server_connect=True)
         self._custom_opener = opener is not None
         self._mops_via_curl = False
         self._urlopen = opener or urllib.request.urlopen

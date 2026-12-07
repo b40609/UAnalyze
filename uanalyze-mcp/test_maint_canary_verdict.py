@@ -437,10 +437,10 @@ class TestMaintCanaryAndTradeVerdict(unittest.TestCase):
                     pd_mod.PublicHttp._schannel_curl_read("https://mopsov.twse.com.tw/mops/web/ajax_t100sb02_1", None)
 
     def test_04_contract_canary_positive_mutation_and_live_spec_alignment(self) -> None:
-        """S-UA-1＋P2-6：公開端點金絲雀 7 組離線自檢、防假綠燈，以及 run_live_canary 7 組生產真實網址對齊驗證。"""
+        """S-UA-1＋P2-6：公開端點金絲雀 12 組離線自檢、防假綠燈，以及 run_live_canary 12 組生產真實網址對齊驗證。"""
         rep = contract_canary.run_offline_canary()
         self.assertTrue(rep["ok"], rep["failures"])
-        self.assertEqual(rep["passed"], 7)
+        self.assertEqual(rep["passed"], 12)
 
         orig = contract_canary.OFFLINE_FIXTURES["twse_fmtqik"]
         with mock.patch.dict(contract_canary.OFFLINE_FIXTURES, {"twse_fmtqik": (orig[0], orig[1], orig[1])}):
@@ -448,7 +448,7 @@ class TestMaintCanaryAndTradeVerdict(unittest.TestCase):
             self.assertFalse(bad_rep["ok"])
             self.assertTrue(any("未被攔截" in f for f in bad_rep["failures"]))
 
-        # P2-6：以假 PublicHttp 驗證 run_live_canary 涵蓋全部 7 組且網址與生產端點一致（不連外網）
+        # P2-6：以假 PublicHttp 驗證 run_live_canary 涵蓋全部 12 組且網址與生產端點一致（不連外網）
         seen_live_urls: list[str] = []
 
         class _FakeLiveHttp:
@@ -468,12 +468,22 @@ class TestMaintCanaryAndTradeVerdict(unittest.TestCase):
                     return contract_canary.OFFLINE_FIXTURES["nasdaq_index"][1], {"url": url}
                 if "master.gz" in url:
                     return gzip.compress(contract_canary.OFFLINE_FIXTURES["sec_edgar_master"][1]), {"url": url}
+                if "DailyMarketReportOpt" in url:
+                    return contract_canary.OFFLINE_FIXTURES["taifex_opt_daily"][1], {"url": url}
+                if "log2data" in url:
+                    return contract_canary.OFFLINE_FIXTURES["taifex_twvix"][1], {"url": url}
+                if "BFI82U" in url:
+                    return contract_canary.OFFLINE_FIXTURES["twse_bfi82u"][1], {"url": url}
+                if "/announcement/punish" in url:
+                    return contract_canary.OFFLINE_FIXTURES["twse_punish"][1], {"url": url}
+                if "tpex_disposal_information" in url:
+                    return contract_canary.OFFLINE_FIXTURES["tpex_disposal"][1], {"url": url}
                 raise AssertionError(f"未知的 live canary URL: {url}")
 
         live_rep = contract_canary.run_live_canary(http=_FakeLiveHttp(), today=dt.date(2026, 12, 2))
         self.assertTrue(live_rep["ok"], live_rep["failures"])
-        self.assertEqual(live_rep["total"], 7)
-        self.assertEqual(live_rep["passed"], 7)
+        self.assertEqual(live_rep["total"], 12)
+        self.assertEqual(live_rep["passed"], 12)
         self.assertTrue(any("/afterTrading/dailyQuotes" in u for u in seen_live_urls))
         ebook_urls = [u for u in seen_live_urls if "t57sb01" in u]
         self.assertEqual(len(ebook_urls), 1)

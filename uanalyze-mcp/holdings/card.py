@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import sqlite3
 import statistics
 import sys
 from pathlib import Path
@@ -1124,6 +1125,30 @@ def build_card(
     c["football"] = valuation_football_field(c, store, m)
     c["sensitivity"] = dcf_sensitivity(c)
     c["kill_switches"] = kill_switches(c, m)
+    # 台股免費微結構摘要（分點交易性格預警 ＋ 處置／注意累計狀態，純讀本機 DB 零連網）
+    micro: dict = {}
+    if isinstance(m, dict) and m.get("branch_style"):
+        bs = m["branch_style"]
+        micro["branch_style"] = {
+            "date": bs.get("date"),
+            "overnight_buy_pct": bs.get("overnight_buy_pct"),
+            "overnight_vol_ratio_pct": bs.get("overnight_vol_ratio_pct"),
+            "position_buy_pct": bs.get("position_buy_pct"),
+            "retail_buy_pct": bs.get("retail_buy_pct"),
+            "hedging_buy_pct": bs.get("hedging_buy_pct"),
+            "overnight_brokers": bs.get("overnight_brokers") or [],
+            "alerts": bs.get("alerts") or [],
+        }
+    try:
+        from .deep_events import query_governance_and_events
+        gov_c = query_governance_and_events(store, code=code)
+        if gov_c.get("disposition_flag_code") and gov_c.get("disposition_flag_code") != "normal":
+            micro["disposition_flag_code"] = gov_c["disposition_flag_code"]
+            micro["disposition_status"] = gov_c.get("disposition_status")
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as err:
+        _ = err
+    if micro:
+        c["microstructure"] = micro
     c["plain"] = plain_view(c, m)
     comp = evaluate_card_completeness(c, m)
     c["completeness"] = comp
@@ -1596,6 +1621,21 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
             for k in ks:
                 tag = "【已觸發】" if k["hit"] else "【未觸發】"
                 L.append(f"- {tag} **{k['name']}**：{k['rule']}（現況：{k['current']}）")
+    micro = c.get("microstructure") or {}
+    if micro:
+        m_lines: list[str] = []
+        if micro.get("disposition_status"):
+            m_lines.append(f"- **處置／注意狀態**：**{micro['disposition_status']}**")
+        bs = micro.get("branch_style") or {}
+        if bs.get("alerts"):
+            m_lines.append(
+                f"- **分點性格佔比（{bs.get('date') or '—'} 買超前 15 大）**：隔日沖 `{bs.get('overnight_buy_pct', 0)}%`｜"
+                f"波段 `{bs.get('position_buy_pct', 0)}%`｜散戶 `{bs.get('retail_buy_pct', 0)}%`｜避險造市 `{bs.get('hedging_buy_pct', 0)}%`"
+            )
+            for al_txt in bs["alerts"][:3]:
+                m_lines.append(f"  - {al_txt}")
+        if m_lines:
+            L += ["", "**台股微結構風險提醒（分點性格／處置注意）**"] + m_lines
     L += ["", disclaimer]
     return "\n".join(L)
 

@@ -106,7 +106,7 @@ const TOOLS = [
   },
   {
     name: "uanalyze_key_branches",
-    description: "（新版主力）查詢個股權證小哥量化關鍵分點、隔日沖分點、買賣均價、20 日擇時能力與 1 日／20 日籌碼集中度",
+    description: "（新版主力）查詢個股權證小哥量化關鍵分點、122 家台灣分點性格標籤庫與隔日沖倒貨預警、買賣均價、20 日擇時能力與 1 日／20 日籌碼集中度",
     inputSchema: {
       type: "object",
       properties: {
@@ -319,7 +319,7 @@ const TOOLS = [
   },
   {
     name: "uanalyze_market_regime",
-    description: "（4.0 核心 Step 0）五維全景市場體制感知雷達：整合國發會景氣燈號與領先÷落後比、美債10Y/2Y與匯率、TAIEX/TPEx回撤與 Jump Model 防假切換體制、除權息還原全市場寬度分、融資維持率/外資期貨/PCR/CBOE VIX、台股財報日曆狀態機與 30+ 產業 RRG 輪動熱圖",
+    description: "（4.0/6.2 核心 Step 0）五維全景市場體制感知雷達：整合國發會景氣燈號、美債與匯率、TAIEX/TPEx回撤與 Jump Model、除權息還原寬度、融資維持率/外資期貨/PCR/TXO造市商GEX與Zero Gamma/TWVIX/自營商雙軌(自行vs避險)Z-Score/CBOE VIX、財報日曆狀態機與 30+ 產業 RRG 輪動熱圖",
     inputSchema: {
       type: "object",
       properties: {
@@ -429,7 +429,7 @@ const TOOLS = [
   },
   {
     name: "uanalyze_governance_events",
-    description: "（5.5 B2 治理與公司行事曆）全市場或單股董監高質押警戒、每日內部人事前轉讓申報、未來 30 日上市櫃法說會行事曆（含簡報檔名）與除權除息預告表",
+    description: "（5.5/6.2 治理、處置股與公司行事曆）全市場或單股董監高質押警戒、處置有價證券分盤交易與注意股累計警戒、每日內部人事前轉讓申報、未來 30 日上市櫃法說會行事曆與除權除息預告表",
     inputSchema: {
       type: "object",
       properties: {

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -145,6 +146,22 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
                                 "cum_yoy": round(r["cum_yoy"] or 0, 1), "industry": r["industry"], "src": r["src"],
                                 "new": seen is not None and seen != r["date"]}
                 state["revenue"][h.code] = r["date"]
+            try:
+                from .deep_events import query_governance_and_events
+                gov_h = query_governance_and_events(store, code=h.code, today=today)
+                fc = gov_h.get("disposition_flag_code")
+                if fc and fc != "normal":
+                    evs_d = (gov_h.get("dispositions") or {}).get(fc) or gov_h.get("attention_events") or []
+                    first_ev = evs_d[0] if evs_d else {}
+                    m["disposition"] = {
+                        "flag_code": fc,
+                        "status": gov_h.get("disposition_status"),
+                        "date": first_ev.get("start_date") or first_ev.get("event_date") or today.isoformat(),
+                        "src": first_ev.get("src") or "TWSE/TPEx OpenAPI",
+                    }
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as err:
+                # 舊版最小測試資料庫若缺 corporate_events 表時不阻擋總表組裝
+                _ = err
         close = (m.get("close") or {}).get("v")
         m.update(ua_metrics(ua_now.get(h.code), ua_prev.get(h.code), close, today))
         card = None
@@ -312,7 +329,7 @@ def main(argv=None) -> int:
         from .workbench import build_research_workbench
         out_r = build_research_workbench()
         print(f"已同步更新 5.0 免持股全市場研究工作檯：{out_r}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f"5.0 研究工作檯更新失敗：{e}")
         hard.append(f"research.html 更新失敗：{e}")
     if hard:

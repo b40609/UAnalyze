@@ -1,0 +1,1561 @@
+{
+  "version": "1.1",
+  "source": "分點交易模式整理表（經台股市場文獻、CMoney 與真實籌碼機制驗證增補）",
+  "patterns_definition": {
+    "當沖": "日內平倉不留倉，追求當日波動價差；買賣前列多為當沖時盤中震盪加劇且籌碼留存率低",
+    "隔日沖": "尾盤拉抬或鎖漲停，次日開盤衝高大舉倒貨；買超主力為隔日沖時次日早盤面臨獲利了結賣壓",
+    "短線": "持股約 1~5 天，動能操作，拉高即分批了結",
+    "波段": "中長線部位佈局，持股週期數週至數月，具籌碼鎖碼效果與趨勢支撐力",
+    "散戶": "散戶集散地／散戶大本營（如國泰-敦南），散戶追高大買常為反向過熱訊號，大賣為籌碼沉澱",
+    "避險造市": "權證或衍生品造市商（如港商麥格理），進出多屬認購售權證之現貨 Delta 動態被動避險，非主動方向性買賣"
+  },
+  "tier_definition": {
+    "核心指標級": "市場公認傳奇主力大戶（如土城永寧、凱基松山、富邦建國、虎尾幫、國泰敦南散戶集散地），辨識度高、行為慣性強烈",
+    "統計歸納級": "各區域熱門分點，特定期間統計顯示隔日沖/短線/波段佔比較高",
+    "巨型混合級": "大型旗艦總公司或外資席位，涵蓋量化高頻、假外資借道、自營商與散戶多桌並存",
+    "特殊功能級": "非主動方向性買賣席位，如權證龍頭造市商（港商麥格理）之 Delta 被動避險盤"
+  },
+  "brokers": [
+    {
+      "name": "國泰-敦南",
+      "patterns": [
+        "散戶"
+      ],
+      "aliases": [
+        "國泰綜合-敦南",
+        "國泰證券-敦南",
+        "國泰敦南"
+      ],
+      "description": "知名散戶集散地／散戶大本營，大買多為散戶追高上車、大賣為恐慌殺跌，具散戶籌碼反指標意義",
+      "tier": "核心指標級",
+      "market_feature": "全台數位/線上開戶預設大本營（代號 8888），散戶大軍高檔追高、殺低特性顯著",
+      "tactical_note": "買超大增常為散戶集體追高反指標；若大賣且波段主力反向承接，則為籌碼沉澱停損轉折訊號"
+    },
+    {
+      "name": "美林",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [
+        "美商美林",
+        "美林證券"
+      ],
+      "description": "外資當沖主力，高頻量化日內雙向沖銷",
+      "tier": "巨型混合級",
+      "market_feature": "美林證券（BofA），台股著名外資隔日沖與本土假外資洗產地常客",
+      "tactical_note": "常利用外資招牌吸引散戶跟單，次日早盤開高反向倒貨，勿盲目迷信外資大買"
+    },
+    {
+      "name": "亞東",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [
+        "亞東證券"
+      ],
+      "description": "本土券商當沖熱門席位",
+      "tier": "統計歸納級",
+      "market_feature": "本土券商當沖熱門席位",
+      "tactical_note": "盤中雙向沖銷不留倉，震盪大但籌碼無鎖碼意願"
+    },
+    {
+      "name": "元大-中壢",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [],
+      "description": "本土日內當沖活躍分點",
+      "tier": "統計歸納級",
+      "market_feature": "本土日內當沖活躍分點",
+      "tactical_note": "盤中雙向沖銷不留倉，震盪大但籌碼無鎖碼意願"
+    },
+    {
+      "name": "永全-八德",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [
+        "永全證券-八德",
+        "永全八德"
+      ],
+      "description": "桃園八德在地當沖活躍分點",
+      "tier": "統計歸納級",
+      "market_feature": "桃園八德在地當沖活躍分點",
+      "tactical_note": "盤中雙向沖銷不留倉，震盪大但籌碼無鎖碼意願"
+    },
+    {
+      "name": "兆豐-南門",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [],
+      "description": "台北南門當沖活躍分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北南門當沖活躍分點",
+      "tactical_note": "盤中雙向沖銷不留倉，震盪大但籌碼無鎖碼意願"
+    },
+    {
+      "name": "凱基-大里",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [],
+      "description": "台中大里當沖活躍席位",
+      "tier": "統計歸納級",
+      "market_feature": "台中大里當沖活躍席位",
+      "tactical_note": "盤中雙向沖銷不留倉，震盪大但籌碼無鎖碼意願"
+    },
+    {
+      "name": "凱基-員林",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [],
+      "description": "彰化員林當沖大戶分點",
+      "tier": "統計歸納級",
+      "market_feature": "彰化員林當沖大戶分點",
+      "tactical_note": "盤中雙向沖銷不留倉，震盪大但籌碼無鎖碼意願"
+    },
+    {
+      "name": "凱基-站前",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [],
+      "description": "彰化站前當沖活躍分點",
+      "tier": "統計歸納級",
+      "market_feature": "彰化站前當沖活躍分點",
+      "tactical_note": "盤中雙向沖銷不留倉，震盪大但籌碼無鎖碼意願"
+    },
+    {
+      "name": "華南-中正",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [
+        "華南永昌-中正"
+      ],
+      "description": "台北中正當沖活躍分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北中正當沖活躍分點",
+      "tactical_note": "盤中雙向沖銷不留倉，震盪大但籌碼無鎖碼意願"
+    },
+    {
+      "name": "聯邦-富強",
+      "patterns": [
+        "當沖"
+      ],
+      "aliases": [
+        "聯邦證券-富強",
+        "聯邦富強"
+      ],
+      "description": "台南富強當沖主力分點",
+      "tier": "統計歸納級",
+      "market_feature": "台南富強當沖主力分點",
+      "tactical_note": "盤中雙向沖銷不留倉，震盪大但籌碼無鎖碼意願"
+    },
+    {
+      "name": "凱基-台北",
+      "patterns": [
+        "當沖",
+        "隔日沖"
+      ],
+      "aliases": [
+        "凱基台北"
+      ],
+      "description": "市場最著名超級主力分點，兼具日內當沖與隔日沖鎖漲停實力",
+      "tier": "核心指標級",
+      "market_feature": "全台規模最龐大的超級主力分點之一，兼具百億級當沖、隔日沖與波段實戶",
+      "tactical_note": "買賣超動向對當日盤勢與次日開盤皆具強大牽引力，需搭配連續買賣超檢視"
+    },
+    {
+      "name": "凱基-屏東",
+      "patterns": [
+        "當沖",
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "屏東在地短線與隔日沖主力席位",
+      "tier": "統計歸納級",
+      "market_feature": "屏東在地短線與隔日沖主力席位",
+      "tactical_note": "日內當沖熱絡兼具隔日沖鎖定，次日早盤防範衝高倒貨"
+    },
+    {
+      "name": "富邦-嘉義",
+      "patterns": [
+        "當沖",
+        "隔日沖"
+      ],
+      "aliases": [
+        "富邦嘉義"
+      ],
+      "description": "嘉義在地實質主力，擅長當沖與隔日沖快打",
+      "tier": "核心指標級",
+      "market_feature": "嘉義幫主力大本營，擅長極速當沖與隔日沖快打",
+      "tactical_note": "盤中點火兇悍但留倉時間短，買超第一大時隔日易有賣壓"
+    },
+    {
+      "name": "美商高盛",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "高盛證券",
+        "高盛"
+      ],
+      "description": "外資隔日沖量化主力，常大買鎖定隔日開高倒貨",
+      "tier": "巨型混合級",
+      "market_feature": "外資量化高頻對沖基金與大型隔日沖席位，亦有假外資借道下單",
+      "tactical_note": "大買多鎖定隔日開高倒貨，或現貨買超同時以期貨放空對沖，需防開高倒貨"
+    },
+    {
+      "name": "元大-土城永寧",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "元大土城永寧"
+      ],
+      "description": "知名土城幫超級隔日沖大戶，常尾盤大單鎖漲停、次日開盤直接倒貨",
+      "tier": "核心指標級",
+      "market_feature": "知名土城幫永寧哥大本營，超級隔日沖大戶，常尾盤大單鎖漲停",
+      "tactical_note": "次日開盤慣性開高全數摜出倒貨，散戶切忌在開盤盲目追高，防開高走低長上影線"
+    },
+    {
+      "name": "元大-太平",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台中太平隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台中太平隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "元大-成功",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台南成功隔日沖主力",
+      "tier": "統計歸納級",
+      "market_feature": "台南成功隔日沖主力",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "元大-竹科",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "新竹科學園區隔日沖熱門席位",
+      "tier": "統計歸納級",
+      "market_feature": "新竹科學園區隔日沖熱門席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "元大-虎尾",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "元大虎尾"
+      ],
+      "description": "虎尾幫成員，標準隔日沖作息",
+      "tier": "核心指標級",
+      "market_feature": "虎尾幫鼻祖分點，隔日沖操作開枝散葉的核心席位",
+      "tactical_note": "標準尾盤急拉鎖漲停、次日早盤全數倒貨獲利模式"
+    },
+    {
+      "name": "元大-鹿港",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "彰化鹿港隔日沖主力分點",
+      "tier": "統計歸納級",
+      "market_feature": "彰化鹿港隔日沖主力分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "元大-新竹",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "新竹隔日沖熱門分點",
+      "tier": "統計歸納級",
+      "market_feature": "新竹隔日沖熱門分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "元大-彰化",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "彰化隔日沖活躍席位",
+      "tier": "統計歸納級",
+      "market_feature": "彰化隔日沖活躍席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "日盛-忠孝",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "日盛忠孝",
+        "富邦-忠孝",
+        "富邦忠孝"
+      ],
+      "description": "台北忠孝隔日沖分點（原日盛體系）",
+      "market_feature": "原日盛體系隔日沖主力席位（註：日盛證券已於 2023 年正式併入富邦證券）",
+      "tactical_note": "短線隔日沖操作，開高防獲利了結",
+      "tier": "統計歸納級"
+    },
+    {
+      "name": "永豐金-虎尾",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "永豐金虎尾"
+      ],
+      "description": "虎尾幫成員，隔日沖慣犯",
+      "tier": "核心指標級",
+      "market_feature": "虎尾幫成員，標準隔日沖作息",
+      "tactical_note": "尾盤急拉次日出脫，謹防追高接盤"
+    },
+    {
+      "name": "永豐金-桃園",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "桃園隔日沖熱門席位",
+      "tier": "統計歸納級",
+      "market_feature": "桃園隔日沖熱門席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "兆豐-中港",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "兆豐-台中港",
+        "兆豐中港"
+      ],
+      "description": "台中港隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台中港隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "兆豐-北高雄",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "高雄隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "高雄隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "兆豐-虎尾",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "兆豐虎尾"
+      ],
+      "description": "虎尾幫成員，隔日沖主力",
+      "tier": "核心指標級",
+      "market_feature": "虎尾幫成員，隔日沖席位",
+      "tactical_note": "隔日開高賣壓重"
+    },
+    {
+      "name": "凱基-松山",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "凱基松山"
+      ],
+      "description": "知名松山哥隔日沖大本營，擅長鎖強勢股次日倒貨",
+      "tier": "核心指標級",
+      "market_feature": "知名松山哥據點，新一代短線常勝軍，專做強勢突破點火與隔日沖",
+      "tactical_note": "買超佔比高時次日早盤獲利賣壓沉重，進出極其果斷兇悍"
+    },
+    {
+      "name": "國票-敦北法人",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "國票-敦北",
+        "國票敦北法人"
+      ],
+      "description": "法人與大戶隔日沖席位",
+      "tier": "統計歸納級",
+      "market_feature": "法人與大戶隔日沖席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-建邦",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台北隔日沖活躍分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北隔日沖活躍分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-虎尾",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "凱基虎尾"
+      ],
+      "description": "虎尾幫成員，隔日沖主力",
+      "tier": "核心指標級",
+      "market_feature": "虎尾幫代表席位，隔日沖主力聚落",
+      "tactical_note": "若在漲停板大量買超，次日早盤開高倒貨機率極高"
+    },
+    {
+      "name": "統一-士林",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "統一士林"
+      ],
+      "description": "台北士林短線隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北士林短線隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "群益金鼎-大安",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "群益-大安",
+        "群益大安"
+      ],
+      "description": "台北大安隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北大安隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "中國信託-忠孝",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "中信-忠孝",
+        "中信忠孝"
+      ],
+      "description": "台北忠孝隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北忠孝隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-城中",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台北城中隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北城中隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "兆豐-南京",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台北南京隔日沖席位",
+      "tier": "統計歸納級",
+      "market_feature": "台北南京隔日沖席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-士林",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台北士林隔日沖主力",
+      "tier": "統計歸納級",
+      "market_feature": "台北士林隔日沖主力",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-板橋",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "新北板橋隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新北板橋隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-台中",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "富邦台中"
+      ],
+      "description": "台中隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台中隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-台南",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台南隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台南隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-虎尾",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "富邦虎尾"
+      ],
+      "description": "虎尾幫成員，隔日沖主力",
+      "tier": "核心指標級",
+      "market_feature": "虎尾幫成員，隔日沖主力慣犯",
+      "tactical_note": "次日早盤衝高倒貨機率高，不宜盲目跟單追價"
+    },
+    {
+      "name": "統一-仁愛",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台北仁愛隔日沖席位",
+      "tier": "統計歸納級",
+      "market_feature": "台北仁愛隔日沖席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "統一-松江",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台北松江隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北松江隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "統一-南京",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台北南京隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北南京隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "華南-竹北",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "華南永昌-竹北"
+      ],
+      "description": "新竹竹北科技熱錢隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新竹竹北科技熱錢隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "華南-長虹",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "華南永昌-長虹"
+      ],
+      "description": "台北長虹隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北長虹隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "華南-嘉義",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "華南永昌-嘉義"
+      ],
+      "description": "嘉義在地隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "嘉義在地隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "群益-內湖",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "群益金鼎-內湖"
+      ],
+      "description": "台北內湖隔日沖主力分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北內湖隔日沖主力分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "群益-海山",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "群益金鼎-海山"
+      ],
+      "description": "新北海山隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新北海山隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "群益-館前",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "群益金鼎-館前"
+      ],
+      "description": "台北館前隔日沖席位",
+      "tier": "統計歸納級",
+      "market_feature": "台北館前隔日沖席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "統一-桃園",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "桃園隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "桃園隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "統一-高雄",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "高雄隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "高雄隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "統一-新莊",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "新北新莊隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新北新莊隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "統一-台中",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台中隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台中隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "統一-屏東",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "屏東隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "屏東隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-仁愛",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台北仁愛隔日沖席位",
+      "tier": "統計歸納級",
+      "market_feature": "台北仁愛隔日沖席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-信義",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台北信義隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北信義隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-西屯",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台中西屯隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台中西屯隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-板橋",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "新北板橋隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新北板橋隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-新莊",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "新北新莊隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新北新莊隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-新店",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "新北新店隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新北新店隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-竹北",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "新竹竹北隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新竹竹北隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-南崁",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "桃園南崁隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "桃園南崁隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-台南",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台南隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台南隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-高雄",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "高雄隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "高雄隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "兆豐-台中",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台中隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "台中隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "兆豐-新竹",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "新竹隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新竹隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "兆豐-鳳山",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "高雄鳳山隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "高雄鳳山隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "群益-敦南",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "群益金鼎-敦南"
+      ],
+      "description": "台北敦南隔日沖席位",
+      "tier": "統計歸納級",
+      "market_feature": "台北敦南隔日沖席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "群益-高雄",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "群益金鼎-高雄",
+        "群益金鼎-北高雄"
+      ],
+      "description": "高雄隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "高雄隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "永豐金-板橋",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "永豐金-板橋(停)"
+      ],
+      "description": "新北板橋隔日沖分點",
+      "tier": "統計歸納級",
+      "market_feature": "新北板橋隔日沖分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "日盛-台中",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [
+        "日盛台中",
+        "富邦-台中",
+        "富邦台中"
+      ],
+      "description": "台中隔日沖分點（原日盛體系）",
+      "market_feature": "原日盛體系台中隔日沖分點（註：日盛證券已於 2023 年正式併入富邦證券）",
+      "tactical_note": "隔日沖快速進出，留意開高倒貨",
+      "tier": "統計歸納級"
+    },
+    {
+      "name": "元大-台中",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "台中隔日沖活躍分點",
+      "tier": "統計歸納級",
+      "market_feature": "台中隔日沖活躍分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "元大-高雄",
+      "patterns": [
+        "隔日沖"
+      ],
+      "aliases": [],
+      "description": "高雄隔日沖活躍分點",
+      "tier": "統計歸納級",
+      "market_feature": "高雄隔日沖活躍分點",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "凱基-市政",
+      "patterns": [
+        "隔日沖",
+        "短線"
+      ],
+      "aliases": [],
+      "description": "台中七期市政短線與隔日沖主力席位",
+      "tier": "統計歸納級",
+      "market_feature": "台中七期市政短線與隔日沖主力席位",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "富邦-建國",
+      "patterns": [
+        "隔日沖",
+        "短線"
+      ],
+      "aliases": [
+        "富邦建國"
+      ],
+      "description": "知名建國哥大本營，以極速隔日沖與短線快打著稱",
+      "tier": "核心指標級",
+      "market_feature": "建國哥大本營，老牌隔日沖霸主，專打高人氣中小型題材股",
+      "tactical_note": "隔日開盤迅速尋求獲利了結，注意衝高倒貨風險"
+    },
+    {
+      "name": "兆豐-復興",
+      "patterns": [
+        "隔日沖",
+        "波段"
+      ],
+      "aliases": [],
+      "description": "台北復興大戶席位，兼具隔日沖與特定題材波段拉抬",
+      "tier": "統計歸納級",
+      "market_feature": "台北復興大戶席位，兼具隔日沖與特定題材波段拉抬",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "港商野村",
+      "patterns": [
+        "隔日沖",
+        "波段"
+      ],
+      "aliases": [
+        "野村證券",
+        "野村"
+      ],
+      "description": "外資席位，兼具隔日沖量化與特定權值股波段進出",
+      "tier": "統計歸納級",
+      "market_feature": "外資席位，兼具隔日沖量化與特定權值股波段進出",
+      "tactical_note": "常於尾盤拉抬次日早盤出脫，避免開盤盲目追高"
+    },
+    {
+      "name": "玉山",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [
+        "玉山證券",
+        "玉山總公司"
+      ],
+      "description": "本土券商短線進出熱絡",
+      "tier": "統計歸納級",
+      "market_feature": "本土券商短線進出熱絡",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "康和",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [
+        "康和證券",
+        "康和總公司"
+      ],
+      "description": "本土短線主力與自營席位",
+      "tier": "統計歸納級",
+      "market_feature": "本土短線主力與自營席位",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "台企銀-嘉義",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [
+        "臺灣企銀-嘉義"
+      ],
+      "description": "嘉義在地短線大戶分點",
+      "tier": "統計歸納級",
+      "market_feature": "嘉義在地短線大戶分點",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "台新-台中",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [],
+      "description": "台中短線活躍分點",
+      "tier": "統計歸納級",
+      "market_feature": "台中短線活躍分點",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "台新-建北",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [],
+      "description": "台北建北短線分點",
+      "tier": "統計歸納級",
+      "market_feature": "台北建北短線分點",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "玉山-台南",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [],
+      "description": "台南短線大戶分點",
+      "tier": "統計歸納級",
+      "market_feature": "台南短線大戶分點",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "兆豐-大安",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [],
+      "description": "台北大安短線主力席位",
+      "tier": "統計歸納級",
+      "market_feature": "台北大安短線主力席位",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "合庫-台中",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [],
+      "description": "台中短線大戶席位",
+      "tier": "統計歸納級",
+      "market_feature": "台中短線大戶席位",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "國泰-博愛",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [],
+      "description": "高雄博愛短線主力分點",
+      "tier": "統計歸納級",
+      "market_feature": "高雄博愛短線主力分點",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "凱基-桃園",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [],
+      "description": "桃園短線大戶席位",
+      "tier": "統計歸納級",
+      "market_feature": "桃園短線大戶席位",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "富邦-員林",
+      "patterns": [
+        "短線"
+      ],
+      "aliases": [],
+      "description": "彰化員林短線主力分點",
+      "tier": "統計歸納級",
+      "market_feature": "彰化員林短線主力分點",
+      "tactical_note": "持股 1~5 天，拉高遇壓即了結，不宜長抱"
+    },
+    {
+      "name": "統一-敦南",
+      "patterns": [
+        "短線",
+        "波段"
+      ],
+      "aliases": [
+        "統一敦南"
+      ],
+      "description": "台北敦南知名主力分點，兼具短線動能與波段認養實力",
+      "tier": "統計歸納級",
+      "market_feature": "台北敦南知名主力分點，兼具短線動能與波段認養實力",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "兆豐-忠孝",
+      "patterns": [
+        "短線",
+        "波段"
+      ],
+      "aliases": [
+        "兆豐忠孝"
+      ],
+      "description": "台北忠孝大戶席位，短線與波段操作兼備",
+      "tier": "統計歸納級",
+      "market_feature": "台北忠孝大戶席位，短線與波段操作兼備",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "國票-長城",
+      "patterns": [
+        "短線",
+        "波段"
+      ],
+      "aliases": [
+        "國票長城"
+      ],
+      "description": "南部知名長城大戶主力，擅長短線波段操作",
+      "tier": "統計歸納級",
+      "market_feature": "南部知名長城大戶主力，擅長短線波段操作",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "台新-高雄",
+      "patterns": [
+        "短線",
+        "波段"
+      ],
+      "aliases": [],
+      "description": "高雄在地大戶席位，短線與波段並進",
+      "tier": "統計歸納級",
+      "market_feature": "高雄在地大戶席位，短線與波段並進",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "台灣匯立",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "匯立證券",
+        "匯立"
+      ],
+      "description": "外資波段主力席位，重視基本面中長線佈局",
+      "tier": "統計歸納級",
+      "market_feature": "外資波段主力席位，重視基本面中長線佈局",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "台灣摩根",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "台灣摩根士丹利",
+        "摩根士丹利",
+        "大摩"
+      ],
+      "description": "外資巨頭摩根士丹利，波段趨勢操作的重要指標",
+      "tier": "核心指標級",
+      "market_feature": "摩根士丹利（大摩），國際機構長線資金主要指標席位",
+      "tactical_note": "進出具高度延續性，為判斷外資真波段買盤的關鍵依據"
+    },
+    {
+      "name": "瑞士信貸",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "瑞信證券",
+        "瑞信",
+        "瑞士信貸(停)"
+      ],
+      "description": "外資機構法人席位，中長線部位進出",
+      "market_feature": "外資機構法人席位（註：2023 年已被瑞銀集團收購整併）",
+      "tactical_note": "中長線法人部位，歷史資料多為波段進出",
+      "tier": "巨型混合級"
+    },
+    {
+      "name": "宏遠",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "宏遠證券"
+      ],
+      "description": "本土自營與波段主力席位",
+      "tier": "統計歸納級",
+      "market_feature": "本土自營與波段主力席位",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "國泰綜合",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "國泰證券",
+        "國泰總公司"
+      ],
+      "description": "壽險集團與本土波段資金席位",
+      "tier": "統計歸納級",
+      "market_feature": "壽險集團與本土波段資金席位",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "華南永昌",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "華南永昌證券",
+        "華南永昌總公司"
+      ],
+      "description": "公股本土波段長線席位",
+      "tier": "統計歸納級",
+      "market_feature": "公股本土波段長線席位",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "福邦",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "福邦證券"
+      ],
+      "description": "承銷與本土波段主力券商",
+      "tier": "統計歸納級",
+      "market_feature": "承銷與本土波段主力券商",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "中國信託",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "中信證券",
+        "中國信託證券",
+        "中信總公司"
+      ],
+      "description": "民營金控法人與波段資金",
+      "tier": "統計歸納級",
+      "market_feature": "民營金控法人與波段資金",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "元大-敦化",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "元大敦化"
+      ],
+      "description": "台北敦化老牌大戶波段主力分點",
+      "tier": "核心指標級",
+      "market_feature": "台北敦化老牌大戶與政商實戶波段主力分點，資金體量龐大",
+      "tactical_note": "波段佈局具延續性，買超多代表中長線籌碼沉澱鎖定"
+    },
+    {
+      "name": "日盛-龍潭",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "富邦-龍潭",
+        "日盛龍潭",
+        "富邦龍潭"
+      ],
+      "description": "桃園龍潭波段特定人主力分點",
+      "market_feature": "桃園龍潭波段特定人主力分點（註：日盛證券已於 2023 年正式併入富邦證券）",
+      "tactical_note": "特定人波段佈局，進出具連續性",
+      "tier": "統計歸納級"
+    },
+    {
+      "name": "台企銀-桃園",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "臺灣企銀-桃園"
+      ],
+      "description": "桃園在地波段主力分點",
+      "tier": "統計歸納級",
+      "market_feature": "桃園在地波段主力分點",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "國票-和平",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [],
+      "description": "台北和平波段長線大戶席位",
+      "tier": "統計歸納級",
+      "market_feature": "台北和平波段長線大戶席位",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "凱基-大安",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "凱基大安"
+      ],
+      "description": "台北大安老牌長線主力波段分點",
+      "tier": "核心指標級",
+      "market_feature": "台北大安知名老牌波段主力與中實戶聚落，重視中長線基本面",
+      "tactical_note": "若連續多日買超鎖碼，均價成本可作為拉回時強支撐防守線"
+    },
+    {
+      "name": "凱基-中港",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [],
+      "description": "台中中港波段特定人主力席位",
+      "tier": "統計歸納級",
+      "market_feature": "台中中港波段特定人主力席位",
+      "tactical_note": "若連續多日買超，均價成本具支撐防守參考價值"
+    },
+    {
+      "name": "富邦-南屯",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "富邦南屯"
+      ],
+      "description": "台中南屯知名波段大戶席位，持股週期長、趨勢鎖碼",
+      "tier": "核心指標級",
+      "market_feature": "中部（台中）傳奇大戶本營，常在中南部飆股、傳產與轉機股起漲點波段吸籌",
+      "tactical_note": "持股週期長、趨勢鎖碼意願高，為極具參考價值的波段買盤"
+    },
+    {
+      "name": "摩根大通",
+      "patterns": [
+        "當沖",
+        "隔日沖",
+        "短線",
+        "波段"
+      ],
+      "aliases": [
+        "美商摩根大通",
+        "小摩",
+        "JPMorgan"
+      ],
+      "description": "美系外資巨頭，涵蓋量化高頻、隔日沖避險與長線基金",
+      "tier": "巨型混合級",
+      "market_feature": "美系外資巨頭，涵蓋國際長線基金、自營量化高頻與避險套利單",
+      "tactical_note": "多桌並存，需觀察是否連續買超；若單日突兀暴買，次日多半為隔日沖出貨"
+    },
+    {
+      "name": "新加坡瑞銀",
+      "patterns": [
+        "當沖",
+        "隔日沖",
+        "短線"
+      ],
+      "aliases": [
+        "新加坡商瑞銀",
+        "瑞銀",
+        "UBS"
+      ],
+      "description": "歐系外資巨頭，量化高頻當沖與隔日沖主要席位",
+      "tier": "巨型混合級",
+      "market_feature": "歐系外資巨頭，量化高頻當沖與隔日沖最活躍的外資席位之一",
+      "tactical_note": "單日買賣量極大，多屬程式量化單，次日開高容易迅速平倉"
+    },
+    {
+      "name": "元大",
+      "patterns": [
+        "當沖",
+        "隔日沖"
+      ],
+      "aliases": [
+        "元大證券",
+        "元大總公司"
+      ],
+      "description": "市占第一大券商總公司，各路當沖與隔日沖熱門匯集地",
+      "tier": "巨型混合級",
+      "market_feature": "全台市佔第一經紀商總公司，各路當沖大戶、隔日沖與長線資金匯集",
+      "tactical_note": "成交量極大，多空多頭混雜，需看佔比與連續性"
+    },
+    {
+      "name": "元富",
+      "patterns": [
+        "當沖",
+        "隔日沖",
+        "波段"
+      ],
+      "aliases": [
+        "元富證券",
+        "元富總公司"
+      ],
+      "description": "大型本土券商，自營與短長線客群廣泛",
+      "tier": "巨型混合級",
+      "market_feature": "大型本土券商總部，自營部與多元客群短長線並存",
+      "tactical_note": "需視個股性質判斷，題材股偏短沖，大型股偏波段"
+    },
+    {
+      "name": "台新",
+      "patterns": [
+        "當沖",
+        "波段"
+      ],
+      "aliases": [
+        "台新證券",
+        "台新總公司"
+      ],
+      "description": "大型券商總部，當沖與波段多元客群",
+      "tier": "巨型混合級",
+      "market_feature": "大型券商總部，當沖與自營波段兼備",
+      "tactical_note": "多重風格並存"
+    },
+    {
+      "name": "新光",
+      "patterns": [
+        "當沖",
+        "波段"
+      ],
+      "aliases": [
+        "新光證券",
+        "新光總公司"
+      ],
+      "description": "本土券商總部，當沖熱門兼具自營波段",
+      "tier": "巨型混合級",
+      "market_feature": "本土券商總部，當沖熱門兼具自營波段",
+      "tactical_note": "散戶與大戶短長線兼具"
+    },
+    {
+      "name": "群益",
+      "patterns": [
+        "當沖",
+        "波段"
+      ],
+      "aliases": [
+        "群益金鼎",
+        "群益證券",
+        "群益總公司"
+      ],
+      "description": "本土老牌大券商，當沖與自營波段部位活躍",
+      "tier": "巨型混合級",
+      "market_feature": "本土老牌券商總部，當沖熱門且自營波段活躍",
+      "tactical_note": "短線與波段兼具"
+    },
+    {
+      "name": "富邦",
+      "patterns": [
+        "波段"
+      ],
+      "aliases": [
+        "富邦證券",
+        "富邦總公司"
+      ],
+      "description": "富邦金控券商總部，中長線法人與波段資金主力",
+      "tier": "巨型混合級",
+      "market_feature": "富邦金控券商總部，中長線壽險法人、波段資金與自營部主力",
+      "tactical_note": "長線部位穩定，若連續大買多代表集團或內資法人波段佈局"
+    },
+    {
+      "name": "港商麥格理",
+      "patterns": [
+        "避險造市"
+      ],
+      "aliases": [
+        "麥格理",
+        "麥格理證券",
+        "港商麥格理證券"
+      ],
+      "tier": "特殊功能級",
+      "market_feature": "台股最大權證發行造市商，進出主要為認購售權證之現貨 Delta 動態被動避險",
+      "tactical_note": "非主動方向性買賣，買超多因散戶追買認購權證而被迫買進現貨避險；一旦權證獲利了結或到期將反向拋售現貨，切勿誤當外資真波段買盤",
+      "description": "權證發行造市商被動避險席位，非基本面方向單"
+    },
+    {
+      "name": "康和-台中",
+      "patterns": [
+        "短線",
+        "隔日沖"
+      ],
+      "aliases": [
+        "康和台中"
+      ],
+      "tier": "統計歸納級",
+      "market_feature": "中部活躍極短線主力聚落，偏好熱門中小型題材股與強勢轉機股",
+      "tactical_note": "買超集中時次日早盤易有衝高結算賣壓，防範急拉後迅速反轉",
+      "description": "中部極短線與隔日沖主力席位"
+    },
+    {
+      "name": "元大-內湖",
+      "patterns": [
+        "隔日沖",
+        "短線"
+      ],
+      "aliases": [
+        "元大內湖"
+      ],
+      "tier": "統計歸納級",
+      "market_feature": "台北內湖科技園區熱錢與短線實戶分點，常參與強勢題材飆股短打",
+      "tactical_note": "短線進出節奏極快，連續買超少見，拉高後容易遇獲利賣壓",
+      "description": "內湖科技熱錢短線與隔日沖分點"
+    },
+    {
+      "name": "元大-館前",
+      "patterns": [
+        "隔日沖",
+        "短線"
+      ],
+      "aliases": [
+        "元大館前"
+      ],
+      "tier": "統計歸納級",
+      "market_feature": "台北站前老牌活躍主力分點，常參與鎖漲停或短線突破操作",
+      "tactical_note": "次日開高常伴隨部分結帳倒貨單，需觀察開盤 15 分鐘量能能否有效消化",
+      "description": "台北站前短線與隔日沖主力席位"
+    }
+  ]
+}

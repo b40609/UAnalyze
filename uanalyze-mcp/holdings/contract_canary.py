@@ -32,8 +32,30 @@ from public_data import (
     parse_twse_ebook_filing_dates,
 )
 
-from .deep_events import parse_mops_conferences
-from .sources import TDCC_1_5, TPEX, parse_tdcc, parse_tpex_quotes, parse_twse_fmtqik, slash
+from .deep_events import (
+    TPEX_DISPOSITION,
+    TWSE_DISPOSITION,
+    parse_mops_conferences,
+    parse_tpex_disposition,
+    parse_twse_disposition,
+)
+from .options_gex import (
+    TAIFEX_OPT_DAILY_URL,
+    TAIFEX_TWVIX_URL_TMPL,
+    parse_taifex_opt_daily,
+    parse_taifex_twvix,
+)
+from .sources import (
+    TDCC_1_5,
+    TPEX,
+    TWSE,
+    parse_tdcc,
+    parse_tpex_quotes,
+    parse_twse_bfi82u,
+    parse_twse_fmtqik,
+    slash,
+    ymd,
+)
 from .tdcc_archive import extract_tdcc_date
 from .trading_calendar import fmtqik_url
 from .us_universe import NASDAQ_WEIGHTING_URL, SEC_INDEX_URL, parse_nasdaq_weighting, parse_sec_master
@@ -153,6 +175,82 @@ def verify_sec_master_contract(raw: bytes) -> dict[str, Any]:
     return {"probe": "sec_edgar_master", "ok": True, "rows": len(rows), "sample_form": rows[0]["form"]}
 
 
+def verify_taifex_opt_daily_contract(raw: bytes) -> dict[str, Any]:
+    try:
+        j = json.loads(raw.decode("utf-8-sig"))
+    except Exception as e:
+        raise ContractDriftError(f"taifex_opt_daily 非合法 JSON：{e}") from e
+    if not isinstance(j, list) or not j or not isinstance(j[0], dict):
+        raise ContractDriftError("taifex_opt_daily 缺少非空物件陣列")
+    req_keys = ("Date", "Contract", "ContractMonth(Week)", "StrikePrice", "CallPut", "OpenInterest")
+    missing = [k for k in req_keys if k not in j[0]]
+    if missing:
+        raise ContractDriftError(f"taifex_opt_daily 缺少必要欄位：{missing}")
+    d_iso, rows = parse_taifex_opt_daily(raw, contract="TXO")
+    if not rows:
+        raise ContractDriftError("taifex_opt_daily 生產解析器解出 0 筆有效 TXO 履約價")
+    return {"probe": "taifex_opt_daily", "ok": True, "rows": len(rows), "data_date": d_iso}
+
+
+def verify_taifex_twvix_contract(raw: bytes) -> dict[str, Any]:
+    rows = parse_taifex_twvix(raw)
+    if not rows or not (rows[-1].get("twvix") or 0) > 0:
+        raise ContractDriftError("taifex_twvix 解析出 0 筆有效 TWVIX 日收盤")
+    return {"probe": "taifex_twvix", "ok": True, "rows": len(rows), "latest_date": rows[-1]["date"], "twvix": rows[-1]["twvix"]}
+
+
+def verify_twse_bfi82u_contract(raw: bytes, *, date: str = "2026-12-04", src: str = "canary://twse_bfi82u") -> dict[str, Any]:
+    try:
+        j = json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        raise ContractDriftError(f"twse_bfi82u 非合法 JSON：{e}") from e
+    if j.get("stat") != "OK":
+        raise ContractDriftError(f"twse_bfi82u stat 非 OK：{j.get('stat')!r}")
+    fields = j.get("fields") or []
+    if "單位名稱" not in fields or "買賣差額" not in fields:
+        raise ContractDriftError(f"twse_bfi82u fields 缺少單位名稱／買賣差額：{fields!r}")
+    parsed = parse_twse_bfi82u(raw, date, src)
+    if not parsed or parsed.get("sii_dealer_prop_bn") is None or parsed.get("sii_dealer_hedge_bn") is None:
+        raise ContractDriftError("twse_bfi82u 未同時解出自營商(自行買賣)與自營商(避險)")
+    return {"probe": "twse_bfi82u", "ok": True, "prop_bn": parsed["sii_dealer_prop_bn"], "hedge_bn": parsed["sii_dealer_hedge_bn"]}
+
+
+def verify_twse_punish_contract(raw: bytes, *, src: str = TWSE_DISPOSITION) -> dict[str, Any]:
+    try:
+        j = json.loads(raw.decode("utf-8-sig"))
+    except Exception as e:
+        raise ContractDriftError(f"twse_punish 非合法 JSON：{e}") from e
+    if not isinstance(j, list):
+        raise ContractDriftError("twse_punish 回傳非陣列")
+    if j:
+        req = ("Code", "Name", "DispositionPeriod", "ReasonsOfDisposition")
+        missing = [k for k in req if not isinstance(j[0], dict) or k not in j[0]]
+        if missing:
+            raise ContractDriftError(f"twse_punish 缺少必要欄位：{missing}")
+    rows = parse_twse_disposition(raw, src)
+    if j and any(str(r.get("Code") or "").strip() for r in j if isinstance(r, dict)) and not rows:
+        raise ContractDriftError("twse_punish 生產解析器解出 0 筆有效處置股")
+    return {"probe": "twse_punish", "ok": True, "rows": len(rows)}
+
+
+def verify_tpex_disposal_contract(raw: bytes, *, src: str = TPEX_DISPOSITION) -> dict[str, Any]:
+    try:
+        j = json.loads(raw.decode("utf-8-sig"))
+    except Exception as e:
+        raise ContractDriftError(f"tpex_disposal 非合法 JSON：{e}") from e
+    if not isinstance(j, list):
+        raise ContractDriftError("tpex_disposal 回傳非陣列")
+    if j:
+        req = ("SecuritiesCompanyCode", "CompanyName", "DispositionPeriod", "DisposalCondition")
+        missing = [k for k in req if not isinstance(j[0], dict) or k not in j[0]]
+        if missing:
+            raise ContractDriftError(f"tpex_disposal 缺少必要欄位：{missing}")
+    rows = parse_tpex_disposition(raw, src, market="otc")
+    if j and any(str(r.get("SecuritiesCompanyCode") or "").strip() for r in j if isinstance(r, dict)) and not rows:
+        raise ContractDriftError("tpex_disposal 生產解析器解出 0 筆有效處置股")
+    return {"probe": "tpex_disposal", "ok": True, "rows": len(rows)}
+
+
 # ── 離線黃金樣本與結構漂移突變樣本（100% 離線自檢） ────────────────────────
 
 OFFLINE_FIXTURES: dict[str, tuple[Callable[[bytes], dict[str, Any]], bytes, bytes]] = {
@@ -237,6 +335,65 @@ OFFLINE_FIXTURES: dict[str, tuple[Callable[[bytes], dict[str, Any]], bytes, byte
             "CIK|Entity|Form|Filed|Path\n"
             "1045810|NVIDIA CORP|10-Q|20260826|edgar/data/1045810/0001045810-26-000123.txt\n"
         ).encode("latin-1"),
+    ),
+    "taifex_opt_daily": (
+        verify_taifex_opt_daily_contract,
+        json.dumps([{
+            "Date": "20261204", "Contract": "TXO", "ContractMonth(Week)": "202612",
+            "StrikePrice": "23000", "CallPut": "買權", "Close": "420",
+            "SettlementPrice": "420", "OpenInterest": "12500", "Volume": "3200", "TradingSession": "一般",
+        }], ensure_ascii=False).encode("utf-8"),
+        # 突變：StrikePrice 改名 ExercisePrice
+        json.dumps([{
+            "Date": "20261204", "Contract": "TXO", "ContractMonth(Week)": "202612",
+            "ExercisePrice": "23000", "CallPut": "買權", "OpenInterest": "12500",
+        }], ensure_ascii=False).encode("utf-8"),
+    ),
+    "taifex_twvix": (
+        verify_taifex_twvix_contract,
+        "交易日期\t時間\t臺指選擇權波動率指數\t收盤前1分鐘平均\n--------\t----\t----\t----\n20261204\t13450000\t22.45\t22.40\n".encode(),
+        "交易日期\t時間\t指數\n--------\t----\t----\nINVALID_ROW\n".encode(),
+    ),
+    "twse_bfi82u": (
+        verify_twse_bfi82u_contract,
+        json.dumps({
+            "stat": "OK",
+            "fields": ["單位名稱", "買進金額", "賣出金額", "買賣差額"],
+            "data": [
+                ["自營商(自行買賣)", "8,100,000,000", "10,800,000,000", "-2,700,000,000"],
+                ["自營商(避險)", "2,500,000,000", "4,600,000,000", "-2,100,000,000"],
+            ],
+        }, ensure_ascii=False).encode("utf-8"),
+        # 突變：自營商未拆自行／避險
+        json.dumps({
+            "stat": "OK",
+            "fields": ["單位名稱", "買進金額", "賣出金額", "買賣差額"],
+            "data": [["自營商合計", "10,600,000,000", "15,400,000,000", "-4,800,000,000"]],
+        }, ensure_ascii=False).encode("utf-8"),
+    ),
+    "twse_punish": (
+        verify_twse_punish_contract,
+        json.dumps([{
+            "Date": "1151203", "Code": "2313", "Name": "華通",
+            "DispositionPeriod": "115/12/04～115/12/10", "ReasonsOfDisposition": "連續三次",
+            "DispositionMeasures": "第一次處置", "Detail": "每五分鐘撮合一次，單筆10張或累積30張預收",
+        }], ensure_ascii=False).encode("utf-8"),
+        json.dumps([{
+            "Date": "1151203", "Code": "2313", "Name": "華通",
+            "PunishRange": "115/12/04～115/12/10", "Reason": "連續三次",
+        }], ensure_ascii=False).encode("utf-8"),
+    ),
+    "tpex_disposal": (
+        verify_tpex_disposal_contract,
+        json.dumps([{
+            "Date": "1151204", "SecuritiesCompanyCode": "3441", "CompanyName": "聯一光",
+            "DispositionPeriod": "1151207~1151215", "DispositionReasons": "連續5個營業日",
+            "DisposalCondition": "每二十分鐘撮合一次，所有委託收取全部價金",
+        }], ensure_ascii=False).encode("utf-8"),
+        json.dumps([{
+            "Date": "1151204", "SecuritiesCompanyCode": "3441", "CompanyName": "聯一光",
+            "Range": "1151207~1151215",
+        }], ensure_ascii=False).encode("utf-8"),
     ),
 }
 
@@ -343,6 +500,31 @@ def run_live_canary(*, http: PublicHttp | None = None, only: set[str] | None = N
         (
             "sec_edgar_master",
             lambda: verify_sec_master_contract(gzip.decompress(http.fetch(sec_url)[0])),
+        ),
+        (
+            "taifex_opt_daily",
+            lambda: verify_taifex_opt_daily_contract(http.fetch(TAIFEX_OPT_DAILY_URL)[0]),
+        ),
+        (
+            "taifex_twvix",
+            lambda: verify_taifex_twvix_contract(
+                http.fetch(TAIFEX_TWVIX_URL_TMPL.format(yyyymm=f"{prev_bday.year:04d}{prev_bday.month:02d}"))[0]
+            ),
+        ),
+        (
+            "twse_bfi82u",
+            lambda: verify_twse_bfi82u_contract(
+                http.fetch(f"{TWSE}/fund/BFI82U?response=json&dayDate={ymd(prev_bday)}")[0],
+                date=prev_bday.isoformat(),
+            ),
+        ),
+        (
+            "twse_punish",
+            lambda: verify_twse_punish_contract(http.fetch(TWSE_DISPOSITION)[0]),
+        ),
+        (
+            "tpex_disposal",
+            lambda: verify_tpex_disposal_contract(http.fetch(TPEX_DISPOSITION)[0]),
         ),
     ]
     results: list[dict[str, Any]] = []
