@@ -47,6 +47,10 @@ UA_DIR = PRIVATE / "ua_data"
 TWSE_EARLIEST_DATE = dt.date(2004, 2, 11)
 RADAR_STALE_DAYS = 45
 TPEX_EARLIEST_DATE = dt.date(2007, 4, 23)
+CHIP_EARLIEST_DATE = dt.date(2015, 1, 1)
+CHIP_VALID_KINDS = ("margin", "insti")
+CHIP_GATE_MIN_DAYS = 2700
+CHIP_GATE_MAX_MISSING_PCT = 1.0
 # 官方除權息表實測可回溯範圍（2026-11-28 實抓驗證）：TWSE TWT49U 至少到 2004 年；TPEx exDailyQ 2007 年只有 12 月資料。
 # 上櫃 2007-04-23～2007-12 的日 K 沒有官方除權息係數可還原，回測涵蓋說明須揭露此段。
 ADJ_HIST_FIRST_YEAR = 2004
@@ -496,6 +500,117 @@ def backfill_quotes_online(
     }
 
 
+def backfill_chips_online(
+    store: Store | None = None,
+    *,
+    earliest_date: str = "2015-01-01",
+    kinds: tuple[str, ...] = CHIP_VALID_KINDS,
+    max_days: int = 15,
+    today: dt.date | None = None,
+    src: MarketSource | None = None,
+    calendar: TradingCalendar | None = None,
+    log=print,
+) -> dict[str, Any]:
+    """向歷史年份（預設 2015-01-01，對齊 R4 支線 B 11 年籌碼閘門）斷點續傳全市場融資融券（margin）與三大法人（insti）。
+
+    - 100% 免費官方公開端點（TWSE MI_MARGN／T86 ＋ TPEx margin／insti），完整保留歷史與已下市股（不按現行名單過濾，只排除 6 碼權證）。
+    - 與日常 `update.py` 共用 `fetch_log` 鍵值（`margin*`、`insti*`），零重複抓取近 30 日；遇網路或契約錯誤立即中止且不誤標，下次從斷點無痛續傳。
+    - 目標日距今不足 3 天且來源回空時絕不標記完成，避免交易所尚未公布被誤鎖。
+    """
+    store = store or Store()
+    today = today or dt.date.today()
+    src = src or MarketSource(today=today)
+    target_min = dt.date.fromisoformat(earliest_date)
+    clean_kinds = tuple(k for k in kinds if k in CHIP_VALID_KINDS)
+    if not clean_kinds:
+        raise ValueError(f"kinds 必須包含於 {CHIP_VALID_KINDS}，收到：{kinds}")
+
+    cal = calendar if calendar is not None else TradingCalendar.from_store(store)
+
+    # 預先彙整兩表已達標之 (kind, market, date)，讓既有資料不必重複連網
+    existing_days: dict[tuple[str, str], set[str]] = {}
+    thresholds = {
+        ("margin", "sii"): 300,
+        ("margin", "otc"): 200,
+        ("insti", "sii"): 300,
+        ("insti", "otc"): 150,
+    }
+    host_like = {"sii": "%twse.com.tw%", "otc": "%tpex.org.tw%"}
+    for kind in clean_kinds:
+        for mkt in ("sii", "otc"):
+            min_n = thresholds[(kind, mkt)]
+            existing_days[(kind, mkt)] = {
+                str(r[0])
+                for r in store.db.execute(
+                    f"SELECT date FROM {kind} WHERE date >= ? AND src LIKE ? GROUP BY date HAVING COUNT(*) >= ?",
+                    (target_min.isoformat(), host_like[mkt], min_n),
+                )
+            }
+
+    days_done = 0
+    rows_written: dict[str, int] = {k: 0 for k in clean_kinds}
+    empty_days: list[str] = []
+    errors: list[str] = []
+    d = today
+    while d >= target_min and days_done < max_days:
+        official = cal.is_trading_day(d)
+        is_trading = (d.weekday() < 5) if official is None else official
+        if not is_trading:
+            d -= dt.timedelta(days=1)
+            continue
+        iso = d.isoformat()
+        pending_pairs: list[tuple[str, str]] = []
+        for kind in clean_kinds:
+            for mkt in ("sii", "otc"):
+                if store.fetched(f"{kind}*", mkt, iso):
+                    continue
+                if iso in existing_days[(kind, mkt)]:
+                    store.mark(f"{kind}*", mkt, iso, thresholds[(kind, mkt)])
+                    continue
+                pending_pairs.append((kind, mkt))
+        if not pending_pairs:
+            d -= dt.timedelta(days=1)
+            continue
+
+        aborted = False
+        day_total = 0
+        for kind, mkt in pending_pairs:
+            try:
+                raw_rows = src.day(kind, mkt, d)
+            except (PublicDataError, ValueError, KeyError, OSError) as e:
+                errors.append(f"{iso} {kind} {mkt}: {e}")
+                aborted = True
+                break
+            clean = [r for r in raw_rows if _is_stock_or_etf_code(r.get("code"))]
+            if clean:
+                n = store.upsert(kind, clean)
+                store.mark(f"{kind}*", mkt, iso, n)
+                rows_written[kind] += n
+                day_total += n
+            else:
+                empty_days.append(f"{iso}:{kind}:{mkt}")
+                # 僅針對已過定案期（>= 3 天前）且官方日曆明確未收錄之空回應記 0 筆，防止近期未公布日被誤鎖
+                if (today - d).days >= 3 and official is False:
+                    store.mark(f"{kind}*", mkt, iso, 0)
+        if aborted:
+            break
+        days_done += 1
+        if day_total:
+            log(f"[chips_backfill] {iso}：寫入 {day_total} 筆籌碼（{', '.join(clean_kinds)}）")
+        d -= dt.timedelta(days=1)
+
+    return {
+        "target_earliest": target_min.isoformat(),
+        "kinds": list(clean_kinds),
+        "days_checked": days_done,
+        "rows_written": rows_written,
+        "total_rows_written": sum(rows_written.values()),
+        "empty_days": empty_days[:50],
+        "stopped_at": d.isoformat(),
+        "errors": errors,
+    }
+
+
 def repair_missing_ohl_online(
     store: Store | None = None,
     *,
@@ -867,6 +982,8 @@ def get_history_coverage_status(store: Store | None = None) -> dict[str, Any]:
         ("fin_filing_dates", "date", "code"),
         ("crash_adj", "date", "code"),
         ("fin_detail", "date", "code"),
+        ("margin", "date", "code"),
+        ("insti", "date", "code"),
         ("ua_consensus_history", "asof", "code"),
     )
     existing = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -878,6 +995,43 @@ def get_history_coverage_status(store: Store | None = None) -> dict[str, Any]:
             f"SELECT COUNT(*), COUNT(DISTINCT {ccol}), COUNT(DISTINCT {dcol}), MIN({dcol}), MAX({dcol}) FROM {tbl}"
         ).fetchone()
         out[tbl] = {"rows": cnt, "codes": codes, "periods": periods, "min": mn, "max": mx}
+
+    # R4 支線 B 籌碼覆蓋閘門進度（目標：2015-01-01 起 >= 2,700 日、雙市合計 >= 1,400 檔、缺日率 < 1%）
+    gate_from = CHIP_EARLIEST_DATE.isoformat()
+    cal_days = 0
+    if "market_quotes" in existing:
+        cal_days = int(
+            cur.execute(
+                "SELECT COUNT(DISTINCT date) FROM market_quotes WHERE market='sii' AND date >= ?",
+                (gate_from,),
+            ).fetchone()[0]
+        )
+    m_days = (
+        int(cur.execute("SELECT COUNT(DISTINCT date) FROM margin WHERE date >= ?", (gate_from,)).fetchone()[0])
+        if "margin" in existing else 0
+    )
+    i_days = (
+        int(cur.execute("SELECT COUNT(DISTINCT date) FROM insti WHERE date >= ?", (gate_from,)).fetchone()[0])
+        if "insti" in existing else 0
+    )
+    denom = max(cal_days, CHIP_GATE_MIN_DAYS)
+    m_miss = round(max(0.0, (1.0 - m_days / denom) * 100.0), 2) if denom > 0 else 100.0
+    i_miss = round(max(0.0, (1.0 - i_days / denom) * 100.0), 2) if denom > 0 else 100.0
+    out["r4_b_chip_gate"] = {
+        "target_from": gate_from,
+        "min_days": CHIP_GATE_MIN_DAYS,
+        "calendar_days_since_2015": cal_days,
+        "margin_days_since_2015": m_days,
+        "insti_days_since_2015": i_days,
+        "margin_missing_pct": m_miss,
+        "insti_missing_pct": i_miss,
+        "passed": bool(
+            m_days >= CHIP_GATE_MIN_DAYS
+            and i_days >= CHIP_GATE_MIN_DAYS
+            and m_miss < CHIP_GATE_MAX_MISSING_PCT
+            and i_miss < CHIP_GATE_MAX_MISSING_PCT
+        ),
+    }
     return out
 
 
@@ -887,9 +1041,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hydrate-local", action="store_true", help="從本機官方歷史分片庫高速融合 13+ 年日 K 與 15 年月營收")
     ap.add_argument("--backfill-adj", action="store_true", help="補齊 2004～2006 上市官方除權息還原係數（每年 1 次請求）")
     ap.add_argument("--backfill-quotes", action="store_true", help="向更早年份（2004/2007）線上斷點續傳全市場日 OHLCV")
+    ap.add_argument("--backfill-chips", action="store_true", help="向歷史年份（預設 2015-01-01）線上斷點續傳全市場融資融券與三大法人（R4 支線 B 前置）")
+    ap.add_argument("--chip-kinds", default="margin,insti", help="搭配 --backfill-chips 指定籌碼類別（逗號分隔：margin,insti）")
     ap.add_argument("--repair-missing-ohl", action="store_true", help="補回 market_quotes 普通股 open/high/low 缺漏交易日")
     ap.add_argument("--since-date", default="2026-11-25", help="搭配 --repair-missing-ohl 掃描起始日（預設 2026-11-25）")
-    ap.add_argument("--earliest-date", default="2004-02-11", help="日行情最早回溯目標日（預設 2004-02-11）")
+    ap.add_argument("--earliest-date", default=None, help="線上回補最早目標日（--backfill-quotes 預設 2004-02-11；--backfill-chips 預設 2015-01-01）")
     ap.add_argument("--max-days", type=int, default=15, help="單次線上日行情最多回補幾個交易日")
     ap.add_argument("--calendar-max-requests", type=int, default=40,
                     help="回補日行情前，官方交易日曆單次最多補抓幾個月（快取命中不計）")
@@ -919,7 +1075,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.backfill_quotes:
         # 先補官方交易日曆（含週六補行交易日；每月 1 次請求、走同一套限流與快取，補齊後每晚只多 1～2 次）
         cal_res = sync_trading_calendar(st, max_requests=args.calendar_max_requests)
-        res = backfill_quotes_online(st, earliest_date=args.earliest_date, max_days=args.max_days)
+        res = backfill_quotes_online(
+            st,
+            earliest_date=args.earliest_date or TWSE_EARLIEST_DATE.isoformat(),
+            max_days=args.max_days,
+        )
+        res["calendar"] = {k: cal_res[k] for k in ("months_saved", "requests", "errors")}
+        res["errors"] = [f"calendar {e}" for e in cal_res["errors"]] + list(res["errors"])
+        return _emit(res)
+    if args.backfill_chips:
+        cal_res = sync_trading_calendar(st, max_requests=args.calendar_max_requests)
+        kinds = tuple(k.strip() for k in str(args.chip_kinds or "").split(",") if k.strip())
+        res = backfill_chips_online(
+            st,
+            earliest_date=args.earliest_date or CHIP_EARLIEST_DATE.isoformat(),
+            kinds=kinds,
+            max_days=args.max_days,
+        )
         res["calendar"] = {k: cal_res[k] for k in ("months_saved", "requests", "errors")}
         res["errors"] = [f"calendar {e}" for e in cal_res["errors"]] + list(res["errors"])
         return _emit(res)

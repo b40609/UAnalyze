@@ -18,6 +18,7 @@ Set-Location (Join-Path $repo 'uanalyze-mcp')
 $steps = @(
     @{ name = 'adj';            args = @('--backfill-adj') },
     @{ name = 'quotes';         args = @('--backfill-quotes', '--max-days', '250') },
+    @{ name = 'chips';          args = @('--backfill-chips', '--earliest-date', '2015-01-01', '--max-days', '80') },
     @{ name = 'revenue';        args = @('--backfill-revenue', '--max-requests', '40') },
     @{ name = 'filing_core';    args = @('--backfill-filing-dates', '--max-requests', '300') },
     @{ name = 'filing_all';     args = @('--backfill-filing-dates', '--all-market', '--max-requests', '600') }
@@ -29,5 +30,9 @@ foreach ($s in $steps) {
     "$($s.name) exit $code" | Out-File -Append -Encoding utf8 $log
     if ($code -ne 0) { $final = 2 }
 }
+python -X utf8 -m holdings.taifex_hist --sync --earliest-ym 2014-01 --max-months 24 2>&1 | Out-File -Append -Encoding utf8 $log
+$taifexCode = $LASTEXITCODE
+"taifex_hist exit $taifexCode" | Out-File -Append -Encoding utf8 $log
+if ($taifexCode -ne 0) { $final = 2 }
 "history_backfill exit $final" | Out-File -Append -Encoding utf8 $log
 exit $final

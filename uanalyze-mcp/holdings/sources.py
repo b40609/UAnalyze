@@ -96,22 +96,37 @@ def parse_twse_quotes(raw: bytes, date: str, src: str) -> list[dict]:
 
 
 def parse_twse_t86(raw: bytes, date: str, src: str) -> list[dict]:
+    """TWSE fund/T86：相容 2017-12-18 起 19 欄新版（外資拆兩欄）與 2017-12-15 前 16 欄舊版（單欄外資）。"""
     j = _json(raw)
     if j.get("stat") != "OK":
         return []
-    f = j["fields"]
-    ix = {
-        "f1": f.index("外陸資買賣超股數(不含外資自營商)"),
-        "f2": f.index("外資自營商買賣超股數"),
-        "trust": f.index("投信買賣超股數"),
-        "dealer": f.index("自營商買賣超股數"),
-        "total": f.index("三大法人買賣超股數"),
-    }
+    f = j.get("fields") or []
+    if "外陸資買賣超股數(不含外資自營商)" in f and "外資自營商買賣超股數" in f:
+        foreign_cols = (
+            f.index("外陸資買賣超股數(不含外資自營商)"),
+            f.index("外資自營商買賣超股數"),
+        )
+    elif "外資買賣超股數" in f:
+        foreign_cols = (f.index("外資買賣超股數"),)
+    elif "外陸資買賣超股數" in f:
+        foreign_cols = (f.index("外陸資買賣超股數"),)
+    else:
+        raise ValueError(f"TWSE T86 欄位契約不相符，缺少外資買賣超欄位：{f}")
+    i_trust = f.index("投信買賣超股數")
+    i_dealer = f.index("自營商買賣超股數")
+    i_total = f.index("三大法人買賣超股數")
     out = []
-    for r in j["data"]:
-        k = lambda n: (num(r[ix[n]]) or 0) / 1000  # noqa: E731
-        out.append({"code": r[0].strip(), "date": date, "foreign": k("f1") + k("f2"), "trust": k("trust"),
-                    "dealer": k("dealer"), "total": k("total"), "src": src})
+    for r in j.get("data") or []:
+        f_net = sum((num(r[c]) or 0) for c in foreign_cols) / 1000
+        out.append({
+            "code": r[0].strip(),
+            "date": date,
+            "foreign": f_net,
+            "trust": (num(r[i_trust]) or 0) / 1000,
+            "dealer": (num(r[i_dealer]) or 0) / 1000,
+            "total": (num(r[i_total]) or 0) / 1000,
+            "src": src,
+        })
     return out
 
 
@@ -148,9 +163,12 @@ def parse_twse_per(raw: bytes, date: str, src: str) -> list[dict]:
 # ── 解析：TPEx ─────────────────────────────────────────────────────────
 
 def _tpex_table(raw: bytes) -> dict | None:
+    """回傳 TPEx 回應中第一個含資料列之 table（相容 2015～2017 三大法人將資料放於 tables[1] 之歷史結構）。"""
     j = _json(raw)
-    tabs = j.get("tables") or []
-    return tabs[0] if tabs and tabs[0].get("data") else None
+    for tab in j.get("tables") or []:
+        if isinstance(tab, dict) and tab.get("data"):
+            return tab
+    return None
 
 
 def parse_tpex_stock_month(raw: bytes, code: str, src: str) -> list[dict]:
@@ -174,18 +192,49 @@ def parse_tpex_quotes(raw: bytes, date: str, src: str) -> list[dict]:
 
 
 def parse_tpex_insti(raw: bytes, date: str, src: str) -> list[dict]:
-    """dailyTrade sect=EW：欄位名稱重複，用位置取。
-    2-4 外資（不含外資自營商）、5-7 外資自營商、8-10 外資合計、11-13 投信、
-    14-16 自營商（自行）、17-19 自營商（避險）、20-22 自營商合計、23 三大法人合計。"""
+    """TPEx insti/dailyTrade sect=EW：
+    - 2018-01-16 起 24 欄新版（tables[0]，欄位名稱重複，依固定位置取）：
+      2-4 外資（不含外資自營商）、5-7 外資自營商、8-10 外資合計、11-13 投信、
+      14-16 自營商（自行）、17-19 自營商（避險）、20-22 自營商合計、23 三大法人合計。
+    - 2015～2017 16 欄舊版（tables[1]，具名欄位）：
+      外資及陸資淨買股數、投信淨買股數、自營淨買股數、三大法人買賣超股數。
+    """
     t = _tpex_table(raw)
     if not t:
         return []
+    f = t.get("fields") or []
     out = []
-    for r in t["data"]:
-        k = lambda i: (num(r[i]) or 0) / 1000  # noqa: E731
-        out.append({"code": r[0].strip(), "date": date, "foreign": k(10), "trust": k(13), "dealer": k(22),
-                    "total": k(23), "src": src})
-    return out
+    if "外資及陸資淨買股數" in f and "投信淨買股數" in f:
+        i_f = f.index("外資及陸資淨買股數")
+        i_t = f.index("投信淨買股數")
+        i_d = f.index("自營淨買股數") if "自營淨買股數" in f else f.index("自營商淨買股數")
+        i_tot = f.index("三大法人買賣超股數") if "三大法人買賣超股數" in f else f.index("三大法人買賣超股數合計")
+        for r in t["data"]:
+            out.append({
+                "code": r[0].strip(),
+                "date": date,
+                "foreign": (num(r[i_f]) or 0) / 1000,
+                "trust": (num(r[i_t]) or 0) / 1000,
+                "dealer": (num(r[i_d]) or 0) / 1000,
+                "total": (num(r[i_tot]) or 0) / 1000,
+                "src": src,
+            })
+        return out
+    if len(f) >= 24 or (t["data"] and len(t["data"][0]) >= 24):
+        for r in t["data"]:
+            if len(r) < 24:
+                continue
+            out.append({
+                "code": r[0].strip(),
+                "date": date,
+                "foreign": (num(r[10]) or 0) / 1000,
+                "trust": (num(r[13]) or 0) / 1000,
+                "dealer": (num(r[22]) or 0) / 1000,
+                "total": (num(r[23]) or 0) / 1000,
+                "src": src,
+            })
+        return out
+    raise ValueError(f"TPEx 三大法人欄位契約不相符（{len(f)} 欄）：{f}")
 
 
 def parse_tpex_margin(raw: bytes, date: str, src: str) -> list[dict]:

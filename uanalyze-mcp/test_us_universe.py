@@ -233,6 +233,69 @@ class TestBenchmarks(unittest.TestCase):
         self.assertEqual(u.parse_yahoo_chart(yahoo_payload([("1998-01-20", 50.0)], "adjclose"), "adjclose"),
                          [("1998-01-20", 50.0)])
 
+    def test_parse_filters_non_positive_and_non_finite(self):
+        raw_nq = json.dumps({
+            "aaData": [
+                {"TimeStamp": "2012-10-26T00:00:00", "Value": 2980.5},
+                {"TimeStamp": "2012-10-29T00:00:00", "Value": 0.0},
+                {"TimeStamp": "2012-10-30T00:00:00", "Value": -5.0},
+                {"TimeStamp": "2012-10-31T00:00:00", "Value": "NaN"},
+                {"TimeStamp": "2012-11-01T00:00:00", "Value": "Infinity"},
+                {"TimeStamp": "2012-11-02T00:00:00", "Value": 3010.2},
+            ],
+        }).encode()
+        self.assertEqual(
+            u.parse_nasdaq_history(raw_nq),
+            [("2012-10-26", 2980.5), ("2012-11-02", 3010.2)],
+        )
+        raw_yh = yahoo_payload([
+            ("2020-01-02", 100.0),
+            ("2020-01-03", 0.0),
+            ("2020-01-06", -12.3),
+            ("2020-01-07", 102.5),
+        ])
+        self.assertEqual(
+            u.parse_yahoo_chart(raw_yh),
+            [("2020-01-02", 100.0), ("2020-01-07", 102.5)],
+        )
+
+    def test_clean_invalid_benchmarks_updates_meta_and_status(self):
+        conn = u.connect(":memory:")
+        conn.executemany(
+            "INSERT INTO us_benchmarks VALUES (?,?,?,?,?)",
+            [
+                ("XNDX", "2012-10-26", 2980.5, "src", FAT),
+                ("XNDX", "2012-10-29", 0.0, "src", FAT),
+                ("XNDX", "2012-10-31", 2995.0, "src", FAT),
+                ("SOX_PR", "2004-10-14", 0.0, "src", FAT),
+                ("SOX_PR", "2004-10-15", 412.3, "src", FAT),
+                ("SP500TR", "2012-10-26", 2500.0, "src", FAT),
+                ("SP500TR", "2012-10-29", 0.0, "src", FAT),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO us_benchmark_meta VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                ("XNDX", "XNDX", "total_return", "2012-10-26", "2012-10-31", 3, "src", FAT, None),
+                ("SOX_PR", "SOX", "price_return", "2004-10-14", "2004-10-15", 2, "src", FAT, None),
+                ("SP500TR", "SP500TR", "total_return", "2012-10-26", "2012-10-29", 2, "src", FAT, None),
+            ],
+        )
+        put_days(conn, ["2012-10-26", "2012-10-29"])
+        st_before = u.status(conn, today="2026-12-07")
+        self.assertEqual(len(st_before["invalid_benchmarks"]), 3)
+
+        res = u.clean_invalid_benchmarks(conn)
+        self.assertEqual(res["removed_count"], 3)
+        self.assertEqual(res["updated_series"], ["SOX_PR", "SP500TR", "XNDX"])
+
+        st_after = u.status(conn, today="2026-12-07")
+        self.assertEqual(st_after["invalid_benchmarks"], [])
+        meta = {b["series"]: b for b in st_after["benchmarks"]}
+        self.assertEqual((meta["XNDX"]["first"], meta["XNDX"]["last"], meta["XNDX"]["n"]), ("2012-10-26", "2012-10-31", 2))
+        self.assertEqual((meta["SOX_PR"]["first"], meta["SOX_PR"]["last"], meta["SOX_PR"]["n"]), ("2004-10-15", "2004-10-15", 1))
+        self.assertEqual(u.trading_days(conn), ["2012-10-26"])
+
     def test_sync_series_ranges_and_calendar(self):
         starts = {"^SP500TR": "1988-01-04", "DIA": "1998-01-20", "XNDX": "1999-03-04", "XCMP": "2003-09-25",
                   "XSOX": "2009-12-22", "SOX": "2004-09-02"}

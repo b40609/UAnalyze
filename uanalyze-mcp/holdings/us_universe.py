@@ -35,6 +35,7 @@ import datetime as dt
 import gzip
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -283,13 +284,26 @@ def parse_nasdaq_weighting(raw: bytes) -> list[tuple[str, str]]:
     return out
 
 
+def _valid_positive_float(val: object) -> float | None:
+    """只接受嚴格大於 0 且有限的數值；排除 None、布林、0、負數、NaN 與 Inf。"""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv) or fv <= 0.0:
+        return None
+    return fv
+
+
 def parse_nasdaq_history(raw: bytes) -> list[tuple[str, float]]:
     data = json.loads(raw.decode("utf-8"))
     out = {}
     for row in data.get("aaData") or []:
-        ts, val = row.get("TimeStamp"), row.get("Value")
+        ts, val = row.get("TimeStamp"), _valid_positive_float(row.get("Value"))
         if ts and val is not None:
-            out[ts[:10]] = float(val)
+            out[ts[:10]] = val
     return sorted(out.items())
 
 
@@ -306,10 +320,11 @@ def parse_yahoo_chart(raw: bytes, field_name: str = "close") -> list[tuple[str, 
         (ind.get("quote") or [{}])[0].get(field_name)
     out = {}
     for t, v in zip(ts, vals or []):
-        if v is None:
+        fv = _valid_positive_float(v)
+        if fv is None:
             continue
         d = dt.datetime.fromtimestamp(t + off, tz=dt.UTC).date().isoformat()
-        out[d] = float(v)
+        out[d] = fv
     return sorted(out.items())
 
 
@@ -442,6 +457,47 @@ def _yahoo_url(sym: str) -> str:
 
 def _ts(d: str) -> str:
     return f"{d}T00:00:00.000"
+
+
+def find_invalid_benchmarks(conn: sqlite3.Connection) -> list[dict]:
+    """掃描 us_benchmarks 中 value 非正或非有限之異常列（例如休市日來源回傳 0.0）。"""
+    out: list[dict] = []
+    for series, d, val in conn.execute("SELECT series, d, value FROM us_benchmarks ORDER BY series, d"):
+        if _valid_positive_float(val) is None:
+            out.append({"series": series, "date": d, "value": val})
+    return out
+
+
+def clean_invalid_benchmarks(conn: sqlite3.Connection) -> dict:
+    """移除 us_benchmarks 中非正／非有限異常列並重算受影響序列之 us_benchmark_meta（與必要時之交易日曆）。"""
+    bad = find_invalid_benchmarks(conn)
+    if not bad:
+        return {"removed_count": 0, "removed_rows": [], "updated_series": []}
+    by_series: dict[str, list[str]] = {}
+    for r in bad:
+        by_series.setdefault(r["series"], []).append(r["date"])
+    conn.executemany(
+        "DELETE FROM us_benchmarks WHERE series=? AND d=?",
+        [(r["series"], r["date"]) for r in bad],
+    )
+    updated: list[str] = []
+    for series in sorted(by_series):
+        mn, mx, cnt = conn.execute(
+            "SELECT MIN(d), MAX(d), COUNT(*) FROM us_benchmarks WHERE series=?",
+            (series,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE us_benchmark_meta SET first_date=?, last_date=?, n=? WHERE series=?",
+            (mn, mx, cnt, series),
+        )
+        if series == "SP500TR":
+            conn.executemany(
+                "DELETE FROM us_trading_days WHERE d=?",
+                [(d,) for d in by_series[series]],
+            )
+        updated.append(series)
+    conn.commit()
+    return {"removed_count": len(bad), "removed_rows": bad, "updated_series": updated}
 
 
 def sync_benchmarks(conn: sqlite3.Connection, http: PublicHttp, *, today: str | None = None) -> dict:
@@ -777,6 +833,7 @@ def status(conn: sqlite3.Connection, *, today: str | None = None) -> dict:
     out["djia_month_check"] = djia_month_check(conn, today=today)
     out["benchmarks"] = [dict(zip(("series", "label", "kind", "first", "last", "n", "source_url", "fetched_at", "note"), r))
                          for r in conn.execute("SELECT * FROM us_benchmark_meta ORDER BY series")]
+    out["invalid_benchmarks"] = find_invalid_benchmarks(conn)
     starts = [b["first"] for b in out["benchmarks"] if b["series"] in CORE_TR_SERIES]
     out["common_start"] = max(starts) if len(starts) == len(CORE_TR_SERIES) else None
     sec = conn.execute("SELECT COUNT(*), MIN(filed), MAX(filed), COUNT(DISTINCT cik), "
@@ -822,6 +879,12 @@ def print_status(st: dict) -> None:
         print(f"- {b['series']}（{b['label']}，{b['kind']}）：{b['first']} ～ {b['last']}，{b['n']:,} 筆；"
               f"來源 {b['source_url']}；抓取 {b['fetched_at']}" + (f"；註：{b['note']}" if b["note"] else ""))
     print(f"- 五條含息序列共同起點：{st['common_start'] or '尚未齊'}（受限於最晚起始的那條）")
+    bad_bm = st.get("invalid_benchmarks") or []
+    if bad_bm:
+        sample = "、".join(f"{r['series']}@{r['date']}={r['value']}" for r in bad_bm[:10])
+        print(f"- 基準異常列（<= 0 或非有限）：{len(bad_bm)} 筆（{sample}；可執行 --clean-benchmarks 清理）")
+    else:
+        print("- 基準數值健康檢查：0 筆異常（全部嚴格大於 0 且有限）")
     s = st["sec"]
     print("\n## SEC 財報可用日（EDGAR 季度索引 master.gz）")
     print(f"- 季度索引 {s['quarters']['n']} 季（{s['quarters']['first']} ～ {s['quarters']['last']}，完整季 {s['quarters']['complete']}）；"
@@ -836,6 +899,7 @@ def main(argv=None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--sync", action="store_true", help="抓取資料寫進 private/data/us_market.db（免金鑰，溫和限流）")
     g.add_argument("--status", action="store_true", help="列出各表筆數、起訖、最後抓取時間與檢查結果")
+    g.add_argument("--clean-benchmarks", action="store_true", help="清除 us_benchmarks 中非正或非有限異常列並重算中繼統計")
     ap.add_argument("--only", default="benchmarks,constituents,sec",
                     help="--sync 時只抓哪幾塊（逗號分隔：benchmarks、constituents、sec）；constituents 與 sec 需要先有 benchmarks 的交易日曆")
     ap.add_argument("--sec-from-year", type=int, default=1999, help="SEC 季度索引從哪一年開始（預設 1999）")
@@ -858,6 +922,10 @@ def main(argv=None) -> int:
                 sync_constituents(conn, http)
             if "sec" in parts:
                 _log(f"SEC：{sync_sec(conn, http, from_year=a.sec_from_year)}")
+            return 0
+        if a.clean_benchmarks:
+            res = clean_invalid_benchmarks(conn)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         st = status(conn)
         st["db"] = {"path": str(db), "mb": db.stat().st_size / 1e6 if db.exists() else 0.0}
