@@ -467,24 +467,71 @@ def handle_request():
                 print(format_devils_advocate_markdown(res))
 
         elif tool_name == "uanalyze_thesis_ledger":
-            from holdings.research_lab import add_thesis_entry, audit_thesis_ledger, delete_thesis_entry, format_ledger_markdown
+            from holdings.research_lab import (
+                add_living_rule,
+                add_thesis_entry,
+                audit_living_rules,
+                audit_thesis_ledger,
+                delete_thesis_entry,
+                format_ledger_markdown,
+                format_living_rules_markdown,
+                record_rule_evidence,
+                revive_living_rule,
+            )
             from holdings.store import Store
             action = str(args.get("action", "audit")).strip().lower()
             fmt = str(args.get("format", "markdown")).strip()
-            store = Store()
-            if action == "add":
+            if action == "rules_audit":
+                res = audit_living_rules()
+                print(json.dumps(res, ensure_ascii=False) if fmt == "json" else format_living_rules_markdown(res))
+            elif action == "rule_add":
+                res = add_living_rule(
+                    name=str(args.get("rule_name") or "").strip(),
+                    rule_text=str(args.get("rule_text") or "").strip(),
+                    source_quote=str(args.get("source_quote") or "").strip(),
+                    category=str(args.get("category") or "screening").strip(),
+                    evidence_type=str(args.get("evidence_type") or "INFERRED").strip(),
+                    confidence=float(args["confidence"]) if args.get("confidence") is not None else 0.6,
+                    rule_id=str(args.get("rule_id") or "").strip() or None,
+                )
+                print(json.dumps(res, ensure_ascii=False))
+            elif action == "rule_evidence":
+                res = record_rule_evidence(
+                    str(args.get("rule_id") or "").strip(),
+                    outcome=str(args.get("outcome") or "neutral").strip(),
+                    excess_pct=float(args["excess_pct"]) if args.get("excess_pct") is not None else None,
+                    rolling_ic=float(args["rolling_ic"]) if args.get("rolling_ic") is not None else None,
+                    rolling_sharpe=float(args["rolling_sharpe"]) if args.get("rolling_sharpe") is not None else None,
+                    evidence_quote=str(args.get("source_quote") or "").strip(),
+                    evidence_type=str(args.get("evidence_type") or "EXTRACTED").strip(),
+                    source="mcp_thesis_ledger",
+                )
+                print(json.dumps(res, ensure_ascii=False))
+            elif action == "rule_revive":
+                res = revive_living_rule(
+                    str(args.get("rule_id") or "").strip(),
+                    reason=str(args.get("reason") or "").strip(),
+                )
+                print(json.dumps(res, ensure_ascii=False))
+            elif action == "add":
+                store = Store()
                 res = add_thesis_entry(
                     store,
                     code=str(args.get("stock_code", "")).strip(),
                     thesis=str(args.get("thesis", "")),
                     stance=str(args.get("stance", "bull")),
                     notes=str(args.get("notes", "")),
+                    source_quote=str(args.get("source_quote") or "").strip(),
+                    evidence_type=str(args.get("evidence_type") or "INFERRED").strip(),
+                    confidence=float(args["confidence"]) if args.get("confidence") is not None else 0.6,
+                    rule_ids=str(args.get("rule_ids") or "").strip() or None,
                 )
                 print(json.dumps(res, ensure_ascii=False))
             elif action == "delete":
                 res = delete_thesis_entry(str(args.get("entry_id", "")).strip())
                 print(json.dumps(res, ensure_ascii=False))
             else:
+                store = Store()
                 res = audit_thesis_ledger(store)
                 if fmt == "json":
                     print(json.dumps(res, ensure_ascii=False))

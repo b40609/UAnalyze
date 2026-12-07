@@ -284,16 +284,29 @@ const TOOLS = [
   },
   {
     name: "uanalyze_thesis_ledger",
-    description: "（5.0 Stage 3 免綁持股）研究論點時光機（Thesis Ledger）：儲存討論結論與 3 條量化證偽線（不需持有），並可隨時以最新 market.db 財報與月營收自動亮燈驗收「假設強化 / 持平觀察 / 已觸發證偽」",
+    description: "（5.0/6.3 免綁持股）研究論點時光機（Thesis Ledger）與活知識證據鏈衰退狀態機：儲存含原文依據（source_quote）、證據等級（EXTRACTED/INFERRED）與證偽線的個股論點卡與原子活規則，並以最新財報、因子 IC、回測或實盤對帳驅動 active→monitoring→decayed→disabled 確定性衰退評估（低頻 < 15 筆保護不自動停用，改到期人工覆審）",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["audit", "list", "add", "delete"], description: "動作：audit（對全部論點自動對帳，預設）、list、add（新增論點卡）、delete（刪除單筆）" },
+        action: { type: "string", enum: ["audit", "list", "add", "delete", "rules_audit", "rule_add", "rule_evidence", "rule_revive"], description: "動作：audit（對論點卡對帳，預設）、list、add（新增論點卡）、delete（刪除論點卡）、rules_audit（稽核活規則衰退狀態）、rule_add（新增活規則）、rule_evidence（灌入實績證據驅動狀態機）、rule_revive（人工覆審重啟規則）" },
         stock_code: { type: "string", description: "add 時必填：台股代號" },
         thesis: { type: "string", description: "add 時必填：核心研究假設摘要" },
         stance: { type: "string", enum: ["bull", "bear"], description: "add 時選填：bull 或 bear，預設 bull" },
         notes: { type: "string", description: "add 時選填：補充備註" },
         entry_id: { type: "string", description: "delete 時必填：論點卡片 id" },
+        source_quote: { type: "string", description: "add/rule_add/rule_evidence 選填（rule_add 必填）：原文出處、回測摘要或財報依據" },
+        evidence_type: { type: "string", enum: ["EXTRACTED", "INFERRED"], description: "證據等級：EXTRACTED（實證硬數據）或 INFERRED（經驗推論）" },
+        confidence: { type: "number", description: "初始信心值（0.10～0.95），預設 0.6" },
+        rule_ids: { type: "string", description: "add 時選填：論點卡綁定之活規則編號（逗號分隔，供對帳單實績歸因連動）" },
+        rule_id: { type: "string", description: "rule_evidence/rule_revive 必填、rule_add 選填：活規則編號" },
+        rule_name: { type: "string", description: "rule_add 必填：活規則名稱" },
+        rule_text: { type: "string", description: "rule_add 必填：活規則具體條件內容" },
+        category: { type: "string", enum: ["screening", "risk_filter", "exit", "regime", "discipline"], description: "rule_add 選填：規則分類，預設 screening" },
+        outcome: { type: "string", enum: ["win", "loss", "neutral", "metric_update"], description: "rule_evidence 選填：單次實績結果類別，預設 neutral" },
+        excess_pct: { type: "number", description: "rule_evidence 選填：超額或實盤報酬率 (%)" },
+        rolling_ic: { type: "number", description: "rule_evidence 選填：滾動 Spearman Rank IC" },
+        rolling_sharpe: { type: "number", description: "rule_evidence 選填：滾動 Sharpe" },
+        reason: { type: "string", description: "rule_revive 必填：人工覆審重啟理由" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
     }

@@ -311,6 +311,98 @@ class TestPdfExportGuardsAndBridge(unittest.TestCase):
             self.assertIn("lots", p2.stdout)
             self.assertFalse((Path(td) / "should_not_exist.db").exists())
 
+    def test_08_review_regressions_end_date_slots_weights_missing_open_units_and_pdf_isolation(self) -> None:
+        """跨家審查第 1 輪 8 項 Phase 1 缺陷防回歸測試（#1～#8 全覆蓋）。"""
+        import inspect
+        from dataclasses import replace
+
+        st = _build_synthetic_crash_store()
+        p = sim_mod.load_market_panel(st, start_date="2024-01-02", include_ohlc=True, use_cache=False)
+        base_spec = ss_mod.CustomStrategySpec(
+            name="reg_check",
+            start_date=p.dates[70],
+            end_date=p.dates[85],
+            max_slots=1,
+            compare_slots=(1,),
+            roundtrip_cost_override_pct=0.0,
+        )
+        m = np.zeros_like(p.close, dtype=bool)
+        m[80, 0] = True
+
+        # #1：傳入長於 end_date 的 panel，出場與事件研究皆嚴禁越過 end_date
+        h1 = replace(base_spec, end_date=p.dates[81], exit_mode="fixed_holding_days", holding_days=3)
+        tr1 = ss_mod._run_signal_trades_core(p, m, h1)[0]
+        self.assertEqual(len(tr1), 1)
+        self.assertLessEqual(tr1[0]["exit_date"], h1.end_date)
+        ev1 = ss_mod.run_custom_event_study(p, m, h1, horizons=(3,))
+        self.assertEqual(ev1["horizons"]["T+3"]["samples"], 0)
+
+        # #2：同日進出場（當日盤中停損）須於當日釋放資金槽，不阻擋後續非重疊交易
+        h2 = replace(base_spec, exit_mode="intraday_stop_plus_close_rule", stop_loss_pct=1.0)
+        m2 = m.copy()
+        m2[83, 1] = True
+        ts2 = ss_mod._run_signal_trades_core(p, m2, h2)[0]
+        self.assertEqual([(t["entry_t"], t["exit_t"]) for t in ts2], [(81, 81), (84, 84)])
+        slot_res = ss_mod._simulate_slot_portfolio(p, ts2, h2, max_slots=1, t_start=70, t_end=86)
+        self.assertEqual(slot_res["accepted_trades"], 2)
+        self.assertEqual(slot_res["rejected_no_slot"], 0)
+
+        # #3：rebalance_weights + next_open 成交日須正確計入開盤至收盤損益
+        w3 = np.full(p.close.shape, np.nan)
+        w3[80] = 0.0
+        w3[80, 0] = 1.0
+        h3 = replace(base_spec, exit_mode="rebalance_weights")
+        sim3 = ss_mod._simulate_weights_core(p, w3, h3)
+        expected_eq = float(p.tri[81, 0] / p.adj_open[81, 0])
+        self.assertAlmostEqual(float(sim3["eq_curve"][11]), expected_eq, places=6)
+
+        # #5：run_declarative_spec 收到 rebalance_weights 須真正路由至 custom_weights 引擎
+        h5 = replace(h3, conditions=(ss_mod.ConditionSpec("m_all", "market", "month", ">=", 1, "count"),))
+        res5 = ss_mod.run_declarative_spec(None, h5, panel=p, n_boot=30)
+        self.assertEqual(res5["mode"], "custom_weights")
+        self.assertNotIn("sample_trades", res5)
+
+        # #4：開盤缺值時 adj_open 須保持 NaN，嚴禁偷用收盤價讓 next_open 成交
+        st.db.execute("UPDATE market_quotes SET open=NULL WHERE date=? AND code=?", (p.dates[81], p.codes[0]))
+        q4 = sim_mod.load_market_panel(st, start_date="2024-01-02", include_ohlc=True, use_cache=False)
+        self.assertTrue(np.isnan(q4.open_px[81, 0]))
+        self.assertTrue(np.isnan(q4.adj_open[81, 0]))
+        h4 = replace(base_spec, exit_mode="fixed_holding_days", holding_days=3)
+        self.assertEqual(len(ss_mod._run_signal_trades_core(q4, m, h4)[0]), 0)
+
+        # #6：avg_turnover_20d_m（百萬元）配合 twd / thousand_twd / million_twd 皆須正確換算，不相容單位須 fail-closed
+        c6_twd = ss_mod.ConditionSpec("liq_twd", "stock", "avg_turnover_20d_m", ">=", 1_000_000, "twd")
+        c6_k = ss_mod.ConditionSpec("liq_k", "stock", "avg_turnover_20d_m", ">=", 1_000, "thousand_twd")
+        c6_m = ss_mod.ConditionSpec("liq_m", "stock", "avg_turnover_20d_m", ">=", 1.0, "million_twd")
+        for c6 in (c6_twd, c6_k, c6_m):
+            self.assertEqual(ss_mod._apply_condition(np.array([2.0, 0.5]), c6).tolist(), [True, False])
+        c6_sh = ss_mod.ConditionSpec("short_lots", "market", "market_short_chg_5d", ">=", 5, "lots")
+        self.assertEqual(ss_mod._apply_condition(np.array([6000.0, 4000.0]), c6_sh).tolist(), [True, False])
+        c6_bad = ss_mod.ConditionSpec("bad_u", "stock", "avg_turnover_20d_m", ">=", 10, "pct")
+        with self.assertRaises(ValueError):
+            ss_mod._apply_condition(np.array([2.0]), c6_bad)
+
+        # #8：PDF 安全守衛須阻擋 <link stylesheet> / <script src> / CSS url()，且兩條建頁路徑皆採 offline=True + route 攔截
+        for bad_html in (
+            '<link rel="stylesheet" href="report-theme.css">',
+            '<link rel=stylesheet href=theme.css>',
+            '<script src="https://cdn.example.com/a.js"></script>',
+            '<style>body { background: url(https://evil.example/a.png); }</style>',
+        ):
+            with self.assertRaises(ValueError):
+                pdf_mod.assert_pdf_content_safe(bad_html)
+        src_pdf = inspect.getsource(pdf_mod.render_html_to_pdf)
+        self.assertGreaterEqual(src_pdf.count("offline=True"), 2)
+        self.assertGreaterEqual(src_pdf.count(".route("), 2)
+
+        # #7：唯讀舊版無 open/high/low 之 market_quotes 表在 include_ohlc=True 下須安全降級不拋 OperationalError
+        st.db.execute("CREATE TEMP VIEW market_quotes AS SELECT code,date,market,close,volume FROM main.market_quotes")
+        st.db.execute("PRAGMA query_only=1")
+        q7 = sim_mod.load_market_panel(st, start_date="2024-01-02", include_ohlc=True, use_cache=False)
+        self.assertEqual(q7.close.shape, p.close.shape)
+        self.assertTrue(bool(np.all(np.isnan(q7.open_px))))
+        st.db.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -996,7 +996,8 @@ def compute_dealer_smart_money(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """
     prop_series: list[tuple[str, float]] = []
     hedge_series: list[tuple[str, float]] = []
-    both_otc = 0
+    prop_otc_flags: list[bool] = []
+    hedge_otc_flags: list[bool] = []
     for r in rows:
         sp = r.get("sii_dealer_prop_bn")
         sh = r.get("sii_dealer_hedge_bn")
@@ -1005,11 +1006,11 @@ def compute_dealer_smart_money(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if sp is not None:
             tot_p = float(sp) + (float(op) if op is not None else 0.0)
             prop_series.append((r["date"], tot_p))
-            if op is not None:
-                both_otc += 1
+            prop_otc_flags.append(op is not None)
         if sh is not None:
             tot_h = float(sh) + (float(oh) if oh is not None else 0.0)
             hedge_series.append((r["date"], tot_h))
+            hedge_otc_flags.append(oh is not None)
 
     if not prop_series and not hedge_series:
         return {
@@ -1020,14 +1021,31 @@ def compute_dealer_smart_money(rows: list[dict[str, Any]]) -> dict[str, Any]:
     p_vals = [v for _, v in prop_series]
     h_vals = [v for _, v in hedge_series]
     asof = (prop_series[-1][0] if prop_series else hedge_series[-1][0])
-    basis = "上市＋上櫃合計" if (both_otc >= max(1, len(prop_series) // 2)) else "上市口徑（TWSE BFI82U）"
+    latest_has_otc = (
+        (prop_otc_flags[-1] if prop_otc_flags else True)
+        and (hedge_otc_flags[-1] if hedge_otc_flags else True)
+    )
+    all_have_otc = (
+        bool(prop_otc_flags or hedge_otc_flags)
+        and all(prop_otc_flags)
+        and all(hedge_otc_flags)
+    )
+    any_has_otc = any(prop_otc_flags) or any(hedge_otc_flags)
+    if all_have_otc:
+        basis = "上市＋上櫃合計"
+    elif any_has_otc and latest_has_otc:
+        basis = "上市＋上櫃（歷史部分缺上櫃）"
+    elif any_has_otc and not latest_has_otc:
+        basis = "上市口徑（當日缺上櫃；歷史部分含上櫃）"
+    else:
+        basis = "上市口徑（TWSE BFI82U）"
 
     prop_1d = round(p_vals[-1], 2) if p_vals else None
-    prop_5d = round(sum(p_vals[-5:]), 2) if len(p_vals) >= 1 else None
-    prop_20d = round(sum(p_vals[-20:]), 2) if len(p_vals) >= 10 else None
+    prop_5d = round(sum(p_vals[-5:]), 2) if len(p_vals) >= 5 else None
+    prop_20d = round(sum(p_vals[-20:]), 2) if len(p_vals) >= 20 else None
     hedge_1d = round(h_vals[-1], 2) if h_vals else None
-    hedge_5d = round(sum(h_vals[-5:]), 2) if len(h_vals) >= 1 else None
-    hedge_20d = round(sum(h_vals[-20:]), 2) if len(h_vals) >= 10 else None
+    hedge_5d = round(sum(h_vals[-5:]), 2) if len(h_vals) >= 5 else None
+    hedge_20d = round(sum(h_vals[-20:]), 2) if len(h_vals) >= 20 else None
 
     prop_z5 = _rolling_sum_zscore(p_vals, 5, lookback=60, min_obs=15)
     hedge_z5 = _rolling_sum_zscore(h_vals, 5, lookback=60, min_obs=15)

@@ -78,7 +78,14 @@ def _roc_compact_to_iso(s: str | None) -> str | None:
     if not s:
         return None
     t = str(s).strip()
-    m_slash = re.match(r"^(\d{2,3})/(\d{1,2})/(\d{1,2})", t)
+    m_iso = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", t)
+    if m_iso:
+        y, mo, da = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        try:
+            return dt.date(y, mo, da).isoformat()
+        except ValueError:
+            return None
+    m_slash = re.match(r"^(\d{2,3})[-/](\d{1,2})[-/](\d{1,2})", t)
     if m_slash:
         y, mo, da = int(m_slash.group(1)) + 1911, int(m_slash.group(2)), int(m_slash.group(3))
         try:
@@ -341,7 +348,15 @@ def extract_disposition_measures(measures_text: str, detail_text: str) -> dict[s
 
 
 def _parse_period_range(period_str: str) -> tuple[str | None, str | None]:
-    parts = [p.strip() for p in re.split(r"[～~至\-]", period_str or "") if p.strip()]
+    raw = str(period_str or "").strip()
+    if not raw:
+        return None, None
+    # 先以明確區間分隔符切分（保留 ISO 日期 YYYY-MM-DD 內的連字號不被拆斷）
+    parts = [p.strip() for p in re.split(r"(?:～|~|至|到|\s+[-–—]\s+)", raw) if p.strip()]
+    if len(parts) < 2:
+        tokens = re.findall(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{2,3}[-/]\d{1,2}[-/]\d{1,2}|\d{7,8}", raw)
+        if len(tokens) >= 2:
+            parts = tokens[:2]
     s_iso = _roc_compact_to_iso(parts[0]) if len(parts) >= 1 else None
     e_iso = _roc_compact_to_iso(parts[1]) if len(parts) >= 2 else None
     return s_iso, e_iso
@@ -584,6 +599,14 @@ def classify_disposition_records(ev_rows: list[dict[str, Any]], ref_date: dt.dat
         e_str = ex.get("end_date")
         if not s_str or not e_str:
             continue
+        # 防前視偏誤：歷史查詢時若存在公告日（announce_date）且晚於 ref_date，該處置於當日尚未公開，不得出現在清單中
+        ann_str = str(ex.get("announce_date") or "").strip()[:10]
+        if ann_str:
+            try:
+                if dt.date.fromisoformat(ann_str) > ref_date:
+                    continue
+            except ValueError:
+                pass
         try:
             s_d = dt.date.fromisoformat(s_str)
             e_d = dt.date.fromisoformat(e_str)

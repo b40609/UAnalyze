@@ -536,7 +536,12 @@ def load_market_panel(
     d_get = d_idx.get
     c_get = c_idx.get
     if include_ohlc:
-        mq_cols = "code, date, market, open, high, low, close, volume"
+        mq_cols_avail = {str(r[1]).lower() for r in cur.execute("PRAGMA table_info(market_quotes)")}
+        sel_mkt = "market" if "market" in mq_cols_avail else "NULL AS market"
+        sel_op = "open" if "open" in mq_cols_avail else "NULL AS open"
+        sel_hi = "high" if "high" in mq_cols_avail else "NULL AS high"
+        sel_lo = "low" if "low" in mq_cols_avail else "NULL AS low"
+        mq_cols = f"code, date, {sel_mkt}, {sel_op}, {sel_hi}, {sel_lo}, close, volume"
         mq_iter = (
             cur.execute(
                 f"SELECT {mq_cols} FROM market_quotes WHERE code IN ({ph}) AND date >= ? AND date <= ? AND close > 0",
@@ -916,9 +921,10 @@ def load_market_panel(
     if include_ohlc and open_px is not None and high_px is not None and low_px is not None:
         tri_obs = np.where(np.isfinite(close) & (close > 0), tri, np.nan)
         scale = np.where(np.isfinite(close) & (close > 0) & np.isfinite(tri_obs), tri_obs / close, np.nan)
-        adj_open = np.where(np.isfinite(open_px), open_px * scale, tri_obs)
-        adj_high = np.where(np.isfinite(high_px), high_px * scale, tri_obs)
-        adj_low = np.where(np.isfinite(low_px), low_px * scale, tri_obs)
+        # 嚴格防前視：開／高／低價缺值時維持 NaN，絕不得以當日收盤價（tri_obs）替代未發生的開盤價
+        adj_open = np.where(np.isfinite(open_px) & (open_px > 0), open_px * scale, np.nan)
+        adj_high = np.where(np.isfinite(high_px) & (high_px > 0), high_px * scale, np.nan)
+        adj_low = np.where(np.isfinite(low_px) & (low_px > 0), low_px * scale, np.nan)
         prev_close = np.vstack([np.full((1, N), np.nan), close[:-1]]) if T > 1 else np.full((T, N), np.nan)
         lim_pct = np.array([0.065 if d < "2015-06-01" else 0.095 for d in dates], dtype=np.float64)[:, None]
         open_locked_up = (

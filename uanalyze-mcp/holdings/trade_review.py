@@ -33,7 +33,8 @@ from typing import Any
 from .portfolio import PRIVATE
 from .store import Store, plausible_adj_factor
 
-DEFAULT_LEDGER_PATH = PRIVATE / "thesis_ledger.json"
+DEFAULT_LEDGER_PATH = PRIVATE / "data" / "thesis_ledger.json"
+_LEGACY_LEDGER_PATH = PRIVATE / "thesis_ledger.json"
 
 _CODE_EXTRACT_RE = re.compile(r"(?<!\d)(00\d{2,4}[A-Za-z]?|[1-9]\d{3})(?!\d)")
 
@@ -310,17 +311,43 @@ def parse_broker_csv_text(csv_text: str) -> ParsedTradeList:
 
 
 def _load_thesis_by_code(ledger_path: Path | None) -> dict[str, list[dict[str, Any]]]:
-    if ledger_path is None or not Path(ledger_path).exists():
+    if ledger_path is None:
         return {}
+    p = Path(ledger_path)
+    if not p.exists():
+        # 向後相容：若使用預設路徑且新路徑尚無檔案，自動嘗試舊位置 private/thesis_ledger.json
+        if p == DEFAULT_LEDGER_PATH and _LEGACY_LEDGER_PATH.exists():
+            p = _LEGACY_LEDGER_PATH
+        else:
+            return {}
     try:
-        j = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
+        j = json.loads(p.read_text(encoding="utf-8"))
         entries = j.get("entries") if isinstance(j, dict) else (j if isinstance(j, list) else [])
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError):
         return {}
     out: dict[str, list[dict[str, Any]]] = {}
     for e in entries or []:
         if isinstance(e, dict) and e.get("code"):
             out.setdefault(str(e["code"]).strip(), []).append(e)
+    return out
+
+
+def _extract_rule_ids(th: dict[str, Any] | None) -> list[str]:
+    if not th:
+        return []
+    raw = th.get("rule_ids")
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.replace("，", ",").split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(x).strip() for x in raw]
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        if it and it not in seen:
+            seen.add(it)
+            out.append(it)
     return out
 
 
@@ -1400,6 +1427,8 @@ def analyze_trade_records(
                 "entry_price": px,
                 "unit_cost": unit_cost,
                 "has_thesis": matched_th is not None,
+                "thesis_id": str(matched_th.get("id") or "") if matched_th else None,
+                "rule_ids": _extract_rule_ids(matched_th),
                 "kill_switch": _extract_kill_switch(matched_th),
             })
         else:
@@ -1440,6 +1469,8 @@ def analyze_trade_records(
                     "corp_actions_count": corp_cnt,
                     "reconciliation_required": has_capred,
                     "has_thesis": bool(lot["has_thesis"]),
+                    "thesis_id": lot.get("thesis_id"),
+                    "rule_ids": list(lot.get("rule_ids") or []),
                     "kill_switch": lot.get("kill_switch"),
                 }
                 if has_capred:
@@ -1555,6 +1586,23 @@ def analyze_trade_records(
         "multi_comparison_note": "子集對照僅供紀律描述統計，刻意不對單一標籤或子集認證統計顯著優勢（防止多重比較未校正誤差）。",
     }
 
+    # 活規則實績歸因（按論點綁定之 rule_ids 彙總，純唯讀描述統計，不自動改寫磁碟規則帳本）
+    by_rule: dict[str, list[dict[str, Any]]] = {}
+    for lot_v in verified_closed_lots:
+        for rid in lot_v.get("rule_ids") or []:
+            by_rule.setdefault(str(rid), []).append(lot_v)
+    rule_attribution: dict[str, dict[str, Any]] = {}
+    for rid, items in sorted(by_rule.items()):
+        r_wins = sum(1 for x in items if float(x["net_pnl_twd"]) > 0)
+        rule_attribution[rid] = {
+            "closed_lots_count": len(items),
+            "wins": r_wins,
+            "losses": len(items) - r_wins,
+            "win_rate_pct": round(r_wins / len(items) * 100.0, 1),
+            "avg_ret_pct": round(sum(float(x["ret_pct"]) for x in items) / len(items), 2),
+            "realized_net_pnl_twd": round(sum(float(x["net_pnl_twd"]) for x in items), 0),
+        }
+
     stat_verdict = evaluate_trade_edge(
         closed_lots,
         n_bootstrap=n_bootstrap,
@@ -1632,6 +1680,7 @@ def analyze_trade_records(
         },
         "statistical_verdict": stat_verdict,
         "discipline_audit": discipline_audit,
+        "rule_attribution": rule_attribution,
         "open_positions": open_positions,
         "closed_lots": list(reversed(closed_lots[-300:])),
         "unmatched_prior_sells": unmatched_sells,
@@ -1657,6 +1706,46 @@ def analyze_trade_records(
         ],
         "disclaimer": "※ 本模組為個人歷史交割紀錄之客觀唯讀事後覆盤工具，不執行任何交易指令，亦不構成投資建議。",
     }
+
+
+def derive_rule_evidence_from_review(review_res: dict[str, Any]) -> list[dict[str, Any]]:
+    """純唯讀轉換：從對帳單覆盤結果萃取出可餵入 research_lab.record_rule_evidence 之標準實績證據批次。
+
+    僅納入已完成對帳（reconciliation_required=False）且有綁定 rule_ids 的已平倉批次，
+    不主動寫入磁碟，由呼叫端顯式核對後送入活規則帳本。
+    """
+    if not review_res or not review_res.get("ready"):
+        return []
+    out: list[dict[str, Any]] = []
+    for lot in reversed(review_res.get("closed_lots") or []):
+        if lot.get("reconciliation_required"):
+            continue
+        r_ids = lot.get("rule_ids") or []
+        if not r_ids:
+            continue
+        pnl = lot.get("net_pnl_twd")
+        ret = lot.get("ret_pct")
+        if pnl is None:
+            continue
+        outcome = "win" if float(pnl) > 0 else ("loss" if float(pnl) < 0 else "neutral")
+        code = str(lot.get("code") or "")
+        entry_d = str(lot.get("entry_date") or "")
+        exit_d = str(lot.get("exit_date") or "")
+        quote = (
+            f"實盤對帳 {code}（{entry_d} 至 {exit_d}，持有 {lot.get('holding_days', 0)} 天）："
+            f"淨損益 {float(pnl):+.0f} 元（報酬率 {f'{float(ret):+.2f}%' if ret is not None else '—'}）"
+        )
+        for rid in r_ids:
+            out.append({
+                "rule_id": str(rid),
+                "outcome": outcome,
+                "excess_pct": float(ret) if ret is not None else None,
+                "evidence_quote": quote,
+                "source": f"trade_review:{code}:{exit_d}",
+                "evidence_type": "EXTRACTED",
+                "ref_date": exit_d or None,
+            })
+    return out
 
 
 def review_csv_files(paths: list[Path], store: Store | None = None, *, ledger_path: Path | None = DEFAULT_LEDGER_PATH) -> dict[str, Any]:

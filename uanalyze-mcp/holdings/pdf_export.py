@@ -34,7 +34,13 @@ from .portfolio import PRIVATE
 _LATEX_FORBIDDEN_RE = re.compile(
     r"\$\$[\s\S]+?\$\$|(?<!\\)\$[^$\n<>]{1,120}\$|\\(?:frac|times|approx|geq|leq|sum|sqrt)\b"
 )
-_IMG_SRC_RE = re.compile(r"""<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_IMG_SRC_RE = re.compile(r"""<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""", re.IGNORECASE)
+_EXT_TAG_ASSET_RE = re.compile(
+    r"""<(?:link|script|iframe|embed|object|source|audio|video)\b[^>]*\b(?:href|src|data)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""",
+    re.IGNORECASE,
+)
+_CSS_URL_RE = re.compile(r"""url\(\s*["']?([^"')]+)["']?\s*\)""", re.IGNORECASE)
+_CSS_IMPORT_RE = re.compile(r"""@import\s+(?:url\(\s*)?["']([^"']+)["']""", re.IGNORECASE)
 
 
 def _strip_tags_for_compliance(html_text: str) -> str:
@@ -44,16 +50,34 @@ def _strip_tags_for_compliance(html_text: str) -> str:
     return html_lib.unescape(s)
 
 
+def _assert_inline_only_asset(ref: str, *, kind: str) -> None:
+    s = ref.strip()
+    low = s.lower()
+    if not s or low.startswith("#"):
+        return
+    if low.startswith(("file://", "http://", "https://", "//")):
+        raise ValueError(f"PDF {kind} 禁止外部或 file:// 參照（防止死圖或外連）：{s[:80]}")
+    if not low.startswith("data:"):
+        raise ValueError(f"PDF {kind} 禁止外部或相對路徑參照，須內嵌為 inline 或 data URI：{s[:80]}")
+
+
 def assert_pdf_content_safe(html_doc: str, *, validate_no_broken_assets: bool = True) -> None:
-    """PDF 渲染前雙重安全守衛：零外部／file:// 死圖、零買賣禁語、零 LaTeX 數學語法。"""
+    """PDF 渲染前雙重安全守衛：零外部／file://／相對資源參照、零買賣禁語、零 LaTeX 數學語法。"""
     if validate_no_broken_assets:
         for m in _IMG_SRC_RE.finditer(html_doc):
-            src = m.group(1).strip()
+            src = next((g for g in m.groups() if g is not None), "").strip()
             low = src.lower()
-            if low.startswith(("file://", "http://", "https://")):
+            if low.startswith(("file://", "http://", "https://", "//")):
                 raise ValueError(f"PDF 內嵌圖片禁止外部或 file:// 路徑（防止死圖或連網）：{src[:80]}")
             if not low.startswith("data:image/"):
                 raise ValueError(f"PDF 內嵌圖片必須採用 data:image/... base64 或 inline <svg>：{src[:80]}")
+        for m in _EXT_TAG_ASSET_RE.finditer(html_doc):
+            ref = next((g for g in m.groups() if g is not None), "")
+            _assert_inline_only_asset(ref, kind="標籤外部資源")
+        for m in _CSS_URL_RE.finditer(html_doc):
+            _assert_inline_only_asset(m.group(1), kind="CSS url() 資源")
+        for m in _CSS_IMPORT_RE.finditer(html_doc):
+            _assert_inline_only_asset(m.group(1), kind="CSS @import 資源")
 
     visible = _strip_tags_for_compliance(html_doc)
     for ph in BANNED_PHRASES:
@@ -543,14 +567,24 @@ def render_html_to_pdf(
     with tempfile.TemporaryDirectory() as td:
         tmp_html = Path(td) / "report_print.html"
         tmp_html.write_text(html_doc, encoding="utf-8")
+        target_uri = tmp_html.resolve().as_uri()
         try:
             from playwright.sync_api import sync_playwright
 
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
                 try:
-                    page = browser.new_page()
-                    page.goto(tmp_html.resolve().as_uri(), wait_until="load", timeout=30000)
+                    context = browser.new_context(offline=True)
+                    page = context.new_page()
+                    page.route(
+                        "**/*",
+                        lambda route: (
+                            route.continue_()
+                            if (route.request.url == target_uri or route.request.url.startswith("data:"))
+                            else route.abort()
+                        ),
+                    )
+                    page.goto(target_uri, wait_until="load", timeout=30000)
                     page.pdf(
                         path=str(out_p),
                         format="A4",
@@ -561,6 +595,7 @@ def render_html_to_pdf(
                         footer_template=footer_tpl,
                         margin=margin_cfg,
                     )
+                    context.close()
                 finally:
                     browser.close()
         except ImportError as exc:
@@ -574,10 +609,13 @@ def render_html_to_pdf(
                 "html_u, pdf_p, ft, mg, ls = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), sys.argv[5] == '1'; "
                 "p = sync_playwright().start(); "
                 "b = p.chromium.launch(headless=True); "
-                "pg = b.new_page(); pg.goto(html_u, wait_until='load', timeout=30000); "
+                "ctx = b.new_context(offline=True); "
+                "pg = ctx.new_page(); "
+                "pg.route('**/*', lambda rt: rt.continue_() if (rt.request.url == html_u or rt.request.url.startswith('data:')) else rt.abort()); "
+                "pg.goto(html_u, wait_until='load', timeout=30000); "
                 "pg.pdf(path=pdf_p, format='A4', landscape=ls, print_background=True, "
                 "display_header_footer=True, header_template='<div></div>', footer_template=ft, margin=mg); "
-                "b.close(); p.stop()"
+                "ctx.close(); b.close(); p.stop()"
             )
             r = subprocess.run(
                 [
@@ -586,7 +624,7 @@ def render_html_to_pdf(
                     "utf8",
                     "-c",
                     helper,
-                    tmp_html.resolve().as_uri(),
+                    target_uri,
                     str(out_p),
                     footer_tpl,
                     json.dumps(margin_cfg),

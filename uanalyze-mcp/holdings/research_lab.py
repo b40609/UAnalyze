@@ -42,6 +42,74 @@ DISCLAIMER = (
 )
 
 THESIS_LEDGER_PATH = PRIVATE / "data" / "thesis_ledger.json"
+LIVING_RULES_PATH = PRIVATE / "data" / "living_rules.json"
+
+EVIDENCE_TYPES: tuple[str, ...] = ("EXTRACTED", "INFERRED")
+DECAY_STATES: tuple[str, ...] = ("active", "monitoring", "decayed", "disabled")
+RULE_CATEGORIES: tuple[str, ...] = ("screening", "risk_filter", "exit", "regime", "discipline")
+MIN_DECAY_SAMPLES = 15
+DEFAULT_REVIEW_INTERVAL_DAYS = 90
+_MAX_RULE_HISTORY = 50
+
+
+def _normalize_evidence_type(val: Any, *, default: str = "INFERRED") -> str:
+    raw = str(default if val is None or str(val).strip() == "" else val).strip().upper()
+    if raw not in EVIDENCE_TYPES:
+        raise ValueError(f"evidence_type 僅支援 {EVIDENCE_TYPES}，收到 {val!r}")
+    return raw
+
+
+def _clamp_confidence(val: Any, *, default: float = 0.6) -> float:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return round(float(default), 3)
+    if isinstance(val, bool):
+        raise TypeError(f"confidence 不可為布林值：{val!r}")
+    try:
+        fv = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"confidence 必須為有限數值，收到 {val!r}") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"confidence 必須為有限數值，收到 {val!r}")
+    return round(max(0.10, min(0.95, fv)), 3)
+
+
+def _normalize_rule_ids(rule_ids: Any) -> list[str]:
+    if rule_ids is None:
+        return []
+    raw_items: list[str]
+    if isinstance(rule_ids, str):
+        raw_items = [x.strip() for x in rule_ids.replace("，", ",").split(",")]
+    elif isinstance(rule_ids, (list, tuple, set)):
+        raw_items = [str(x).strip() for x in rule_ids]
+    else:
+        raise TypeError(f"rule_ids 必須為字串或字串清單，收到 {type(rule_ids).__name__}")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _resolve_ref_date(ref_date: str | None) -> dt.date:
+    if not ref_date:
+        return dt.date.today()
+    return dt.date.fromisoformat(str(ref_date).strip()[:10])
+
+
+def _opt_finite_float(val: Any, name: str) -> float | None:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    if isinstance(val, bool):
+        raise TypeError(f"{name} 不可為布林值")
+    try:
+        fv = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必須為有限數值，收到 {val!r}") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} 必須為有限數值，收到 {val!r}")
+    return fv
 
 
 def _ev(level: str, point: str, cite: str) -> dict[str, str]:
@@ -651,13 +719,22 @@ def add_thesis_entry(
     tags: list[str] | None = None,
     notes: str = "",
     horizon_days: int = 90,
+    source_quote: str = "",
+    evidence_type: str = "INFERRED",
+    confidence: float = 0.6,
+    rule_ids: list[str] | str | None = None,
     path: Path = THESIS_LEDGER_PATH,
 ) -> dict[str, Any]:
-    """新增一筆免綁持股之研究論點卡：鎖定建卡日股價、基準（0050/TAIEX）價格與日期、基本面快照與 3 條量化證偽線。"""
+    """新增一筆免綁持股之研究論點卡：鎖定建卡日股價、基準（0050/TAIEX）價格與日期、基本面快照、證據鏈與 3 條量化證偽線。"""
     store = store or Store()
     ctx = _build_stock_context(store, code)
     if not ctx:
         return {"ok": False, "error": f"本機 market.db 查無 {code} 資料，無法建立論點卡。"}
+
+    ev_type = _normalize_evidence_type(evidence_type, default="INFERRED")
+    conf = _clamp_confidence(confidence, default=0.6)
+    r_ids = _normalize_rule_ids(rule_ids)
+    quote_s = str(source_quote or "").strip()
 
     today_iso = dt.date.today().isoformat()
     bm_code, bm_series = _lookup_benchmark_series(store)
@@ -677,6 +754,12 @@ def add_thesis_entry(
         "notes": notes.strip(),
         "tags": tags or ([ctx["chain"]["name"]] if ctx.get("chain") else [ctx["industry"]]),
         "status": "active",
+        "source_quote": quote_s,
+        "evidence_type": ev_type,
+        "proof_count": 1 if (ev_type == "EXTRACTED" and quote_s) else 0,
+        "confidence": conf,
+        "decay_state": "active",
+        "rule_ids": r_ids,
         "entry_snapshot": {
             "price": ctx["price"],
             "price_date": ctx.get("price_date") or today_iso,
@@ -875,8 +958,27 @@ def audit_thesis_ledger(
             verdict = "持平觀察"
             verdict_code = "intact"
 
+        if verdict_code == "falsified":
+            suggested_decay = "decayed"
+        elif verdict_code == "strengthened":
+            suggested_decay = "active"
+        elif excess_pct is not None and (
+            (excess_pct <= -5.0 and "偏空" not in str(e.get("stance") or ""))
+            or (excess_pct >= 5.0 and "偏空" in str(e.get("stance") or ""))
+        ):
+            suggested_decay = "monitoring"
+        else:
+            suggested_decay = str(e.get("decay_state") or "active")
+
         audited.append({
             **e,
+            "source_quote": str(e.get("source_quote") or ""),
+            "evidence_type": str(e.get("evidence_type") or "INFERRED"),
+            "proof_count": int(e.get("proof_count") or 0),
+            "confidence": round(float(e["confidence"]), 3) if e.get("confidence") is not None else 0.5,
+            "decay_state": str(e.get("decay_state") or "active"),
+            "suggested_decay_state": suggested_decay,
+            "rule_ids": _normalize_rule_ids(e.get("rule_ids")),
             "current_snapshot": {
                 "price": ctx["price"], "price_date": stock_date,
                 "pe": ctx["pe"], "pb": ctx["pb"],
@@ -923,6 +1025,692 @@ def delete_thesis_entry(entry_id: str, path: Path = THESIS_LEDGER_PATH) -> dict[
         return {"ok": False, "error": f"找不到論點編號 {entry_id}"}
     save_thesis_ledger(kept, path)
     return {"ok": True, "deleted_id": entry_id, "remaining": len(kept)}
+
+
+# ── 四之一、活知識證據鏈與實績驅動衰退狀態機（Living Rules Ledger） ─────────────
+
+def load_living_rules(path: Path = LIVING_RULES_PATH) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        rows = raw.get("rules", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        return [r for r in rows if isinstance(r, dict) and r.get("id")]
+    except (OSError, json.JSONDecodeError, ValueError):
+        return []
+
+
+def save_living_rules(rules: list[dict[str, Any]], path: Path = LIVING_RULES_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"updated_at": dt.datetime.now().isoformat(timespec="seconds"), "rules": rules}
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def evaluate_rule_decay(
+    rule: dict[str, Any],
+    *,
+    ref_date: str | None = None,
+    min_samples: int = MIN_DECAY_SAMPLES,
+) -> dict[str, Any]:
+    """純確定性活規則衰退狀態機（active -> monitoring -> decayed -> disabled）。
+
+    設計鐵律：
+    1. 低頻保護：proof_count < min_samples（預設 15 筆）時絕不自動進入 decayed / disabled，
+       改依 review_due_date 標記到期人工覆審（Karpathy lint 模式）。
+    2. 足量樣本（proof_count >= min_samples）時，依滾動 IC、滾動 Sharpe、平均超額報酬與實盤勝率
+       執行單步確定性轉換，並同步更新信心值（0.10～0.95）。
+    3. 已停用（disabled）之規則不自動重啟，須由人工呼叫 revive_living_rule 附理由覆審重啟。
+    """
+    if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 1:
+        raise ValueError(f"min_samples 必須為正整數，收到 {min_samples!r}")
+
+    ref_d = _resolve_ref_date(ref_date)
+    ref_iso = ref_d.isoformat()
+    cur_state = str(rule.get("decay_state") or "active").strip().lower()
+    if cur_state not in DECAY_STATES:
+        cur_state = "active"
+
+    conf = _clamp_confidence(rule.get("confidence"), default=0.6)
+    proof_count = max(0, int(rule.get("proof_count") or 0))
+    wins = max(0, int(rule.get("wins") or 0))
+    losses = max(0, int(rule.get("losses") or 0))
+    decided = wins + losses
+    win_rate = (wins / decided) if decided > 0 else None
+    avg_excess = _opt_finite_float(rule.get("avg_excess_pct"), "avg_excess_pct")
+    rolling_ic = _opt_finite_float(rule.get("rolling_ic"), "rolling_ic")
+    rolling_sharpe = _opt_finite_float(rule.get("rolling_sharpe"), "rolling_sharpe")
+    consec_weak = max(0, int(rule.get("consecutive_weak") or 0))
+    review_due = str(rule.get("review_due_date") or "").strip()[:10]
+    due_reached = bool(review_due and len(review_due) == 10 and review_due <= ref_iso)
+
+    if cur_state == "disabled":
+        return {
+            "current_state": cur_state,
+            "next_state": "disabled",
+            "changed": False,
+            "next_confidence": conf,
+            "proof_count": proof_count,
+            "win_rate_pct": round(win_rate * 100.0, 1) if win_rate is not None else None,
+            "low_frequency_protected": proof_count < min_samples,
+            "needs_manual_review": False,
+            "severity": "disabled",
+            "reasons": ["規則已處於停用狀態，須經人工覆審並附理由重啟。"],
+            "evaluated_at": ref_iso,
+        }
+
+    # ── 低頻保護分支：樣本數未達門檻時禁止自動 decayed / disabled ──
+    if proof_count < min_samples:
+        reasons: list[str] = []
+        early_warn = (
+            (decided >= 3 and win_rate is not None and win_rate < 0.40 and avg_excess is not None and avg_excess < -2.0)
+            or (proof_count >= 3 and consec_weak >= 2)
+        )
+        next_state = cur_state
+        next_conf = conf
+        severity = "insufficient_samples"
+        if early_warn and cur_state == "active":
+            next_state = "monitoring"
+            next_conf = _clamp_confidence(conf - 0.04)
+            severity = "early_warning"
+            reasons.append(
+                f"樣本數 {proof_count} < {min_samples}，但近期連續轉弱（連弱 {consec_weak} 次），先降為觀察（monitoring）且依低頻保護不自動停用。"
+            )
+        elif cur_state in ("decayed", "monitoring") and not early_warn and consec_weak == 0 and decided >= 3 and win_rate is not None and win_rate >= 0.60:
+            next_state = "active"
+            next_conf = _clamp_confidence(conf + 0.03)
+            severity = "recovering"
+            reasons.append(f"低頻規則近期表現回穩（勝率 {win_rate * 100.0:.1f}%），恢復為 active。")
+        elif cur_state == "decayed":
+            next_state = "monitoring"
+            reasons.append(f"樣本數 {proof_count} < {min_samples}，依低頻保護鎖定於 monitoring 而不自動停用。")
+        else:
+            reasons.append(f"低頻規則樣本累積中（{proof_count}/{min_samples} 筆），依保護條款不自動停用。")
+
+        if due_reached:
+            reasons.append(f"已達定期覆審日（{review_due} <= {ref_iso}），請進行人工覆審（lint 檢視）。")
+
+        return {
+            "current_state": cur_state,
+            "next_state": next_state,
+            "changed": next_state != cur_state,
+            "next_confidence": next_conf,
+            "proof_count": proof_count,
+            "win_rate_pct": round(win_rate * 100.0, 1) if win_rate is not None else None,
+            "low_frequency_protected": True,
+            "needs_manual_review": due_reached,
+            "severity": severity,
+            "reasons": reasons,
+            "evaluated_at": ref_iso,
+        }
+
+    # ── 足量樣本分支（proof_count >= min_samples）：確定性衰退狀態機 ──
+    severe_reasons: list[str] = []
+    weak_reasons: list[str] = []
+    strong_reasons: list[str] = []
+
+    if rolling_ic is not None:
+        if rolling_ic <= -0.02:
+            severe_reasons.append(f"滾動 Rank IC 轉負（{rolling_ic:+.4f} <= -0.02）")
+        elif rolling_ic < 0.02:
+            weak_reasons.append(f"滾動 Rank IC 偏弱（{rolling_ic:+.4f} < 0.02）")
+        elif rolling_ic >= 0.03:
+            strong_reasons.append(f"滾動 Rank IC 正向穩定（{rolling_ic:+.4f} >= 0.03）")
+
+    if rolling_sharpe is not None:
+        if rolling_sharpe <= 0.0:
+            severe_reasons.append(f"滾動 Sharpe <= 0（{rolling_sharpe:+.3f}）")
+        elif rolling_sharpe < 0.4:
+            weak_reasons.append(f"滾動 Sharpe 低於門檻（{rolling_sharpe:+.3f} < 0.40）")
+        elif rolling_sharpe >= 0.7:
+            strong_reasons.append(f"滾動 Sharpe 達標（{rolling_sharpe:+.3f} >= 0.70）")
+
+    if avg_excess is not None:
+        if avg_excess <= -3.0:
+            severe_reasons.append(f"累積平均超額顯著為負（{avg_excess:+.2f}% <= -3.0%）")
+        elif avg_excess < 0.0:
+            weak_reasons.append(f"累積平均超額為負（{avg_excess:+.2f}% < 0%）")
+        elif avg_excess >= 1.5:
+            strong_reasons.append(f"累積平均超額為正（{avg_excess:+.2f}% >= 1.5%）")
+
+    if decided >= min_samples and win_rate is not None:
+        if win_rate < 0.35:
+            severe_reasons.append(f"實績勝率過低（{win_rate * 100.0:.1f}% < 35.0%，n={decided}）")
+        elif win_rate < 0.45:
+            weak_reasons.append(f"實績勝率偏弱（{win_rate * 100.0:.1f}% < 45.0%，n={decided}）")
+        elif win_rate >= 0.55:
+            strong_reasons.append(f"實績勝率穩健（{win_rate * 100.0:.1f}% >= 55.0%，n={decided}）")
+
+    next_state = cur_state
+    conf_delta = 0.0
+    reasons_out: list[str] = []
+    severity = "neutral"
+
+    if severe_reasons:
+        severity = "severe"
+        reasons_out.extend(severe_reasons)
+        conf_delta = -0.10
+        if cur_state == "active":
+            next_state = "decayed" if consec_weak >= 2 else "monitoring"
+        elif cur_state == "monitoring":
+            next_state = "decayed"
+        elif cur_state == "decayed":
+            next_state = "disabled"
+    elif weak_reasons:
+        severity = "weak"
+        reasons_out.extend(weak_reasons)
+        conf_delta = -0.05
+        if cur_state == "active":
+            next_state = "monitoring"
+        elif cur_state == "monitoring":
+            next_state = "decayed" if consec_weak >= 2 else "monitoring"
+        elif cur_state == "decayed":
+            next_state = "disabled" if consec_weak >= 4 else "decayed"
+    elif strong_reasons:
+        severity = "strong"
+        reasons_out.extend(strong_reasons)
+        conf_delta = 0.04
+        if cur_state == "decayed":
+            next_state = "monitoring"
+        elif cur_state == "monitoring":
+            next_state = "active"
+        else:
+            next_state = "active"
+    else:
+        reasons_out.append("各項實證指標位於中性區間，維持現行狀態。")
+
+    if due_reached and next_state != "disabled":
+        reasons_out.append(f"已達定期覆審日（{review_due} <= {ref_iso}），建議排入例行覆核。")
+
+    return {
+        "current_state": cur_state,
+        "next_state": next_state,
+        "changed": next_state != cur_state,
+        "next_confidence": _clamp_confidence(conf + conf_delta),
+        "proof_count": proof_count,
+        "win_rate_pct": round(win_rate * 100.0, 1) if win_rate is not None else None,
+        "low_frequency_protected": False,
+        "needs_manual_review": due_reached and next_state != "disabled",
+        "severity": severity,
+        "reasons": reasons_out,
+        "evaluated_at": ref_iso,
+    }
+
+
+def add_living_rule(
+    *,
+    name: str,
+    rule_text: str,
+    source_quote: str,
+    category: str = "screening",
+    evidence_type: str = "INFERRED",
+    confidence: float = 0.6,
+    review_interval_days: int = DEFAULT_REVIEW_INTERVAL_DAYS,
+    rule_id: str | None = None,
+    tags: list[str] | None = None,
+    linked_factor: str | None = None,
+    ref_date: str | None = None,
+    path: Path = LIVING_RULES_PATH,
+) -> dict[str, Any]:
+    """建立一條帶原文出處（source_quote）與證據等級（EXTRACTED/INFERRED）之原子活規則。"""
+    nm = str(name or "").strip()
+    rt = str(rule_text or "").strip()
+    sq = str(source_quote or "").strip()
+    if not nm or not rt:
+        raise ValueError("name 與 rule_text 不可為空")
+    if not sq:
+        raise ValueError("source_quote 不可為空（須記錄規則來源原文、回測報告或覆盤依據）")
+    cat = str(category or "screening").strip().lower()
+    if cat not in RULE_CATEGORIES:
+        raise ValueError(f"category 僅支援 {RULE_CATEGORIES}，收到 {category!r}")
+    ev_type = _normalize_evidence_type(evidence_type, default="INFERRED")
+    conf = _clamp_confidence(confidence, default=0.6)
+    interval = max(7, min(365, int(review_interval_days)))
+
+    today_d = _resolve_ref_date(ref_date)
+    due_iso = (today_d + dt.timedelta(days=interval)).isoformat()
+    rules = load_living_rules(path)
+
+    rid = str(rule_id or "").strip() or f"rule_{uuid.uuid4().hex[:8]}"
+    if any(r.get("id") == rid for r in rules):
+        return {"ok": False, "error": f"活規則編號 {rid} 已存在，請更換 rule_id。"}
+
+    rule = {
+        "id": rid,
+        "name": nm,
+        "category": cat,
+        "rule_text": rt,
+        "source_quote": sq,
+        "evidence_type": ev_type,
+        "linked_factor": str(linked_factor).strip() if linked_factor else None,
+        "tags": [str(t).strip() for t in (tags or []) if str(t).strip()],
+        "created_at": today_d.isoformat(),
+        "updated_at": today_d.isoformat(),
+        "review_interval_days": interval,
+        "review_due_date": due_iso,
+        "proof_count": 0,
+        "wins": 0,
+        "losses": 0,
+        "excess_obs_count": 0,
+        "avg_excess_pct": None,
+        "rolling_ic": None,
+        "rolling_sharpe": None,
+        "consecutive_weak": 0,
+        "confidence": conf,
+        "decay_state": "active",
+        "needs_manual_review": False,
+        "last_evaluated_at": today_d.isoformat(),
+        "history": [
+            {
+                "date": today_d.isoformat(),
+                "event": "created",
+                "from_state": None,
+                "to_state": "active",
+                "evidence_type": ev_type,
+                "note": sq[:160],
+            }
+        ],
+    }
+    assert_clean_debate(rule)
+    rules.insert(0, rule)
+    save_living_rules(rules, path)
+    return {"ok": True, "rule": rule, "total_rules": len(rules)}
+
+
+def record_rule_evidence(
+    rule_id: str,
+    *,
+    outcome: str = "neutral",
+    excess_pct: float | None = None,
+    rolling_ic: float | None = None,
+    rolling_sharpe: float | None = None,
+    evidence_quote: str = "",
+    source: str = "",
+    evidence_type: str = "EXTRACTED",
+    sample_increment: int = 1,
+    ref_date: str | None = None,
+    min_samples: int = MIN_DECAY_SAMPLES,
+    path: Path = LIVING_RULES_PATH,
+) -> dict[str, Any]:
+    """將一筆回測、因子 IC 或真實對帳單實績證據灌入活規則，並以確定性狀態機更新衰退狀態。"""
+    out_k = str(outcome or "neutral").strip().lower()
+    if out_k not in ("win", "loss", "neutral", "metric_update"):
+        raise ValueError(f"outcome 僅支援 win / loss / neutral / metric_update，收到 {outcome!r}")
+    ev_type = _normalize_evidence_type(evidence_type, default="EXTRACTED")
+    ex_v = _opt_finite_float(excess_pct, "excess_pct")
+    ic_v = _opt_finite_float(rolling_ic, "rolling_ic")
+    sh_v = _opt_finite_float(rolling_sharpe, "rolling_sharpe")
+    if isinstance(sample_increment, bool) or not isinstance(sample_increment, int) or sample_increment < 1:
+        raise ValueError(f"sample_increment 必須為正整數，收到 {sample_increment!r}")
+
+    rid = str(rule_id or "").strip()
+    rules = load_living_rules(path)
+    idx = next((i for i, r in enumerate(rules) if r.get("id") == rid), None)
+    if idx is None:
+        return {"ok": False, "error": f"找不到活規則編號 {rid}"}
+
+    rule = dict(rules[idx])
+    ref_iso = _resolve_ref_date(ref_date).isoformat()
+
+    rule["proof_count"] = int(rule.get("proof_count") or 0) + sample_increment
+    if out_k == "win":
+        rule["wins"] = int(rule.get("wins") or 0) + 1
+    elif out_k == "loss":
+        rule["losses"] = int(rule.get("losses") or 0) + 1
+
+    if ex_v is not None:
+        prev_n = int(rule.get("excess_obs_count") or 0)
+        prev_avg = _opt_finite_float(rule.get("avg_excess_pct"), "avg_excess_pct")
+        if prev_n > 0 and prev_avg is not None:
+            new_avg = (prev_avg * prev_n + ex_v) / (prev_n + 1)
+        else:
+            new_avg = ex_v
+        rule["excess_obs_count"] = prev_n + 1
+        rule["avg_excess_pct"] = round(new_avg, 3)
+
+    if ic_v is not None:
+        rule["rolling_ic"] = round(ic_v, 4)
+    if sh_v is not None:
+        rule["rolling_sharpe"] = round(sh_v, 3)
+
+    # 判定本次事件本身是否屬於走弱觀察，以驅動 consecutive_weak 計數器
+    metric_weak = (
+        (ic_v is not None and ic_v < 0.02)
+        or (sh_v is not None and sh_v < 0.4)
+        or (ex_v is not None and ex_v < 0.0)
+    )
+    metric_strong = (
+        (ic_v is not None and ic_v >= 0.03)
+        or (sh_v is not None and sh_v >= 0.7)
+        or (ex_v is not None and ex_v >= 1.5)
+    )
+    consec = int(rule.get("consecutive_weak") or 0)
+    if out_k == "loss" or (out_k in ("metric_update", "neutral") and metric_weak):
+        consec += 1
+    elif out_k == "win" or (out_k == "metric_update" and metric_strong and not metric_weak):
+        consec = 0
+    rule["consecutive_weak"] = consec
+
+    # 若已有高純度 EXTRACTED 實績回填，記錄最新證據等級
+    if ev_type == "EXTRACTED":
+        rule["evidence_type"] = "EXTRACTED"
+
+    ev_res = evaluate_rule_decay(rule, ref_date=ref_iso, min_samples=min_samples)
+    prev_state = str(rule.get("decay_state") or "active")
+    rule["decay_state"] = ev_res["next_state"]
+    rule["confidence"] = ev_res["next_confidence"]
+    rule["needs_manual_review"] = ev_res["needs_manual_review"]
+    rule["last_evaluated_at"] = ref_iso
+    rule["updated_at"] = ref_iso
+
+    hist = list(rule.get("history") or [])
+    hist.append({
+        "date": ref_iso,
+        "event": "evidence",
+        "outcome": out_k,
+        "source": str(source or "").strip() or "manual",
+        "evidence_type": ev_type,
+        "sample_increment": sample_increment,
+        "excess_pct": round(ex_v, 3) if ex_v is not None else None,
+        "rolling_ic": round(ic_v, 4) if ic_v is not None else None,
+        "rolling_sharpe": round(sh_v, 3) if sh_v is not None else None,
+        "from_state": prev_state,
+        "to_state": ev_res["next_state"],
+        "quote": str(evidence_quote or "").strip()[:180],
+        "reasons": ev_res["reasons"],
+    })
+    rule["history"] = hist[-_MAX_RULE_HISTORY:]
+
+    assert_clean_debate(rule)
+    rules[idx] = rule
+    save_living_rules(rules, path)
+    return {"ok": True, "rule": rule, "evaluation": ev_res}
+
+
+def revive_living_rule(
+    rule_id: str,
+    *,
+    reason: str,
+    target_state: str = "monitoring",
+    review_interval_days: int | None = None,
+    ref_date: str | None = None,
+    path: Path = LIVING_RULES_PATH,
+) -> dict[str, Any]:
+    """人工覆審重啟已衰退或已停用之活規則（預設先回到 monitoring 觀察，強制附重啟理由留痕）。"""
+    rsn = str(reason or "").strip()
+    if not rsn:
+        raise ValueError("人工重啟規則必須提供 reason 說明覆審依據")
+    tgt = str(target_state or "monitoring").strip().lower()
+    if tgt not in ("monitoring", "active"):
+        raise ValueError(f"target_state 僅支援 monitoring 或 active，收到 {target_state!r}")
+
+    rid = str(rule_id or "").strip()
+    rules = load_living_rules(path)
+    idx = next((i for i, r in enumerate(rules) if r.get("id") == rid), None)
+    if idx is None:
+        return {"ok": False, "error": f"找不到活規則編號 {rid}"}
+
+    rule = dict(rules[idx])
+    prev_state = str(rule.get("decay_state") or "active")
+    ref_d = _resolve_ref_date(ref_date)
+    ref_iso = ref_d.isoformat()
+    interval = max(7, min(365, int(review_interval_days or rule.get("review_interval_days") or DEFAULT_REVIEW_INTERVAL_DAYS)))
+
+    rule["decay_state"] = tgt
+    rule["consecutive_weak"] = 0
+    rule["confidence"] = _clamp_confidence(max(float(rule.get("confidence") or 0.4), 0.45))
+    rule["review_interval_days"] = interval
+    rule["review_due_date"] = (ref_d + dt.timedelta(days=interval)).isoformat()
+    rule["needs_manual_review"] = False
+    rule["last_evaluated_at"] = ref_iso
+    rule["updated_at"] = ref_iso
+
+    hist = list(rule.get("history") or [])
+    hist.append({
+        "date": ref_iso,
+        "event": "manual_revive",
+        "from_state": prev_state,
+        "to_state": tgt,
+        "note": rsn[:200],
+    })
+    rule["history"] = hist[-_MAX_RULE_HISTORY:]
+
+    assert_clean_debate(rule)
+    rules[idx] = rule
+    save_living_rules(rules, path)
+    return {"ok": True, "rule": rule}
+
+
+def sync_ic_scorecard_to_rules(
+    scorecard: dict[str, Any],
+    *,
+    ref_date: str | None = None,
+    create_missing: bool = False,
+    min_samples: int = MIN_DECAY_SAMPLES,
+    path: Path = LIVING_RULES_PATH,
+) -> dict[str, Any]:
+    """將 compute_ic_scorecard 產出之 PIT 因子 Spearman IC/ICIR 實證結果確定性同步至活規則。"""
+    factors = scorecard.get("factors") or []
+    ref_iso = _resolve_ref_date(ref_date).isoformat()
+    horizon_note = str(scorecard.get("horizon") or "PIT 1Q 橫截面檢驗")
+    updated: list[dict[str, Any]] = []
+    skipped: list[str] = []
+
+    for row in factors:
+        fk = str(row.get("factor") or "").strip()
+        periods = int(row.get("periods") or 0)
+        mean_ic = row.get("mean_ic")
+        icir = row.get("icir")
+        if not fk or periods <= 0 or mean_ic is None:
+            skipped.append(fk or "unknown")
+            continue
+
+        rules = load_living_rules(path)
+        matched = [r for r in rules if r.get("linked_factor") == fk]
+        if not matched and create_missing:
+            rid = f"factor_{fk}"
+            add_living_rule(
+                name=f"基本面因子：{row.get('label') or fk}",
+                rule_text=f"PIT 季報橫截面排序因子 {fk}（{row.get('label') or fk}）作為選股評分依據。",
+                source_quote=f"compute_ic_scorecard（{horizon_note}，有效期數 {periods}）",
+                category="screening",
+                evidence_type="EXTRACTED",
+                confidence=0.6,
+                rule_id=rid,
+                linked_factor=fk,
+                ref_date=ref_iso,
+                path=path,
+            )
+            rules = load_living_rules(path)
+            matched = [r for r in rules if r.get("linked_factor") == fk]
+
+        for r in matched:
+            sync_key = f"{fk}:{periods}:{round(float(mean_ic), 4)}:{icir}"
+            if r.get("last_synced_ic_key") == sync_key:
+                skipped.append(str(r["id"]))
+                continue
+            prev_periods = int(r.get("last_synced_ic_periods") or 0)
+            inc = max(1, periods - prev_periods) if periods > prev_periods else 1
+            res = record_rule_evidence(
+                str(r["id"]),
+                outcome="metric_update",
+                rolling_ic=float(mean_ic),
+                rolling_sharpe=float(icir) if icir is not None else None,
+                evidence_quote=f"PIT 因子計分卡（{periods} 期，平均 IC {float(mean_ic):+.4f}，ICIR {icir}）",
+                source="ic_scorecard",
+                evidence_type="EXTRACTED",
+                sample_increment=inc,
+                ref_date=ref_iso,
+                min_samples=min_samples,
+                path=path,
+            )
+            if res.get("ok"):
+                # 寫入去重鍵防重複灌水 proof_count
+                cur_rules = load_living_rules(path)
+                for item in cur_rules:
+                    if item.get("id") == r["id"]:
+                        item["last_synced_ic_key"] = sync_key
+                        item["last_synced_ic_periods"] = periods
+                        break
+                save_living_rules(cur_rules, path)
+                updated.append({
+                    "rule_id": r["id"],
+                    "factor": fk,
+                    "decay_state": res["rule"]["decay_state"],
+                    "proof_count": res["rule"]["proof_count"],
+                })
+
+    return {"ok": True, "updated": updated, "skipped": skipped, "synced_at": ref_iso}
+
+
+def sync_backtest_to_rule(
+    rule_id: str,
+    backtest_res: dict[str, Any],
+    *,
+    ref_date: str | None = None,
+    min_samples: int = MIN_DECAY_SAMPLES,
+    path: Path = LIVING_RULES_PATH,
+) -> dict[str, Any]:
+    """將 sim_engine / strategy_spec 回測結果確定性灌入指定活規則，驅動衰退狀態評估。"""
+    metrics = backtest_res.get("metrics") or {}
+    if not metrics:
+        return {"ok": False, "error": "回測結果缺少 metrics 欄位，無法建立規則實證紀錄。"}
+
+    sharpe = _opt_finite_float(metrics.get("sharpe"), "sharpe")
+    cagr = _opt_finite_float(metrics.get("cagr_pct"), "cagr_pct")
+    bm_cagr = _opt_finite_float(metrics.get("bm_cagr_pct"), "bm_cagr_pct")
+    tot_ret = _opt_finite_float(metrics.get("total_return_pct"), "total_return_pct")
+    bm_ret = _opt_finite_float(metrics.get("bm_total_return_pct"), "bm_total_return_pct")
+    excess_pct: float | None = None
+    if cagr is not None and bm_cagr is not None:
+        excess_pct = round(cagr - bm_cagr, 3)
+    elif tot_ret is not None and bm_ret is not None:
+        excess_pct = round(tot_ret - bm_ret, 3)
+
+    trades_n = int(metrics.get("trades_count") or metrics.get("rebalance_count") or 1)
+    sample_inc = max(1, min(trades_n, 200))
+    sg = backtest_res.get("stat_guard") or {}
+    dsr_val = sg.get("dsr")
+    preset_name = str(
+        (backtest_res.get("spec") or {}).get("name")
+        or (backtest_res.get("spec") or {}).get("preset")
+        or backtest_res.get("preset")
+        or "backtest"
+    )
+    quote = (
+        f"回測 {preset_name}：Sharpe {sharpe if sharpe is not None else '—'}，"
+        f"超額 {f'{excess_pct:+.2f}%' if excess_pct is not None else '—'}，"
+        f"DSR {dsr_val if dsr_val is not None else '—'}（樣本增量 {sample_inc}）"
+    )
+    return record_rule_evidence(
+        rule_id,
+        outcome="metric_update",
+        excess_pct=excess_pct,
+        rolling_sharpe=sharpe,
+        evidence_quote=quote,
+        source=f"backtest:{preset_name}",
+        evidence_type="EXTRACTED",
+        sample_increment=sample_inc,
+        ref_date=ref_date,
+        min_samples=min_samples,
+        path=path,
+    )
+
+
+def audit_living_rules(
+    *,
+    path: Path = LIVING_RULES_PATH,
+    ref_date: str | None = None,
+    min_samples: int = MIN_DECAY_SAMPLES,
+) -> dict[str, Any]:
+    """唯讀稽核所有活規則的當前衰退狀態、低頻保護狀態與到期人工覆審清單。"""
+    ref_iso = _resolve_ref_date(ref_date).isoformat()
+    rules = load_living_rules(path)
+    state_counts = {st_k: 0 for st_k in DECAY_STATES}
+    evidence_counts = {ev_k: 0 for ev_k in EVIDENCE_TYPES}
+    due_for_review: list[dict[str, Any]] = []
+    audited_rules: list[dict[str, Any]] = []
+
+    for r in rules:
+        ev = evaluate_rule_decay(r, ref_date=ref_iso, min_samples=min_samples)
+        st_k = str(r.get("decay_state") or "active")
+        if st_k in state_counts:
+            state_counts[st_k] += 1
+        ev_k = str(r.get("evidence_type") or "INFERRED").upper()
+        if ev_k in evidence_counts:
+            evidence_counts[ev_k] += 1
+        item = {
+            **r,
+            "live_evaluation": ev,
+        }
+        audited_rules.append(item)
+        if ev["needs_manual_review"]:
+            due_for_review.append({
+                "id": r["id"],
+                "name": r.get("name"),
+                "review_due_date": r.get("review_due_date"),
+                "proof_count": ev["proof_count"],
+                "low_frequency_protected": ev["low_frequency_protected"],
+            })
+
+    res = {
+        "ok": True,
+        "audited_at": ref_iso,
+        "min_decay_samples": min_samples,
+        "total": len(audited_rules),
+        "state_counts": state_counts,
+        "evidence_counts": evidence_counts,
+        "due_for_review_count": len(due_for_review),
+        "due_for_review": due_for_review,
+        "rules": audited_rules,
+        "disclaimer": DISCLAIMER,
+    }
+    assert_clean_debate(res)
+    return res
+
+
+def format_living_rules_markdown(audit_res: dict[str, Any]) -> str:
+    sc = audit_res.get("state_counts") or {}
+    ec = audit_res.get("evidence_counts") or {}
+    L = [
+        f"# UAnalyze 活知識證據鏈與衰退狀態帳本（稽核日 {audit_res.get('audited_at', '')}）",
+        "",
+        f"- 總規則數：**{audit_res.get('total', 0)}** ｜ active **{sc.get('active', 0)}** ｜ monitoring **{sc.get('monitoring', 0)}** ｜ decayed **{sc.get('decayed', 0)}** ｜ disabled **{sc.get('disabled', 0)}**",
+        f"- 證據分層：EXTRACTED（實證硬數據）**{ec.get('EXTRACTED', 0)}** ｜ INFERRED（經驗推論）**{ec.get('INFERRED', 0)}** ｜ 到期人工覆審：**{audit_res.get('due_for_review_count', 0)}** 條（低頻門檻 < {audit_res.get('min_decay_samples', MIN_DECAY_SAMPLES)} 筆不自動停用）",
+        "",
+    ]
+    rules = audit_res.get("rules") or []
+    if not rules:
+        L.append("> 目前尚未登記任何活知識規則；可使用 `python -X utf8 -m holdings.research_lab rules add ...` 或 MCP `uanalyze_thesis_ledger(action='rule_add')` 寫入。")
+    else:
+        L += [
+            "| 編號 | 規則名稱 | 分類 | 狀態 | 建議狀態 | 證據型別 | 樣本數 | 信心 | 平均超額 | IC / Sharpe | 覆審日 |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |",
+        ]
+        for r in rules:
+            ev = r.get("live_evaluation") or {}
+            ex_s = f"{r['avg_excess_pct']:+.2f}%" if r.get("avg_excess_pct") is not None else "—"
+            ic_s = f"{r['rolling_ic']:+.3f}" if r.get("rolling_ic") is not None else "—"
+            sh_s = f"{r['rolling_sharpe']:+.2f}" if r.get("rolling_sharpe") is not None else "—"
+            due_mark = " (到期)" if ev.get("needs_manual_review") else ""
+            L.append(
+                f"| `{r['id']}` | {r.get('name', '')} | {r.get('category', '')} | **{r.get('decay_state', 'active')}** "
+                f"| {ev.get('next_state', r.get('decay_state', 'active'))} | `{r.get('evidence_type', 'INFERRED')}` "
+                f"| {int(r.get('proof_count') or 0)} | {float(r.get('confidence') or 0.5):.2f} | {ex_s} "
+                f"| {ic_s} / {sh_s} | {r.get('review_due_date', '—')}{due_mark} |"
+            )
+        L.append("")
+        for r in rules:
+            ev = r.get("live_evaluation") or {}
+            L.append(f"- **`{r['id']}` {r.get('name', '')}**：{r.get('rule_text', '')}")
+            L.append(f"  - 原文出處：`{r.get('source_quote', '')}`")
+            if ev.get("reasons"):
+                L.append(f"  - 狀態判讀：{'；'.join(ev['reasons'])}")
+    L += ["", f"※ {audit_res.get('disclaimer', DISCLAIMER)}"]
+    out = "\n".join(L)
+    assert_clean_debate(out)
+    return out
 
 
 # ── 四之二、ai-hedge-fund 風格「因子與分析師 Spearman Rank IC 計分卡」 ──────────
@@ -1319,8 +2107,23 @@ def format_ledger_markdown(audit_res: dict[str, Any]) -> str:
             f"## [{e['verdict']}] {e['code']} {e['name']}（`#{e['id']}`｜建卡 {e['created_at']}｜{e['stance']}）",
             f"- **核心假設**：{e['thesis']}",
             f"- **建卡 vs 現況**：股價 {na(es.get('price'))} → {na(cs.get('price'))}（{px_s}{ex_s}）｜累計營收年增 {na(es.get('cum_yoy'), '%')} → {na(cs.get('cum_yoy'), '%')}｜毛利率 {na(es.get('gross_margin_q'), '%')} → {na(cs.get('gross_margin_q'), '%')}",
-            "- **證偽線對帳**：",
         ]
+        ev_bits = [
+            f"證據型別 `{e.get('evidence_type', 'INFERRED')}`",
+            f"實證次數 {int(e.get('proof_count') or 0)}",
+            f"信心 {float(e.get('confidence') if e.get('confidence') is not None else 0.5):.2f}",
+            f"狀態 `{e.get('decay_state', 'active')}`" + (
+                f" → 建議 `{e['suggested_decay_state']}`"
+                if e.get("suggested_decay_state") and e.get("suggested_decay_state") != e.get("decay_state")
+                else ""
+            ),
+        ]
+        if e.get("rule_ids"):
+            ev_bits.append(f"綁定規則 `{','.join(e['rule_ids'])}`")
+        if e.get("source_quote"):
+            ev_bits.append(f"依據：{e['source_quote']}")
+        L.append(f"- **證據鏈**：{' ｜ '.join(ev_bits)}")
+        L.append("- **證偽線對帳**：")
         for ck in e.get("ks_checks") or []:
             tag = "【已觸發】" if ck["triggered"] else "【未觸發】"
             L.append(f"  - {tag} {ck['label']}（最新：{na(ck.get('current'), ck.get('unit', ''))}）")
@@ -1356,12 +2159,66 @@ def main(argv=None):
     p_led.add_argument("--thesis", type=str, default="")
     p_led.add_argument("--stance", choices=["bull", "bear"], default="bull")
     p_led.add_argument("--notes", type=str, default="")
+    p_led.add_argument("--source-quote", type=str, default="", help="論點依據原文或數據出處")
+    p_led.add_argument("--evidence-type", choices=list(EVIDENCE_TYPES), default="INFERRED", help="證據型別（EXTRACTED 或 INFERRED）")
+    p_led.add_argument("--confidence", type=float, default=0.6, help="初始信心值（0.10 至 0.95）")
+    p_led.add_argument("--rule-ids", type=str, default="", help="綁定活規則編號（逗號分隔）")
     p_led.add_argument("--format", choices=["markdown", "json"], default="markdown")
+
+    p_rules = sub.add_parser("rules", help="活知識證據鏈與實績衰退狀態機（audit / list / add / evidence / revive）")
+    p_rules.add_argument("action", choices=["audit", "list", "add", "evidence", "revive"])
+    p_rules.add_argument("rule_id", nargs="?", default=None, help="evidence / revive 時填規則編號；add 時選填自訂編號")
+    p_rules.add_argument("--name", type=str, default="", help="add 必填：規則名稱")
+    p_rules.add_argument("--text", type=str, default="", help="add 必填：規則內容")
+    p_rules.add_argument("--quote", type=str, default="", help="add 必填或 evidence 選填：原文依據")
+    p_rules.add_argument("--category", choices=list(RULE_CATEGORIES), default="screening", help="add 選填：規則分類")
+    p_rules.add_argument("--evidence-type", choices=list(EVIDENCE_TYPES), default="INFERRED", help="證據型別（EXTRACTED 或 INFERRED）")
+    p_rules.add_argument("--confidence", type=float, default=0.6, help="add 選填：初始信心值（0.10 至 0.95）")
+    p_rules.add_argument("--outcome", choices=["win", "loss", "neutral", "metric_update"], default="neutral", help="evidence 選填：結果類別")
+    p_rules.add_argument("--excess", type=float, default=None, help="evidence 選填：超額或報酬（百分點）")
+    p_rules.add_argument("--ic", type=float, default=None, help="evidence 選填：滾動 Spearman Rank IC")
+    p_rules.add_argument("--sharpe", type=float, default=None, help="evidence 選填：滾動 Sharpe")
+    p_rules.add_argument("--source", type=str, default="", help="evidence 選填：證據來源標記")
+    p_rules.add_argument("--reason", type=str, default="", help="revive 必填：人工覆審重啟理由")
+    p_rules.add_argument("--target-state", choices=["monitoring", "active"], default="monitoring", help="revive 選填：重啟目標狀態")
+    p_rules.add_argument("--format", choices=["markdown", "json"], default="markdown")
 
     p_sc = sub.add_parser("scorecard", help="因子與論點 Spearman Rank IC 計分卡")
     p_sc.add_argument("--format", choices=["markdown", "json"], default="markdown")
 
     a = ap.parse_args(argv)
+    if a.cmd == "rules":
+        if a.action == "add":
+            res = add_living_rule(
+                name=a.name,
+                rule_text=a.text,
+                source_quote=a.quote,
+                category=a.category,
+                evidence_type=a.evidence_type,
+                confidence=a.confidence,
+                rule_id=a.rule_id,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif a.action == "evidence":
+            res = record_rule_evidence(
+                a.rule_id or "",
+                outcome=a.outcome,
+                excess_pct=a.excess,
+                rolling_ic=a.ic,
+                rolling_sharpe=a.sharpe,
+                evidence_quote=a.quote,
+                source=a.source,
+                evidence_type=a.evidence_type,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif a.action == "revive":
+            res = revive_living_rule(a.rule_id or "", reason=a.reason, target_state=a.target_state)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            res = audit_living_rules()
+            print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_living_rules_markdown(res))
+        return 0
+
     store = Store()
     if a.cmd == "debate":
         res = stock_debate(store, a.code)
@@ -1377,7 +2234,17 @@ def main(argv=None):
         print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_devils_advocate_markdown(res))
     elif a.cmd == "ledger":
         if a.action == "add":
-            res = add_thesis_entry(store, code=a.target or "", thesis=a.thesis, stance=a.stance, notes=a.notes)
+            res = add_thesis_entry(
+                store,
+                code=a.target or "",
+                thesis=a.thesis,
+                stance=a.stance,
+                notes=a.notes,
+                source_quote=a.source_quote,
+                evidence_type=a.evidence_type,
+                confidence=a.confidence,
+                rule_ids=a.rule_ids or None,
+            )
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif a.action == "delete":
             res = delete_thesis_entry(a.target or "")

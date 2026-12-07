@@ -1114,13 +1114,14 @@ def _simulate_slot_portfolio(
         # 1. 處理排定於今日之出場
         still_active: list[dict[str, Any]] = []
         for pos in active:
-            if pos["exit_t"] == t:
+            if pos["exit_t"] <= t:
                 cash += pos["shares"] * pos["exit_px"] * (1.0 - sell_c)
             else:
                 still_active.append(pos)
         active = still_active
 
-        # 2. 處理排定於今日之新進場
+        # 2. 處理排定於今日之新進場（若同日進出場如開盤買＋當日盤中停損，同日結算釋放槽位不死鎖）
+        same_day_cash_return = 0.0
         cands = by_entry.get(t, [])
         if cands:
             if spec.slot_rank_by == "score_desc":
@@ -1154,19 +1155,24 @@ def _simulate_slot_portfolio(
                     shares = (alloc / (1.0 + buy_c)) / float(e_px)
                     cash -= alloc
                     exit_px_est = float(e_px) * (1.0 + float(tr["gross_ret"]))
-                    active.append({
-                        "code": tr["code"],
-                        "j": j,
-                        "shares": shares,
-                        "exit_t": tr["exit_t"],
-                        "exit_px": exit_px_est,
-                        "last_px": float(e_px),
-                    })
+                    if int(tr["exit_t"]) <= t:
+                        same_day_cash_return += shares * exit_px_est * (1.0 - sell_c)
+                    else:
+                        active.append({
+                            "code": tr["code"],
+                            "j": j,
+                            "shares": shares,
+                            "exit_t": tr["exit_t"],
+                            "exit_px": exit_px_est,
+                            "last_px": float(e_px),
+                        })
                     held_codes.add(tr["code"])
                     free_slots -= 1
                     accepted += 1
             else:
                 rejected_no_slot += sum(1 for c in cands if c["code"] not in held_codes)
+        if same_day_cash_return > 0.0:
+            cash += same_day_cash_return
 
         # 3. 收盤 Mark-to-Market
         pos_val = 0.0
@@ -1271,7 +1277,7 @@ def _run_signal_trades_core(
 
             if spec.exec_timing == "next_open":
                 e_t = t + 1
-                if e_t >= T:
+                if e_t >= t_end:
                     continue
                 if spec.respect_limit_locks and bool(locked_up[e_t, j]):
                     skipped_limit_up += 1
@@ -1279,7 +1285,7 @@ def _run_signal_trades_core(
                 e_px = float(px_open[e_t, j])
             elif spec.exec_timing == "next_close":
                 e_t = t + 1
-                if e_t >= T:
+                if e_t >= t_end:
                     continue
                 if spec.respect_limit_locks and bool(close_locked_up[e_t, j]):
                     skipped_limit_up += 1
@@ -1303,7 +1309,7 @@ def _run_signal_trades_core(
                 use_open_exit = spec.exec_timing == "next_open"
                 px_exit_arr = px_open if use_open_exit else px_close
                 lk_dn_arr = locked_down if use_open_exit else close_locked_down
-                while x_t < T:
+                while x_t < t_end:
                     px_x = float(px_exit_arr[x_t, j])
                     if not math.isfinite(px_x) or px_x <= 0.0:
                         x_t += 1
@@ -1322,7 +1328,7 @@ def _run_signal_trades_core(
                 px_exit_arr = px_open if use_open_exit else px_close
                 lk_dn_arr = locked_down if use_open_exit else close_locked_down
 
-                while d < T:
+                while d < t_end:
                     c_d = float(px_close[d, j])
                     if not math.isfinite(c_d) or c_d <= 0.0:
                         d += 1
@@ -1354,7 +1360,7 @@ def _run_signal_trades_core(
                         hit_time = (spec.max_hold_days is not None) and ((d - e_t) >= int(spec.max_hold_days))
                         if hit_sl or hit_tp or hit_rule or hit_time:
                             x_t = d + 1
-                            while x_t < T:
+                            while x_t < t_end:
                                 px_x = float(px_exit_arr[x_t, j])
                                 if not math.isfinite(px_x) or px_x <= 0.0:
                                     x_t += 1
@@ -1378,10 +1384,10 @@ def _run_signal_trades_core(
                     d += 1
 
             if exit_t is None or exit_px is None:
-                last_v = T - 1
+                last_v = t_end - 1
                 while last_v >= e_t and (not math.isfinite(float(px_close[last_v, j])) or float(px_close[last_v, j]) <= 0.0):
                     last_v -= 1
-                if last_v <= e_t:
+                if last_v < e_t or (last_v == e_t and spec.exec_timing != "next_open"):
                     continue
                 exit_t = last_v
                 exit_px = float(px_close[last_v, j])
@@ -1635,40 +1641,58 @@ def _simulate_weights_core(
     limit_blocked_buys = 0
     limit_delayed_sells = 0
     exec_delay = 0 if spec.exec_timing == "same_close" else 1
+    use_open_rebal = spec.exec_timing == "next_open"
+    tri_obs = observed_tri(panel)
+    px_open_mat = (
+        panel.open_px
+        if (spec.price_basis == "raw_close" and panel.open_px is not None)
+        else panel.adj_open
+    )
+    px_close_mat = panel.close if spec.price_basis == "raw_close" else tri_obs
+    open_lk_up = panel.open_locked_up
+    open_lk_dn = panel.open_locked_down
+
+    def _mtm_close_step(step_t: int, skip_cids: set[int] | None = None) -> None:
+        nonlocal equity, cash_w
+        if not holdings:
+            return
+        port_gross = cash_w
+        delisted_now: list[int] = []
+        for ci, pos in holdings.items():
+            if skip_cids and ci in skip_cids:
+                port_gross += pos["weight"]
+                continue
+            r_t = float(panel.daily_ret[step_t, ci])
+            if np.isnan(panel.close[step_t, ci]):
+                pos["missing_days"] = pos.get("missing_days", 0) + 1
+                if pos["missing_days"] >= 30:
+                    r_t = -0.50
+                    delisted_now.append(ci)
+            else:
+                pos["missing_days"] = 0
+                c_now = float(px_close_mat[step_t, ci])
+                if math.isfinite(c_now) and c_now > 0:
+                    pos["last_close"] = c_now
+            pos["weight"] *= (1.0 + r_t)
+            port_gross += pos["weight"]
+        if port_gross > 1e-12:
+            equity *= port_gross
+            cash_w /= port_gross
+            for pos in holdings.values():
+                pos["weight"] /= port_gross
+        for ci in delisted_now:
+            pos = holdings.pop(ci)
+            pending_sells.pop(ci, None)
+            fee = pos["weight"] * sell_c
+            cash_w += max(0.0, pos["weight"] - fee)
+            equity *= max(0.0, 1.0 - fee)
+            norm = cash_w + sum(p["weight"] for p in holdings.values())
+            if norm > 1e-9:
+                cash_w /= norm
+                for p in holdings.values():
+                    p["weight"] /= norm
 
     for step, t in enumerate(range(t_start, t_end + 1)):
-        # 1. Mark-to-Market 昨日持倉
-        if step > 0 and holdings:
-            port_gross = cash_w
-            delisted_now: list[int] = []
-            for ci, pos in holdings.items():
-                r_t = float(panel.daily_ret[t, ci])
-                if np.isnan(panel.close[t, ci]):
-                    pos["missing_days"] = pos.get("missing_days", 0) + 1
-                    if pos["missing_days"] >= 30:
-                        r_t = -0.50
-                        delisted_now.append(ci)
-                else:
-                    pos["missing_days"] = 0
-                pos["weight"] *= (1.0 + r_t)
-                port_gross += pos["weight"]
-            if port_gross > 1e-12:
-                equity *= port_gross
-                cash_w /= port_gross
-                for pos in holdings.values():
-                    pos["weight"] /= port_gross
-            for ci in delisted_now:
-                pos = holdings.pop(ci)
-                pending_sells.pop(ci, None)
-                fee = pos["weight"] * sell_c
-                cash_w += max(0.0, pos["weight"] - fee)
-                equity *= max(0.0, 1.0 - fee)
-                norm = cash_w + sum(p["weight"] for p in holdings.values())
-                if norm > 1e-9:
-                    cash_w /= norm
-                    for p in holdings.values():
-                        p["weight"] /= norm
-
         # 若 exec_delay == 0（僅允許於明確授權之理想化 same_close 對照），當日收盤即排定今日執行
         row_t = tw_mat[t]
         has_sig_t = bool(np.any(np.isfinite(row_t)))
@@ -1676,9 +1700,29 @@ def _simulate_weights_core(
             tgt_now = _extract_clean_target_row(row_t, uni_mask)
             pending_target = (t, tgt_now)
 
-        # 2. 執行調倉或順延賣出
         is_rebal = pending_target is not None and t >= pending_target[0]
-        if pending_sells or is_rebal:
+        has_trade_today = bool(pending_sells or is_rebal)
+
+        if use_open_rebal and has_trade_today:
+            # 次日開盤調倉三段式精確結算：1) 昨收→今開隔夜 MTM  2) 開盤調倉與扣費  3) 今開→今收盤中 MTM
+            intraday_basis: dict[int, float] = {}
+            overnight_done: set[int] = set()
+            if step > 0 and holdings:
+                port_gross = cash_w
+                for ci, pos in holdings.items():
+                    op_v = float(px_open_mat[t, ci]) if px_open_mat is not None else math.nan
+                    prev_c = pos.get("last_close")
+                    if math.isfinite(op_v) and op_v > 0 and prev_c and prev_c > 0:
+                        pos["weight"] *= (op_v / float(prev_c))
+                        intraday_basis[ci] = op_v
+                        overnight_done.add(ci)
+                    port_gross += pos["weight"]
+                if port_gross > 1e-12:
+                    equity *= port_gross
+                    cash_w /= port_gross
+                    for pos in holdings.values():
+                        pos["weight"] /= port_gross
+
             if is_rebal and pending_target is not None:
                 tgt_map = dict(pending_target[1])
                 pending_target = None
@@ -1696,10 +1740,10 @@ def _simulate_weights_core(
                 if tw >= cur_w - 1e-5:
                     pending_sells.pop(ci, None)
                     continue
-                px_c = panel.close[t, ci]
+                op_v = float(px_open_mat[t, ci]) if px_open_mat is not None else math.nan
                 vol_c = panel.volume_lots[t, ci]
-                ret_c = panel.daily_ret[t, ci]
-                can_sell = np.isfinite(px_c) and px_c > 0 and vol_c > 0 and (not spec.respect_limit_locks or ret_c > -0.096)
+                lk_dn = bool(open_lk_dn[t, ci]) if open_lk_dn is not None else (panel.daily_ret[t, ci] <= -0.096)
+                can_sell = math.isfinite(op_v) and op_v > 0 and vol_c > 0 and (not spec.respect_limit_locks or not lk_dn)
                 if not can_sell:
                     limit_delayed_sells += 1
                     pending_sells[ci] = tw
@@ -1711,28 +1755,29 @@ def _simulate_weights_core(
                 cash_w += diff
                 if tw <= 1e-5:
                     holdings.pop(ci)
+                    intraday_basis.pop(ci, None)
                 else:
                     holdings[ci]["weight"] = tw
 
-            buys: list[tuple[int, float]] = []
+            buys: list[tuple[int, float, float]] = []
             for ci, tw in tgt_map.items():
                 if ci in pending_sells:
                     continue
                 cur_w = holdings[ci]["weight"] if ci in holdings else 0.0
                 if tw > cur_w + 1e-5:
-                    px_c = panel.close[t, ci]
+                    op_v = float(px_open_mat[t, ci]) if px_open_mat is not None else math.nan
                     vol_c = panel.volume_lots[t, ci]
-                    ret_c = panel.daily_ret[t, ci]
-                    can_buy = np.isfinite(px_c) and px_c > 0 and vol_c > 0 and (not spec.respect_limit_locks or ret_c < 0.096)
+                    lk_up = bool(open_lk_up[t, ci]) if open_lk_up is not None else (panel.daily_ret[t, ci] >= 0.096)
+                    can_buy = math.isfinite(op_v) and op_v > 0 and vol_c > 0 and (not spec.respect_limit_locks or not lk_up)
                     if not can_buy:
                         limit_blocked_buys += 1
                         continue
-                    buys.append((ci, tw - cur_w))
+                    buys.append((ci, tw - cur_w, op_v))
 
             need = sum(x[1] for x in buys)
             avail = max(0.0, cash_w - cost_drag)
             scale = min(1.0, avail / (need * (1.0 + buy_c))) if need > 1e-9 else 1.0
-            for ci, dw in buys:
+            for ci, dw, op_v in buys:
                 add_w = dw * scale
                 if add_w <= 1e-5:
                     continue
@@ -1742,7 +1787,8 @@ def _simulate_weights_core(
                 if ci in holdings:
                     holdings[ci]["weight"] += add_w
                 else:
-                    holdings[ci] = {"weight": add_w, "missing_days": 0}
+                    holdings[ci] = {"weight": add_w, "missing_days": 0, "last_close": op_v}
+                intraday_basis[ci] = op_v
 
             if cost_drag > 0:
                 equity *= max(0.0, 1.0 - cost_drag)
@@ -1753,6 +1799,135 @@ def _simulate_weights_core(
                     for p in holdings.values():
                         p["weight"] /= norm
             total_one_way_turn += two_way * 0.5
+
+            # 今開 → 今收 MTM（單趟精確結算：有真實開盤價者算開盤至收盤報酬；當日缺開盤價未調倉舊部位算全天日報酬）
+            if holdings:
+                port_gross = cash_w
+                delisted_now_op: list[int] = []
+                for ci, pos in holdings.items():
+                    if ci in intraday_basis:
+                        c_now = float(px_close_mat[t, ci])
+                        if math.isfinite(c_now) and c_now > 0 and intraday_basis[ci] > 0:
+                            pos["weight"] *= (c_now / intraday_basis[ci])
+                            pos["last_close"] = c_now
+                            pos["missing_days"] = 0
+                    elif step > 0 and ci not in overnight_done:
+                        r_t = float(panel.daily_ret[t, ci])
+                        if np.isnan(panel.close[t, ci]):
+                            pos["missing_days"] = pos.get("missing_days", 0) + 1
+                            if pos["missing_days"] >= 30:
+                                r_t = -0.50
+                                delisted_now_op.append(ci)
+                        else:
+                            pos["missing_days"] = 0
+                            c_now = float(px_close_mat[t, ci])
+                            if math.isfinite(c_now) and c_now > 0:
+                                pos["last_close"] = c_now
+                        pos["weight"] *= (1.0 + r_t)
+                    port_gross += pos["weight"]
+                if port_gross > 1e-12:
+                    equity *= port_gross
+                    cash_w /= port_gross
+                    for pos in holdings.values():
+                        pos["weight"] /= port_gross
+                for ci in delisted_now_op:
+                    pos = holdings.pop(ci)
+                    pending_sells.pop(ci, None)
+                    fee = pos["weight"] * sell_c
+                    cash_w += max(0.0, pos["weight"] - fee)
+                    equity *= max(0.0, 1.0 - fee)
+                    norm = cash_w + sum(p["weight"] for p in holdings.values())
+                    if norm > 1e-9:
+                        cash_w /= norm
+                        for p in holdings.values():
+                            p["weight"] /= norm
+        else:
+            # 非開盤調倉日（或收盤調倉模式）：先算昨收→今收 MTM，再於收盤執行調倉
+            if step > 0 and holdings:
+                _mtm_close_step(t)
+
+            if has_trade_today:
+                if is_rebal and pending_target is not None:
+                    tgt_map = dict(pending_target[1])
+                    pending_target = None
+                    pending_sells.clear()
+                    rebal_count += 1
+                else:
+                    tgt_map = {ci: pending_sells.get(ci, pos["weight"]) for ci, pos in holdings.items()}
+
+                two_way = 0.0
+                cost_drag = 0.0
+
+                for ci in list(holdings.keys()):
+                    cur_w = holdings[ci]["weight"]
+                    tw = tgt_map.get(ci, 0.0)
+                    if tw >= cur_w - 1e-5:
+                        pending_sells.pop(ci, None)
+                        continue
+                    px_c = panel.close[t, ci]
+                    vol_c = panel.volume_lots[t, ci]
+                    ret_c = panel.daily_ret[t, ci]
+                    can_sell = np.isfinite(px_c) and px_c > 0 and vol_c > 0 and (not spec.respect_limit_locks or ret_c > -0.096)
+                    if not can_sell:
+                        limit_delayed_sells += 1
+                        pending_sells[ci] = tw
+                        continue
+                    pending_sells.pop(ci, None)
+                    diff = cur_w - tw
+                    two_way += diff
+                    cost_drag += diff * sell_c
+                    cash_w += diff
+                    if tw <= 1e-5:
+                        holdings.pop(ci)
+                    else:
+                        holdings[ci]["weight"] = tw
+
+                buys_c: list[tuple[int, float]] = []
+                for ci, tw in tgt_map.items():
+                    if ci in pending_sells:
+                        continue
+                    cur_w = holdings[ci]["weight"] if ci in holdings else 0.0
+                    if tw > cur_w + 1e-5:
+                        px_c = panel.close[t, ci]
+                        vol_c = panel.volume_lots[t, ci]
+                        ret_c = panel.daily_ret[t, ci]
+                        can_buy = np.isfinite(px_c) and px_c > 0 and vol_c > 0 and (not spec.respect_limit_locks or ret_c < 0.096)
+                        if not can_buy:
+                            limit_blocked_buys += 1
+                            continue
+                        buys_c.append((ci, tw - cur_w))
+
+                need = sum(x[1] for x in buys_c)
+                avail = max(0.0, cash_w - cost_drag)
+                scale = min(1.0, avail / (need * (1.0 + buy_c))) if need > 1e-9 else 1.0
+                for ci, dw in buys_c:
+                    add_w = dw * scale
+                    if add_w <= 1e-5:
+                        continue
+                    two_way += add_w
+                    cost_drag += add_w * buy_c
+                    cash_w -= add_w
+                    c_now = float(px_close_mat[t, ci])
+                    if ci in holdings:
+                        holdings[ci]["weight"] += add_w
+                        if math.isfinite(c_now) and c_now > 0:
+                            holdings[ci]["last_close"] = c_now
+                    else:
+                        holdings[ci] = {
+                            "weight": add_w,
+                            "missing_days": 0,
+                            "last_close": c_now if (math.isfinite(c_now) and c_now > 0) else None,
+                        }
+
+                if cost_drag > 0:
+                    equity *= max(0.0, 1.0 - cost_drag)
+                    cash_w = max(0.0, cash_w - cost_drag)
+                    norm = cash_w + sum(p["weight"] for p in holdings.values())
+                    if norm > 1e-9:
+                        cash_w /= norm
+                        for p in holdings.values():
+                            p["weight"] /= norm
+                total_one_way_turn += two_way * 0.5
 
         # 3. 收盤產生次日調倉目標（無前視）
         if exec_delay >= 1 and has_sig_t:
@@ -1906,7 +2081,7 @@ def run_custom_event_study(
             if min_to_m > 0.0 and float(panel.avg_turnover_20d_m[t, j]) < min_to_m:
                 continue
             e_t = t if spec.exec_timing == "same_close" else (t + 1)
-            if e_t >= T:
+            if e_t >= t_end:
                 continue
             if spec.respect_limit_locks and spec.exec_timing != "same_close" and bool(locked_up[e_t, j]):
                 continue
@@ -1923,7 +2098,7 @@ def run_custom_event_study(
         by_day_cluster: list[tuple[int, float, float]] = []
         for sig_t, e_t, j in events:
             x_t = e_t + h
-            if x_t >= T:
+            if x_t >= t_end:
                 continue
             ep = float(px_entry[e_t, j])
             xp = float(tri_obs[x_t, j])
@@ -2018,7 +2193,7 @@ def _eval_metric_matrix(
         return arr
 
     tri_obs = observed_tri(panel)
-    adj_hi = panel.adj_high if panel.adj_high is not None else tri_obs
+    adj_hi = np.where(np.isfinite(panel.adj_high), panel.adj_high, tri_obs) if panel.adj_high is not None else tri_obs
     vol_c = observed_volume(panel)
 
     arr: np.ndarray | None = None
@@ -2082,22 +2257,74 @@ def _eval_metric_matrix(
     return arr
 
 
+def _infer_metric_base_unit(metric_name: str) -> str | None:
+    """回傳內建宣告式指標之原生數值單位（對齊 VALID_UNITS），供條件閾值自動換算與單位不匹配防呆。"""
+    m = metric_name.strip()
+    if m == "avg_turnover_20d_m":
+        return "million_twd"
+    if m == "sii_short_shares" or _METRIC_PAT_SHORT_CHG.match(m):
+        return "shares"
+    if _METRIC_PAT_VOL.match(m):
+        return "ratio"
+    if _METRIC_PAT_MR_POS.match(m):
+        return "rank_pct"
+    if (
+        _METRIC_PAT_DIST.match(m)
+        or _METRIC_PAT_BIAS.match(m)
+        or _METRIC_PAT_RET.match(m)
+        or m in ("rev_yoy", "rev_mom", "rev_cum_yoy", "gross_margin", "op_margin", "roic")
+    ):
+        return "pct"
+    if m == "month":
+        return "month"
+    if m == "f_score":
+        return "points"
+    if m in ("rev_accel", "rev_rec12", "gm_up", "opm_up") or _METRIC_PAT_MA.match(m):
+        return "boolean"
+    return None
+
+
+def _unit_scale_factor(cond_unit: str, base_unit: str | None) -> float:
+    """將條件單位換算為指標原生單位之乘數；不相容跨維度單位直接拋 ValueError。"""
+    if not base_unit or cond_unit == base_unit:
+        return 1.0
+    money_to_m = {"million_twd": 1.0, "thousand_twd": 1e-3, "twd": 1e-6}
+    if base_unit in money_to_m and cond_unit in money_to_m:
+        return money_to_m[cond_unit] / money_to_m[base_unit]
+    qty_to_shares = {"shares": 1.0, "lots": 1000.0}
+    if base_unit in qty_to_shares and cond_unit in qty_to_shares:
+        return qty_to_shares[cond_unit] / qty_to_shares[base_unit]
+    equiv_groups = (
+        {"pct", "rank_pct"},
+        {"month", "count"},
+        {"points", "count"},
+        {"boolean", "count"},
+    )
+    if any(base_unit in grp and cond_unit in grp for grp in equiv_groups):
+        return 1.0
+    raise ValueError(
+        f"條件單位 '{cond_unit}' 與指標原生單位 '{base_unit}' 不相容，請核對 ConditionSpec.unit 防止單位誤讀"
+    )
+
+
 def _apply_condition(arr: np.ndarray, cond: ConditionSpec) -> np.ndarray:
     op = cond.operator
     th = cond.threshold
+    scale = _unit_scale_factor(cond.unit, _infer_metric_base_unit(cond.metric))
     if op == "in":
         vals = th if isinstance(th, (list, tuple, set)) else [th]
-        return np.isin(arr, list(vals))
+        scaled_vals = [float(v) * scale if isinstance(v, (int, float)) and not isinstance(v, bool) else v for v in vals]
+        return np.isin(arr, scaled_vals)
     if op == "between":
-        lo, hi = float(th[0]), float(th[1])
+        lo, hi = float(th[0]) * scale, float(th[1]) * scale
         return np.isfinite(arr) & (arr >= lo) & (arr <= hi)
     if op == "==":
-        tv = float(1.0 if th is True else (0.0 if th is False else th))
+        tv = float(1.0 if th is True else (0.0 if th is False else float(th) * scale))
         return np.isfinite(arr) & (arr == tv)
     if op == "!=":
-        tv = float(1.0 if th is True else (0.0 if th is False else th))
+        tv = float(1.0 if th is True else (0.0 if th is False else float(th) * scale))
         return np.isfinite(arr) & (arr != tv)
-    tv = float(th)
+    tv = float(th) * scale
     if op == "<":
         return np.isfinite(arr) & (arr < tv)
     if op == "<=":
@@ -2161,6 +2388,22 @@ def run_declarative_spec(
             if m_bool.ndim == 1:
                 m_bool = np.broadcast_to(m_bool[:, None], (T, N))
             exit_mask = exit_mask | m_bool
+
+    if spec.exit_mode == "rebalance_weights":
+        eff_mask = combined & (~exit_mask) if exit_mask is not None else combined
+        if float(spec.min_avg_turnover_m) > 0.0:
+            eff_mask = eff_mask & np.isfinite(panel.avg_turnover_20d_m) & (panel.avg_turnover_20d_m >= float(spec.min_avg_turnover_m))
+        uni_mask = _universe_stock_mask(panel, spec)
+        eff_mask = eff_mask & uni_mask[None, :]
+        score_mat = panel.avg_turnover_20d_m if spec.slot_rank_by == "turnover_20d" else None
+        tw = signal_to_weights(eff_mask, score=score_mat, top_n=spec.max_slots)
+        return run_custom_weights(
+            panel,
+            tw,
+            spec,
+            trial_ledger=trial_ledger,
+            record_trial_entry=record_trial_entry,
+        )
 
     return run_custom_signals(
         panel,

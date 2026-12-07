@@ -197,9 +197,10 @@ def branch_metrics(code: str, store, keyinfo: dict | None, prices: list[dict]) -
         ]
         buy_top = [x for x in top_rows_today if x["side"] == "buy"]
         sell_top = [x for x in top_rows_today if x["side"] == "sell"]
-        vol_day = next((p.get("volume") for p in reversed(prices) if p.get("date") == today_top), None)
-        if vol_day is None and vols:
-            vol_day = vols[-1]
+        vol_day = next(
+            (p.get("volume") for p in reversed(prices) if p.get("date") == today_top and (p.get("volume") or 0) > 0),
+            None,
+        )
         style = analyze_top_branch_styles(buy_top, sell_top, volume_lots=vol_day)
         style["date"] = today_top
         style["src"] = top_rows_today[0].get("src") if top_rows_today else None

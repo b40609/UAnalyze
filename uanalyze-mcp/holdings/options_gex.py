@@ -480,6 +480,13 @@ def _compute_net_gex_at_spot(
     return call_gex + put_gex, call_gex, put_gex, charm_txf
 
 
+def _is_contract_expired(expiry: dt.date, ref_now: dt.datetime) -> bool:
+    """判定台指選／個股選於 ref_now（Asia/Taipei）是否已於結算日 13:30 結算到期。"""
+    now_tpe = ref_now.astimezone(TAIPEI_TZ) if ref_now.tzinfo else ref_now.replace(tzinfo=TAIPEI_TZ)
+    settlement_dt = dt.datetime.combine(expiry, dt.time(13, 30), tzinfo=TAIPEI_TZ)
+    return now_tpe >= settlement_dt
+
+
 def compute_txo_gex(
     parsed_rows: list[dict[str, Any]],
     *,
@@ -505,13 +512,23 @@ def compute_txo_gex(
     else:
         ref_now = now_dt if now_dt.tzinfo else now_dt.replace(tzinfo=TAIPEI_TZ)
 
-    eff_spot = float(spot) if (spot is not None and spot > 0) else _infer_spot_from_parity(parsed_rows)
+    # 嚴格排除已於 13:30 結算到期之合約，防止 0DTE 到期未平倉量以保底時間扭曲 Net GEX 與體制判定
+    active_rows = [r for r in parsed_rows if not _is_contract_expired(r["expiry"], ref_now)]
+    expired_excluded = len(parsed_rows) - len(active_rows)
+    if not active_rows:
+        return {
+            "available": False,
+            "error": f"{contract} 全部履約價合約皆已於 {ref_now.isoformat()} 前到期結算（剔除 {expired_excluded} 列）",
+            "expired_rows_excluded": expired_excluded,
+        }
+
+    eff_spot = float(spot) if (spot is not None and spot > 0) else _infer_spot_from_parity(active_rows)
     if eff_spot is None or eff_spot <= 0:
         return {"available": False, "error": f"無法取得或由 Put-Call Parity 推算 {contract} 標的現貨價"}
 
-    nearest_expiry = min(r["expiry"] for r in parsed_rows)
-    nearest_contracts = sorted({r["contract_month"] for r in parsed_rows if r["expiry"] == nearest_expiry})
-    nearest_rows = [r for r in parsed_rows if r["expiry"] == nearest_expiry]
+    nearest_expiry = min(r["expiry"] for r in active_rows)
+    nearest_contracts = sorted({r["contract_month"] for r in active_rows if r["expiry"] == nearest_expiry})
+    nearest_rows = [r for r in active_rows if r["expiry"] == nearest_expiry]
 
     if iv_pct is not None and iv_pct > 0:
         eff_iv = float(iv_pct)
@@ -525,14 +542,14 @@ def compute_txo_gex(
     sigma = eff_iv / 100.0
 
     net_gex, call_gex, put_gex, charm_txf = _compute_net_gex_at_spot(
-        parsed_rows, eff_spot, sigma, ref_now, multiplier=multiplier
+        active_rows, eff_spot, sigma, ref_now, multiplier=multiplier
     )
     near_net_gex, _, _, near_charm_txf = _compute_net_gex_at_spot(
         nearest_rows, eff_spot, sigma, ref_now, multiplier=multiplier
     )
     zero_gamma = find_zero_gamma_level(
         eff_spot,
-        lambda s: _compute_net_gex_at_spot(parsed_rows, s, sigma, ref_now, multiplier=multiplier)[0],
+        lambda s: _compute_net_gex_at_spot(active_rows, s, sigma, ref_now, multiplier=multiplier)[0],
         int_threshold=500.0,
     )
 
@@ -540,7 +557,7 @@ def compute_txo_gex(
     scale = (eff_spot * eff_spot * 0.01 * multiplier) / 1e8
     by_k: dict[int | float, dict[str, Any]] = {}
     total_oi = 0
-    for row in parsed_rows:
+    for row in active_rows:
         oi = row.get("oi") or 0
         k_f = float(row["strike"])
         k_key: int | float = round(k_f) if k_f.is_integer() else round(k_f, 2)
@@ -598,6 +615,7 @@ def compute_txo_gex(
         "iv_pct": round(eff_iv, 2),
         "iv_source": eff_iv_src,
         "total_oi": total_oi,
+        "expired_rows_excluded": expired_excluded,
         "net_gex_100m": round(net_gex, 4),
         "call_gex_100m": round(call_gex, 4),
         "put_gex_100m": round(put_gex, 4),
@@ -682,11 +700,12 @@ def fetch_txo_gex(
 
     eff_iv = iv_pct
     eff_iv_src = None
-    twvix_rows: list[dict[str, Any]] = []
+    eligible_twvix: list[dict[str, Any]] = []
     if eff_iv is None and contract.upper() == "TXO":
         twvix_rows = fetch_latest_twvix(http, today=today, months=2)
-        if twvix_rows:
-            matched = next((r for r in reversed(twvix_rows) if not asof_date or r["date"] <= asof_date), twvix_rows[-1])
+        eligible_twvix = [r for r in twvix_rows if not asof_date or r["date"] <= asof_date]
+        if eligible_twvix:
+            matched = eligible_twvix[-1]
             eff_iv = matched["twvix"]
             eff_iv_src = f"TAIFEX TWVIX ({matched['date']})"
 
@@ -700,8 +719,8 @@ def fetch_txo_gex(
         contract=contract.upper(),
         multiplier=mult,
     )
-    if twvix_rows:
-        res["twvix_history"] = twvix_rows[-10:]
+    if eligible_twvix:
+        res["twvix_history"] = eligible_twvix[-10:]
     return res
 
 

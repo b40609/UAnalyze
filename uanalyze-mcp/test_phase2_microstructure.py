@@ -35,6 +35,7 @@ from holdings import (
     branches,
     card,
     deep_events,
+    metrics,
     notify,
     options_gex,
     regime,
@@ -369,6 +370,86 @@ class TestPhase2BrokerPatternsAndDisposition(unittest.TestCase):
         self.assertIn("處置", msg)
         assert_clean_debate(msg)
         st.db.close()
+
+    def test_06_review_regressions_expired_gex_future_twvix_dealer_days_branch_vol_and_disposition_pit(self) -> None:
+        """跨家審查第 1 輪 6 項 Phase 2 缺陷防回歸測試（#9～#14 全覆蓋）。"""
+        from unittest.mock import Mock, patch
+
+        # #9：13:45 盤後快照必須剔除當日 13:30 已結算到期合約，不得扭曲 Net GEX 或反轉體制
+        expired_call = {
+            "date": "2026-12-16", "contract_month": "202612",
+            "expiry": dt.date(2026, 12, 16), "strike": 23000.0, "oi": 10000, "option_type": "call",
+        }
+        active_put = {
+            "date": "2026-12-16", "contract_month": "202701",
+            "expiry": dt.date(2027, 1, 20), "strike": 23000.0, "oi": 100, "option_type": "put",
+        }
+        g_with = options_gex.compute_txo_gex([expired_call, active_put], spot=23000.0, iv_pct=20.0)
+        g_only = options_gex.compute_txo_gex([active_put], spot=23000.0, iv_pct=20.0)
+        self.assertEqual(g_with["total_oi"], 100)
+        self.assertEqual(g_with["expired_rows_excluded"], 1)
+        self.assertEqual(g_with["regime"], g_only["regime"])
+        self.assertAlmostEqual(g_with["net_gex_100m"], g_only["net_gex_100m"], places=4)
+
+        # #10：fetch_txo_gex 不得採用晚於快照日之未來 TWVIX
+        q_opt = {
+            "Contract": "TXO", "ContractMonth": "202701", "StrikePrice": "23000",
+            "OpenInterest": "100", "CallPut": "Call", "Date": "20261216",
+        }
+        fake_http = Mock()
+        fake_http.fetch.return_value = (json.dumps([q_opt]).encode(), "mock")
+        with patch.object(options_gex, "fetch_latest_twvix", return_value=[{"date": "2026-12-17", "twvix": 22.0}]):
+            g_fut = options_gex.fetch_txo_gex(http=fake_http, spot=23000.0)
+            self.assertFalse(g_fut["available"])
+            self.assertNotIn("2026-12-17", str(g_fut))
+
+        # #11：自營商雙軌不足 5/20 日不得冒稱 5D/20D 或發結構分歧；當日缺上櫃不得標示「上市＋上櫃合計」
+        d1 = regime.compute_dealer_smart_money([
+            {"date": "2026-12-01", "sii_dealer_prop_bn": 11.0, "sii_dealer_hedge_bn": -31.0}
+        ])
+        self.assertIsNone(d1["prop_5d_bn"])
+        self.assertIsNone(d1["hedge_5d_bn"])
+        self.assertIsNone(d1["divergence_note"])
+        d10 = regime.compute_dealer_smart_money([
+            {
+                "date": f"2026-12-{i:02d}",
+                "sii_dealer_prop_bn": 11.0,
+                "sii_dealer_hedge_bn": -31.0,
+                "otc_dealer_prop_bn": 10.0 if i < 10 else None,
+            }
+            for i in range(1, 11)
+        ])
+        self.assertNotEqual(d10["basis"], "上市＋上櫃合計")
+        self.assertIsNone(d10["prop_20d_bn"])
+
+        # #12：分點當日缺成交量時嚴禁偷借次日成交量作分母
+        st = Store(":memory:")
+        for idx, (nm, net) in enumerate([("未分類測試分點", 900), ("凱基台北", 100)], 1):
+            st.upsert("br_top", [{
+                "code": "2330", "date": "2026-12-01", "period": "1d", "side": "buy",
+                "rank": idx, "branch_id": str(idx), "name": nm, "net": net, "src": "test",
+            }])
+        bm_no_px = metrics.branch_metrics("2330", st, None, [])["branch_style"]
+        bm_next_px = metrics.branch_metrics("2330", st, None, [{"date": "2026-12-02", "volume": 1000}])["branch_style"]
+        self.assertIsNone(bm_no_px["overnight_vol_ratio_pct"])
+        self.assertIsNone(bm_next_px["overnight_vol_ratio_pct"])
+        self.assertEqual(len(bm_next_px["alerts"]), 0)
+        st.db.close()
+
+        # #13、#14：ISO 跨年處置期間不拆斷連字號；歷史查詢嚴格過濾晚於 ref_date 之未來公告日
+        es_iso = deep_events.parse_twse_disposition(
+            json.dumps([{"Code": "2330", "Date": "1151225", "DispositionPeriod": "2026-12-28～2027-01-08"}]).encode(),
+            "fixture",
+        )
+        self.assertEqual(len(es_iso), 1)
+        self.assertEqual(len(deep_events.classify_disposition_records(es_iso, dt.date(2026, 12, 30))["active"]), 1)
+
+        es_roc = deep_events.parse_twse_disposition(
+            json.dumps([{"Code": "2330", "Date": "1151225", "DispositionPeriod": "115/12/28～116/01/08"}]).encode(),
+            "fixture",
+        )
+        self.assertEqual(len(deep_events.classify_disposition_records(es_roc, dt.date(2026, 12, 1))["upcoming"]), 0)
+        self.assertEqual(len(deep_events.classify_disposition_records(es_roc, dt.date(2026, 12, 25))["upcoming"]), 1)
 
 
 if __name__ == "__main__":
