@@ -17,11 +17,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import math
+import os
 import statistics
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -50,6 +54,70 @@ RULE_CATEGORIES: tuple[str, ...] = ("screening", "risk_filter", "exit", "regime"
 MIN_DECAY_SAMPLES = 15
 DEFAULT_REVIEW_INTERVAL_DAYS = 90
 _MAX_RULE_HISTORY = 50
+_LEDGER_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_LEDGER_THREAD_LOCKS_GUARD = threading.Lock()
+_LOCK_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def _locked_ledger_file(path: Path, *, timeout_sec: float = 10.0):
+    """跨執行緒＋跨程序檔案互斥鎖（防讀改寫競態遺失已確認寫入；同執行緒支援可重入）。"""
+    resolved = path.resolve()
+    with _LEDGER_THREAD_LOCKS_GUARD:
+        tlock = _LEDGER_THREAD_LOCKS.setdefault(resolved, threading.RLock())
+    held: dict[Path, int] = getattr(_LOCK_STATE, "held", None)
+    if held is None:
+        held = {}
+        _LOCK_STATE.held = held
+
+    with tlock:
+        depth = held.get(resolved, 0)
+        if depth > 0:
+            held[resolved] = depth + 1
+            try:
+                yield
+            finally:
+                held[resolved] -= 1
+            return
+
+        lock_path = resolved.parent / f"{resolved.name}.lock"
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + float(timeout_sec)
+        fd: int | None = None
+        while fd is None:
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            except FileExistsError:
+                try:
+                    age = time.time() - lock_path.stat().st_mtime
+                    if age > 30.0:
+                        lock_path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"等待帳本檔案鎖逾時：{lock_path}") from None
+                time.sleep(0.01)
+        held[resolved] = 1
+        try:
+            yield
+        finally:
+            held.pop(resolved, None)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def _normalize_evidence_type(val: Any, *, default: str = "INFERRED") -> str:
@@ -596,20 +664,32 @@ def devils_advocate(
 
 # ── 四、免綁持股「研究論點時光機（Thesis Ledger）」 ───────────────────────────
 
-def load_thesis_ledger(path: Path = THESIS_LEDGER_PATH) -> list[dict[str, Any]]:
+def load_thesis_ledger(path: Path = THESIS_LEDGER_PATH, *, strict: bool = False) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw.get("entries", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"論點帳本檔案損壞或無法解析，已拒絕操作以保護原檔：{path}") from exc
         return []
+    if isinstance(raw, dict):
+        entries = raw.get("entries", [])
+        if not isinstance(entries, list):
+            if strict:
+                raise ValueError(f"論點帳本結構異常（entries 非清單）：{path}")
+            return []
+        return entries
+    if isinstance(raw, list):
+        return raw
+    if strict:
+        raise ValueError(f"論點帳本頂層結構異常：{path}")
+    return []
 
 
 def save_thesis_ledger(entries: list[dict[str, Any]], path: Path = THESIS_LEDGER_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"updated_at": dt.datetime.now().isoformat(timespec="seconds"), "entries": entries}
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_json(path, payload)
 
 
 EXCESS_NEUTRAL_BAND_PCT = 2.0
@@ -779,9 +859,13 @@ def add_thesis_entry(
         "kill_switches": ks,
     }
     assert_clean_debate(entry)
-    entries = load_thesis_ledger(path)
-    entries.insert(0, entry)
-    save_thesis_ledger(entries, path)
+    with _locked_ledger_file(path):
+        try:
+            entries = load_thesis_ledger(path, strict=True)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        entries.insert(0, entry)
+        save_thesis_ledger(entries, path)
     return {"ok": True, "entry": entry, "total_entries": len(entries)}
 
 
@@ -1019,33 +1103,50 @@ def audit_thesis_ledger(
 
 
 def delete_thesis_entry(entry_id: str, path: Path = THESIS_LEDGER_PATH) -> dict[str, Any]:
-    entries = load_thesis_ledger(path)
-    kept = [e for e in entries if e.get("id") != entry_id]
-    if len(kept) == len(entries):
-        return {"ok": False, "error": f"找不到論點編號 {entry_id}"}
-    save_thesis_ledger(kept, path)
+    with _locked_ledger_file(path):
+        try:
+            entries = load_thesis_ledger(path, strict=True)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        kept = [e for e in entries if e.get("id") != entry_id]
+        if len(kept) == len(entries):
+            return {"ok": False, "error": f"找不到論點編號 {entry_id}"}
+        save_thesis_ledger(kept, path)
     return {"ok": True, "deleted_id": entry_id, "remaining": len(kept)}
 
 
 # ── 四之一、活知識證據鏈與實績驅動衰退狀態機（Living Rules Ledger） ─────────────
 
-def load_living_rules(path: Path = LIVING_RULES_PATH) -> list[dict[str, Any]]:
+def load_living_rules(path: Path = LIVING_RULES_PATH, *, strict: bool = True) -> list[dict[str, Any]]:
+    """讀取活規則帳本；檔案不存在回傳空清單，若檔案存在但損壞則 fail-closed 拋 ValueError 防止寫入覆蓋。"""
     if not path.exists():
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        rows = raw.get("rules", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
-        return [r for r in rows if isinstance(r, dict) and r.get("id")]
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"活規則帳本檔案損壞或無法解析，已拒絕讀寫以免覆蓋原始資料：{path}") from exc
         return []
+    if isinstance(raw, dict):
+        rows = raw.get("rules")
+        if rows is None:
+            rows = []
+        elif not isinstance(rows, list):
+            if strict:
+                raise ValueError(f"活規則帳本結構異常（rules 欄位非清單）：{path}")
+            return []
+    elif isinstance(raw, list):
+        rows = raw
+    else:
+        if strict:
+            raise ValueError(f"活規則帳本頂層結構異常：{path}")
+        return []
+    return [r for r in rows if isinstance(r, dict) and r.get("id")]
 
 
 def save_living_rules(rules: list[dict[str, Any]], path: Path = LIVING_RULES_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"updated_at": dt.datetime.now().isoformat(timespec="seconds"), "rules": rules}
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write_json(path, payload)
 
 
 def evaluate_rule_decay(
@@ -1270,11 +1371,7 @@ def add_living_rule(
 
     today_d = _resolve_ref_date(ref_date)
     due_iso = (today_d + dt.timedelta(days=interval)).isoformat()
-    rules = load_living_rules(path)
-
     rid = str(rule_id or "").strip() or f"rule_{uuid.uuid4().hex[:8]}"
-    if any(r.get("id") == rid for r in rules):
-        return {"ok": False, "error": f"活規則編號 {rid} 已存在，請更換 rule_id。"}
 
     rule = {
         "id": rid,
@@ -1295,6 +1392,7 @@ def add_living_rule(
         "excess_obs_count": 0,
         "avg_excess_pct": None,
         "rolling_ic": None,
+        "rolling_icir": None,
         "rolling_sharpe": None,
         "consecutive_weak": 0,
         "confidence": conf,
@@ -1313,8 +1411,15 @@ def add_living_rule(
         ],
     }
     assert_clean_debate(rule)
-    rules.insert(0, rule)
-    save_living_rules(rules, path)
+    with _locked_ledger_file(path):
+        try:
+            rules = load_living_rules(path, strict=True)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if any(r.get("id") == rid for r in rules):
+            return {"ok": False, "error": f"活規則編號 {rid} 已存在，請更換 rule_id。"}
+        rules.insert(0, rule)
+        save_living_rules(rules, path)
     return {"ok": True, "rule": rule, "total_rules": len(rules)}
 
 
@@ -1324,107 +1429,136 @@ def record_rule_evidence(
     outcome: str = "neutral",
     excess_pct: float | None = None,
     rolling_ic: float | None = None,
+    rolling_icir: float | None = None,
     rolling_sharpe: float | None = None,
     evidence_quote: str = "",
     source: str = "",
     evidence_type: str = "EXTRACTED",
     sample_increment: int = 1,
+    advance_weak_streak: bool = True,
+    advance_state: bool = True,
     ref_date: str | None = None,
     min_samples: int = MIN_DECAY_SAMPLES,
     path: Path = LIVING_RULES_PATH,
 ) -> dict[str, Any]:
-    """將一筆回測、因子 IC 或真實對帳單實績證據灌入活規則，並以確定性狀態機更新衰退狀態。"""
+    """將一筆回測、因子 IC 或真實對帳單實績證據灌入活規則，並以確定性狀態機更新衰退狀態。
+
+    安全防呆：
+    - 嚴格拒收空白證據（neutral 且無量化指標亦無 evidence_quote），防止空刷次數解除低頻保護。
+    - 僅具實質勝負（win/loss）或量化績效指標之證據才累加 proof_count 並允許升級為 EXTRACTED。
+    - 全程持跨執行緒／跨程序檔案鎖執行「讀 → 改 → 原子寫回」，損壞帳本 fail-closed 拒覆寫。
+    """
     out_k = str(outcome or "neutral").strip().lower()
     if out_k not in ("win", "loss", "neutral", "metric_update"):
         raise ValueError(f"outcome 僅支援 win / loss / neutral / metric_update，收到 {outcome!r}")
     ev_type = _normalize_evidence_type(evidence_type, default="EXTRACTED")
     ex_v = _opt_finite_float(excess_pct, "excess_pct")
     ic_v = _opt_finite_float(rolling_ic, "rolling_ic")
+    icir_v = _opt_finite_float(rolling_icir, "rolling_icir")
     sh_v = _opt_finite_float(rolling_sharpe, "rolling_sharpe")
-    if isinstance(sample_increment, bool) or not isinstance(sample_increment, int) or sample_increment < 1:
-        raise ValueError(f"sample_increment 必須為正整數，收到 {sample_increment!r}")
+    if isinstance(sample_increment, bool) or not isinstance(sample_increment, int) or sample_increment < 0:
+        raise ValueError(f"sample_increment 必須為非負整數，收到 {sample_increment!r}")
+
+    quote_clean = str(evidence_quote or "").strip()
+    has_metric = any(v is not None for v in (ex_v, ic_v, icir_v, sh_v))
+    if out_k == "neutral" and not has_metric and not quote_clean:
+        raise ValueError("空白證據已攔截：請提供具體 outcome（win/loss）、至少一項量化指標或非空 evidence_quote")
+    if out_k == "metric_update" and not has_metric:
+        raise ValueError("outcome='metric_update' 時至少須提供一項量化指標（excess_pct / rolling_ic / rolling_icir / rolling_sharpe）")
+
+    is_substantive = (out_k in ("win", "loss")) or has_metric
+    eff_inc = sample_increment if is_substantive else 0
 
     rid = str(rule_id or "").strip()
-    rules = load_living_rules(path)
-    idx = next((i for i, r in enumerate(rules) if r.get("id") == rid), None)
-    if idx is None:
-        return {"ok": False, "error": f"找不到活規則編號 {rid}"}
-
-    rule = dict(rules[idx])
     ref_iso = _resolve_ref_date(ref_date).isoformat()
 
-    rule["proof_count"] = int(rule.get("proof_count") or 0) + sample_increment
-    if out_k == "win":
-        rule["wins"] = int(rule.get("wins") or 0) + 1
-    elif out_k == "loss":
-        rule["losses"] = int(rule.get("losses") or 0) + 1
+    with _locked_ledger_file(path):
+        try:
+            rules = load_living_rules(path, strict=True)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        idx = next((i for i, r in enumerate(rules) if r.get("id") == rid), None)
+        if idx is None:
+            return {"ok": False, "error": f"找不到活規則編號 {rid}"}
 
-    if ex_v is not None:
-        prev_n = int(rule.get("excess_obs_count") or 0)
-        prev_avg = _opt_finite_float(rule.get("avg_excess_pct"), "avg_excess_pct")
-        if prev_n > 0 and prev_avg is not None:
-            new_avg = (prev_avg * prev_n + ex_v) / (prev_n + 1)
-        else:
-            new_avg = ex_v
-        rule["excess_obs_count"] = prev_n + 1
-        rule["avg_excess_pct"] = round(new_avg, 3)
+        rule = dict(rules[idx])
+        rule["proof_count"] = int(rule.get("proof_count") or 0) + eff_inc
+        if out_k == "win":
+            rule["wins"] = int(rule.get("wins") or 0) + 1
+        elif out_k == "loss":
+            rule["losses"] = int(rule.get("losses") or 0) + 1
 
-    if ic_v is not None:
-        rule["rolling_ic"] = round(ic_v, 4)
-    if sh_v is not None:
-        rule["rolling_sharpe"] = round(sh_v, 3)
+        if ex_v is not None:
+            prev_n = int(rule.get("excess_obs_count") or 0)
+            prev_avg = _opt_finite_float(rule.get("avg_excess_pct"), "avg_excess_pct")
+            if prev_n > 0 and prev_avg is not None:
+                new_avg = (prev_avg * prev_n + ex_v) / (prev_n + 1)
+            else:
+                new_avg = ex_v
+            rule["excess_obs_count"] = prev_n + 1
+            rule["avg_excess_pct"] = round(new_avg, 3)
 
-    # 判定本次事件本身是否屬於走弱觀察，以驅動 consecutive_weak 計數器
-    metric_weak = (
-        (ic_v is not None and ic_v < 0.02)
-        or (sh_v is not None and sh_v < 0.4)
-        or (ex_v is not None and ex_v < 0.0)
-    )
-    metric_strong = (
-        (ic_v is not None and ic_v >= 0.03)
-        or (sh_v is not None and sh_v >= 0.7)
-        or (ex_v is not None and ex_v >= 1.5)
-    )
-    consec = int(rule.get("consecutive_weak") or 0)
-    if out_k == "loss" or (out_k in ("metric_update", "neutral") and metric_weak):
-        consec += 1
-    elif out_k == "win" or (out_k == "metric_update" and metric_strong and not metric_weak):
-        consec = 0
-    rule["consecutive_weak"] = consec
+        if ic_v is not None:
+            rule["rolling_ic"] = round(ic_v, 4)
+        if icir_v is not None:
+            rule["rolling_icir"] = round(icir_v, 3)
+        if sh_v is not None:
+            rule["rolling_sharpe"] = round(sh_v, 3)
 
-    # 若已有高純度 EXTRACTED 實績回填，記錄最新證據等級
-    if ev_type == "EXTRACTED":
-        rule["evidence_type"] = "EXTRACTED"
+        # 判定本次事件本身是否屬於走弱觀察，以驅動 consecutive_weak 計數器（原地重算不重複累積）
+        if advance_weak_streak and is_substantive:
+            metric_weak = (
+                (ic_v is not None and ic_v < 0.02)
+                or (sh_v is not None and sh_v < 0.4)
+                or (ex_v is not None and ex_v < 0.0)
+            )
+            metric_strong = (
+                (ic_v is not None and ic_v >= 0.03)
+                or (sh_v is not None and sh_v >= 0.7)
+                or (ex_v is not None and ex_v >= 1.5)
+            )
+            consec = int(rule.get("consecutive_weak") or 0)
+            if out_k == "loss" or (out_k in ("metric_update", "neutral") and metric_weak):
+                consec += 1
+            elif out_k == "win" or (out_k == "metric_update" and metric_strong and not metric_weak):
+                consec = 0
+            rule["consecutive_weak"] = consec
 
-    ev_res = evaluate_rule_decay(rule, ref_date=ref_iso, min_samples=min_samples)
-    prev_state = str(rule.get("decay_state") or "active")
-    rule["decay_state"] = ev_res["next_state"]
-    rule["confidence"] = ev_res["next_confidence"]
-    rule["needs_manual_review"] = ev_res["needs_manual_review"]
-    rule["last_evaluated_at"] = ref_iso
-    rule["updated_at"] = ref_iso
+        # 僅在具備實質勝負或量化數據且標示 EXTRACTED 時升級證據等級
+        if is_substantive and ev_type == "EXTRACTED":
+            rule["evidence_type"] = "EXTRACTED"
 
-    hist = list(rule.get("history") or [])
-    hist.append({
-        "date": ref_iso,
-        "event": "evidence",
-        "outcome": out_k,
-        "source": str(source or "").strip() or "manual",
-        "evidence_type": ev_type,
-        "sample_increment": sample_increment,
-        "excess_pct": round(ex_v, 3) if ex_v is not None else None,
-        "rolling_ic": round(ic_v, 4) if ic_v is not None else None,
-        "rolling_sharpe": round(sh_v, 3) if sh_v is not None else None,
-        "from_state": prev_state,
-        "to_state": ev_res["next_state"],
-        "quote": str(evidence_quote or "").strip()[:180],
-        "reasons": ev_res["reasons"],
-    })
-    rule["history"] = hist[-_MAX_RULE_HISTORY:]
+        ev_res = evaluate_rule_decay(rule, ref_date=ref_iso, min_samples=min_samples)
+        prev_state = str(rule.get("decay_state") or "active")
+        if advance_state:
+            rule["decay_state"] = ev_res["next_state"]
+            rule["confidence"] = ev_res["next_confidence"]
+        rule["needs_manual_review"] = ev_res["needs_manual_review"]
+        rule["last_evaluated_at"] = ref_iso
+        rule["updated_at"] = ref_iso
 
-    assert_clean_debate(rule)
-    rules[idx] = rule
-    save_living_rules(rules, path)
+        hist = list(rule.get("history") or [])
+        hist.append({
+            "date": ref_iso,
+            "event": "evidence" if advance_state else "metric_revision",
+            "outcome": out_k,
+            "source": str(source or "").strip() or "manual",
+            "evidence_type": ev_type if is_substantive else "INFERRED",
+            "sample_increment": eff_inc,
+            "excess_pct": round(ex_v, 3) if ex_v is not None else None,
+            "rolling_ic": round(ic_v, 4) if ic_v is not None else None,
+            "rolling_icir": round(icir_v, 3) if icir_v is not None else None,
+            "rolling_sharpe": round(sh_v, 3) if sh_v is not None else None,
+            "from_state": prev_state,
+            "to_state": rule["decay_state"],
+            "quote": quote_clean[:180],
+            "reasons": ev_res["reasons"],
+        })
+        rule["history"] = hist[-_MAX_RULE_HISTORY:]
+
+        assert_clean_debate(rule)
+        rules[idx] = rule
+        save_living_rules(rules, path)
     return {"ok": True, "rule": rule, "evaluation": ev_res}
 
 
@@ -1446,39 +1580,44 @@ def revive_living_rule(
         raise ValueError(f"target_state 僅支援 monitoring 或 active，收到 {target_state!r}")
 
     rid = str(rule_id or "").strip()
-    rules = load_living_rules(path)
-    idx = next((i for i, r in enumerate(rules) if r.get("id") == rid), None)
-    if idx is None:
-        return {"ok": False, "error": f"找不到活規則編號 {rid}"}
-
-    rule = dict(rules[idx])
-    prev_state = str(rule.get("decay_state") or "active")
     ref_d = _resolve_ref_date(ref_date)
     ref_iso = ref_d.isoformat()
-    interval = max(7, min(365, int(review_interval_days or rule.get("review_interval_days") or DEFAULT_REVIEW_INTERVAL_DAYS)))
 
-    rule["decay_state"] = tgt
-    rule["consecutive_weak"] = 0
-    rule["confidence"] = _clamp_confidence(max(float(rule.get("confidence") or 0.4), 0.45))
-    rule["review_interval_days"] = interval
-    rule["review_due_date"] = (ref_d + dt.timedelta(days=interval)).isoformat()
-    rule["needs_manual_review"] = False
-    rule["last_evaluated_at"] = ref_iso
-    rule["updated_at"] = ref_iso
+    with _locked_ledger_file(path):
+        try:
+            rules = load_living_rules(path, strict=True)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        idx = next((i for i, r in enumerate(rules) if r.get("id") == rid), None)
+        if idx is None:
+            return {"ok": False, "error": f"找不到活規則編號 {rid}"}
 
-    hist = list(rule.get("history") or [])
-    hist.append({
-        "date": ref_iso,
-        "event": "manual_revive",
-        "from_state": prev_state,
-        "to_state": tgt,
-        "note": rsn[:200],
-    })
-    rule["history"] = hist[-_MAX_RULE_HISTORY:]
+        rule = dict(rules[idx])
+        prev_state = str(rule.get("decay_state") or "active")
+        interval = max(7, min(365, int(review_interval_days or rule.get("review_interval_days") or DEFAULT_REVIEW_INTERVAL_DAYS)))
 
-    assert_clean_debate(rule)
-    rules[idx] = rule
-    save_living_rules(rules, path)
+        rule["decay_state"] = tgt
+        rule["consecutive_weak"] = 0
+        rule["confidence"] = _clamp_confidence(max(float(rule.get("confidence") or 0.4), 0.45))
+        rule["review_interval_days"] = interval
+        rule["review_due_date"] = (ref_d + dt.timedelta(days=interval)).isoformat()
+        rule["needs_manual_review"] = False
+        rule["last_evaluated_at"] = ref_iso
+        rule["updated_at"] = ref_iso
+
+        hist = list(rule.get("history") or [])
+        hist.append({
+            "date": ref_iso,
+            "event": "manual_revive",
+            "from_state": prev_state,
+            "to_state": tgt,
+            "note": rsn[:200],
+        })
+        rule["history"] = hist[-_MAX_RULE_HISTORY:]
+
+        assert_clean_debate(rule)
+        rules[idx] = rule
+        save_living_rules(rules, path)
     return {"ok": True, "rule": rule}
 
 
@@ -1490,76 +1629,90 @@ def sync_ic_scorecard_to_rules(
     min_samples: int = MIN_DECAY_SAMPLES,
     path: Path = LIVING_RULES_PATH,
 ) -> dict[str, Any]:
-    """將 compute_ic_scorecard 產出之 PIT 因子 Spearman IC/ICIR 實證結果確定性同步至活規則。"""
+    """將 compute_ic_scorecard 產出之 PIT 因子 Spearman IC/ICIR 實證結果確定性同步至活規則。
+
+    設計防呆：
+    - 嚴格區分獨立期數增量：僅當 periods > 歷史已同步最大期數時才累加 proof_count；
+      同 periods 重播或交替修訂數值時 sample_increment=0 且不疊加 consecutive_weak，絕不擊穿低頻 15 筆保護。
+    - ICIR 獨立寫入 rolling_icir，絕不寫入 rolling_sharpe 造成單一因子檢驗被雙重計罰。
+    """
     factors = scorecard.get("factors") or []
     ref_iso = _resolve_ref_date(ref_date).isoformat()
     horizon_note = str(scorecard.get("horizon") or "PIT 1Q 橫截面檢驗")
     updated: list[dict[str, Any]] = []
     skipped: list[str] = []
 
-    for row in factors:
-        fk = str(row.get("factor") or "").strip()
-        periods = int(row.get("periods") or 0)
-        mean_ic = row.get("mean_ic")
-        icir = row.get("icir")
-        if not fk or periods <= 0 or mean_ic is None:
-            skipped.append(fk or "unknown")
-            continue
+    with _locked_ledger_file(path):
+        try:
+            load_living_rules(path, strict=True)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
 
-        rules = load_living_rules(path)
-        matched = [r for r in rules if r.get("linked_factor") == fk]
-        if not matched and create_missing:
-            rid = f"factor_{fk}"
-            add_living_rule(
-                name=f"基本面因子：{row.get('label') or fk}",
-                rule_text=f"PIT 季報橫截面排序因子 {fk}（{row.get('label') or fk}）作為選股評分依據。",
-                source_quote=f"compute_ic_scorecard（{horizon_note}，有效期數 {periods}）",
-                category="screening",
-                evidence_type="EXTRACTED",
-                confidence=0.6,
-                rule_id=rid,
-                linked_factor=fk,
-                ref_date=ref_iso,
-                path=path,
-            )
-            rules = load_living_rules(path)
-            matched = [r for r in rules if r.get("linked_factor") == fk]
-
-        for r in matched:
-            sync_key = f"{fk}:{periods}:{round(float(mean_ic), 4)}:{icir}"
-            if r.get("last_synced_ic_key") == sync_key:
-                skipped.append(str(r["id"]))
+        for row in factors:
+            fk = str(row.get("factor") or "").strip()
+            periods = int(row.get("periods") or 0)
+            mean_ic = row.get("mean_ic")
+            icir = row.get("icir")
+            if not fk or periods <= 0 or mean_ic is None:
+                skipped.append(fk or "unknown")
                 continue
-            prev_periods = int(r.get("last_synced_ic_periods") or 0)
-            inc = max(1, periods - prev_periods) if periods > prev_periods else 1
-            res = record_rule_evidence(
-                str(r["id"]),
-                outcome="metric_update",
-                rolling_ic=float(mean_ic),
-                rolling_sharpe=float(icir) if icir is not None else None,
-                evidence_quote=f"PIT 因子計分卡（{periods} 期，平均 IC {float(mean_ic):+.4f}，ICIR {icir}）",
-                source="ic_scorecard",
-                evidence_type="EXTRACTED",
-                sample_increment=inc,
-                ref_date=ref_iso,
-                min_samples=min_samples,
-                path=path,
-            )
-            if res.get("ok"):
-                # 寫入去重鍵防重複灌水 proof_count
-                cur_rules = load_living_rules(path)
-                for item in cur_rules:
-                    if item.get("id") == r["id"]:
-                        item["last_synced_ic_key"] = sync_key
-                        item["last_synced_ic_periods"] = periods
-                        break
-                save_living_rules(cur_rules, path)
-                updated.append({
-                    "rule_id": r["id"],
-                    "factor": fk,
-                    "decay_state": res["rule"]["decay_state"],
-                    "proof_count": res["rule"]["proof_count"],
-                })
+
+            rules = load_living_rules(path, strict=True)
+            matched = [r for r in rules if r.get("linked_factor") == fk]
+            if not matched and create_missing:
+                rid = f"factor_{fk}"
+                add_living_rule(
+                    name=f"基本面因子：{row.get('label') or fk}",
+                    rule_text=f"PIT 季報橫截面排序因子 {fk}（{row.get('label') or fk}）作為選股評分依據。",
+                    source_quote=f"compute_ic_scorecard（{horizon_note}，有效期數 {periods}）",
+                    category="screening",
+                    evidence_type="EXTRACTED",
+                    confidence=0.6,
+                    rule_id=rid,
+                    linked_factor=fk,
+                    ref_date=ref_iso,
+                    path=path,
+                )
+                rules = load_living_rules(path, strict=True)
+                matched = [r for r in rules if r.get("linked_factor") == fk]
+
+            for r in matched:
+                sync_key = f"{fk}:{periods}:{round(float(mean_ic), 4)}:{icir}"
+                if r.get("last_synced_ic_key") == sync_key:
+                    skipped.append(str(r["id"]))
+                    continue
+                prev_periods = int(r.get("last_synced_ic_periods") or 0)
+                has_new_periods = periods > prev_periods
+                inc = (periods - prev_periods) if has_new_periods else 0
+                res = record_rule_evidence(
+                    str(r["id"]),
+                    outcome="metric_update",
+                    rolling_ic=float(mean_ic),
+                    rolling_icir=float(icir) if icir is not None else None,
+                    evidence_quote=f"PIT 因子計分卡（{periods} 期，平均 IC {float(mean_ic):+.4f}，ICIR {icir}）",
+                    source="ic_scorecard",
+                    evidence_type="EXTRACTED",
+                    sample_increment=inc,
+                    advance_weak_streak=has_new_periods,
+                    advance_state=has_new_periods,
+                    ref_date=ref_iso,
+                    min_samples=min_samples,
+                    path=path,
+                )
+                if res.get("ok"):
+                    cur_rules = load_living_rules(path, strict=True)
+                    for item in cur_rules:
+                        if item.get("id") == r["id"]:
+                            item["last_synced_ic_key"] = sync_key
+                            item["last_synced_ic_periods"] = max(prev_periods, periods)
+                            break
+                    save_living_rules(cur_rules, path)
+                    updated.append({
+                        "rule_id": r["id"],
+                        "factor": fk,
+                        "decay_state": res["rule"]["decay_state"],
+                        "proof_count": res["rule"]["proof_count"],
+                    })
 
     return {"ok": True, "updated": updated, "skipped": skipped, "synced_at": ref_iso}
 
@@ -1572,30 +1725,44 @@ def sync_backtest_to_rule(
     min_samples: int = MIN_DECAY_SAMPLES,
     path: Path = LIVING_RULES_PATH,
 ) -> dict[str, Any]:
-    """將 sim_engine / strategy_spec 回測結果確定性灌入指定活規則，驅動衰退狀態評估。"""
-    metrics = backtest_res.get("metrics") or {}
-    if not metrics:
-        return {"ok": False, "error": "回測結果缺少 metrics 欄位，無法建立規則實證紀錄。"}
+    """將 sim_engine / strategy_spec（含 run_custom_signals / run_custom_weights）回測結果確定性灌入指定活規則。"""
+    perf = backtest_res.get("metrics") or backtest_res.get("primary_portfolio") or {}
+    tstats = backtest_res.get("trade_stats") or {}
+    if not perf and not tstats:
+        return {"ok": False, "error": "回測結果缺少 metrics / primary_portfolio / trade_stats 欄位，無法建立規則實證紀錄。"}
 
-    sharpe = _opt_finite_float(metrics.get("sharpe"), "sharpe")
-    cagr = _opt_finite_float(metrics.get("cagr_pct"), "cagr_pct")
-    bm_cagr = _opt_finite_float(metrics.get("bm_cagr_pct"), "bm_cagr_pct")
-    tot_ret = _opt_finite_float(metrics.get("total_return_pct"), "total_return_pct")
-    bm_ret = _opt_finite_float(metrics.get("bm_total_return_pct"), "bm_total_return_pct")
+    sharpe = _opt_finite_float(perf.get("sharpe"), "sharpe")
+    ex_pp = _opt_finite_float(perf.get("excess_cagr_pp"), "excess_cagr_pp")
+    cagr = _opt_finite_float(perf.get("cagr_pct"), "cagr_pct")
+    bm_cagr = _opt_finite_float(perf.get("bm_cagr_pct"), "bm_cagr_pct")
+    tot_ret = _opt_finite_float(perf.get("total_return_pct"), "total_return_pct")
+    bm_ret = _opt_finite_float(perf.get("bm_total_return_pct"), "bm_total_return_pct")
     excess_pct: float | None = None
-    if cagr is not None and bm_cagr is not None:
+    if ex_pp is not None:
+        excess_pct = round(ex_pp, 3)
+    elif cagr is not None and bm_cagr is not None:
         excess_pct = round(cagr - bm_cagr, 3)
     elif tot_ret is not None and bm_ret is not None:
         excess_pct = round(tot_ret - bm_ret, 3)
 
-    trades_n = int(metrics.get("trades_count") or metrics.get("rebalance_count") or 1)
+    if sharpe is None and excess_pct is None:
+        return {"ok": False, "error": "回測結果缺少有效的 sharpe 或超額報酬數據，無法寫入規則實證。"}
+
+    trades_n = int(
+        perf.get("accepted_trades")
+        or tstats.get("trades")
+        or perf.get("trades_count")
+        or perf.get("rebalance_count")
+        or 1
+    )
     sample_inc = max(1, min(trades_n, 200))
-    sg = backtest_res.get("stat_guard") or {}
-    dsr_val = sg.get("dsr")
+    sg = backtest_res.get("stat_guard") or perf.get("stat_guard") or {}
+    dsr_val = sg.get("dsr") if sg.get("dsr") is not None else (sg.get("deflated_sharpe") or {}).get("dsr")
     preset_name = str(
         (backtest_res.get("spec") or {}).get("name")
         or (backtest_res.get("spec") or {}).get("preset")
         or backtest_res.get("preset")
+        or backtest_res.get("title")
         or "backtest"
     )
     quote = (

@@ -1229,12 +1229,12 @@ def _run_signal_trades_core(
     tri_obs = observed_tri(panel)
     if spec.price_basis == "raw_close":
         px_close = panel.close
-        px_open = panel.open_px if panel.open_px is not None else panel.close
-        px_low = panel.low_px if panel.low_px is not None else panel.close
+        px_open = panel.open_px if panel.open_px is not None else np.full((T, N), np.nan, dtype=np.float64)
+        px_low = panel.low_px if panel.low_px is not None else np.full((T, N), np.nan, dtype=np.float64)
     else:
         px_close = tri_obs
-        px_open = panel.adj_open if panel.adj_open is not None else tri_obs
-        px_low = panel.adj_low if panel.adj_low is not None else tri_obs
+        px_open = panel.adj_open if panel.adj_open is not None else np.full((T, N), np.nan, dtype=np.float64)
+        px_low = panel.adj_low if panel.adj_low is not None else np.full((T, N), np.nan, dtype=np.float64)
 
     locked_up = panel.open_locked_up if panel.open_locked_up is not None else (panel.daily_ret >= 0.095)
     locked_down = panel.open_locked_down if panel.open_locked_down is not None else (panel.daily_ret <= -0.095)
@@ -1620,8 +1620,21 @@ def _simulate_weights_core(
     if tw_mat.shape != (T, N):
         raise ValueError(f"target_weights 形狀須為 {(T, N)}，實得 {tw_mat.shape}")
 
-    t_start = max(1, min(bisect.bisect_left(dates, spec.start_date), T - 2))
-    t_end = max(t_start + 1, min((bisect.bisect_right(dates, spec.end_date) - 1) if spec.end_date else (T - 1), T - 1))
+    t_start = max(0, min(bisect.bisect_left(dates, spec.start_date), T))
+    t_end_excl = max(t_start, min(bisect.bisect_right(dates, spec.end_date) if spec.end_date else T, T))
+    if t_start >= t_end_excl:
+        return {
+            "dates": [],
+            "eq_curve": np.array([], dtype=np.float64),
+            "bm_curve": np.array([], dtype=np.float64),
+            "rebalance_count": 0,
+            "total_one_way_turnover_pct": 0.0,
+            "annualized_one_way_turnover_pct": 0.0,
+            "limit_blocked_buys": 0,
+            "limit_delayed_sells": 0,
+            "cash_weight_pct": 100.0,
+            "current_holdings": [],
+        }
 
     buy_c = spec.buy_cost_rate(cost_mult=cost_mult)
     sell_c = spec.sell_cost_rate(cost_mult=cost_mult)
@@ -1632,9 +1645,12 @@ def _simulate_weights_core(
     pending_sells: dict[int, float] = {}
     cash_w = 1.0
     equity = 1.0
-    eq_curve = np.ones(t_end - t_start + 1, dtype=np.float64)
-    bm_base = float(panel.bm_0050_tri[t_start]) or 1.0
-    bm_curve = panel.bm_0050_tri[t_start : t_end + 1] / bm_base
+    n_steps = t_end_excl - t_start
+    eq_curve = np.ones(n_steps, dtype=np.float64)
+    bm_base = float(panel.bm_0050_tri[t_start])
+    if not math.isfinite(bm_base) or bm_base <= 0.0:
+        bm_base = 1.0
+    bm_curve = panel.bm_0050_tri[t_start:t_end_excl] / bm_base
 
     total_one_way_turn = 0.0
     rebal_count = 0
@@ -1645,7 +1661,7 @@ def _simulate_weights_core(
     tri_obs = observed_tri(panel)
     px_open_mat = (
         panel.open_px
-        if (spec.price_basis == "raw_close" and panel.open_px is not None)
+        if spec.price_basis == "raw_close"
         else panel.adj_open
     )
     px_close_mat = panel.close if spec.price_basis == "raw_close" else tri_obs
@@ -1662,17 +1678,23 @@ def _simulate_weights_core(
             if skip_cids and ci in skip_cids:
                 port_gross += pos["weight"]
                 continue
-            r_t = float(panel.daily_ret[step_t, ci])
-            if np.isnan(panel.close[step_t, ci]):
+            c_now = float(px_close_mat[step_t, ci])
+            if not math.isfinite(c_now) or c_now <= 0.0:
+                r_t = 0.0
                 pos["missing_days"] = pos.get("missing_days", 0) + 1
                 if pos["missing_days"] >= 30:
                     r_t = -0.50
                     delisted_now.append(ci)
             else:
                 pos["missing_days"] = 0
-                c_now = float(px_close_mat[step_t, ci])
-                if math.isfinite(c_now) and c_now > 0:
-                    pos["last_close"] = c_now
+                prev_c = pos.get("last_close")
+                if prev_c and prev_c > 0.0:
+                    r_t = c_now / float(prev_c) - 1.0
+                elif spec.price_basis == "raw_close":
+                    r_t = 0.0
+                else:
+                    r_t = float(panel.daily_ret[step_t, ci])
+                pos["last_close"] = c_now
             pos["weight"] *= (1.0 + r_t)
             port_gross += pos["weight"]
         if port_gross > 1e-12:
@@ -1692,7 +1714,7 @@ def _simulate_weights_core(
                 for p in holdings.values():
                     p["weight"] /= norm
 
-    for step, t in enumerate(range(t_start, t_end + 1)):
+    for step, t in enumerate(range(t_start, t_end_excl)):
         # 若 exec_delay == 0（僅允許於明確授權之理想化 same_close 對照），當日收盤即排定今日執行
         row_t = tw_mat[t]
         has_sig_t = bool(np.any(np.isfinite(row_t)))
@@ -1714,6 +1736,8 @@ def _simulate_weights_core(
                     prev_c = pos.get("last_close")
                     if math.isfinite(op_v) and op_v > 0 and prev_c and prev_c > 0:
                         pos["weight"] *= (op_v / float(prev_c))
+                        # 立即推進基準價至當日開盤價，防止當日缺收盤價時隔日重複計算同一段隔夜報酬
+                        pos["last_close"] = op_v
                         intraday_basis[ci] = op_v
                         overnight_done.add(ci)
                     port_gross += pos["weight"]
@@ -1786,6 +1810,7 @@ def _simulate_weights_core(
                 cash_w -= add_w
                 if ci in holdings:
                     holdings[ci]["weight"] += add_w
+                    holdings[ci]["last_close"] = op_v
                 else:
                     holdings[ci] = {"weight": add_w, "missing_days": 0, "last_close": op_v}
                 intraday_basis[ci] = op_v
@@ -1800,29 +1825,40 @@ def _simulate_weights_core(
                         p["weight"] /= norm
             total_one_way_turn += two_way * 0.5
 
-            # 今開 → 今收 MTM（單趟精確結算：有真實開盤價者算開盤至收盤報酬；當日缺開盤價未調倉舊部位算全天日報酬）
+            # 今開 → 今收 MTM（單趟精確結算：有真實開盤價者算開盤至收盤報酬；當日缺開盤價未調倉舊部位依同口徑價格計算）
             if holdings:
                 port_gross = cash_w
                 delisted_now_op: list[int] = []
                 for ci, pos in holdings.items():
+                    c_now = float(px_close_mat[t, ci])
                     if ci in intraday_basis:
-                        c_now = float(px_close_mat[t, ci])
-                        if math.isfinite(c_now) and c_now > 0 and intraday_basis[ci] > 0:
+                        if math.isfinite(c_now) and c_now > 0.0 and intraday_basis[ci] > 0.0:
                             pos["weight"] *= (c_now / intraday_basis[ci])
                             pos["last_close"] = c_now
                             pos["missing_days"] = 0
+                        else:
+                            # 當日缺收盤價時，last_close 已為開盤價 op_v，計入 missing_days 不重算隔夜漲幅
+                            pos["missing_days"] = pos.get("missing_days", 0) + 1
+                            if pos["missing_days"] >= 30:
+                                pos["weight"] *= 0.50
+                                delisted_now_op.append(ci)
                     elif step > 0 and ci not in overnight_done:
-                        r_t = float(panel.daily_ret[t, ci])
-                        if np.isnan(panel.close[t, ci]):
+                        if not math.isfinite(c_now) or c_now <= 0.0:
+                            r_t = 0.0
                             pos["missing_days"] = pos.get("missing_days", 0) + 1
                             if pos["missing_days"] >= 30:
                                 r_t = -0.50
                                 delisted_now_op.append(ci)
                         else:
                             pos["missing_days"] = 0
-                            c_now = float(px_close_mat[t, ci])
-                            if math.isfinite(c_now) and c_now > 0:
-                                pos["last_close"] = c_now
+                            prev_c = pos.get("last_close")
+                            if prev_c and prev_c > 0.0:
+                                r_t = c_now / float(prev_c) - 1.0
+                            elif spec.price_basis == "raw_close":
+                                r_t = 0.0
+                            else:
+                                r_t = float(panel.daily_ret[t, ci])
+                            pos["last_close"] = c_now
                         pos["weight"] *= (1.0 + r_t)
                     port_gross += pos["weight"]
                 if port_gross > 1e-12:
@@ -1936,7 +1972,7 @@ def _simulate_weights_core(
 
         eq_curve[step] = equity
 
-    sim_dates = dates[t_start : t_end + 1]
+    sim_dates = dates[t_start:t_end_excl]
     return {
         "dates": sim_dates,
         "eq_curve": eq_curve,
@@ -1971,12 +2007,22 @@ def run_custom_weights(
     target_weights: np.ndarray,
     spec: CustomStrategySpec,
     *,
+    funnel_steps: list[tuple[str, np.ndarray]] | None = None,
     include_cost_stress: bool = True,
     trial_ledger: Path | str | None = None,
     record_trial_entry: bool = False,
 ) -> dict[str, Any]:
-    """開放式目標權重寬表回測原語（直接對標並超越 run_weights，自動掛載 stat_guard.py 與 2x 成本壓力）。"""
+    """開放式目標權重寬表回測原語（直接對標並超越 run_weights，自動掛載 stat_guard.py、漏斗帳本與 2x 成本壓力）。"""
     spec_echo = format_spec_echo(spec)
+    dates = panel.dates
+    T, _ = panel.close.shape
+    t_start = max(0, min(bisect.bisect_left(dates, spec.start_date), T))
+    t_end = max(t_start, min(bisect.bisect_right(dates, spec.end_date) if spec.end_date else T, T))
+    uni_2d = np.isfinite(panel.close) & (panel.close > 0) & _universe_stock_mask(panel, spec)[None, :]
+    tw_arr = np.asarray(target_weights, dtype=np.float64)
+    steps_for_funnel = funnel_steps if funnel_steps is not None else [("非零目標權重標的", np.isfinite(tw_arr) & (tw_arr > 1e-6))]
+    funnel_trace = build_funnel_trace(uni_2d, steps_for_funnel, start_idx=t_start, end_idx=t_end)
+
     trials_info: dict[str, Any] | None = None
     if trial_ledger is not None:
         if record_trial_entry:
@@ -2026,6 +2072,7 @@ def run_custom_weights(
         "title": spec.name,
         "spec": dataclasses.asdict(spec),
         "spec_echo": spec_echo,
+        "funnel_trace": funnel_trace,
         "metrics": perf,
         "primary_portfolio": perf,
         "stat_guard": sg,
@@ -2060,8 +2107,11 @@ def run_custom_event_study(
     t_end = max(t_start, min(bisect.bisect_right(dates, spec.end_date) if spec.end_date else T, T))
 
     tri_obs = observed_tri(panel)
-    use_open = spec.exec_timing == "next_open" and panel.adj_open is not None
-    px_entry = panel.adj_open if use_open else tri_obs
+    if spec.exec_timing == "next_open":
+        open_src = panel.open_px if spec.price_basis == "raw_close" else panel.adj_open
+        px_entry = open_src if open_src is not None else np.full((T, N), np.nan, dtype=np.float64)
+    else:
+        px_entry = panel.close if spec.price_basis == "raw_close" else tri_obs
     locked_up = panel.open_locked_up if panel.open_locked_up is not None else (panel.daily_ret >= 0.095)
     bm = panel.bm_0050_tri
 
@@ -2258,12 +2308,15 @@ def _eval_metric_matrix(
 
 
 def _infer_metric_base_unit(metric_name: str) -> str | None:
-    """回傳內建宣告式指標之原生數值單位（對齊 VALID_UNITS），供條件閾值自動換算與單位不匹配防呆。"""
+    """回傳內建宣告式指標之原生數值單位（對齊 VALID_UNITS 與 sources.py 實際入庫單位），供自動換算與防呆。"""
     m = metric_name.strip()
     if m == "avg_turnover_20d_m":
         return "million_twd"
-    if m == "sii_short_shares" or _METRIC_PAT_SHORT_CHG.match(m):
-        return "shares"
+    if m in ("sii_margin_amt", "otc_margin_amt"):
+        return "thousand_twd"
+    # TWSE MI_MARGN 融券/融資(交易單位) 與 TPEx margin/balance 入庫口徑皆為「張」（lots）
+    if m in ("sii_short_shares", "sii_margin_shares", "otc_margin_shares") or _METRIC_PAT_SHORT_CHG.match(m):
+        return "lots"
     if _METRIC_PAT_VOL.match(m):
         return "ratio"
     if _METRIC_PAT_MR_POS.match(m):
@@ -2401,6 +2454,7 @@ def run_declarative_spec(
             panel,
             tw,
             spec,
+            funnel_steps=funnel_steps,
             trial_ledger=trial_ledger,
             record_trial_entry=record_trial_entry,
         )

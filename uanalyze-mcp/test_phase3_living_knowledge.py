@@ -10,20 +10,27 @@
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Thread
+
+import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from holdings import debate as db_mod
 from holdings import research_lab as rl
+from holdings import sim_engine as sim_mod
+from holdings import strategy_spec as ss_mod
 from holdings import trade_review as tr_mod
 from holdings.store import Store
+from test_phase1_custom_backtest_pdf import _build_synthetic_crash_store
 
 
 def _seed_store() -> Store:
@@ -419,6 +426,117 @@ class TestPhase3LivingKnowledge(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             rl.main(["rules", "--help"])
         self.assertEqual(cm.exception.code, 0)
+
+    def test_08_r2_regressions_ic_replay_icir_empty_evidence_concurrency_damage_signal_sync_and_review_batch(self) -> None:
+        """跨家審查第 2 輪 8 項 Phase 3 缺陷防回歸測試（R2-8～R2-15）。"""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            rp = tdp / "rules.json"
+
+            # R2-8 & R2-9：同一 12 期交替重播不得累加 proof_count 突破低頻保護，且 icir 不得寫入 rolling_sharpe
+            for ic in (-0.05, -0.06) * 4:
+                card = {"factors": [{"factor": "x", "periods": 12, "mean_ic": ic, "icir": -0.3}]}
+                rl.sync_ic_scorecard_to_rules(card, create_missing=True, path=rp)
+            r_ic = rl.load_living_rules(rp)[0]
+            self.assertEqual(r_ic["proof_count"], 12)
+            self.assertEqual(r_ic["decay_state"], "active")
+            self.assertIsNone(r_ic["rolling_sharpe"])
+            self.assertEqual(r_ic["rolling_icir"], -0.3)
+
+            # 升至 15 期（累計連 2 期負 IC）進入 decayed 後，後續交替重播同一 15 期不得重複推進成 disabled
+            for ic in (-0.05, -0.06) * 4:
+                card15 = {"factors": [{"factor": "x", "periods": 15, "mean_ic": ic, "icir": -0.3}]}
+                rl.sync_ic_scorecard_to_rules(card15, path=rp)
+            r_ic15 = rl.load_living_rules(rp)[0]
+            self.assertEqual(r_ic15["proof_count"], 15)
+            self.assertEqual(r_ic15["decay_state"], "decayed")
+
+            # R2-13：run_custom_signals 真實回傳值可直接交給 sync_backtest_to_rule
+            st_c = _build_synthetic_crash_store()
+            panel = sim_mod.load_market_panel(st_c, start_date="2024-01-02", include_ohlc=True, use_cache=False)
+            m = np.zeros_like(panel.close, dtype=bool)
+            m[80, 0] = True
+            spec = ss_mod.CustomStrategySpec(
+                name="sig_sync", start_date=panel.dates[70], end_date=panel.dates[85],
+                max_slots=1, compare_slots=(1,), roundtrip_cost_override_pct=0.0,
+            )
+            sig_res = ss_mod.run_custom_signals(panel, m, spec, include_cost_stress=False, n_boot=32)
+            bt_sync = rl.sync_backtest_to_rule("factor_x", sig_res, path=rp)
+            self.assertTrue(bt_sync["ok"], bt_sync)
+
+            # R2-12：損壞 JSON 帳本必須 fail-closed 拒寫並完整保留原檔
+            bad_p = tdp / "damaged.json"
+            bad_p.write_text('{"rules":[{"id":"previous"}', encoding="utf-8")
+            bad_add = rl.add_living_rule(name="x", rule_text="x", source_quote="q", rule_id="x", path=bad_p)
+            self.assertFalse(bad_add["ok"])
+            self.assertIn("previous", bad_p.read_text(encoding="utf-8"))
+            with self.assertRaises(ValueError):
+                rl.load_living_rules(bad_p)
+
+            # R2-10：空白證據不可累加 proof_count 或升等 EXTRACTED
+            rl.add_living_rule(name="空測", rule_text="內容", source_quote="來源", rule_id="r_empty", path=rp)
+            with self.assertRaises(ValueError):
+                rl.record_rule_evidence("r_empty", path=rp)
+            # 純文字 neutral 備忘亦不累加 proof_count 或升等 EXTRACTED
+            note_r = rl.record_rule_evidence("r_empty", outcome="neutral", evidence_quote="純觀察備忘", path=rp)
+            self.assertEqual(note_r["rule"]["proof_count"], 0)
+            self.assertEqual(note_r["rule"]["evidence_type"], "INFERRED")
+
+            # R2-11：多執行緒並行寫入不得遺失任何已確認更新
+            rl.add_living_rule(name="並行", rule_text="內容", source_quote="來源", rule_id="r_conc", path=rp)
+            oks: list[bool] = []
+
+            def _writer(idx: int) -> None:
+                res = rl.record_rule_evidence("r_conc", outcome="win", source=f"W{idx}", path=rp)
+                oks.append(bool(res.get("ok")))
+
+            threads = [Thread(target=_writer, args=(i,)) for i in range(10)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            self.assertEqual(len(oks), 10)
+            self.assertTrue(all(oks))
+            r_conc = next(x for x in rl.load_living_rules(rp) if x["id"] == "r_conc")
+            self.assertEqual(r_conc["proof_count"], 10)
+            self.assertEqual(r_conc["wins"], 10)
+
+            # R2-14 & R2-15：論點歸因命中最新建卡；301 筆證據不受 300 筆顯示截斷；無同期基準時 excess_pct 嚴格為 None
+            lp = tdp / "th_301.json"
+            lp.write_text(json.dumps({
+                "entries": [
+                    {"id": "new", "code": "3017", "created_at": "2019-12-10", "rule_ids": ["new"]},
+                    {"id": "old", "code": "3017", "created_at": "2019-11-01", "rule_ids": ["old"]},
+                ]
+            }), encoding="utf-8")
+            recs = [
+                {
+                    "date": (dt.date(2020, 1, 1) + dt.timedelta(days=2 * i + j)).isoformat(),
+                    "code": "3017", "side": side, "shares": 100.0, "price": px, "fee": 0.0, "tax": 0.0,
+                }
+                for i in range(301)
+                for j, side, px in ((0, "BUY", 100.0), (1, "SELL", 105.0))
+            ]
+            rep = tr_mod.analyze_trade_records(recs, store=st_c, ledger_path=lp, n_bootstrap=32)
+            self.assertEqual(list(rep["rule_attribution"].keys()), ["new"])
+            self.assertEqual(rep["rule_attribution"]["new"]["closed_lots_count"], 301)
+            batch = tr_mod.derive_rule_evidence_from_review(rep)
+            self.assertEqual(len(batch), 301)
+            self.assertIsNone(batch[0]["excess_pct"])
+
+            # 有同期 0050 報價時，excess_pct 須為真實超額報酬（ret_pct - bm_0050_ret_pct）
+            st_bm = _seed_store()
+            recs_bm = [
+                {"date": "2026-09-01", "code": "3017", "side": "BUY", "shares": 1000.0, "price": 600.0, "fee": 0.0, "tax": 0.0},
+                {"date": "2026-11-26", "code": "3017", "side": "SELL", "shares": 1000.0, "price": 690.0, "fee": 0.0, "tax": 0.0},
+            ]
+            rep_bm = tr_mod.analyze_trade_records(recs_bm, store=st_bm, ledger_path=lp, n_bootstrap=32)
+            batch_bm = tr_mod.derive_rule_evidence_from_review(rep_bm)
+            self.assertEqual(len(batch_bm), 1)
+            # 3017 +15.0% vs 0050 (180->189 = +5.0%) => 超額 +10.0%
+            self.assertAlmostEqual(float(batch_bm[0]["excess_pct"]), 10.0, places=1)
+            st_c.db.close()
+            st_bm.db.close()
 
 
 if __name__ == "__main__":

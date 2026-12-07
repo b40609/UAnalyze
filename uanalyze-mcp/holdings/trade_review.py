@@ -1412,12 +1412,14 @@ def analyze_trade_records(
 
         if rec["side"] == "BUY":
             first_buy_date.setdefault(code, d_iso)
-            # 嚴格檢查買進當日或之前（th_d <= d_iso）是否已在 Thesis Ledger 登記論點，防止事後補寫灌水紀律勝率
+            # 嚴格檢查買進當日或之前（th_d <= d_iso）是否已在 Thesis Ledger 登記論點，並選取日期最近的一張（防止新卡在前舊卡在後被舊卡覆蓋）
             matched_th = None
+            best_th_d = ""
             for th in thesis_map.get(code, []):
                 th_d = str(th.get("created_at") or th.get("date") or "")[:10]
-                if th_d and len(th_d) == 10 and th_d <= d_iso:
+                if th_d and len(th_d) == 10 and th_d <= d_iso and th_d > best_th_d:
                     matched_th = th
+                    best_th_d = th_d
             unit_cost = (sh * px + fee) / sh
             fifo.setdefault(code, []).append({
                 "date": d_iso,
@@ -1560,8 +1562,58 @@ def analyze_trade_records(
             open_item["share_count_note"] = "持有期間有除權息配股，股數未依配股調整，實際庫存與未實現損益請以券商庫存為準"
         open_positions.append(open_item)
 
+    # 為每筆已平倉交易計算真實同期含息 0050 報酬與超額報酬（缺同期基準資料時嚴格為 None，絕不拿絕對報酬冒充超額）
+    px50_by_date: dict[str, float] = {}
+    for d50, c50 in store.db.execute("SELECT date, close FROM prices WHERE code='0050' AND close>0 ORDER BY date"):
+        px50_by_date[str(d50)] = float(c50)
+    for d50, c50 in store.db.execute("SELECT date, close FROM market_quotes WHERE code='0050' AND close>0 ORDER BY date"):
+        px50_by_date[str(d50)] = float(c50)
+    px50_dates = sorted(px50_by_date.keys())
+    adj50_events = [
+        (str(d_a), float(f_a))
+        for d_a, f_a in store.db.execute("SELECT date, factor FROM crash_adj WHERE code='0050' ORDER BY date ASC")
+        if plausible_adj_factor(f_a)
+    ]
+
+    def _lookup_0050_on_or_before(target_iso: str, max_lag_days: int = 5) -> tuple[str | None, float | None]:
+        if not px50_dates or not target_iso:
+            return None, None
+        import bisect as _bisect
+
+        idx_b = _bisect.bisect_right(px50_dates, target_iso) - 1
+        if idx_b < 0:
+            return None, None
+        d_found = px50_dates[idx_b]
+        try:
+            gap = (dt.date.fromisoformat(target_iso[:10]) - dt.date.fromisoformat(d_found[:10])).days
+        except ValueError:
+            return None, None
+        if gap < 0 or gap > max_lag_days:
+            return None, None
+        return d_found, px50_by_date[d_found]
+
+    for lot_c in closed_lots:
+        if lot_c.get("reconciliation_required") or lot_c.get("ret_pct") is None:
+            lot_c["bm_0050_ret_pct"] = None
+            lot_c["excess_ret_pct"] = None
+            continue
+        d0_bm, p0_bm = _lookup_0050_on_or_before(str(lot_c.get("entry_date") or ""))
+        d1_bm, p1_bm = _lookup_0050_on_or_before(str(lot_c.get("exit_date") or ""))
+        if d0_bm and d1_bm and p0_bm and p1_bm and p0_bm > 0 and p1_bm > 0 and d1_bm >= d0_bm:
+            m50 = 1.0
+            for ev_d, ev_f in adj50_events:
+                if d0_bm < ev_d <= d1_bm:
+                    m50 *= ev_f
+            bm_r = round(((p1_bm * m50) / p0_bm - 1.0) * 100.0, 2)
+            lot_c["bm_0050_ret_pct"] = bm_r
+            lot_c["excess_ret_pct"] = round(float(lot_c["ret_pct"]) - bm_r, 2)
+        else:
+            lot_c["bm_0050_ret_pct"] = None
+            lot_c["excess_ret_pct"] = None
+
     verified_closed_lots = [x for x in closed_lots if not x.get("reconciliation_required")]
     unverified_capred_lots = [x for x in closed_lots if x.get("reconciliation_required")]
+    rule_evidence_batch = _build_rule_evidence_batch(verified_closed_lots)
     realized_pnl_total = round(sum(float(x["net_pnl_twd"]) for x in verified_closed_lots), 0)
     wins = [x for x in verified_closed_lots if float(x["net_pnl_twd"]) > 0]
     losses = [x for x in verified_closed_lots if float(x["net_pnl_twd"]) <= 0]
@@ -1681,6 +1733,7 @@ def analyze_trade_records(
         "statistical_verdict": stat_verdict,
         "discipline_audit": discipline_audit,
         "rule_attribution": rule_attribution,
+        "rule_evidence_batch": rule_evidence_batch,
         "open_positions": open_positions,
         "closed_lots": list(reversed(closed_lots[-300:])),
         "unmatched_prior_sells": unmatched_sells,
@@ -1708,16 +1761,16 @@ def analyze_trade_records(
     }
 
 
-def derive_rule_evidence_from_review(review_res: dict[str, Any]) -> list[dict[str, Any]]:
-    """純唯讀轉換：從對帳單覆盤結果萃取出可餵入 research_lab.record_rule_evidence 之標準實績證據批次。
+def _build_rule_evidence_batch(lots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """將完整未截斷的可靠已平倉批次轉為可餵入 research_lab.record_rule_evidence 之標準實績證據清單。
 
-    僅納入已完成對帳（reconciliation_required=False）且有綁定 rule_ids 的已平倉批次，
-    不主動寫入磁碟，由呼叫端顯式核對後送入活規則帳本。
+    嚴格口徑：
+    - 僅納入已完成對帳（reconciliation_required=False）且有綁定 rule_ids 之平倉批次。
+    - excess_pct 僅在具備真實同期含息 0050 基準時填入超額報酬（excess_ret_pct），缺基準時嚴格為 None，
+      絕不把無基準之絕對報酬 ret_pct 冒充為超額報酬。
     """
-    if not review_res or not review_res.get("ready"):
-        return []
     out: list[dict[str, Any]] = []
-    for lot in reversed(review_res.get("closed_lots") or []):
+    for lot in lots:
         if lot.get("reconciliation_required"):
             continue
         r_ids = lot.get("rule_ids") or []
@@ -1725,27 +1778,43 @@ def derive_rule_evidence_from_review(review_res: dict[str, Any]) -> list[dict[st
             continue
         pnl = lot.get("net_pnl_twd")
         ret = lot.get("ret_pct")
+        ex_ret = lot.get("excess_ret_pct")
         if pnl is None:
             continue
         outcome = "win" if float(pnl) > 0 else ("loss" if float(pnl) < 0 else "neutral")
         code = str(lot.get("code") or "")
         entry_d = str(lot.get("entry_date") or "")
         exit_d = str(lot.get("exit_date") or "")
+        ex_part = f"、對 0050 超額 {float(ex_ret):+.2f}%" if ex_ret is not None else "、同期基準缺席"
         quote = (
             f"實盤對帳 {code}（{entry_d} 至 {exit_d}，持有 {lot.get('holding_days', 0)} 天）："
-            f"淨損益 {float(pnl):+.0f} 元（報酬率 {f'{float(ret):+.2f}%' if ret is not None else '—'}）"
+            f"淨損益 {float(pnl):+.0f} 元（報酬率 {f'{float(ret):+.2f}%' if ret is not None else '—'}{ex_part}）"
         )
         for rid in r_ids:
             out.append({
                 "rule_id": str(rid),
                 "outcome": outcome,
-                "excess_pct": float(ret) if ret is not None else None,
+                "excess_pct": float(ex_ret) if ex_ret is not None else None,
                 "evidence_quote": quote,
                 "source": f"trade_review:{code}:{exit_d}",
                 "evidence_type": "EXTRACTED",
                 "ref_date": exit_d or None,
             })
     return out
+
+
+def derive_rule_evidence_from_review(review_res: dict[str, Any]) -> list[dict[str, Any]]:
+    """純唯讀轉換：從對帳單覆盤結果萃取出可餵入 research_lab.record_rule_evidence 之完整實績證據批次。
+
+    優先讀取完整未截斷的 rule_evidence_batch（不受 closed_lots 顯示 300 筆上限影響）；
+    不主動寫入磁碟，由呼叫端顯式核對後送入活規則帳本。
+    """
+    if not review_res or not review_res.get("ready"):
+        return []
+    prebuilt = review_res.get("rule_evidence_batch")
+    if isinstance(prebuilt, list):
+        return [dict(item) for item in prebuilt]
+    return _build_rule_evidence_batch(list(reversed(review_res.get("closed_lots") or [])))
 
 
 def review_csv_files(paths: list[Path], store: Store | None = None, *, ledger_path: Path | None = DEFAULT_LEDGER_PATH) -> dict[str, Any]:

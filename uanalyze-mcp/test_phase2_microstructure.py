@@ -451,6 +451,26 @@ class TestPhase2BrokerPatternsAndDisposition(unittest.TestCase):
         self.assertEqual(len(deep_events.classify_disposition_records(es_roc, dt.date(2026, 12, 1))["upcoming"]), 0)
         self.assertEqual(len(deep_events.classify_disposition_records(es_roc, dt.date(2026, 12, 25))["upcoming"]), 1)
 
+        # R2-7：最後一日僅有自行部位、缺避險部位時，避險 1D/5D/20D 不得往前借用前一日，口徑亦不得稱「上市＋上櫃合計」
+        rows_21 = [
+            {
+                "date": f"2026-11-{i:02d}",
+                "sii_dealer_prop_bn": 1.0,
+                "sii_dealer_hedge_bn": 2.0,
+                "otc_dealer_prop_bn": 0.0,
+                "otc_dealer_hedge_bn": 0.0,
+            }
+            for i in range(1, 22)
+        ]
+        rows_21[-1]["sii_dealer_hedge_bn"] = None
+        rows_21[-1]["otc_dealer_hedge_bn"] = None
+        d21 = regime.compute_dealer_smart_money(rows_21)
+        self.assertEqual(d21["date"], "2026-11-21")
+        self.assertIsNone(d21["hedge_1d_bn"])
+        self.assertIsNone(d21["hedge_5d_bn"])
+        self.assertIsNone(d21["hedge_20d_bn"])
+        self.assertNotEqual(d21["basis"], "上市＋上櫃合計")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

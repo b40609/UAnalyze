@@ -994,63 +994,84 @@ def compute_dealer_smart_money(rows: list[dict[str, Any]]) -> dict[str, Any]:
     - 自行買賣（Proprietary）：券商自有資金每日盯市 VaR 風控與內資真實風險偏好。
     - 避險（Hedging）：權證 Delta 對沖與 ETF 次級市場申贖造市流量。
     """
-    prop_series: list[tuple[str, float]] = []
-    hedge_series: list[tuple[str, float]] = []
-    prop_otc_flags: list[bool] = []
-    hedge_otc_flags: list[bool] = []
-    for r in rows:
-        sp = r.get("sii_dealer_prop_bn")
-        sh = r.get("sii_dealer_hedge_bn")
-        op = r.get("otc_dealer_prop_bn")
-        oh = r.get("otc_dealer_hedge_bn")
-        if sp is not None:
-            tot_p = float(sp) + (float(op) if op is not None else 0.0)
-            prop_series.append((r["date"], tot_p))
-            prop_otc_flags.append(op is not None)
-        if sh is not None:
-            tot_h = float(sh) + (float(oh) if oh is not None else 0.0)
-            hedge_series.append((r["date"], tot_h))
-            hedge_otc_flags.append(oh is not None)
-
-    if not prop_series and not hedge_series:
+    ordered_rows = sorted(
+        (r for r in rows if r.get("sii_dealer_prop_bn") is not None or r.get("sii_dealer_hedge_bn") is not None),
+        key=lambda x: str(x.get("date") or ""),
+    )
+    if not ordered_rows:
         return {
             "available": False,
             "note": "尚未累積自營商雙軌（自行／避險）金額資料（執行 regime --update 同步 TWSE BFI82U 與 TPEx 三大法人明細）",
         }
 
-    p_vals = [v for _, v in prop_series]
-    h_vals = [v for _, v in hedge_series]
-    asof = (prop_series[-1][0] if prop_series else hedge_series[-1][0])
+    # 嚴格依同一基準交易日（asof）對齊，不濾掉缺值後借用前一日作為當日或滾動視窗
+    prop_aligned: list[float | None] = []
+    hedge_aligned: list[float | None] = []
+    prop_otc_aligned: list[bool] = []
+    hedge_otc_aligned: list[bool] = []
+    for r in ordered_rows:
+        sp = r.get("sii_dealer_prop_bn")
+        sh = r.get("sii_dealer_hedge_bn")
+        op = r.get("otc_dealer_prop_bn")
+        oh = r.get("otc_dealer_hedge_bn")
+        if sp is not None:
+            prop_aligned.append(float(sp) + (float(op) if op is not None else 0.0))
+            prop_otc_aligned.append(op is not None)
+        else:
+            prop_aligned.append(None)
+            prop_otc_aligned.append(False)
+        if sh is not None:
+            hedge_aligned.append(float(sh) + (float(oh) if oh is not None else 0.0))
+            hedge_otc_aligned.append(oh is not None)
+        else:
+            hedge_aligned.append(None)
+            hedge_otc_aligned.append(False)
+
+    asof = str(ordered_rows[-1]["date"])
+    p_nonnull = [v for v in prop_aligned if v is not None]
+    h_nonnull = [v for v in hedge_aligned if v is not None]
+
+    def _window_sum_strict(seq: list[float | None], win: int) -> float | None:
+        if len(seq) < win:
+            return None
+        tail = seq[-win:]
+        if any(v is None for v in tail):
+            return None
+        return round(sum(float(v) for v in tail if v is not None), 2)
+
+    latest_prop_ok = prop_aligned[-1] is not None
+    latest_hedge_ok = hedge_aligned[-1] is not None
     latest_has_otc = (
-        (prop_otc_flags[-1] if prop_otc_flags else True)
-        and (hedge_otc_flags[-1] if hedge_otc_flags else True)
+        (latest_prop_ok and prop_otc_aligned[-1])
+        and (latest_hedge_ok and hedge_otc_aligned[-1])
     )
     all_have_otc = (
-        bool(prop_otc_flags or hedge_otc_flags)
-        and all(prop_otc_flags)
-        and all(hedge_otc_flags)
+        all(p is not None and otc for p, otc in zip(prop_aligned, prop_otc_aligned, strict=True))
+        and all(h is not None and otc for h, otc in zip(hedge_aligned, hedge_otc_aligned, strict=True))
     )
-    any_has_otc = any(prop_otc_flags) or any(hedge_otc_flags)
+    any_has_otc = any(prop_otc_aligned) or any(hedge_otc_aligned)
     if all_have_otc:
         basis = "上市＋上櫃合計"
     elif any_has_otc and latest_has_otc:
         basis = "上市＋上櫃（歷史部分缺上櫃）"
     elif any_has_otc and not latest_has_otc:
-        basis = "上市口徑（當日缺上櫃；歷史部分含上櫃）"
+        basis = "部分缺值口徑（當日缺避險或上櫃；歷史部分含上櫃）"
     else:
         basis = "上市口徑（TWSE BFI82U）"
 
-    prop_1d = round(p_vals[-1], 2) if p_vals else None
-    prop_5d = round(sum(p_vals[-5:]), 2) if len(p_vals) >= 5 else None
-    prop_20d = round(sum(p_vals[-20:]), 2) if len(p_vals) >= 20 else None
-    hedge_1d = round(h_vals[-1], 2) if h_vals else None
-    hedge_5d = round(sum(h_vals[-5:]), 2) if len(h_vals) >= 5 else None
-    hedge_20d = round(sum(h_vals[-20:]), 2) if len(h_vals) >= 20 else None
+    prop_1d = round(float(prop_aligned[-1]), 2) if prop_aligned[-1] is not None else None
+    prop_5d = _window_sum_strict(prop_aligned, 5)
+    prop_20d = _window_sum_strict(prop_aligned, 20)
+    hedge_1d = round(float(hedge_aligned[-1]), 2) if hedge_aligned[-1] is not None else None
+    hedge_5d = _window_sum_strict(hedge_aligned, 5)
+    hedge_20d = _window_sum_strict(hedge_aligned, 20)
 
-    prop_z5 = _rolling_sum_zscore(p_vals, 5, lookback=60, min_obs=15)
-    hedge_z5 = _rolling_sum_zscore(h_vals, 5, lookback=60, min_obs=15)
-    prop_z20 = _rolling_sum_zscore(p_vals, 20, lookback=60, min_obs=25)
-    hedge_z20 = _rolling_sum_zscore(h_vals, 20, lookback=60, min_obs=25)
+    prop_z5 = _rolling_sum_zscore(p_nonnull, 5, lookback=60, min_obs=15) if prop_5d is not None else None
+    hedge_z5 = _rolling_sum_zscore(h_nonnull, 5, lookback=60, min_obs=15) if hedge_5d is not None else None
+    prop_z20 = _rolling_sum_zscore(p_nonnull, 20, lookback=60, min_obs=25) if prop_20d is not None else None
+    hedge_z20 = _rolling_sum_zscore(h_nonnull, 20, lookback=60, min_obs=25) if hedge_20d is not None else None
+    p_vals = p_nonnull
+    h_vals = h_nonnull
 
     # 綜合雙軌 Z-Score（自行 55% ＋ 避險 45%，對應 30:25 權重比）
     z_parts = []

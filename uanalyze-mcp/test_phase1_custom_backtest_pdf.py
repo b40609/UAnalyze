@@ -370,14 +370,18 @@ class TestPdfExportGuardsAndBridge(unittest.TestCase):
         h4 = replace(base_spec, exit_mode="fixed_holding_days", holding_days=3)
         self.assertEqual(len(ss_mod._run_signal_trades_core(q4, m, h4)[0]), 0)
 
-        # #6：avg_turnover_20d_m（百萬元）配合 twd / thousand_twd / million_twd 皆須正確換算，不相容單位須 fail-closed
+        # #6：avg_turnover_20d_m（百萬元）配合 twd / thousand_twd / million_twd，及融券張數／融資仟元原生口徑換算
         c6_twd = ss_mod.ConditionSpec("liq_twd", "stock", "avg_turnover_20d_m", ">=", 1_000_000, "twd")
         c6_k = ss_mod.ConditionSpec("liq_k", "stock", "avg_turnover_20d_m", ">=", 1_000, "thousand_twd")
         c6_m = ss_mod.ConditionSpec("liq_m", "stock", "avg_turnover_20d_m", ">=", 1.0, "million_twd")
         for c6 in (c6_twd, c6_k, c6_m):
             self.assertEqual(ss_mod._apply_condition(np.array([2.0, 0.5]), c6).tolist(), [True, False])
-        c6_sh = ss_mod.ConditionSpec("short_lots", "market", "market_short_chg_5d", ">=", 5, "lots")
-        self.assertEqual(ss_mod._apply_condition(np.array([6000.0, 4000.0]), c6_sh).tolist(), [True, False])
+        c6_sh_lots = ss_mod.ConditionSpec("short_lots", "market", "market_short_chg_5d", ">=", 5, "lots")
+        self.assertEqual(ss_mod._apply_condition(np.array([6.0, 4.0]), c6_sh_lots).tolist(), [True, False])
+        c6_sh_shares = ss_mod.ConditionSpec("short_shares", "market", "sii_short_shares", ">=", 5000, "shares")
+        self.assertEqual(ss_mod._apply_condition(np.array([5.0, 4.0]), c6_sh_shares).tolist(), [True, False])
+        c6_mamt = ss_mod.ConditionSpec("margin_twd", "market", "sii_margin_amt", ">=", 1_000_000, "twd")
+        self.assertEqual(ss_mod._apply_condition(np.array([1000.0, 900.0]), c6_mamt).tolist(), [True, False])
         c6_bad = ss_mod.ConditionSpec("bad_u", "stock", "avg_turnover_20d_m", ">=", 10, "pct")
         with self.assertRaises(ValueError):
             ss_mod._apply_condition(np.array([2.0]), c6_bad)
@@ -401,6 +405,79 @@ class TestPdfExportGuardsAndBridge(unittest.TestCase):
         q7 = sim_mod.load_market_panel(st, start_date="2024-01-02", include_ohlc=True, use_cache=False)
         self.assertEqual(q7.close.shape, p.close.shape)
         self.assertTrue(bool(np.all(np.isnan(q7.open_px))))
+        st.db.close()
+
+    def test_09_r2_regressions_single_day_end_raw_close_gap_missing_ohlc_and_weights_funnel(self) -> None:
+        """跨家審查第 2 輪 Phase 1 缺陷防回歸測試（R2-1～R2-6）。"""
+        from dataclasses import replace
+
+        from holdings import sources as src_mod
+
+        st = _build_synthetic_crash_store()
+        p = sim_mod.load_market_panel(st, start_date="2024-01-02", include_ohlc=True, use_cache=False)
+        q_no_ohlc = sim_mod.load_market_panel(st, start_date="2024-01-02", include_ohlc=False, use_cache=False)
+        d = p.dates
+        base = ss_mod.CustomStrategySpec(
+            name="r2_audit", start_date=d[70], end_date=d[85],
+            max_slots=1, compare_slots=(1,), roundtrip_cost_override_pct=0.0,
+        )
+        hw = replace(base, exit_mode="rebalance_weights", respect_limit_locks=False)
+        m = np.zeros_like(p.close, dtype=bool)
+        m[80, 0] = True
+        w = np.full_like(p.close, np.nan)
+        w[80, 0] = 1.0
+
+        # R2-1：單日區間 start_date == end_date 嚴禁越過截止日或執行次日調倉
+        one = ss_mod._simulate_weights_core(p, w, replace(hw, start_date=d[80], end_date=d[80]))
+        self.assertEqual(one["dates"], [d[80]])
+        self.assertEqual(one["rebalance_count"], 0)
+
+        # R2-4：整個開盤價矩陣缺失（include_ohlc=False）時，next_open 嚴禁退回收盤價成交
+        self.assertIsNone(q_no_ohlc.adj_open)
+        self.assertEqual(len(ss_mod._run_signal_trades_core(q_no_ohlc, m, base)[0]), 0)
+        ev_no = ss_mod.run_custom_event_study(q_no_ohlc, m, base, horizons=(3,))
+        self.assertEqual(ev_no["horizons"]["T+3"]["samples"], 0)
+
+        # R2-5：宣告式權重模式須保留完整 funnel_trace
+        cond = ss_mod.ConditionSpec("month", "market", "month", ">=", 1, "month")
+        decl = ss_mod.run_declarative_spec(spec_in=replace(hw, conditions=(cond,)), panel=p)
+        self.assertEqual(decl["mode"], "custom_weights")
+        self.assertIn("funnel_trace", decl)
+        self.assertGreaterEqual(len(decl["funnel_trace"]), 2)
+
+        # R2-2：raw_close 口徑下維持持倉與重送相同目標權重淨值須完全一致
+        raw_spec = replace(hw, price_basis="raw_close", end_date=d[82])
+        p.open_px[81:83, 0] = p.close[81:83, 0] = [100.0, 90.0]
+        p.daily_ret[81:83, 0] = 0.0
+        repeat = w.copy()
+        repeat[81, 0] = 1.0
+        eq_hold = float(ss_mod._simulate_weights_core(p, w, raw_spec)["eq_curve"][-1])
+        eq_rep = float(ss_mod._simulate_weights_core(p, repeat, raw_spec)["eq_curve"][-1])
+        self.assertAlmostEqual(eq_hold, 0.9, places=6)
+        self.assertAlmostEqual(eq_rep, 0.9, places=6)
+
+        # R2-3：缺收盤價日不得於隔日重複計入同一段隔夜漲幅
+        p.open_px[81:84, 0] = [100.0, 110.0, 110.0]
+        p.close[81:84, 0] = [100.0, np.nan, 110.0]
+        p.daily_ret[81:84, 0] = [0.0, 0.0, 0.1]
+        repeat[82, 0] = 1.0
+        gap_curve = ss_mod._simulate_weights_core(p, repeat, replace(raw_spec, end_date=d[83]))["eq_curve"][-3:]
+        self.assertAlmostEqual(float(gap_curve[0]), 1.0, places=6)
+        self.assertAlmostEqual(float(gap_curve[1]), 1.1, places=6)
+        self.assertAlmostEqual(float(gap_curve[2]), 1.1, places=6)
+
+        # R2-6：透過專案真實 TWSE 解析器輸入融券 5 張與融資 1,000 仟元，條件比對皆應為 True
+        raw_m = {"stat": "OK", "tables": [{"fields": ["項目", "今日餘額"], "data": [["融券(交易單位)", "5"], ["融資金額(仟元)", "1000"]]}]}
+        parsed_m = src_mod.parse_twse_margin_summary(json.dumps(raw_m).encode(), d[80], "test")
+        assert parsed_m is not None
+        self.assertEqual(
+            ss_mod._apply_condition(np.array([parsed_m["sii_short_shares"]]), ss_mod.ConditionSpec("s", "market", "sii_short_shares", ">=", 5, "lots")).tolist(),
+            [True],
+        )
+        self.assertEqual(
+            ss_mod._apply_condition(np.array([parsed_m["sii_margin_amt"]]), ss_mod.ConditionSpec("m", "market", "sii_margin_amt", ">=", 1_000_000, "twd")).tolist(),
+            [True],
+        )
         st.db.close()
 
 
