@@ -1202,21 +1202,15 @@ def _simulate_slot_portfolio(
     return eval_res
 
 
-# ── 原語 1：事件驅動自訂訊號回測 `run_custom_signals()` ──────────────────────
-
-def _run_signal_trades_core(
+def _build_signal_exec_ctx(
     panel: MarketPanel,
     entry_mask: np.ndarray,
     spec: CustomStrategySpec,
     *,
     exit_mask: np.ndarray | None = None,
-    score_matrix: np.ndarray | None = None,
-    is_real_aux_day: np.ndarray | None = None,
-    cost_mult: float = 1.0,
-    dedup_overlap: bool | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
+) -> dict[str, Any]:
+    """預計算事件驅動訊號回測之共用價格、漲跌停、母體與最後有效收盤索引（單一真相來源）。"""
     dates = panel.dates
-    codes = panel.codes
     T, N = panel.close.shape
     sig_mat = np.asarray(entry_mask, dtype=bool)
     if sig_mat.shape != (T, N):
@@ -1251,10 +1245,441 @@ def _run_signal_trades_core(
     t_start = max(0, min(t_start, T))
     t_end = max(t_start, min(t_end, T))
 
+    if t_end > 0:
+        valid_cl = np.isfinite(px_close[:t_end]) & (px_close[:t_end] > 0.0)
+        has_valid = valid_cl.any(axis=0)
+        last_valid_close = np.where(has_valid, (t_end - 1) - np.argmax(valid_cl[::-1], axis=0), -1)
+    else:
+        last_valid_close = np.full(N, -1, dtype=np.int64)
+
+    return {
+        "panel": panel,
+        "spec": spec,
+        "sig_mat": sig_mat,
+        "exit_mat": exit_mat,
+        "tri_obs": tri_obs,
+        "px_close": px_close,
+        "px_open": px_open,
+        "px_low": px_low,
+        "locked_up": locked_up,
+        "locked_down": locked_down,
+        "close_locked_up": close_locked_up,
+        "close_locked_down": close_locked_down,
+        "uni_mask": uni_mask,
+        "t_start": t_start,
+        "t_end": t_end,
+        "last_valid_close": last_valid_close,
+        "sl_th": -float(spec.stop_loss_pct) / 100.0 if spec.stop_loss_pct is not None else None,
+        "tp_th": float(spec.take_profit_pct) / 100.0 if spec.take_profit_pct is not None else None,
+        "min_to_m": float(spec.min_avg_turnover_m),
+    }
+
+
+def _resolve_signal_exit(
+    ctx: dict[str, Any],
+    e_t: int,
+    e_px: float,
+    j: int,
+) -> tuple[int, float, str, int, int, int] | None:
+    """針對單一已成交進場點 `(e_t, e_px, j)` 計算出場日、出場價與出場原因（可單筆按需即時呼叫）。"""
+    spec: CustomStrategySpec = ctx["spec"]
+    t_end: int = ctx["t_end"]
+    px_close: np.ndarray = ctx["px_close"]
+    px_open: np.ndarray = ctx["px_open"]
+    px_low: np.ndarray = ctx["px_low"]
+    locked_down: np.ndarray = ctx["locked_down"]
+    close_locked_down: np.ndarray = ctx["close_locked_down"]
+    exit_mat: np.ndarray | None = ctx["exit_mat"]
+    sl_th: float | None = ctx["sl_th"]
+    tp_th: float | None = ctx["tp_th"]
+
+    exit_t: int | None = None
+    exit_px: float | None = None
+    exit_reason: str | None = None
+    delayed_ld = 0
+    unclosed = 0
+    delisted = 0
+
+    if spec.exit_mode == "fixed_holding_days":
+        h_days = int(spec.holding_days or 1)
+        x_t = e_t + h_days
+        use_open_exit = spec.exec_timing == "next_open"
+        px_exit_arr = px_open if use_open_exit else px_close
+        lk_dn_arr = locked_down if use_open_exit else close_locked_down
+        while x_t < t_end:
+            px_x = float(px_exit_arr[x_t, j])
+            if not math.isfinite(px_x) or px_x <= 0.0:
+                x_t += 1
+                continue
+            if spec.respect_limit_locks and bool(lk_dn_arr[x_t, j]):
+                delayed_ld += 1
+                x_t += 1
+                continue
+            exit_t = x_t
+            exit_px = px_x
+            exit_reason = f"HOLD_{h_days}D"
+            break
+    else:
+        d = e_t
+        use_open_exit = spec.exit_mode in ("rule_triggered_next_open", "intraday_stop_plus_close_rule")
+        px_exit_arr = px_open if use_open_exit else px_close
+        lk_dn_arr = locked_down if use_open_exit else close_locked_down
+
+        while d < t_end:
+            c_d = float(px_close[d, j])
+            if not math.isfinite(c_d) or c_d <= 0.0:
+                d += 1
+                continue
+
+            if spec.exit_mode == "intraday_stop_plus_close_rule" and sl_th is not None and (d > e_t or spec.exec_timing == "next_open"):
+                stop_px = e_px * (1.0 + sl_th)
+                o_d = float(px_open[d, j])
+                l_d = float(px_low[d, j])
+                if math.isfinite(o_d) and o_d <= stop_px:
+                    if not (spec.respect_limit_locks and bool(locked_down[d, j])):
+                        exit_t = d
+                        exit_px = o_d
+                        exit_reason = "SL_gap"
+                        break
+                    delayed_ld += 1
+                elif math.isfinite(l_d) and l_d <= stop_px and not (spec.respect_limit_locks and bool(locked_down[d, j])):
+                    exit_t = d
+                    exit_px = stop_px
+                    exit_reason = "SL_intraday"
+                    break
+
+            check_close = (d > e_t) or (spec.exec_timing == "next_open")
+            if check_close:
+                ret_c = c_d / e_px - 1.0
+                hit_sl = (sl_th is not None) and (ret_c <= sl_th)
+                hit_tp = (tp_th is not None) and (ret_c >= tp_th)
+                hit_rule = bool(exit_mat[d, j]) if exit_mat is not None else False
+                hit_time = (spec.max_hold_days is not None) and ((d - e_t) >= int(spec.max_hold_days))
+                if hit_sl or hit_tp or hit_rule or hit_time:
+                    x_t = d + 1
+                    while x_t < t_end:
+                        px_x = float(px_exit_arr[x_t, j])
+                        if not math.isfinite(px_x) or px_x <= 0.0:
+                            x_t += 1
+                            continue
+                        if spec.respect_limit_locks and bool(lk_dn_arr[x_t, j]):
+                            delayed_ld += 1
+                            x_t += 1
+                            continue
+                        exit_t = x_t
+                        exit_px = px_x
+                        if hit_sl:
+                            exit_reason = "SL"
+                        elif hit_rule:
+                            exit_reason = "EXIT_RULE"
+                        elif hit_tp:
+                            exit_reason = "TP"
+                        else:
+                            exit_reason = "MAX_HOLD"
+                        break
+                    break
+            d += 1
+
+    if exit_t is None or exit_px is None or exit_reason is None:
+        last_v = int(ctx["last_valid_close"][j])
+        if last_v < e_t:
+            # 買入當日後全無收盤報價（極端停牌／下市）：改以買入價套用保守下市折價清算，絕不從歷史刪單
+            if (t_end - 1) - e_t >= 30:
+                haircut = max(0.0, min(0.95, float(spec.delisted_haircut)))
+                exit_t = min(t_end - 1, e_t + 30)
+                exit_px = e_px * (1.0 - haircut)
+                exit_reason = "DELISTED_LIQ"
+                delisted = 1
+            else:
+                return None
+        elif (t_end - 1) - last_v >= 30:
+            # 中途永久消失／長期停牌 >= 30 個交易日（非期末正常未平倉）：強制計入下市清算折價並凍結槽位 30 日
+            haircut = max(0.0, min(0.95, float(spec.delisted_haircut)))
+            exit_t = min(t_end - 1, last_v + 30)
+            exit_px = float(px_close[last_v, j]) * (1.0 - haircut)
+            exit_reason = "DELISTED_LIQ"
+            delisted = 1
+        elif last_v == e_t and spec.exec_timing != "next_open":
+            return None
+        else:
+            exit_t = last_v
+            exit_px = float(px_close[last_v, j])
+            exit_reason = "OPEN_END"
+            unclosed = 1
+
+    return exit_t, float(exit_px), exit_reason, delayed_ld, unclosed, delisted
+
+
+def _build_lazy_slot_buckets(
+    ctx: dict[str, Any],
+    exit_cache: dict[tuple[int, int], tuple[int, float] | None],
+) -> dict[int, np.ndarray]:
+    """向量化收集所有通過進場檢查之候選 `(e_t -> int32 array of stock idx)`，免預先展開出場日與大量 dict。"""
+    panel: MarketPanel = ctx["panel"]
+    spec: CustomStrategySpec = ctx["spec"]
+    sig_mat: np.ndarray = ctx["sig_mat"]
+    uni_mask: np.ndarray = ctx["uni_mask"]
+    t_start: int = ctx["t_start"]
+    t_end: int = ctx["t_end"]
+    min_to_m: float = ctx["min_to_m"]
+    px_open: np.ndarray = ctx["px_open"]
+    px_close: np.ndarray = ctx["px_close"]
+    locked_up: np.ndarray = ctx["locked_up"]
+    close_locked_up: np.ndarray = ctx["close_locked_up"]
+    last_valid_close: np.ndarray = ctx["last_valid_close"]
+
+    if t_start >= t_end:
+        return {}
+
+    shift = 1 if spec.exec_timing in ("next_open", "next_close") else 0
+    sig_end = t_end - shift
+    if sig_end <= t_start:
+        return {}
+
+    cand = sig_mat[t_start:sig_end] & uni_mask[None, :]
+    if min_to_m > 0.0:
+        to_sub = panel.avg_turnover_20d_m[t_start:sig_end]
+        cand = cand & np.isfinite(to_sub) & (to_sub >= min_to_m)
+
+    e_slice = slice(t_start + shift, sig_end + shift)
+    if spec.exec_timing == "next_open":
+        px_entry = px_open[e_slice]
+        if spec.respect_limit_locks:
+            cand = cand & (~locked_up[e_slice])
+    elif spec.exec_timing == "next_close":
+        px_entry = px_close[e_slice]
+        if spec.respect_limit_locks:
+            cand = cand & (~close_locked_up[e_slice])
+    else:
+        px_entry = px_close[e_slice]
+
+    cand = cand & np.isfinite(px_entry) & (px_entry > 0.0)
+    t_rel, j_arr = np.nonzero(cand)
+    if len(t_rel) == 0:
+        return {}
+
+    e_ts = t_rel + (t_start + shift)
+    # 預先排除會於出場段回傳 None 之極端尾端列（僅 last_valid_close[j] <= e_t 需確認）
+    keep = np.ones(len(e_ts), dtype=bool)
+    edge_idx = np.flatnonzero(last_valid_close[j_arr] <= e_ts)
+    for k in edge_idx:
+        et = int(e_ts[k])
+        j = int(j_arr[k])
+        ep = float(px_open[et, j] if spec.exec_timing == "next_open" else px_close[et, j])
+        ck = (et, j)
+        if ck not in exit_cache:
+            res = _resolve_signal_exit(ctx, et, ep, j)
+            exit_cache[ck] = None if res is None else (res[0], res[1] / ep - 1.0)
+        if exit_cache[ck] is None:
+            keep[k] = False
+
+    if not keep.all():
+        e_ts = e_ts[keep]
+        j_arr = j_arr[keep]
+    if len(e_ts) == 0:
+        return {}
+
+    # np.nonzero 已依列（e_t 升冪）、欄（j 升冪）排序，直接用 split O(M) 切桶
+    uniq_et, split_pos = np.unique(e_ts, return_index=True)
+    parts = np.split(j_arr.astype(np.int32, copy=False), split_pos[1:])
+    return {int(et): part for et, part in zip(uniq_et, parts)}
+
+
+def _simulate_slot_portfolio_lazy(
+    ctx: dict[str, Any],
+    entry_buckets: dict[int, np.ndarray],
+    exit_cache: dict[tuple[int, int], tuple[int, float] | None],
+    *,
+    max_slots: int,
+    cost_mult: float = 1.0,
+    score_matrix: np.ndarray | None = None,
+    excluded_sig_mask: np.ndarray | None = None,
+    trials_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """按需即時求值之固定槽位組合模擬：與展開全候選 100% 數學等價（零幽靈佔倉），但僅計算真正成交筆之出場日。"""
+    panel: MarketPanel = ctx["panel"]
+    spec: CustomStrategySpec = ctx["spec"]
+    dates = panel.dates
+    codes = panel.codes
+    t_start: int = ctx["t_start"]
+    t_end: int = ctx["t_end"]
+    tri_obs: np.ndarray = ctx["tri_obs"]
+    px_open: np.ndarray = ctx["px_open"]
+    px_close: np.ndarray = ctx["px_close"]
+    use_open = spec.exec_timing == "next_open" and panel.adj_open is not None
+    exec_px_mat = panel.adj_open if use_open else tri_obs
+    shift = 1 if spec.exec_timing in ("next_open", "next_close") else 0
+
+    buy_c = spec.buy_cost_rate(cost_mult=cost_mult)
+    sell_c = spec.sell_cost_rate(cost_mult=cost_mult)
+
+    cash = 1.0
+    active: list[dict[str, Any]] = []
+    eq_vals = np.ones(t_end - t_start, dtype=np.float64)
+    bm_vals = np.ones(t_end - t_start, dtype=np.float64)
+    inv_ratios = np.zeros(t_end - t_start, dtype=np.float64)
+
+    bm0050 = panel.bm_0050_tri
+    bm_base = float(bm0050[t_start])
+    if not np.isfinite(bm_base) or bm_base <= 0:
+        vt = np.flatnonzero(np.isfinite(bm0050[t_start:t_end]) & (bm0050[t_start:t_end] > 0))
+        bm_base = float(bm0050[t_start + int(vt[0])]) if len(vt) > 0 else 1.0
+
+    accepted = 0
+    rejected_no_slot = 0
+
+    for step, t in enumerate(range(t_start, t_end)):
+        # 1. 處理排定於今日之出場
+        if active:
+            still_active: list[dict[str, Any]] = []
+            for pos in active:
+                if pos["exit_t"] <= t:
+                    cash += pos["shares"] * pos["exit_px"] * (1.0 - sell_c)
+                else:
+                    still_active.append(pos)
+            active = still_active
+
+        # 2. 處理排定於今日之新進場（僅對未持倉且有空槽之候選按需算出場日）
+        same_day_cash_return = 0.0
+        sig_t = t - shift
+        js_arr = entry_buckets.get(t)
+        if js_arr is not None and len(js_arr) > 0 and (excluded_sig_mask is None or not bool(excluded_sig_mask[sig_t])):
+            held_js = {p["j"] for p in active}
+            free_slots = max_slots - len(active)
+            if free_slots > 0 and cash > 1e-9:
+                unheld_js = [int(j) for j in js_arr if int(j) not in held_js]
+                if unheld_js:
+                    if spec.slot_rank_by == "score_desc":
+                        if score_matrix is not None:
+                            s_row = score_matrix[sig_t]
+                            unheld_js.sort(
+                                key=lambda j: (
+                                    -(float(s_row[j]) if math.isfinite(float(s_row[j])) else 0.0),
+                                    codes[j],
+                                )
+                            )
+                        else:
+                            unheld_js.sort(key=lambda j: codes[j])
+                    elif spec.slot_rank_by == "code_asc":
+                        unheld_js.sort(key=lambda j: codes[j])
+                    else:
+                        to_row = panel.avg_turnover_20d_m[sig_t]
+                        unheld_js.sort(
+                            key=lambda j: (
+                                -(float(to_row[j]) * 1e6 if math.isfinite(float(to_row[j])) else 0.0),
+                                codes[j],
+                            )
+                        )
+
+                    mtm_now = cash
+                    for p in active:
+                        px_now = exec_px_mat[t, p["j"]]
+                        if not np.isfinite(px_now) or px_now <= 0:
+                            px_now = p["last_px"]
+                        mtm_now += p["shares"] * float(px_now)
+                    slot_budget = mtm_now / float(max_slots)
+
+                    for j in unheld_js:
+                        if j in held_js:
+                            continue
+                        if free_slots <= 0 or cash < 1e-6:
+                            rejected_no_slot += 1
+                            continue
+                        e_px_mtm = exec_px_mat[t, j]
+                        if not np.isfinite(e_px_mtm) or e_px_mtm <= 0:
+                            continue
+                        ck = (t, j)
+                        cached = exit_cache.get(ck)
+                        if ck not in exit_cache:
+                            ep_trade = float(px_open[t, j] if spec.exec_timing == "next_open" else px_close[t, j])
+                            res = _resolve_signal_exit(ctx, t, ep_trade, j)
+                            cached = None if res is None else (res[0], res[1] / ep_trade - 1.0)
+                            exit_cache[ck] = cached
+                        if cached is None:
+                            continue
+                        exit_t_val, gross_ret = cached
+                        alloc = min(slot_budget, cash)
+                        shares = (alloc / (1.0 + buy_c)) / float(e_px_mtm)
+                        cash -= alloc
+                        exit_px_est = float(e_px_mtm) * (1.0 + float(gross_ret))
+                        if int(exit_t_val) <= t:
+                            same_day_cash_return += shares * exit_px_est * (1.0 - sell_c)
+                        else:
+                            active.append({
+                                "code": codes[j],
+                                "j": j,
+                                "shares": shares,
+                                "exit_t": int(exit_t_val),
+                                "exit_px": exit_px_est,
+                                "last_px": float(e_px_mtm),
+                            })
+                        held_js.add(j)
+                        free_slots -= 1
+                        accepted += 1
+            else:
+                if held_js:
+                    rejected_no_slot += sum(1 for j in js_arr if int(j) not in held_js)
+                else:
+                    rejected_no_slot += len(js_arr)
+        if same_day_cash_return > 0.0:
+            cash += same_day_cash_return
+
+        # 3. 收盤 Mark-to-Market
+        pos_val = 0.0
+        for p in active:
+            px_c = tri_obs[t, p["j"]]
+            if np.isfinite(px_c) and px_c > 0:
+                p["last_px"] = float(px_c)
+            pos_val += p["shares"] * p["last_px"]
+        eq = cash + pos_val
+        eq_vals[step] = eq
+        bm_v = float(bm0050[t]) / bm_base if (np.isfinite(bm0050[t]) and bm0050[t] > 0) else (bm_vals[step - 1] if step > 0 else 1.0)
+        bm_vals[step] = bm_v
+        inv_ratios[step] = pos_val / eq if eq > 0 else 0.0
+
+    sim_dates = dates[t_start:t_end]
+    eval_res = _evaluate_curve_with_stat_guard(sim_dates, eq_vals, bm_vals, spec, trials_info=trials_info)
+    total_sig = accepted + rejected_no_slot
+    eval_res.update({
+        "max_slots": int(max_slots),
+        "accepted_trades": accepted,
+        "rejected_no_slot": rejected_no_slot,
+        "acceptance_rate_pct": round(accepted / total_sig * 100.0, 1) if total_sig > 0 else 0.0,
+        "avg_capital_utilization_pct": round(float(np.mean(inv_ratios) * 100.0), 1),
+        "benchmark_name": panel.bm_name,
+    })
+    return eval_res
+
+
+# ── 原語 1：事件驅動自訂訊號回測 `run_custom_signals()` ──────────────────────
+
+def _run_signal_trades_core(
+    panel: MarketPanel,
+    entry_mask: np.ndarray,
+    spec: CustomStrategySpec,
+    *,
+    exit_mask: np.ndarray | None = None,
+    score_matrix: np.ndarray | None = None,
+    is_real_aux_day: np.ndarray | None = None,
+    cost_mult: float = 1.0,
+    dedup_overlap: bool | None = None,
+    _ctx: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    ctx = _ctx if _ctx is not None else _build_signal_exec_ctx(panel, entry_mask, spec, exit_mask=exit_mask)
+    dates = panel.dates
+    codes = panel.codes
+    N = len(codes)
+    sig_mat: np.ndarray = ctx["sig_mat"]
+    px_close: np.ndarray = ctx["px_close"]
+    px_open: np.ndarray = ctx["px_open"]
+    locked_up: np.ndarray = ctx["locked_up"]
+    close_locked_up: np.ndarray = ctx["close_locked_up"]
+    uni_mask: np.ndarray = ctx["uni_mask"]
+    t_start: int = ctx["t_start"]
+    t_end: int = ctx["t_end"]
+    min_to_m: float = ctx["min_to_m"]
+
     cost_rt = spec.roundtrip_cost_rate(cost_mult=cost_mult)
-    sl_th = -float(spec.stop_loss_pct) / 100.0 if spec.stop_loss_pct is not None else None
-    tp_th = float(spec.take_profit_pct) / 100.0 if spec.take_profit_pct is not None else None
-    min_to_m = float(spec.min_avg_turnover_m)
 
     trades: list[dict[str, Any]] = []
     skipped_limit_up = 0
@@ -1305,118 +1730,13 @@ def _run_signal_trades_core(
                 skipped_missing_px += 1
                 continue
 
-            exit_t: int | None = None
-            exit_px: float | None = None
-            exit_reason: str | None = None
-
-            if spec.exit_mode == "fixed_holding_days":
-                h_days = int(spec.holding_days or 1)
-                x_t = e_t + h_days
-                use_open_exit = spec.exec_timing == "next_open"
-                px_exit_arr = px_open if use_open_exit else px_close
-                lk_dn_arr = locked_down if use_open_exit else close_locked_down
-                while x_t < t_end:
-                    px_x = float(px_exit_arr[x_t, j])
-                    if not math.isfinite(px_x) or px_x <= 0.0:
-                        x_t += 1
-                        continue
-                    if spec.respect_limit_locks and bool(lk_dn_arr[x_t, j]):
-                        delayed_limit_down += 1
-                        x_t += 1
-                        continue
-                    exit_t = x_t
-                    exit_px = px_x
-                    exit_reason = f"HOLD_{h_days}D"
-                    break
-            else:
-                d = e_t
-                use_open_exit = spec.exit_mode in ("rule_triggered_next_open", "intraday_stop_plus_close_rule")
-                px_exit_arr = px_open if use_open_exit else px_close
-                lk_dn_arr = locked_down if use_open_exit else close_locked_down
-
-                while d < t_end:
-                    c_d = float(px_close[d, j])
-                    if not math.isfinite(c_d) or c_d <= 0.0:
-                        d += 1
-                        continue
-
-                    if spec.exit_mode == "intraday_stop_plus_close_rule" and sl_th is not None and (d > e_t or spec.exec_timing == "next_open"):
-                        stop_px = e_px * (1.0 + sl_th)
-                        o_d = float(px_open[d, j])
-                        l_d = float(px_low[d, j])
-                        if math.isfinite(o_d) and o_d <= stop_px:
-                            if not (spec.respect_limit_locks and bool(locked_down[d, j])):
-                                exit_t = d
-                                exit_px = o_d
-                                exit_reason = "SL_gap"
-                                break
-                            delayed_limit_down += 1
-                        elif math.isfinite(l_d) and l_d <= stop_px and not (spec.respect_limit_locks and bool(locked_down[d, j])):
-                            exit_t = d
-                            exit_px = stop_px
-                            exit_reason = "SL_intraday"
-                            break
-
-                    check_close = (d > e_t) or (spec.exec_timing == "next_open")
-                    if check_close:
-                        ret_c = c_d / e_px - 1.0
-                        hit_sl = (sl_th is not None) and (ret_c <= sl_th)
-                        hit_tp = (tp_th is not None) and (ret_c >= tp_th)
-                        hit_rule = bool(exit_mat[d, j]) if exit_mat is not None else False
-                        hit_time = (spec.max_hold_days is not None) and ((d - e_t) >= int(spec.max_hold_days))
-                        if hit_sl or hit_tp or hit_rule or hit_time:
-                            x_t = d + 1
-                            while x_t < t_end:
-                                px_x = float(px_exit_arr[x_t, j])
-                                if not math.isfinite(px_x) or px_x <= 0.0:
-                                    x_t += 1
-                                    continue
-                                if spec.respect_limit_locks and bool(lk_dn_arr[x_t, j]):
-                                    delayed_limit_down += 1
-                                    x_t += 1
-                                    continue
-                                exit_t = x_t
-                                exit_px = px_x
-                                if hit_sl:
-                                    exit_reason = "SL"
-                                elif hit_rule:
-                                    exit_reason = "EXIT_RULE"
-                                elif hit_tp:
-                                    exit_reason = "TP"
-                                else:
-                                    exit_reason = "MAX_HOLD"
-                                break
-                            break
-                    d += 1
-
-            if exit_t is None or exit_px is None:
-                last_v = t_end - 1
-                while last_v >= e_t and (not math.isfinite(float(px_close[last_v, j])) or float(px_close[last_v, j]) <= 0.0):
-                    last_v -= 1
-                if last_v < e_t:
-                    # 買入當日後全無收盤報價（極端停牌／下市）：改以買入價套用保守下市折價清算，絕不從歷史刪單
-                    if (t_end - 1) - e_t >= 30:
-                        haircut = max(0.0, min(0.95, float(spec.delisted_haircut)))
-                        exit_t = min(t_end - 1, e_t + 30)
-                        exit_px = e_px * (1.0 - haircut)
-                        exit_reason = "DELISTED_LIQ"
-                        delisted_liquidations += 1
-                    else:
-                        continue
-                elif (t_end - 1) - last_v >= 30:
-                    # 中途永久消失／長期停牌 >= 30 個交易日（非期末正常未平倉）：強制計入下市清算折價並凍結槽位 30 日
-                    haircut = max(0.0, min(0.95, float(spec.delisted_haircut)))
-                    exit_t = min(t_end - 1, last_v + 30)
-                    exit_px = float(px_close[last_v, j]) * (1.0 - haircut)
-                    exit_reason = "DELISTED_LIQ"
-                    delisted_liquidations += 1
-                elif last_v == e_t and spec.exec_timing != "next_open":
-                    continue
-                else:
-                    exit_t = last_v
-                    exit_px = float(px_close[last_v, j])
-                    exit_reason = "OPEN_END"
-                    unclosed_at_end += 1
+            res = _resolve_signal_exit(ctx, e_t, e_px, j)
+            if res is None:
+                continue
+            exit_t, exit_px, exit_reason, d_ld, d_unc, d_del = res
+            delayed_limit_down += d_ld
+            unclosed_at_end += d_unc
+            delisted_liquidations += d_del
 
             gross_ret = exit_px / e_px - 1.0
             net_ret = gross_ret - cost_rt
@@ -1491,7 +1811,8 @@ def run_custom_signals(
     steps_for_funnel = funnel_steps if funnel_steps is not None else [("完整策略進場訊號", entry_mask)]
     funnel_trace = build_funnel_trace(uni_2d, steps_for_funnel, start_idx=t_start, end_idx=t_end)
 
-    # 1. 基準實戰單筆模擬
+    # 1. 基準實戰單筆模擬（共用前置上下文避免重複計算漲跌停與價格矩陣）
+    exec_ctx = _build_signal_exec_ctx(panel, entry_mask, spec, exit_mask=exit_mask)
     trades, exec_meta = _run_signal_trades_core(
         panel,
         entry_mask,
@@ -1500,6 +1821,7 @@ def run_custom_signals(
         score_matrix=score_matrix,
         is_real_aux_day=is_real_aux_day,
         cost_mult=1.0,
+        _ctx=exec_ctx,
     )
     trade_stats = _summarize_trades(trades, extra_meta=exec_meta)
 
@@ -1513,84 +1835,61 @@ def run_custom_signals(
     ex_top_k_trades = [tr for ci, cl in enumerate(clusters) if ci not in top_k_set for tr in cl]
     ex_top_k_cb = compute_cluster_bootstrap(ex_top_k_trades, gap_days=spec.cluster_gap_days, n_boot=min(n_boot, 2000)) if ex_top_k_trades else {"n_trades": 0, "n_clusters": 0}
 
-    # 3. 固定資金槽位組合模擬（使用完整候選池消除幽靈佔倉鎖死，由 _simulate_slot_portfolio 依真實持倉動態去重）
-    slot_cands = trades
-    if not spec.allow_overlap:
-        slot_cands, _ = _run_signal_trades_core(
-            panel,
-            entry_mask,
-            spec,
-            exit_mask=exit_mask,
-            score_matrix=score_matrix,
-            is_real_aux_day=is_real_aux_day,
-            cost_mult=1.0,
-            dedup_overlap=False,
-        )
+    # 3. 固定資金槽位組合模擬（按需即時求值：消除幽靈佔倉鎖死，同時避免展開全市場狀態型候選導致效能與記憶體爆炸）
+    exit_cache: dict[tuple[int, int], tuple[int, float] | None] = {}
+    for tr in trades:
+        c_j = panel.code_to_idx.get(tr["code"])
+        if c_j is not None:
+            exit_cache[(int(tr["entry_t"]), c_j)] = (int(tr["exit_t"]), float(tr["gross_ret"]))
+    lazy_buckets = _build_lazy_slot_buckets(exec_ctx, exit_cache)
     top_k_ranges = [
         (min(x["sig_date"] for x in clusters[ci]), max(x["sig_date"] for x in clusters[ci]))
         for ci in top_k_set
         if clusters[ci]
     ]
-    ex_slot_cands = [
-        tr for tr in slot_cands
-        if not any(lo <= tr["sig_date"] <= hi for lo, hi in top_k_ranges)
-    ]
+    ex_sig_mask = np.zeros(T, dtype=bool)
+    if top_k_ranges:
+        for t_i, d_str in enumerate(dates):
+            if any(lo <= d_str <= hi for lo, hi in top_k_ranges):
+                ex_sig_mask[t_i] = True
+
     portfolios: dict[str, Any] = {}
     for sl_n in spec.compare_slots:
-        portfolios[f"slots_{sl_n}"] = _simulate_slot_portfolio(
-            panel,
-            slot_cands,
-            spec,
+        portfolios[f"slots_{sl_n}"] = _simulate_slot_portfolio_lazy(
+            exec_ctx,
+            lazy_buckets,
+            exit_cache,
             max_slots=sl_n,
-            t_start=t_start,
-            t_end=t_end,
             cost_mult=1.0,
+            score_matrix=score_matrix,
             trials_info=trials_info if sl_n == spec.max_slots else None,
         )
-    ex_port_main = _simulate_slot_portfolio(
-        panel,
-        ex_slot_cands,
-        spec,
+    ex_port_main = _simulate_slot_portfolio_lazy(
+        exec_ctx,
+        lazy_buckets,
+        exit_cache,
         max_slots=spec.max_slots,
-        t_start=t_start,
-        t_end=t_end,
         cost_mult=1.0,
+        score_matrix=score_matrix,
+        excluded_sig_mask=ex_sig_mask,
     )
     primary_port = portfolios[f"slots_{spec.max_slots}"]
 
-    # 4. 2 倍成本壓力測試
+    # 4. 2 倍成本壓力測試（單筆交易出場點與毛報酬與費率無關，O(N) 重扣 2x 費稅並共用同一按需快取）
     cost_stress: dict[str, Any] | None = None
     if include_cost_stress:
-        tr_2x, _ = _run_signal_trades_core(
-            panel,
-            entry_mask,
-            spec,
-            exit_mask=exit_mask,
-            score_matrix=score_matrix,
-            cost_mult=2.0,
-        )
-        slot_cands_2x = tr_2x
-        if not spec.allow_overlap:
-            slot_cands_2x, _ = _run_signal_trades_core(
-                panel,
-                entry_mask,
-                spec,
-                exit_mask=exit_mask,
-                score_matrix=score_matrix,
-                cost_mult=2.0,
-                dedup_overlap=False,
-            )
-        port_2x = _simulate_slot_portfolio(
-            panel,
-            slot_cands_2x,
-            spec,
+        cost_rt_2x = spec.roundtrip_cost_rate(cost_mult=2.0)
+        tr_2x = [{**tr, "net_ret": float(tr["gross_ret"]) - cost_rt_2x} for tr in trades]
+        port_2x = _simulate_slot_portfolio_lazy(
+            exec_ctx,
+            lazy_buckets,
+            exit_cache,
             max_slots=spec.max_slots,
-            t_start=t_start,
-            t_end=t_end,
             cost_mult=2.0,
+            score_matrix=score_matrix,
         )
         cost_stress = {
-            "roundtrip_cost_2x_pct": round(spec.roundtrip_cost_rate(cost_mult=2.0) * 100.0, 3),
+            "roundtrip_cost_2x_pct": round(cost_rt_2x * 100.0, 3),
             "trade_mean_net_ret_pct": _summarize_trades(tr_2x).get("mean_net_ret_pct"),
             "trade_win_rate_pct": _summarize_trades(tr_2x).get("win_rate_pct"),
             "portfolio_cagr_pct": port_2x.get("cagr_pct"),

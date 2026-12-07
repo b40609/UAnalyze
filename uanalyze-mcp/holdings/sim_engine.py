@@ -91,7 +91,7 @@ _DISK_CACHE_ARRAYS = (
 
 
 def clear_panel_cache(cache_dir: Path | None = None) -> int:
-    """清除記憶體與磁碟 mmap 面板快取（回傳刪除的磁碟快取目錄數）。"""
+    """清除記憶體與離線 `.npy` 磁碟面板快取（回傳刪除的磁碟快取目錄數）。"""
     with _PANEL_LOCK:
         _PANEL_CACHE.clear()
     removed = 0
@@ -637,7 +637,7 @@ def load_market_panel(
     lookback_years: int = 2,
     disk_cache: bool | None = None,
 ) -> MarketPanel:
-    """從 SQLite 載入並建構 PIT 對齊之全市場日頻寬表（支援超集合記憶體快取、磁碟 mmap 快取、可選 OHLC 還原與單股索引閃電通道；public_only=True 絕不觸碰 prices 表）。"""
+    """從 SQLite 載入並建構 PIT 對齊之全市場日頻寬表（支援超集合記憶體快取、離線 `.npy` 磁碟快取、可選 OHLC 還原與單股索引閃電通道；public_only=True 絕不觸碰 prices 表）。"""
     end_iso = end_date or "2099-12-31"
     # 多往前拉 lookback_years 年確保起點日即有完整均線與最新一季財報／月營收前向填補
     lb_y = max(1, min(5, int(lookback_years)))

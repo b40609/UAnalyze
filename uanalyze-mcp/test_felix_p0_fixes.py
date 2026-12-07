@@ -365,6 +365,102 @@ class TestFelixP0Fixes(unittest.TestCase):
                 st.db.close()
                 sim_mod.clear_panel_cache(Path(td) / ".panel_cache")
 
+    def test_r1_review_lazy_slot_simulation_bit_identical_and_no_full_expansion(self):
+        """Opus R1 阻擋項防回歸：按需槽位模擬與全展開 dedup_overlap=False 100% 逐位相等，且不展開全體狀態型候選。"""
+        rng = np.random.default_rng(17)
+        T, N = 160, 25
+        d0 = dt.date(2023, 1, 3)
+        dates = [(d0 + dt.timedelta(days=i)).isoformat() for i in range(T)]
+        codes = [f"{2100 + j:04d}" for j in range(N)]
+        rets = rng.normal(0.0004, 0.016, size=(T, N))
+        close = 60.0 * np.cumprod(1.0 + rets, axis=0)
+        open_px = close * (1.0 + rng.normal(0.0, 0.003, size=(T, N)))
+        high_px = np.maximum(open_px, close) * 1.01
+        low_px = np.minimum(open_px, close) * 0.99
+        daily_ret = np.vstack([np.zeros((1, N)), close[1:] / close[:-1] - 1.0])
+        # 中途永久消失（觸發 DELISTED_LIQ）與期末停牌邊界
+        close[95:, 2] = np.nan
+        open_px[95:, 2] = np.nan
+        close[150:, 3] = np.nan
+        open_px[150:, 3] = np.nan
+        tri = close.copy()
+        state_mask = np.zeros((T, N), dtype=bool)
+        state_mask[20:, :] = rng.random((T - 20, N)) < 0.55  # 密集狀態型訊號
+        score_mat = rng.normal(0.0, 1.0, size=(T, N))
+
+        mp = sim_mod.MarketPanel(
+            dates=dates,
+            codes=codes,
+            names={c: c for c in codes},
+            industries={c: "電子" for c in codes},
+            close=close,
+            volume_lots=np.full((T, N), 2000.0),
+            tri=tri,
+            daily_ret=daily_ret,
+            bm_0050_tri=np.cumprod(1.0 + np.full(T, 0.0002)),
+            bm_name="0050",
+            rev_yoy=np.full((T, N), np.nan),
+            rev_mom=np.full((T, N), np.nan),
+            rev_cum_yoy=np.full((T, N), np.nan),
+            rev_accel=np.full((T, N), np.nan),
+            rev_rec12=np.zeros((T, N), dtype=bool),
+            gm_q=np.full((T, N), np.nan),
+            opm_q=np.full((T, N), np.nan),
+            gm_up=np.zeros((T, N), dtype=bool),
+            opm_up=np.zeros((T, N), dtype=bool),
+            roic_q=np.full((T, N), np.nan),
+            f_score_q=np.full((T, N), np.nan),
+            open_px=open_px,
+            high_px=high_px,
+            low_px=low_px,
+            adj_open=open_px.copy(),
+            adj_high=high_px.copy(),
+            adj_low=low_px.copy(),
+            mkt_is_sii=np.ones((T, N), dtype=bool),
+            open_locked_up=np.zeros((T, N), dtype=bool),
+            open_locked_down=np.zeros((T, N), dtype=bool),
+        )
+        mp.avg_turnover_20d_m = rng.uniform(20.0, 300.0, size=(T, N))
+        mp.above_ma60 = state_mask.copy()
+        mp.above_ma240 = state_mask.copy()
+
+        for timing, exit_m, p_basis, rank_by in (
+            ("next_open", "intraday_stop_plus_close_rule", "tri_adjusted", "turnover_20d"),
+            ("next_open", "fixed_holding_days", "raw_close", "score_desc"),
+            ("next_close", "rule_triggered_next_close", "tri_adjusted", "code_asc"),
+        ):
+            spec = ss_mod.CustomStrategySpec(
+                name=f"lazy_eq_{timing}_{exit_m}",
+                start_date=dates[20],
+                end_date=dates[-1],
+                exec_timing=timing,
+                exit_mode=exit_m,
+                holding_days=10 if exit_m == "fixed_holding_days" else None,
+                max_hold_days=25 if exit_m != "fixed_holding_days" else None,
+                stop_loss_pct=6.0 if exit_m != "fixed_holding_days" else None,
+                price_basis=p_basis,
+                slot_rank_by=rank_by,
+                max_slots=4,
+                compare_slots=(4,),
+                allow_overlap=False,
+            )
+            ctx = ss_mod._build_signal_exec_ctx(mp, state_mask, spec)
+            full_cands, _ = ss_mod._run_signal_trades_core(
+                mp, state_mask, spec, score_matrix=score_mat, cost_mult=1.0, dedup_overlap=False
+            )
+            ec: dict[tuple[int, int], tuple[int, float] | None] = {}
+            buckets = ss_mod._build_lazy_slot_buckets(ctx, ec)
+            for mult in (1.0, 2.0):
+                ref = ss_mod._simulate_slot_portfolio(
+                    mp, full_cands, spec, max_slots=4, t_start=ctx["t_start"], t_end=ctx["t_end"], cost_mult=mult
+                )
+                got = ss_mod._simulate_slot_portfolio_lazy(
+                    ctx, buckets, ec, max_slots=4, cost_mult=mult, score_matrix=score_mat
+                )
+                self.assertEqual(ref, got)
+            # 確保按需計算只求值極少數真實成交與邊界列，絕不再展開全體狀態型候選
+            self.assertLess(len(ec), len(full_cands) * 0.25)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
