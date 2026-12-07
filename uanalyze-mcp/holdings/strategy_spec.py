@@ -1491,6 +1491,8 @@ def _simulate_slot_portfolio_lazy(
     exit_cache: dict[tuple[int, int], tuple[int, float] | None],
     *,
     max_slots: int,
+    t_start: int | None = None,
+    t_end: int | None = None,
     cost_mult: float = 1.0,
     score_matrix: np.ndarray | None = None,
     excluded_sig_mask: np.ndarray | None = None,
@@ -1501,8 +1503,22 @@ def _simulate_slot_portfolio_lazy(
     spec: CustomStrategySpec = ctx["spec"]
     dates = panel.dates
     codes = panel.codes
-    t_start: int = ctx["t_start"]
-    t_end: int = ctx["t_end"]
+    T = len(dates)
+    t_s = int(ctx["t_start"] if t_start is None else t_start)
+    t_e = int(ctx["t_end"] if t_end is None else t_end)
+    if T == 0:
+        eval_res = _evaluate_curve_with_stat_guard([], np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), spec, trials_info=trials_info)
+        eval_res.update({
+            "max_slots": int(max_slots),
+            "accepted_trades": 0,
+            "rejected_no_slot": 0,
+            "acceptance_rate_pct": 0.0,
+            "avg_capital_utilization_pct": 0.0,
+            "benchmark_name": panel.bm_name,
+        })
+        return eval_res
+    t_s = max(0, min(t_s, T - 1))
+    t_e = max(t_s + 1, min(t_e, T))
     tri_obs: np.ndarray = ctx["tri_obs"]
     px_open: np.ndarray = ctx["px_open"]
     px_close: np.ndarray = ctx["px_close"]
@@ -1515,20 +1531,20 @@ def _simulate_slot_portfolio_lazy(
 
     cash = 1.0
     active: list[dict[str, Any]] = []
-    eq_vals = np.ones(t_end - t_start, dtype=np.float64)
-    bm_vals = np.ones(t_end - t_start, dtype=np.float64)
-    inv_ratios = np.zeros(t_end - t_start, dtype=np.float64)
+    eq_vals = np.ones(t_e - t_s, dtype=np.float64)
+    bm_vals = np.ones(t_e - t_s, dtype=np.float64)
+    inv_ratios = np.zeros(t_e - t_s, dtype=np.float64)
 
     bm0050 = panel.bm_0050_tri
-    bm_base = float(bm0050[t_start])
+    bm_base = float(bm0050[t_s])
     if not np.isfinite(bm_base) or bm_base <= 0:
-        vt = np.flatnonzero(np.isfinite(bm0050[t_start:t_end]) & (bm0050[t_start:t_end] > 0))
-        bm_base = float(bm0050[t_start + int(vt[0])]) if len(vt) > 0 else 1.0
+        vt = np.flatnonzero(np.isfinite(bm0050[t_s:t_e]) & (bm0050[t_s:t_e] > 0))
+        bm_base = float(bm0050[t_s + int(vt[0])]) if len(vt) > 0 else 1.0
 
     accepted = 0
     rejected_no_slot = 0
 
-    for step, t in enumerate(range(t_start, t_end)):
+    for step, t in enumerate(range(t_s, t_e)):
         # 1. 處理排定於今日之出場
         if active:
             still_active: list[dict[str, Any]] = []
@@ -1637,7 +1653,7 @@ def _simulate_slot_portfolio_lazy(
         bm_vals[step] = bm_v
         inv_ratios[step] = pos_val / eq if eq > 0 else 0.0
 
-    sim_dates = dates[t_start:t_end]
+    sim_dates = dates[t_s:t_e]
     eval_res = _evaluate_curve_with_stat_guard(sim_dates, eq_vals, bm_vals, spec, trials_info=trials_info)
     total_sig = accepted + rejected_no_slot
     eval_res.update({
@@ -1860,6 +1876,8 @@ def run_custom_signals(
             lazy_buckets,
             exit_cache,
             max_slots=sl_n,
+            t_start=t_start,
+            t_end=t_end,
             cost_mult=1.0,
             score_matrix=score_matrix,
             trials_info=trials_info if sl_n == spec.max_slots else None,
@@ -1869,6 +1887,8 @@ def run_custom_signals(
         lazy_buckets,
         exit_cache,
         max_slots=spec.max_slots,
+        t_start=t_start,
+        t_end=t_end,
         cost_mult=1.0,
         score_matrix=score_matrix,
         excluded_sig_mask=ex_sig_mask,
@@ -1885,6 +1905,8 @@ def run_custom_signals(
             lazy_buckets,
             exit_cache,
             max_slots=spec.max_slots,
+            t_start=t_start,
+            t_end=t_end,
             cost_mult=2.0,
             score_matrix=score_matrix,
         )

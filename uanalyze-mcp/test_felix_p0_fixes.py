@@ -461,6 +461,27 @@ class TestFelixP0Fixes(unittest.TestCase):
             # 確保按需計算只求值極少數真實成交與邊界列，絕不再展開全體狀態型候選
             self.assertLess(len(ec), len(full_cands) * 0.25)
 
+        # R2 防回歸：start_date 晚於資料最後一天、start > end、end 早於資料首日皆不得拋 IndexError
+        for label, s_d, e_d in (
+            ("start_after_last_date", "2029-01-01", "2029-12-31"),
+            ("start_gt_end_mid", dates[80], dates[40]),
+            ("end_before_first", "2020-01-01", "2020-12-31"),
+        ):
+            sp_deg = ss_mod.CustomStrategySpec(
+                name=f"deg_{label}",
+                start_date=s_d,
+                end_date=e_d,
+                exec_timing="next_open",
+                exit_mode="fixed_holding_days",
+                holding_days=5,
+                max_slots=3,
+                compare_slots=(3,),
+                allow_overlap=False,
+            )
+            out_deg = ss_mod.run_custom_signals(mp, state_mask, sp_deg, include_cost_stress=True, n_boot=50)
+            self.assertEqual(out_deg["portfolios"]["slots_3"]["accepted_trades"], 0)
+            self.assertIsNone(out_deg["portfolios"]["slots_3"].get("cagr_pct"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

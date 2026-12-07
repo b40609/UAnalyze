@@ -589,8 +589,9 @@ def backfill_chips_online(
                 day_total += n
             else:
                 empty_days.append(f"{iso}:{kind}:{mkt}")
-                # 僅針對已過定案期（>= 3 天前）且官方日曆明確未收錄之空回應記 0 筆，防止近期未公布日被誤鎖
-                if (today - d).days >= 3 and official is False:
+                # 僅針對已過定案期（>= 3 天前）且官方日曆尚未涵蓋該月（退回 weekday 猜測、可能撞上國定假日）之空回應記 0 筆，
+                # 防止平日國定假日每次重打耗掉 max_days，同時絕不誤鎖近期未公布日或日曆確認開市卻回空之日期
+                if (today - d).days >= 3 and official is None:
                     store.mark(f"{kind}*", mkt, iso, 0)
         if aborted:
             break

@@ -285,6 +285,21 @@ class TestBackfillChipsOnline(unittest.TestCase):
         self.assertIn("r4_b_chip_gate", cov)
         self.assertFalse(cov["r4_b_chip_gate"]["passed"])
 
+        # 日曆尚未涵蓋該月（official is None）且已過 3 天定案期之空回應（如平日國定假日）應記 0 筆避免重複消耗額度
+        empty_cal = TradingCalendar(days=set(), month_fetched_at={})
+        hb.backfill_chips_online(
+            st,
+            earliest_date="2020-01-01",
+            max_days=5,
+            today=dt.date(2020, 1, 10),
+            src=_FakeChipSource(lambda kind, mkt, iso: []),
+            calendar=empty_cal,
+            log=lambda *_: None,
+        )
+        self.assertTrue(st.fetched("margin*", "sii", "2020-01-06"))
+        # 距今不足 3 天仍不可誤鎖
+        self.assertFalse(st.fetched("margin*", "sii", "2020-01-09"))
+
 
 class _FakeTaifexHttp:
     def __init__(self, handler):
