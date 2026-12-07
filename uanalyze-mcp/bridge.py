@@ -845,9 +845,34 @@ def handle_request():
                 if out_p.suffix.lower() != ".html" or not out_p.is_relative_to(dash_root):
                     raise ValueError("html_out 僅允許輸出至 private/dashboard/ 目錄下之 .html 檔案")
 
+            pdf_p = None
+            if args.get("pdf_out"):
+                rep_root = (PRIVATE / "reports").resolve()
+                raw_pdf = Path(str(args["pdf_out"]))
+                pdf_p = (raw_pdf if raw_pdf.is_absolute() else (rep_root / raw_pdf.name)).resolve()
+                if pdf_p.suffix.lower() != ".pdf" or not pdf_p.is_relative_to(rep_root):
+                    raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+            pdf_mode = str(args.get("pdf_mode") or "telegram_2page").strip()
+            if pdf_mode not in ("telegram_2page", "committee_full"):
+                pdf_mode = "telegram_2page"
+
+            custom_spec_in = args.get("custom_spec")
+            if custom_spec_in is not None:
+                from holdings.strategy_spec import spec_from_dict
+                # 先在開啟 Store 前驗證強型別規格（fail-closed）
+                spec_from_dict(custom_spec_in)
+
             st = Store(readonly=True)
             try:
-                if _parse_bool(args.get("verify_pit"), False):
+                if custom_spec_in is not None:
+                    from holdings.strategy_spec import run_declarative_spec
+                    from holdings.trial_ledger import default_ledger_path
+                    res = run_declarative_spec(st, custom_spec_in, trial_ledger=default_ledger_path(), record_trial_entry=True)
+                    if pdf_p is not None:
+                        from holdings.pdf_export import render_backtest_report_pdf
+                        res["pdf_meta"] = render_backtest_report_pdf(res, pdf_p, mode=pdf_mode)
+                        res["pdf_saved_to"] = str(pdf_p)
+                elif _parse_bool(args.get("verify_pit"), False):
                     res = verify_no_lookahead(st, args)
                 else:
                     from holdings.trial_ledger import default_ledger_path
@@ -856,6 +881,10 @@ def handle_request():
                         out_p.parent.mkdir(parents=True, exist_ok=True)
                         out_p.write_text(render_backtest_html(res), encoding="utf-8")
                         res["html_saved_to"] = str(out_p)
+                    if pdf_p is not None:
+                        from holdings.pdf_export import render_backtest_report_pdf
+                        res["pdf_meta"] = render_backtest_report_pdf(res, pdf_p, mode=pdf_mode)
+                        res["pdf_saved_to"] = str(pdf_p)
             finally:
                 st.db.close()
             print(json.dumps(res, ensure_ascii=False))

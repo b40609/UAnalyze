@@ -444,11 +444,12 @@ const TOOLS = [
   },
   {
     name: "uanalyze_sim_backtest",
-    description: "（6.0 通用跨頻向量化回測引擎）執行全市場 13+ 年日／週／月／季頻多因子策略回測（含台股費稅、除權息分割還原、漲跌停鎖死防呆、移動停利、三關檢驗、含息 0050 基準與防前視截斷自檢）",
+    description: "（6.1 通用跨頻與開放式防誤讀回測引擎）執行全市場 21 年日／週／月／季頻多因子回測或強型別自訂規格回測（含 Spec Echo 單位防呆、stat_guard DSR／叢集自助法／極端事件剝離、台股費稅與漲跌停鎖死、含息 0050 基準、防前視截斷自檢與一鍵向量 PDF 匯出）",
     inputSchema: {
       type: "object",
       properties: {
         preset: { type: "string", enum: ["monthly_rev_quality", "three_margins_up", "roic_moat", "revenue_breakout", "forensic_turnaround", "custom"], description: "策略模板，預設 monthly_rev_quality" },
+        custom_spec: { type: "object", description: "選填：強型別宣告式自訂策略規格（CustomStrategySpec dict，含 name/universe/exec_timing/exit_mode/conditions/unit 等），啟用開放式全市場回測並強制輸出 Spec Echo 與 stat_guard" },
         start_date: { type: "string", description: "起始日 YYYY-MM-DD，預設 2015-01-01" },
         end_date: { type: "string", description: "結束日 YYYY-MM-DD，預設最新日" },
         rebalance: { type: "string", enum: ["monthly", "quarterly", "biweekly", "weekly"], description: "換倉頻率" },
@@ -461,7 +462,9 @@ const TOOLS = [
         trail_stop_activation_pct: { type: "number", description: "選填：移動停利啟動門檻 (%)" },
         trail_stop_drawdown_pct: { type: "number", description: "選填：移動停利自峰值回吐 (%)" },
         verify_pit: { type: "boolean", description: "設為 true 時執行截斷防前視偏誤自檢" },
-        html_out: { type: "string", description: "選填：輸出單檔離線互動 HTML 報表之路徑" }
+        html_out: { type: "string", description: "選填：輸出單檔離線互動 HTML 報表之路徑（僅限 private/dashboard/*.html）" },
+        pdf_out: { type: "string", description: "選填：直接輸出原生 Playwright 向量 PDF 報表（僅限 private/reports/*.pdf）" },
+        pdf_mode: { type: "string", enum: ["telegram_2page", "committee_full"], description: "選填：PDF 版面模式（telegram_2page 2 頁精簡分享版或 committee_full 完整投委會版），預設 telegram_2page" }
       }
     }
   },

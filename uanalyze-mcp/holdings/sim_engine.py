@@ -52,7 +52,7 @@ OUT_DIR = PRIVATE / "dashboard"
 
 # 記憶體寬表快取（供本機互動伺服器連續毫秒級重跑不同參數，執行緒安全、上限 1 份超集合、DB mtime 變動自動失效）
 _PANEL_LOCK = threading.Lock()
-_PANEL_CACHE: dict[tuple[str, float, int, str, str], "MarketPanel"] = {}
+_PANEL_CACHE: dict[tuple[str, float, int, int, int, str, str], "MarketPanel"] = {}
 
 
 def _quarter_end_date(q_str: str) -> str:
@@ -256,6 +256,16 @@ class MarketPanel:
         roic_q: np.ndarray,
         f_score_q: np.ndarray,
         data_quality: dict[str, Any] | None = None,
+        open_px: np.ndarray | None = None,
+        high_px: np.ndarray | None = None,
+        low_px: np.ndarray | None = None,
+        adj_open: np.ndarray | None = None,
+        adj_high: np.ndarray | None = None,
+        adj_low: np.ndarray | None = None,
+        mkt_is_sii: np.ndarray | None = None,
+        open_locked_up: np.ndarray | None = None,
+        open_locked_down: np.ndarray | None = None,
+        market_stats: dict[str, np.ndarray] | None = None,
     ):
         self.data_quality: dict[str, Any] = dict(data_quality or {})
         self.dates = dates
@@ -281,6 +291,17 @@ class MarketPanel:
         self.opm_up = opm_up
         self.roic_q = roic_q
         self.f_score_q = f_score_q
+        self.open_px = open_px
+        self.high_px = high_px
+        self.low_px = low_px
+        self.adj_open = adj_open
+        self.adj_high = adj_high
+        self.adj_low = adj_low
+        self.mkt_is_sii = mkt_is_sii
+        self.open_locked_up = open_locked_up
+        self.open_locked_down = open_locked_down
+        self.market_stats: dict[str, np.ndarray] = dict(market_stats or {})
+        self.has_ohlc: bool = adj_open is not None and adj_high is not None and adj_low is not None
 
         # 預先計算日頻滾動均線（基於含息還原總報酬指數 tri，消除除權息假跌破！）與 20 日均成交值（百萬元）
         T, N = close.shape
@@ -342,6 +363,16 @@ class MarketPanel:
             roic_q=self.roic_q[sl].copy(),
             f_score_q=self.f_score_q[sl].copy(),
             data_quality=dict(self.data_quality),
+            open_px=self.open_px[sl].copy() if self.open_px is not None else None,
+            high_px=self.high_px[sl].copy() if self.high_px is not None else None,
+            low_px=self.low_px[sl].copy() if self.low_px is not None else None,
+            adj_open=self.adj_open[sl].copy() if self.adj_open is not None else None,
+            adj_high=self.adj_high[sl].copy() if self.adj_high is not None else None,
+            adj_low=self.adj_low[sl].copy() if self.adj_low is not None else None,
+            mkt_is_sii=self.mkt_is_sii.copy() if self.mkt_is_sii is not None else None,
+            open_locked_up=self.open_locked_up[sl].copy() if self.open_locked_up is not None else None,
+            open_locked_down=self.open_locked_down[sl].copy() if self.open_locked_down is not None else None,
+            market_stats={k: v[sl].copy() for k, v in self.market_stats.items()},
         )
 
 
@@ -350,15 +381,27 @@ def _find_cached_superset_panel(
     load_from: str,
     end_iso: str,
     public_only: bool,
+    include_ohlc: bool = False,
+    include_fundamentals: bool = True,
 ) -> MarketPanel | None:
     if str(store.path) == ":memory:" or not store.path.exists():
         return None
     db_id = str(store.path.resolve())
     mt = round(store.path.stat().st_mtime, 2)
     pub_i = int(public_only)
+    req_ohlc = int(include_ohlc)
+    req_fund = int(include_fundamentals)
     with _PANEL_LOCK:
-        for (c_db, c_mt, c_pub, c_from, c_end), p in list(_PANEL_CACHE.items()):
-            if c_db == db_id and c_mt == mt and c_pub == pub_i and c_from <= load_from and c_end >= end_iso:
+        for (c_db, c_mt, c_pub, c_ohlc, c_fund, c_from, c_end), p in list(_PANEL_CACHE.items()):
+            if (
+                c_db == db_id
+                and c_mt == mt
+                and c_pub == pub_i
+                and c_ohlc >= req_ohlc
+                and c_fund >= req_fund
+                and c_from <= load_from
+                and c_end >= end_iso
+            ):
                 return p if c_end == end_iso else p.slice_until(end_iso)
     return None
 
@@ -371,20 +414,39 @@ def load_market_panel(
     use_cache: bool = True,
     public_only: bool = False,
     only_codes: tuple[str, ...] | None = None,
+    include_ohlc: bool = False,
+    include_fundamentals: bool = True,
+    lookback_years: int = 2,
 ) -> MarketPanel:
-    """從 SQLite 載入並建構 PIT 對齊之全市場日頻寬表（支援超集合記憶體快取與單股索引閃電通道；public_only=True 絕不觸碰 prices 表）。"""
+    """從 SQLite 載入並建構 PIT 對齊之全市場日頻寬表（支援超集合記憶體快取、可選 OHLC 還原與單股索引閃電通道；public_only=True 絕不觸碰 prices 表）。"""
     end_iso = end_date or "2099-12-31"
-    # 多往前拉 14 個月確保起點日即有完整 240 日均線與最新一季財報／月營收前向填補
-    y0 = max(2004, int(start_date[:4]) - 2)
+    # 多往前拉 lookback_years 年確保起點日即有完整均線與最新一季財報／月營收前向填補
+    lb_y = max(1, min(5, int(lookback_years)))
+    y0 = max(2004, int(start_date[:4]) - lb_y)
     load_from = f"{y0:04d}-01-01"
 
     cache_key = None
     if only_codes is None and use_cache:
-        sup = _find_cached_superset_panel(store, load_from, end_iso, public_only)
+        sup = _find_cached_superset_panel(
+            store,
+            load_from,
+            end_iso,
+            public_only,
+            include_ohlc=include_ohlc,
+            include_fundamentals=include_fundamentals,
+        )
         if sup is not None:
             return sup
         if str(store.path) != ":memory:" and store.path.exists():
-            cache_key = (str(store.path.resolve()), round(store.path.stat().st_mtime, 2), int(public_only), load_from, end_iso)
+            cache_key = (
+                str(store.path.resolve()),
+                round(store.path.stat().st_mtime, 2),
+                int(public_only),
+                int(include_ohlc),
+                int(include_fundamentals),
+                load_from,
+                end_iso,
+            )
 
     cur = store.db.cursor()
     if only_codes:
@@ -466,30 +528,70 @@ def load_market_panel(
     close = np.full((T, N), np.nan, dtype=np.float64)
     vol = np.zeros((T, N), dtype=np.float64)
     bm_0050_close = np.full(T, np.nan, dtype=np.float64)
+    open_px = np.full((T, N), np.nan, dtype=np.float64) if include_ohlc else None
+    high_px = np.full((T, N), np.nan, dtype=np.float64) if include_ohlc else None
+    low_px = np.full((T, N), np.nan, dtype=np.float64) if include_ohlc else None
+    mkt_is_sii = np.zeros(N, dtype=bool) if include_ohlc else None
 
-    mq_iter = (
-        cur.execute(
-            f"SELECT code, date, close, volume FROM market_quotes WHERE code IN ({ph}) AND date >= ? AND date <= ? AND close > 0",
-            (*q_codes, d_first, d_last),
+    d_get = d_idx.get
+    c_get = c_idx.get
+    if include_ohlc:
+        mq_cols = "code, date, market, open, high, low, close, volume"
+        mq_iter = (
+            cur.execute(
+                f"SELECT {mq_cols} FROM market_quotes WHERE code IN ({ph}) AND date >= ? AND date <= ? AND close > 0",
+                (*q_codes, d_first, d_last),
+            )
+            if only_codes
+            else cur.execute(
+                f"SELECT {mq_cols} FROM market_quotes WHERE date >= ? AND date <= ? AND close > 0",
+                (d_first, d_last),
+            )
         )
-        if only_codes
-        else cur.execute(
-            "SELECT code, date, close, volume FROM market_quotes WHERE date >= ? AND date <= ? AND close > 0",
-            (d_first, d_last),
+        for code, d, mkt, op_v, hi_v, lo_v, cl, v in mq_iter:
+            ti = d_get(d)
+            if ti is None:
+                continue
+            if code == "0050":
+                bm_0050_close[ti] = cl
+                continue
+            ci = c_get(code)
+            if ci is not None:
+                close[ti, ci] = cl
+                if v is not None and v > 0:
+                    vol[ti, ci] = v
+                if op_v is not None and op_v > 0:
+                    open_px[ti, ci] = op_v
+                if hi_v is not None and hi_v > 0:
+                    high_px[ti, ci] = hi_v
+                if lo_v is not None and lo_v > 0:
+                    low_px[ti, ci] = lo_v
+                if mkt == "sii":
+                    mkt_is_sii[ci] = True
+    else:
+        mq_iter = (
+            cur.execute(
+                f"SELECT code, date, close, volume FROM market_quotes WHERE code IN ({ph}) AND date >= ? AND date <= ? AND close > 0",
+                (*q_codes, d_first, d_last),
+            )
+            if only_codes
+            else cur.execute(
+                "SELECT code, date, close, volume FROM market_quotes WHERE date >= ? AND date <= ? AND close > 0",
+                (d_first, d_last),
+            )
         )
-    )
-    for code, d, cl, v in mq_iter:
-        ti = d_idx.get(d)
-        if ti is None:
-            continue
-        if code == "0050":
-            bm_0050_close[ti] = float(cl)
-            continue
-        ci = c_idx.get(code)
-        if ci is not None:
-            close[ti, ci] = float(cl)
-            if v is not None and v > 0:
-                vol[ti, ci] = float(v)
+        for code, d, cl, v in mq_iter:
+            ti = d_idx.get(d)
+            if ti is None:
+                continue
+            if code == "0050":
+                bm_0050_close[ti] = float(cl)
+                continue
+            ci = c_idx.get(code)
+            if ci is not None:
+                close[ti, ci] = float(cl)
+                if v is not None and v > 0:
+                    vol[ti, ci] = float(v)
 
     # 若非 public_only 且 market_quotes 缺 0050 某些日，才從 prices 表補齊 0050（public_only 嚴禁讀 prices 防側通道）
     if not public_only:
@@ -513,6 +615,10 @@ def load_market_panel(
                     otc_masked += 1
                 close[:cut_t, cj] = np.nan
                 vol[:cut_t, cj] = 0.0
+                if open_px is not None:
+                    open_px[:cut_t, cj] = np.nan
+                    high_px[:cut_t, cj] = np.nan
+                    low_px[:cut_t, cj] = np.nan
         if otc_masked:
             dq_notes.append(
                 f"櫃買中心官方除權息表自 2007-12 起才有資料，{OTC_ADJ_AVAILABLE_FROM} 前的 {otc_masked} 檔上櫃股票報價不納入（無法還原除權息）。"
@@ -623,186 +729,233 @@ def load_market_panel(
     rev_cum = np.full((T, N), np.nan, dtype=np.float64)
     rev_accel = np.zeros((T, N), dtype=bool)
     rev_rec12 = np.zeros((T, N), dtype=bool)
-
-    min_ym = f"{int(d_first[:4]) - 1:04d}-01"
-    max_ym = d_last[:7]
-    rev_by_code: dict[int, list[tuple[str, float, float | None, float | None, float | None]]] = {}
-    rev_iter = (
-        cur.execute(
-            f"SELECT code, date, revenue, yoy, mom, cum_yoy FROM revenue WHERE code IN ({ph}) AND date >= ? AND date <= ? AND revenue IS NOT NULL ORDER BY code, date",
-            (*q_codes, min_ym, max_ym),
-        )
-        if only_codes
-        else cur.execute(
-            "SELECT code, date, revenue, yoy, mom, cum_yoy FROM revenue WHERE date >= ? AND date <= ? AND revenue IS NOT NULL ORDER BY code, date",
-            (min_ym, max_ym),
-        )
-    )
-    for code, ym, rv, yoy, mom, cyoy in rev_iter:
-        ci = c_idx.get(code)
-        if ci is not None:
-            rev_by_code.setdefault(ci, []).append((ym, float(rv), yoy, mom, cyoy))
-
-    for ci, seq in rev_by_code.items():
-        n_m = len(seq)
-        vis_indices: list[tuple[int, float | None, float | None, float | None, bool, bool]] = []
-        rev_by_ym = {x[0]: x[1] for x in seq}
-        for ym, rv, yoy, mom, cyoy in seq:
-            dl = _revenue_statutory_deadline(ym)
-            if dl > end_iso:
-                continue
-            ti_vis = bisect.bisect_left(dates, dl)
-            if ti_vis >= T:
-                continue
-            acc = False
-            rec12 = False
-            win12 = [rev_by_ym.get(_ym_shift(ym, -k)) for k in range(12)]  # 當月、前 1 月 … 前 11 月，缺月不計算
-            if all(v is not None for v in win12):
-                ma3 = sum(win12[:3]) / 3.0
-                ma12 = sum(win12) / 12.0
-                acc = ma3 > ma12 > 0
-                prev_max = max(win12[1:])
-                rec12 = rv > prev_max and prev_max > 0
-            vis_indices.append((
-                ti_vis,
-                float(yoy) if yoy is not None else np.nan,
-                float(mom) if mom is not None else np.nan,
-                float(cyoy) if cyoy is not None else np.nan,
-                acc,
-                rec12,
-            ))
-        for k, (t_start, vy, vm, vc, vacc, vrec) in enumerate(vis_indices):
-            nxt_t = vis_indices[k + 1][0] if k + 1 < len(vis_indices) else T
-            t_end = min(nxt_t, t_start + 45)
-            if t_end <= t_start:
-                continue
-            rev_yoy[t_start:t_end, ci] = vy
-            rev_mom[t_start:t_end, ci] = vm
-            rev_cum[t_start:t_end, ci] = vc
-            rev_accel[t_start:t_end, ci] = vacc
-            rev_rec12[t_start:t_end, ci] = vrec
-
-    # ── 嚴格 PIT 對齊季財報特徵（優先查 fin_filing_dates 實際上傳日，無則法定截止日，最長有效 135 交易日） ──
-    filing_map: dict[tuple[str, str], str] = {}
-    existing_tbs = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if "fin_filing_dates" in existing_tbs:
-        for code, ql, fd in cur.execute("SELECT code, date, filed_date FROM fin_filing_dates WHERE filed_date IS NOT NULL"):
-            filing_map[(code, ql)] = str(fd)[:10]
-
     gm_q = np.full((T, N), np.nan, dtype=np.float64)
     opm_q = np.full((T, N), np.nan, dtype=np.float64)
     gm_up = np.zeros((T, N), dtype=bool)
     opm_up = np.zeros((T, N), dtype=bool)
     roic_q = np.full((T, N), np.nan, dtype=np.float64)
     f_score_q = np.full((T, N), np.nan, dtype=np.float64)
-
-    min_q = f"{int(d_first[:4]) - 2:04d}Q1"
-    fm_by_code: dict[int, list[tuple[str, str, float | None, float | None, float | None, float | None, float | None, float | None, float | None]]] = {}
-    fm_iter = (
-        cur.execute(
-            f"SELECT code, date, revenue_q, gross_q, op_inc_q, net_parent_q, total_assets, current_liab, equity_total "
-            f"FROM fin_market WHERE code IN ({ph}) AND date >= ? ORDER BY code, date",
-            (*q_codes, min_q),
-        )
-        if only_codes
-        else cur.execute(
-            "SELECT code, date, revenue_q, gross_q, op_inc_q, net_parent_q, total_assets, current_liab, equity_total "
-            "FROM fin_market WHERE date >= ? ORDER BY code, date",
-            (min_q,),
-        )
-    )
-    for code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v in fm_iter:
-        ci = c_idx.get(code)
-        if ci is not None:
-            fm_by_code.setdefault(ci, []).append((code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v))
-
+    existing_tbs = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     n_q_filed = 0
     n_q_deadline = 0
-    for ci, qseq in fm_by_code.items():
-        op_by_q = {x[1]: x[4] for x in qseq}
-        eq_by_q = {x[1]: x[8] for x in qseq}
-        code_ci = stock_codes[ci]
-        late_q2 = (ind_map.get(code_ci) in _LATE_Q2_INDUSTRIES) or ("KY" in (names_map.get(code_ci) or "").upper())
-        q_metrics: dict[str, tuple[float | None, float | None, float | None, float | None]] = {}
-        q_vis: list[tuple[int, float, float, bool, bool, float, float]] = []
-        for code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v in qseq:
-            gm = (float(gross_v) / float(rev_v) * 100.0) if (rev_v and rev_v > 0 and gross_v is not None) else None
-            opm = (float(op_v) / float(rev_v) * 100.0) if (rev_v and rev_v > 0 and op_v is not None) else None
-            roa = (float(net_v) / float(ta_v)) if (ta_v and ta_v > 0 and net_v is not None) else None
-            aturn = (float(rev_v) / float(ta_v)) if (ta_v and ta_v > 0 and rev_v is not None) else None
-            q_metrics[ql] = (gm, opm, roa, aturn)
 
-            # 近四季營業利益 TTM / 投入資本 (total_assets - current_liab) 估算 ROIC
-            roic_val = np.nan
-            if ta_v and ta_v > 0:
-                op_4 = [op_by_q.get(_q_shift(ql, -k)) for k in range(4)]  # 連續四季，缺季不計算
-                if all(x is not None for x in op_4):
-                    inv_cap = float(ta_v) - float(cl_v or 0.0)
-                    if inv_cap > 0:
-                        roic_val = (sum(float(x) for x in op_4) * 0.80) / inv_cap * 100.0
+    if include_fundamentals:
+        min_ym = f"{int(d_first[:4]) - 1:04d}-01"
+        max_ym = d_last[:7]
+        rev_by_code: dict[int, list[tuple[str, float, float | None, float | None, float | None]]] = {}
+        rev_iter = (
+            cur.execute(
+                f"SELECT code, date, revenue, yoy, mom, cum_yoy FROM revenue WHERE code IN ({ph}) AND date >= ? AND date <= ? AND revenue IS NOT NULL ORDER BY code, date",
+                (*q_codes, min_ym, max_ym),
+            )
+            if only_codes
+            else cur.execute(
+                "SELECT code, date, revenue, yoy, mom, cum_yoy FROM revenue WHERE date >= ? AND date <= ? AND revenue IS NOT NULL ORDER BY code, date",
+                (min_ym, max_ym),
+            )
+        )
+        for code, ym, rv, yoy, mom, cyoy in rev_iter:
+            ci = c_idx.get(code)
+            if ci is not None:
+                rev_by_code.setdefault(ci, []).append((ym, float(rv), yoy, mom, cyoy))
 
-            # 去年同季比較（YoY）與輕量 F-Score（滿分 9 分近似）
-            ly_ql = f"{int(ql[:4]) - 1:04d}{ql[4:]}" if len(ql) == 6 and ql[:4].isdigit() else ""
-            ly_m = q_metrics.get(ly_ql)
-            g_up = bool(gm is not None and ly_m and ly_m[0] is not None and gm > ly_m[0])
-            o_up = bool(opm is not None and ly_m and ly_m[1] is not None and opm > ly_m[1])
+        for ci, seq in rev_by_code.items():
+            vis_indices: list[tuple[int, float | None, float | None, float | None, bool, bool]] = []
+            rev_by_ym = {x[0]: x[1] for x in seq}
+            for ym, rv, yoy, mom, cyoy in seq:
+                dl = _revenue_statutory_deadline(ym)
+                if dl > end_iso:
+                    continue
+                ti_vis = bisect.bisect_left(dates, dl)
+                if ti_vis >= T:
+                    continue
+                acc = False
+                rec12 = False
+                win12 = [rev_by_ym.get(_ym_shift(ym, -k)) for k in range(12)]  # 當月、前 1 月 … 前 11 月，缺月不計算
+                if all(v is not None for v in win12):
+                    ma3 = sum(win12[:3]) / 3.0
+                    ma12 = sum(win12) / 12.0
+                    acc = ma3 > ma12 > 0
+                    prev_max = max(win12[1:])
+                    rec12 = rv > prev_max and prev_max > 0
+                vis_indices.append((
+                    ti_vis,
+                    float(yoy) if yoy is not None else np.nan,
+                    float(mom) if mom is not None else np.nan,
+                    float(cyoy) if cyoy is not None else np.nan,
+                    acc,
+                    rec12,
+                ))
+            for k, (t_start, vy, vm, vc, vacc, vrec) in enumerate(vis_indices):
+                nxt_t = vis_indices[k + 1][0] if k + 1 < len(vis_indices) else T
+                t_end = min(nxt_t, t_start + 45)
+                if t_end <= t_start:
+                    continue
+                rev_yoy[t_start:t_end, ci] = vy
+                rev_mom[t_start:t_end, ci] = vm
+                rev_cum[t_start:t_end, ci] = vc
+                rev_accel[t_start:t_end, ci] = vacc
+                rev_rec12[t_start:t_end, ci] = vrec
 
-            f_pts = 0
-            if net_v is not None and float(net_v) > 0:
-                f_pts += 1
-            if op_v is not None and float(op_v) > 0:
-                f_pts += 1
-            if op_v is not None and net_v is not None and float(op_v) >= float(net_v) * 0.85:
-                f_pts += 1
-            if roa is not None and ly_m and ly_m[2] is not None and roa > ly_m[2]:
-                f_pts += 1
-            if g_up:
-                f_pts += 1
-            if o_up:
-                f_pts += 1
-            if aturn is not None and ly_m and ly_m[3] is not None and aturn > ly_m[3]:
-                f_pts += 1
-            if eq_v and ta_v and float(ta_v) > 0 and (float(eq_v) / float(ta_v)) >= 0.45:
-                f_pts += 1
-            prev_eq = eq_by_q.get(_q_shift(ql, -1))
-            if prev_eq and eq_v and float(eq_v) >= float(prev_eq):
-                f_pts += 1
+        # ── 嚴格 PIT 對齊季財報特徵（優先查 fin_filing_dates 實際上傳日，無則法定截止日，最長有效 135 交易日） ──
+        filing_map: dict[tuple[str, str], str] = {}
+        if "fin_filing_dates" in existing_tbs:
+            for code, ql, fd in cur.execute("SELECT code, date, filed_date FROM fin_filing_dates WHERE filed_date IS NOT NULL"):
+                filing_map[(code, ql)] = str(fd)[:10]
 
-            filed_raw = filing_map.get((code, ql))
-            q_end = _quarter_end_date(ql)
-            if filed_raw and filed_raw >= q_end:
-                eff_d = filed_raw
-                n_q_filed += 1
-            else:
-                eff_d = _quarter_statutory_deadline(ql, late_q2=late_q2)
-                n_q_deadline += 1
-            if eff_d > end_iso:
-                continue
-            ti_vis = bisect.bisect_left(dates, eff_d)
-            if ti_vis >= T:
-                continue
-            q_vis.append((
-                ti_vis,
-                gm if gm is not None else np.nan,
-                opm if opm is not None else np.nan,
-                g_up,
-                o_up,
-                roic_val,
-                float(f_pts),
-            ))
-        # 注意：若前季較晚申報、後季較早申報，按生效交易日排序確保時間單調
-        q_vis.sort(key=lambda x: x[0])
-        for k, (t_start, vgm, vopm, vgu, vou, vroic, vf) in enumerate(q_vis):
-            nxt_t = q_vis[k + 1][0] if k + 1 < len(q_vis) else T
-            t_end = min(nxt_t, t_start + 135)
-            if t_end <= t_start:
-                continue
-            gm_q[t_start:t_end, ci] = vgm
-            opm_q[t_start:t_end, ci] = vopm
-            gm_up[t_start:t_end, ci] = vgu
-            opm_up[t_start:t_end, ci] = vou
-            roic_q[t_start:t_end, ci] = vroic
-            f_score_q[t_start:t_end, ci] = vf
+        min_q = f"{int(d_first[:4]) - 2:04d}Q1"
+        fm_by_code: dict[int, list[tuple[str, str, float | None, float | None, float | None, float | None, float | None, float | None, float | None]]] = {}
+        fm_iter = (
+            cur.execute(
+                f"SELECT code, date, revenue_q, gross_q, op_inc_q, net_parent_q, total_assets, current_liab, equity_total "
+                f"FROM fin_market WHERE code IN ({ph}) AND date >= ? ORDER BY code, date",
+                (*q_codes, min_q),
+            )
+            if only_codes
+            else cur.execute(
+                "SELECT code, date, revenue_q, gross_q, op_inc_q, net_parent_q, total_assets, current_liab, equity_total "
+                "FROM fin_market WHERE date >= ? ORDER BY code, date",
+                (min_q,),
+            )
+        )
+        for code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v in fm_iter:
+            ci = c_idx.get(code)
+            if ci is not None:
+                fm_by_code.setdefault(ci, []).append((code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v))
+
+        for ci, qseq in fm_by_code.items():
+            op_by_q = {x[1]: x[4] for x in qseq}
+            eq_by_q = {x[1]: x[8] for x in qseq}
+            code_ci = stock_codes[ci]
+            late_q2 = (ind_map.get(code_ci) in _LATE_Q2_INDUSTRIES) or ("KY" in (names_map.get(code_ci) or "").upper())
+            q_metrics: dict[str, tuple[float | None, float | None, float | None, float | None]] = {}
+            q_vis: list[tuple[int, float, float, bool, bool, float, float]] = []
+            for code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v in qseq:
+                gm = (float(gross_v) / float(rev_v) * 100.0) if (rev_v and rev_v > 0 and gross_v is not None) else None
+                opm = (float(op_v) / float(rev_v) * 100.0) if (rev_v and rev_v > 0 and op_v is not None) else None
+                roa = (float(net_v) / float(ta_v)) if (ta_v and ta_v > 0 and net_v is not None) else None
+                aturn = (float(rev_v) / float(ta_v)) if (ta_v and ta_v > 0 and rev_v is not None) else None
+                q_metrics[ql] = (gm, opm, roa, aturn)
+
+                roic_val = np.nan
+                if ta_v and ta_v > 0:
+                    op_4 = [op_by_q.get(_q_shift(ql, -k)) for k in range(4)]
+                    if all(x is not None for x in op_4):
+                        inv_cap = float(ta_v) - float(cl_v or 0.0)
+                        if inv_cap > 0:
+                            roic_val = (sum(float(x) for x in op_4) * 0.80) / inv_cap * 100.0
+
+                ly_ql = f"{int(ql[:4]) - 1:04d}{ql[4:]}" if len(ql) == 6 and ql[:4].isdigit() else ""
+                ly_m = q_metrics.get(ly_ql)
+                g_up = bool(gm is not None and ly_m and ly_m[0] is not None and gm > ly_m[0])
+                o_up = bool(opm is not None and ly_m and ly_m[1] is not None and opm > ly_m[1])
+
+                f_pts = 0
+                if net_v is not None and float(net_v) > 0:
+                    f_pts += 1
+                if op_v is not None and float(op_v) > 0:
+                    f_pts += 1
+                if op_v is not None and net_v is not None and float(op_v) >= float(net_v) * 0.85:
+                    f_pts += 1
+                if roa is not None and ly_m and ly_m[2] is not None and roa > ly_m[2]:
+                    f_pts += 1
+                if g_up:
+                    f_pts += 1
+                if o_up:
+                    f_pts += 1
+                if aturn is not None and ly_m and ly_m[3] is not None and aturn > ly_m[3]:
+                    f_pts += 1
+                if eq_v and ta_v and float(ta_v) > 0 and (float(eq_v) / float(ta_v)) >= 0.45:
+                    f_pts += 1
+                prev_eq = eq_by_q.get(_q_shift(ql, -1))
+                if prev_eq and eq_v and float(eq_v) >= float(prev_eq):
+                    f_pts += 1
+
+                filed_raw = filing_map.get((code, ql))
+                q_end = _quarter_end_date(ql)
+                if filed_raw and filed_raw >= q_end:
+                    eff_d = filed_raw
+                    n_q_filed += 1
+                else:
+                    eff_d = _quarter_statutory_deadline(ql, late_q2=late_q2)
+                    n_q_deadline += 1
+                if eff_d > end_iso:
+                    continue
+                ti_vis = bisect.bisect_left(dates, eff_d)
+                if ti_vis >= T:
+                    continue
+                q_vis.append((
+                    ti_vis,
+                    gm if gm is not None else np.nan,
+                    opm if opm is not None else np.nan,
+                    g_up,
+                    o_up,
+                    roic_val,
+                    float(f_pts),
+                ))
+            q_vis.sort(key=lambda x: x[0])
+            for k, (t_start, vgm, vopm, vgu, vou, vroic, vf) in enumerate(q_vis):
+                nxt_t = q_vis[k + 1][0] if k + 1 < len(q_vis) else T
+                t_end = min(nxt_t, t_start + 135)
+                if t_end <= t_start:
+                    continue
+                gm_q[t_start:t_end, ci] = vgm
+                opm_q[t_start:t_end, ci] = vopm
+                gm_up[t_start:t_end, ci] = vgu
+                opm_up[t_start:t_end, ci] = vou
+                roic_q[t_start:t_end, ci] = vroic
+                f_score_q[t_start:t_end, ci] = vf
+
+    # 若啟用 OHLC，依真實有報價日之 TRI/Close 比例建構還原開高低價與台股漲跌停鎖死矩陣（2015-06-01 起由 7% 放寬至 10%）
+    adj_open = None
+    adj_high = None
+    adj_low = None
+    open_locked_up = None
+    open_locked_down = None
+    market_stats_arr: dict[str, np.ndarray] = {}
+    if include_ohlc and open_px is not None and high_px is not None and low_px is not None:
+        tri_obs = np.where(np.isfinite(close) & (close > 0), tri, np.nan)
+        scale = np.where(np.isfinite(close) & (close > 0) & np.isfinite(tri_obs), tri_obs / close, np.nan)
+        adj_open = np.where(np.isfinite(open_px), open_px * scale, tri_obs)
+        adj_high = np.where(np.isfinite(high_px), high_px * scale, tri_obs)
+        adj_low = np.where(np.isfinite(low_px), low_px * scale, tri_obs)
+        prev_close = np.vstack([np.full((1, N), np.nan), close[:-1]]) if T > 1 else np.full((T, N), np.nan)
+        lim_pct = np.array([0.065 if d < "2015-06-01" else 0.095 for d in dates], dtype=np.float64)[:, None]
+        open_locked_up = (
+            np.isfinite(open_px)
+            & np.isfinite(prev_close)
+            & np.isfinite(low_px)
+            & (open_px >= prev_close * (1.0 + lim_pct))
+            & (np.abs(open_px - low_px) <= 1e-6)
+        )
+        open_locked_down = (
+            np.isfinite(open_px)
+            & np.isfinite(prev_close)
+            & np.isfinite(high_px)
+            & (open_px <= prev_close * (1.0 - lim_pct))
+            & (np.abs(open_px - high_px) <= 1e-6)
+        )
+        # 補齊 mkt_is_sii：若 market_quotes 部分列未填 market，退回 names 表
+        if mkt_is_sii is not None and not np.any(mkt_is_sii):
+            for c_n, m_n in cur.execute("SELECT code, market FROM names WHERE market='sii'"):
+                cj = c_idx.get(c_n)
+                if cj is not None:
+                    mkt_is_sii[cj] = True
+        # 同步載入 market_stats（大盤融資融券、外資期貨、PCR 等）供開放策略原語直接使用
+        if "market_stats" in existing_tbs:
+            ms_cols = ("sii_margin_amt", "sii_margin_shares", "sii_short_shares", "otc_margin_amt", "taifex_foreign_net_oi", "taifex_pcr_oi", "vix")
+            ms_buf = {k: np.full(T, np.nan, dtype=np.float64) for k in ms_cols}
+            for row in cur.execute(
+                f"SELECT date, {', '.join(ms_cols)} FROM market_stats WHERE date >= ? AND date <= ?",
+                (d_first, d_last),
+            ):
+                ti = d_idx.get(row[0])
+                if ti is None:
+                    continue
+                for k_i, k_name in enumerate(ms_cols, start=1):
+                    if row[k_i] is not None:
+                        ms_buf[k_name][ti] = float(row[k_i])
+            market_stats_arr = ms_buf
 
     panel = MarketPanel(
         dates=dates,
@@ -826,6 +979,16 @@ def load_market_panel(
         opm_up=opm_up,
         roic_q=roic_q,
         f_score_q=f_score_q,
+        open_px=open_px,
+        high_px=high_px,
+        low_px=low_px,
+        adj_open=adj_open,
+        adj_high=adj_high,
+        adj_low=adj_low,
+        mkt_is_sii=mkt_is_sii,
+        open_locked_up=open_locked_up,
+        open_locked_down=open_locked_down,
+        market_stats=market_stats_arr,
         data_quality={
             "extreme_up_jumps_zeroed": int(jump_up),
             "extreme_down_moves_kept": int(jump_down),
@@ -2157,13 +2320,40 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--trail-dd", type=float, default=None, help="移動停利回吐出場百分比")
     ap.add_argument("--verify-pit", action="store_true", help="執行自動防前視截斷自檢")
     ap.add_argument("--event-study", metavar="CODE", help="執行單一個股 13 年歷史事件勝率研究")
+    ap.add_argument("--custom-spec", metavar="JSON_PATH", help="載入強型別自訂策略 JSON 規格執行開放式全市場回測（含 Spec Echo 與 stat_guard）")
     ap.add_argument("--html-out", metavar="PATH", help="輸出單檔離線互動 HTML 報表路徑")
+    ap.add_argument("--pdf-out", metavar="PATH", help="輸出原生 Playwright A4 向量 PDF 報表路徑")
+    ap.add_argument("--pdf-mode", default="telegram_2page", choices=["telegram_2page", "committee_full"], help="向量 PDF 版面模式（預設 telegram_2page 2 頁精簡分享版）")
     args = ap.parse_args(argv)
 
     st = Store(readonly=True)
     if args.event_study:
         ev = run_stock_event_study(st, args.event_study)
         print(json.dumps(ev, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.custom_spec:
+        from .pdf_export import render_backtest_report_pdf
+        from .strategy_spec import run_declarative_spec
+        from .trial_ledger import default_ledger_path
+
+        spec_raw = json.loads(Path(args.custom_spec).read_text(encoding="utf-8"))
+        res_c = run_declarative_spec(st, spec_raw, trial_ledger=default_ledger_path(), record_trial_entry=True)
+        print(res_c["spec_echo"]["markdown"])
+        if args.pdf_out:
+            pdf_meta = render_backtest_report_pdf(res_c, Path(args.pdf_out), mode=args.pdf_mode)
+            res_c["pdf_meta"] = pdf_meta
+            print(f"已輸出向量 PDF 報表：{pdf_meta['path']}（{pdf_meta['pages']} 頁，{pdf_meta['bytes']:,} bytes）")
+        summary_c = {
+            "title": res_c["title"],
+            "verdict_summary": res_c["verdict_summary"],
+            "trade_stats": res_c["trade_stats"],
+            "cluster_bootstrap": {k: v for k, v in res_c["cluster_bootstrap"].items() if k != "top_clusters"},
+            "primary_portfolio": {k: v for k, v in res_c["primary_portfolio"].items() if k not in ("chart_series", "yearly", "monthly_matrix", "stat_guard")},
+            "stat_guard_dsr": (res_c.get("stat_guard") or {}).get("deflated_sharpe"),
+            "pdf_meta": res_c.get("pdf_meta"),
+        }
+        print(json.dumps(summary_c, ensure_ascii=False, indent=2))
         return 0
 
     overrides: dict[str, Any] = {"preset": args.preset, "start_date": args.start, "end_date": args.end}
@@ -2195,6 +2385,11 @@ def main(argv: list[str] | None = None) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(render_backtest_html(res), encoding="utf-8")
         print(f"已輸出互動回測報表：{out_p}")
+    pdf_meta = None
+    if args.pdf_out:
+        from .pdf_export import render_backtest_report_pdf
+        pdf_meta = render_backtest_report_pdf(res, Path(args.pdf_out), mode=args.pdf_mode)
+        print(f"已輸出向量 PDF 報表：{pdf_meta['path']}（{pdf_meta['pages']} 頁，{pdf_meta['bytes']:,} bytes）")
     summary_out = {
         "title": res["title"],
         "metrics": {k: v for k, v in res["metrics"].items()
@@ -2203,6 +2398,7 @@ def main(argv: list[str] | None = None) -> int:
         "report_card": {k: v for k, v in res["report_card"].items() if k != "trial_ledger"},
         "trade_summary": res["trade_summary"],
         "top_holdings": res["current_holdings"][:10],
+        "pdf_meta": pdf_meta,
     }
     print(json.dumps(summary_out, ensure_ascii=False, indent=2))
     return 0

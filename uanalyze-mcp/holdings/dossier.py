@@ -29,7 +29,6 @@ import math
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -43,6 +42,10 @@ from .charts import render_standalone_chart_html
 from .data_integrity import adjusted_daily_returns, load_ev_factors
 from .deep_events import analyze_stock_deep_structure, query_governance_and_events, sync_stock_deep_fin
 from .os_ui import inject_os_ui
+from .pdf_export import (
+    render_markdown_to_print_html,
+    render_report_pdf,
+)
 from .peers import compare_peers, resolve_supply_chain
 from .portfolio import Holding, Lot, PRIVATE, _cb_underlying, _f, latest_holdings_csv, local_portfolios
 from .quality_gate import (
@@ -446,170 +449,15 @@ def render_dossier_print_html(
     subtitle: str = "",
     compact: bool = False,
 ) -> str:
-    """將投委會深度 Markdown 編譯為高密度 A4 橫式列印 HTML（跨頁表頭重複、列不截斷、色標對比、0 外部依賴）。"""
-    lines = md_text.splitlines()
-    out: list[str] = []
-    i = 0
-
-    def inline_fmt(s: str) -> str:
-        s = html_lib.escape(s)
-        s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"<span class='lnk'>\1</span>", s)
-        s = re.sub(r"\*\*`([^`]+)`\*\*", r"<b><code>\1</code></b>", s)
-        s = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", s)
-        s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
-        return s
-
-    while i < len(lines):
-        s = lines[i].strip()
-        if not s:
-            i += 1
-            continue
-        if s == "---":
-            out.append("<hr>")
-            i += 1
-            continue
-        if s.startswith("# "):
-            out.append(
-                f"<div class='doc-banner'><div class='doc-kicker'>UANALYZE 6.0 INSTITUTIONAL RESEARCH DOSSIER</div>"
-                f"<h1>{inline_fmt(s[2:])}</h1>"
-                + (f"<div class='doc-sub'>{html_lib.escape(subtitle)}</div>" if subtitle else "")
-                + "</div>"
-            )
-            i += 1
-            continue
-        if s.startswith("## "):
-            out.append(f"<h2>{inline_fmt(s[3:])}</h2>")
-            i += 1
-            continue
-        if s.startswith("### "):
-            out.append(f"<h3>{inline_fmt(s[4:])}</h3>")
-            i += 1
-            continue
-        if s.startswith(">"):
-            q_lines = []
-            while i < len(lines) and lines[i].strip().startswith(">"):
-                q_lines.append(inline_fmt(lines[i].strip().lstrip(">").strip()))
-                i += 1
-            out.append("<div class='callout'>" + "<br>".join(q_lines) + "</div>")
-            continue
-        if s.startswith("|") and i + 1 < len(lines) and re.match(r"^\|\s*[:\-]", lines[i + 1].strip()):
-            hdr = [c.strip() for c in s.strip("|").split("|")]
-            align_raw = [c.strip() for c in lines[i + 1].strip().strip("|").split("|")]
-            aligns = [
-                "right" if (a.endswith(":") and not a.startswith(":"))
-                else ("center" if (a.startswith(":") and a.endswith(":")) else "left")
-                for a in align_raw
-            ]
-            i += 2
-            body_rows = []
-            while i < len(lines) and lines[i].strip().startswith("|"):
-                cols = [c.strip() for c in lines[i].strip().strip("|").split("|")]
-                tds = []
-                for idx, col in enumerate(cols):
-                    al = aligns[idx] if idx < len(aligns) else "left"
-                    cls = ""
-                    em_m = re.search(r"\*\*`([+-]\d+(?:\.\d+)?\s*(?:pp|%))`\*\*", col)
-                    if em_m:
-                        cls = " class='pos'" if em_m.group(1).startswith("+") else " class='neg'"
-                    elif re.search(r"\+\d+(?:\.\d+)?\s*(?:pp|%)", col):
-                        cls = " class='pos'"
-                    elif re.search(r"-\d+(?:\.\d+)?\s*(?:pp|%)", col):
-                        cls = " class='neg'"
-                    tds.append(f"<td{cls} style='text-align:{al}'>{inline_fmt(col)}</td>")
-                body_rows.append(f"<tr>{''.join(tds)}</tr>")
-                i += 1
-            ths = "".join(
-                f"<th style='text-align:{aligns[idx] if idx < len(aligns) else 'left'}'>{inline_fmt(h)}</th>"
-                for idx, h in enumerate(hdr)
-            )
-            out.append(f"<table><thead><tr>{ths}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>")
-            continue
-        if s.startswith(("- ", "1. ", "2. ", "3. ")):
-            ul_items = []
-            while i < len(lines) and lines[i].strip().startswith(("- ", "  - ", "1. ", "2. ", "3. ")):
-                raw_li = re.sub(r"^(\-|\d+\.)\s+", "", lines[i].strip())
-                cls = "sub-li" if lines[i].startswith("  ") else ""
-                ul_items.append(f"<li class='{cls}'>{inline_fmt(raw_li)}</li>")
-                i += 1
-            out.append(f"<ul>{''.join(ul_items)}</ul>")
-            continue
-        if s.startswith("※"):
-            out.append(f"<div class='disclaimer'>{inline_fmt(s)}</div>")
-            i += 1
-            continue
-        out.append(f"<p>{inline_fmt(s)}</p>")
-        i += 1
-
-    compact_css = """
-  @page { size: A4 landscape; margin: 7.5mm 9mm 10.5mm 9mm; }
-  body { font-size: 7.6pt; line-height: 1.32; }
-  .doc-banner { padding: 7px 12px 6px; margin-bottom: 6px; }
-  .doc-kicker { font-size: 6.5pt; margin-bottom: 1px; }
-  .doc-banner h1 { font-size: 12.2pt; }
-  .doc-sub { font-size: 7.4pt; margin-top: 2px; }
-  h2 { font-size: 9.2pt; margin: 7px 0 3px; padding: 2px 7px; }
-  h3 { font-size: 8.2pt; margin: 5px 0 2px; padding: 2px 6px; }
-  ul { margin: 1px 0 4px 14px; }
-  li { margin-bottom: 1.5px; }
-  code { font-size: 7.1pt; padding: 0 2.5px; }
-  table { margin: 3px 0 5px; font-size: 6.85pt; }
-  th { padding: 3px 4.5px; }
-  td { padding: 2.6px 4.5px; line-height: 1.28; }
-  .callout { padding: 4px 8px; font-size: 7.4pt; margin-bottom: 5px; }
-  .disclaimer { margin-top: 5px; padding: 4px 8px; font-size: 6.7pt; }
-""" if compact else ""
-
-    return f"""<!doctype html>
-<html lang="zh-Hant">
-<head>
-<meta charset="utf-8">
-<title>{html_lib.escape(title)}</title>
-<style>
-  @page {{ size: A4 landscape; margin: 11mm 12mm 14mm 12mm; }}
-  * {{ box-sizing: border-box; }}
-  body {{ font-family: "Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif; color: #0f172a; font-size: 8.8pt; line-height: 1.44; margin: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
-  .doc-banner {{ background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 100%); color: #f8fafc; padding: 11px 15px 10px; border-radius: 6px; margin-bottom: 10px; border-bottom: 3px solid #0284c7; }}
-  .doc-kicker {{ font-size: 7.2pt; letter-spacing: .14em; color: #38bdf8; font-weight: 700; margin-bottom: 3px; }}
-  .doc-banner h1 {{ font-size: 14.5pt; color: #ffffff; margin: 0; border: none; padding: 0; }}
-  .doc-sub {{ font-size: 8.1pt; color: #cbd5e1; margin-top: 4px; }}
-  h2 {{ font-size: 11pt; color: #0c4a6e; margin: 13px 0 5px; padding: 3px 8px; border-left: 3.5px solid #0284c7; background: #f0f9ff; border-radius: 0 4px 4px 0; page-break-after: avoid; break-after: avoid; }}
-  h3 {{ font-size: 9.4pt; color: #0f172a; margin: 8px 0 3px; background: #f1f5f9; border-left: 3px solid #475569; padding: 3px 8px; border-radius: 3px; page-break-after: avoid; break-after: avoid; }}
-  p {{ margin: 3px 0 5px; }}
-  hr {{ border: none; border-top: 1px solid #cbd5e1; margin: 9px 0; }}
-  .callout {{ background: #f8fafc; border: 1px solid #cbd5e1; border-left: 3.5px solid #0284c7; border-radius: 4px; padding: 6px 10px; font-size: 8.3pt; color: #334155; margin-bottom: 8px; }}
-  ul {{ margin: 2px 0 6px 16px; padding: 0; }}
-  li {{ margin-bottom: 2px; }}
-  li.sub-li {{ margin-left: 14px; font-size: 8.4pt; color: #334155; }}
-  code {{ font-family: Consolas, ui-monospace, monospace; background: #f1f5f9; padding: 0.5px 3.5px; border-radius: 3px; font-size: 8.1pt; color: #0f172a; }}
-  .lnk {{ color: #0369a1; font-weight: 600; }}
-  table {{ width: 100%; border-collapse: collapse; margin: 5px 0 9px; font-size: 7.8pt; table-layout: auto; }}
-  thead {{ display: table-header-group; }}
-  tr {{ page-break-inside: avoid; break-inside: avoid; }}
-  th {{ background: #0f172a; color: #f8fafc; padding: 4.5px 5.5px; font-weight: 600; border: 1px solid #334155; white-space: nowrap; }}
-  td {{ padding: 4px 5.5px; border: 1px solid #cbd5e1; vertical-align: top; }}
-  tbody tr:nth-child(even) {{ background: #f8fafc; }}
-  td.pos b code {{ color: #b91c1c; background: #fef2f2; }}
-  td.neg b code {{ color: #15803d; background: #f0fdf4; }}
-  .disclaimer {{ margin-top: 12px; padding: 7px 10px; font-size: 7.6pt; color: #475569; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; page-break-inside: avoid; }}
-  {compact_css}
-</style>
-</head>
-<body>
-{''.join(out)}
-</body>
-</html>"""
-
-
-def _find_playwright_python() -> Path | None:
-    """若當前解譯器未裝 Playwright，自動探測 repo 根目錄 .venv Python。"""
-    repo_root = PRIVATE.parent
-    for cand in (
-        repo_root / ".venv" / "Scripts" / "python.exe",
-        repo_root / ".venv" / "bin" / "python",
-    ):
-        if cand.is_file():
-            return cand
-    return None
+    """將投委會深度 Markdown 編譯為高密度 A4 橫式列印 HTML（委派至統一向量引擎 `pdf_export.py`）。"""
+    return render_markdown_to_print_html(
+        md_text,
+        title=title,
+        subtitle=subtitle,
+        compact=compact,
+        mode="dossier_landscape",
+        kicker="UANALYZE 6.0 INSTITUTIONAL RESEARCH DOSSIER",
+    )
 
 
 def render_dossier_pdf(
@@ -620,80 +468,17 @@ def render_dossier_pdf(
     subtitle: str = "",
     compact: bool = False,
 ) -> dict[str, Any]:
-    """將深度報告確定性渲染為 A4 橫式投委會 PDF（compact=True 時採 1 頁精簡決策版面，並驗證 %PDF- 實體）。"""
-    out_p = Path(pdf_path)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    html_doc = render_dossier_print_html(md_text, title=title, subtitle=subtitle, compact=compact)
-    margin_cfg = (
-        {"top": "7.5mm", "right": "9mm", "bottom": "10.5mm", "left": "9mm"}
-        if compact
-        else {"top": "11mm", "right": "12mm", "bottom": "14mm", "left": "12mm"}
+    """將深度報告確定性渲染為 A4 橫式投委會 PDF（compact=True 時採 1 頁精簡決策版面，委派至 `pdf_export.py`）。"""
+    return render_report_pdf(
+        md_text,
+        pdf_path,
+        title=title,
+        subtitle=subtitle,
+        mode="dossier_landscape",
+        compact=compact,
+        kicker="UANALYZE 6.0 INSTITUTIONAL RESEARCH DOSSIER",
+        footer_text="UAnalyze 6.0 確定性複合編譯器自動產出 · 僅供客觀研究參考，非投資推介",
     )
-
-    footer_tpl = (
-        '<div style="width:100%;font-family:\'Microsoft JhengHei\',sans-serif;font-size:7pt;'
-        'color:#64748b;padding:0 9mm;display:flex;justify-content:space-between;align-items:center;">'
-        '<span>UAnalyze 6.0 確定性複合編譯器自動產出 · 僅供客觀研究參考，非投資推介</span>'
-        '<span>第 <span class="pageNumber"></span> / <span class="totalPages"></span> 頁</span>'
-        '</div>'
-    )
-
-    with tempfile.TemporaryDirectory() as td:
-        tmp_html = Path(td) / "dossier_print.html"
-        tmp_html.write_text(html_doc, encoding="utf-8")
-        try:
-            from playwright.sync_api import sync_playwright
-
-            with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
-                try:
-                    page = browser.new_page()
-                    page.goto(tmp_html.resolve().as_uri(), wait_until="load", timeout=30000)
-                    page.pdf(
-                        path=str(out_p),
-                        format="A4",
-                        landscape=True,
-                        print_background=True,
-                        display_header_footer=True,
-                        header_template="<div></div>",
-                        footer_template=footer_tpl,
-                        margin=margin_cfg,
-                    )
-                finally:
-                    browser.close()
-        except ImportError as exc:
-            venv_py = _find_playwright_python()
-            if venv_py is None or venv_py.resolve() == Path(sys.executable).resolve():
-                raise RuntimeError(
-                    "本環境未安裝 Playwright Chromium，無法直接渲染 PDF（請執行 uv pip install playwright && playwright install chromium）"
-                ) from exc
-            helper = (
-                "import json, sys; from playwright.sync_api import sync_playwright; "
-                "html_u, pdf_p, ft, mg = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]); "
-                "p = sync_playwright().start(); "
-                "b = p.chromium.launch(headless=True); "
-                "pg = b.new_page(); pg.goto(html_u, wait_until='load', timeout=30000); "
-                "pg.pdf(path=pdf_p, format='A4', landscape=True, print_background=True, "
-                "display_header_footer=True, header_template='<div></div>', footer_template=ft, margin=mg); "
-                "b.close(); p.stop()"
-            )
-            r = subprocess.run(
-                [str(venv_py), "-X", "utf8", "-c", helper, tmp_html.resolve().as_uri(), str(out_p), footer_tpl, json.dumps(margin_cfg)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                check=False,
-            )
-            if r.returncode != 0:
-                raise RuntimeError(f"Playwright PDF 渲染失敗 (exit {r.returncode}): {r.stderr.strip()}") from exc
-
-    raw = out_p.read_bytes()
-    if not raw.startswith(b"%PDF-"):
-        raise RuntimeError(f"產出檔案非有效 PDF 格式：{out_p}")
-    pages = len(re.findall(rb"/Type\s*/Page\b", raw))
-    return {"path": str(out_p), "bytes": len(raw), "pages": pages}
 
 
 def _atomic_promote_file(src_file: Path, dst_file: Path) -> None:

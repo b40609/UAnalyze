@@ -63,6 +63,7 @@ OFFLINE_TESTS: tuple[str, ...] = (
     "test_phase2_views.py",
     "test_dossier_and_quality_gate.py",
     "test_maint_canary_verdict.py",
+    "test_phase1_custom_backtest_pdf.py",
 )
 
 # 不在必跑清單的 test_*.py，以及原因（會連外或是早期手動腳本）。新增檔案必須登記在上面或這裡。
