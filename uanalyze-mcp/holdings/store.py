@@ -165,13 +165,26 @@ class Store:
     def upsert(self, table: str, rows: list[dict], codes: set[str] | None = None) -> int:
         cols = [c.split()[0] for c in SCHEMA[table].split(",")]
         cols = [c.strip() for c in cols]
+        if table == "market_quotes":
+            sql = (
+                f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))}) "
+                "ON CONFLICT(code, date) DO UPDATE SET "
+                "market=COALESCE(excluded.market, market_quotes.market), "
+                "open=COALESCE(excluded.open, market_quotes.open), "
+                "high=COALESCE(excluded.high, market_quotes.high), "
+                "low=COALESCE(excluded.low, market_quotes.low), "
+                "close=COALESCE(excluded.close, market_quotes.close), "
+                "volume=COALESCE(excluded.volume, market_quotes.volume), "
+                "src=COALESCE(excluded.src, market_quotes.src)"
+            )
+        else:
+            sql = f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})"
         n = 0
         for r in rows:
             r = {RENAME.get(k, k): v for k, v in r.items()}
             if codes is not None and r.get("code") not in codes:
                 continue
-            self.db.execute(f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
-                            [r.get(c) for c in cols])
+            self.db.execute(sql, [r.get(c) for c in cols])
             n += 1
         self.db.commit()
         return n

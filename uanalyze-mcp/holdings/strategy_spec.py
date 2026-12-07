@@ -195,7 +195,8 @@ class CustomStrategySpec:
     max_hold_days: int | None = None
     fee_discount: float = 0.60
     tax_rate: float = 0.003
-    slippage_bps: float = 0.0
+    slippage_bps: float = 10.0
+    delisted_haircut: float = 0.50
     roundtrip_cost_override_pct: float | None = None
     respect_limit_locks: bool = True
     allow_overlap: bool = False
@@ -1212,6 +1213,7 @@ def _run_signal_trades_core(
     score_matrix: np.ndarray | None = None,
     is_real_aux_day: np.ndarray | None = None,
     cost_mult: float = 1.0,
+    dedup_overlap: bool | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     dates = panel.dates
     codes = panel.codes
@@ -1236,10 +1238,12 @@ def _run_signal_trades_core(
         px_open = panel.adj_open if panel.adj_open is not None else np.full((T, N), np.nan, dtype=np.float64)
         px_low = panel.adj_low if panel.adj_low is not None else np.full((T, N), np.nan, dtype=np.float64)
 
-    locked_up = panel.open_locked_up if panel.open_locked_up is not None else (panel.daily_ret >= 0.095)
-    locked_down = panel.open_locked_down if panel.open_locked_down is not None else (panel.daily_ret <= -0.095)
-    close_locked_up = panel.daily_ret >= 0.096
-    close_locked_down = panel.daily_ret <= -0.096
+    lim_open = np.array([0.065 if d < "2015-06-01" else 0.095 for d in dates], dtype=np.float64)[:, None]
+    lim_close = np.array([0.066 if d < "2015-06-01" else 0.096 for d in dates], dtype=np.float64)[:, None]
+    locked_up = panel.open_locked_up if panel.open_locked_up is not None else (panel.daily_ret >= lim_open)
+    locked_down = panel.open_locked_down if panel.open_locked_down is not None else (panel.daily_ret <= -lim_open)
+    close_locked_up = panel.daily_ret >= lim_close
+    close_locked_down = panel.daily_ret <= -lim_close
 
     uni_mask = _universe_stock_mask(panel, spec)
     t_start = bisect.bisect_left(dates, spec.start_date)
@@ -1257,6 +1261,8 @@ def _run_signal_trades_core(
     skipped_missing_px = 0
     delayed_limit_down = 0
     unclosed_at_end = 0
+    delisted_liquidations = 0
+    enforce_overlap = (not spec.allow_overlap) if dedup_overlap is None else bool(dedup_overlap)
 
     for j in range(N):
         if not uni_mask[j]:
@@ -1268,7 +1274,7 @@ def _run_signal_trades_core(
         busy_until = -1
         for t_raw in sig_ts:
             t = int(t_raw)
-            if not spec.allow_overlap and t <= busy_until:
+            if enforce_overlap and t <= busy_until:
                 continue
             if min_to_m > 0.0:
                 to_m = float(panel.avg_turnover_20d_m[t, j])
@@ -1387,12 +1393,30 @@ def _run_signal_trades_core(
                 last_v = t_end - 1
                 while last_v >= e_t and (not math.isfinite(float(px_close[last_v, j])) or float(px_close[last_v, j]) <= 0.0):
                     last_v -= 1
-                if last_v < e_t or (last_v == e_t and spec.exec_timing != "next_open"):
+                if last_v < e_t:
+                    # 買入當日後全無收盤報價（極端停牌／下市）：改以買入價套用保守下市折價清算，絕不從歷史刪單
+                    if (t_end - 1) - e_t >= 30:
+                        haircut = max(0.0, min(0.95, float(spec.delisted_haircut)))
+                        exit_t = min(t_end - 1, e_t + 30)
+                        exit_px = e_px * (1.0 - haircut)
+                        exit_reason = "DELISTED_LIQ"
+                        delisted_liquidations += 1
+                    else:
+                        continue
+                elif (t_end - 1) - last_v >= 30:
+                    # 中途永久消失／長期停牌 >= 30 個交易日（非期末正常未平倉）：強制計入下市清算折價並凍結槽位 30 日
+                    haircut = max(0.0, min(0.95, float(spec.delisted_haircut)))
+                    exit_t = min(t_end - 1, last_v + 30)
+                    exit_px = float(px_close[last_v, j]) * (1.0 - haircut)
+                    exit_reason = "DELISTED_LIQ"
+                    delisted_liquidations += 1
+                elif last_v == e_t and spec.exec_timing != "next_open":
                     continue
-                exit_t = last_v
-                exit_px = float(px_close[last_v, j])
-                exit_reason = "OPEN_END"
-                unclosed_at_end += 1
+                else:
+                    exit_t = last_v
+                    exit_px = float(px_close[last_v, j])
+                    exit_reason = "OPEN_END"
+                    unclosed_at_end += 1
 
             gross_ret = exit_px / e_px - 1.0
             net_ret = gross_ret - cost_rt
@@ -1416,7 +1440,7 @@ def _run_signal_trades_core(
             if is_real_aux_day is not None:
                 tr_rec["is_real_aux"] = bool(is_real_aux_day[t])
             trades.append(tr_rec)
-            if not spec.allow_overlap:
+            if enforce_overlap:
                 busy_until = exit_t
 
     meta = {
@@ -1424,6 +1448,7 @@ def _run_signal_trades_core(
         "skipped_missing_px": skipped_missing_px,
         "delayed_limit_down": delayed_limit_down,
         "unclosed_at_end": unclosed_at_end,
+        "delisted_liquidations": delisted_liquidations,
     }
     return trades, meta
 
@@ -1488,12 +1513,33 @@ def run_custom_signals(
     ex_top_k_trades = [tr for ci, cl in enumerate(clusters) if ci not in top_k_set for tr in cl]
     ex_top_k_cb = compute_cluster_bootstrap(ex_top_k_trades, gap_days=spec.cluster_gap_days, n_boot=min(n_boot, 2000)) if ex_top_k_trades else {"n_trades": 0, "n_clusters": 0}
 
-    # 3. 固定資金槽位組合模擬（預設同時算 10 槽、20 槽，及剔除前 K 大事件後之主槽位）
+    # 3. 固定資金槽位組合模擬（使用完整候選池消除幽靈佔倉鎖死，由 _simulate_slot_portfolio 依真實持倉動態去重）
+    slot_cands = trades
+    if not spec.allow_overlap:
+        slot_cands, _ = _run_signal_trades_core(
+            panel,
+            entry_mask,
+            spec,
+            exit_mask=exit_mask,
+            score_matrix=score_matrix,
+            is_real_aux_day=is_real_aux_day,
+            cost_mult=1.0,
+            dedup_overlap=False,
+        )
+    top_k_ranges = [
+        (min(x["sig_date"] for x in clusters[ci]), max(x["sig_date"] for x in clusters[ci]))
+        for ci in top_k_set
+        if clusters[ci]
+    ]
+    ex_slot_cands = [
+        tr for tr in slot_cands
+        if not any(lo <= tr["sig_date"] <= hi for lo, hi in top_k_ranges)
+    ]
     portfolios: dict[str, Any] = {}
     for sl_n in spec.compare_slots:
         portfolios[f"slots_{sl_n}"] = _simulate_slot_portfolio(
             panel,
-            trades,
+            slot_cands,
             spec,
             max_slots=sl_n,
             t_start=t_start,
@@ -1503,7 +1549,7 @@ def run_custom_signals(
         )
     ex_port_main = _simulate_slot_portfolio(
         panel,
-        ex_top_k_trades,
+        ex_slot_cands,
         spec,
         max_slots=spec.max_slots,
         t_start=t_start,
@@ -1523,9 +1569,20 @@ def run_custom_signals(
             score_matrix=score_matrix,
             cost_mult=2.0,
         )
+        slot_cands_2x = tr_2x
+        if not spec.allow_overlap:
+            slot_cands_2x, _ = _run_signal_trades_core(
+                panel,
+                entry_mask,
+                spec,
+                exit_mask=exit_mask,
+                score_matrix=score_matrix,
+                cost_mult=2.0,
+                dedup_overlap=False,
+            )
         port_2x = _simulate_slot_portfolio(
             panel,
-            tr_2x,
+            slot_cands_2x,
             spec,
             max_slots=spec.max_slots,
             t_start=t_start,
@@ -1766,7 +1823,8 @@ def _simulate_weights_core(
                     continue
                 op_v = float(px_open_mat[t, ci]) if px_open_mat is not None else math.nan
                 vol_c = panel.volume_lots[t, ci]
-                lk_dn = bool(open_lk_dn[t, ci]) if open_lk_dn is not None else (panel.daily_ret[t, ci] <= -0.096)
+                day_lim = float(panel.close_limit_pct[t])
+                lk_dn = bool(open_lk_dn[t, ci]) if open_lk_dn is not None else (panel.daily_ret[t, ci] <= -day_lim)
                 can_sell = math.isfinite(op_v) and op_v > 0 and vol_c > 0 and (not spec.respect_limit_locks or not lk_dn)
                 if not can_sell:
                     limit_delayed_sells += 1
@@ -1791,7 +1849,8 @@ def _simulate_weights_core(
                 if tw > cur_w + 1e-5:
                     op_v = float(px_open_mat[t, ci]) if px_open_mat is not None else math.nan
                     vol_c = panel.volume_lots[t, ci]
-                    lk_up = bool(open_lk_up[t, ci]) if open_lk_up is not None else (panel.daily_ret[t, ci] >= 0.096)
+                    day_lim = float(panel.close_limit_pct[t])
+                    lk_up = bool(open_lk_up[t, ci]) if open_lk_up is not None else (panel.daily_ret[t, ci] >= day_lim)
                     can_buy = math.isfinite(op_v) and op_v > 0 and vol_c > 0 and (not spec.respect_limit_locks or not lk_up)
                     if not can_buy:
                         limit_blocked_buys += 1
@@ -1903,7 +1962,8 @@ def _simulate_weights_core(
                     px_c = panel.close[t, ci]
                     vol_c = panel.volume_lots[t, ci]
                     ret_c = panel.daily_ret[t, ci]
-                    can_sell = np.isfinite(px_c) and px_c > 0 and vol_c > 0 and (not spec.respect_limit_locks or ret_c > -0.096)
+                    day_lim = float(panel.close_limit_pct[t])
+                    can_sell = np.isfinite(px_c) and px_c > 0 and vol_c > 0 and (not spec.respect_limit_locks or ret_c > -day_lim)
                     if not can_sell:
                         limit_delayed_sells += 1
                         pending_sells[ci] = tw
@@ -1927,7 +1987,8 @@ def _simulate_weights_core(
                         px_c = panel.close[t, ci]
                         vol_c = panel.volume_lots[t, ci]
                         ret_c = panel.daily_ret[t, ci]
-                        can_buy = np.isfinite(px_c) and px_c > 0 and vol_c > 0 and (not spec.respect_limit_locks or ret_c < 0.096)
+                        day_lim = float(panel.close_limit_pct[t])
+                        can_buy = np.isfinite(px_c) and px_c > 0 and vol_c > 0 and (not spec.respect_limit_locks or ret_c < day_lim)
                         if not can_buy:
                             limit_blocked_buys += 1
                             continue

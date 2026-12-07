@@ -231,8 +231,17 @@ def sync_regime_data(
         errors.extend(res["errors"])
         for d_iso, rows in res["quotes"]:
             clean = [
-                {"code": r["code"], "date": d_iso, "market": mkt,
-                 "close": r.get("close"), "volume": r.get("volume"), "src": r.get("src")}
+                {
+                    "code": r["code"],
+                    "date": d_iso,
+                    "market": mkt,
+                    "open": r.get("open"),
+                    "high": r.get("high"),
+                    "low": r.get("low"),
+                    "close": r.get("close"),
+                    "volume": r.get("volume"),
+                    "src": r.get("src"),
+                }
                 for r in rows
                 if _clean_code(r.get("code") or "") and r.get("close") is not None
             ]

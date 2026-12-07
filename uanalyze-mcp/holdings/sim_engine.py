@@ -22,9 +22,12 @@ import bisect
 import calendar
 import dataclasses
 import datetime as dt
+import hashlib
 import html as html_lib
 import json
 import math
+import os
+import shutil
 import sys
 import threading
 from pathlib import Path
@@ -52,7 +55,208 @@ OUT_DIR = PRIVATE / "dashboard"
 
 # 記憶體寬表快取（供本機互動伺服器連續毫秒級重跑不同參數，執行緒安全、上限 1 份超集合、DB mtime 變動自動失效）
 _PANEL_LOCK = threading.Lock()
-_PANEL_CACHE: dict[tuple[str, float, int, int, int, str, str], "MarketPanel"] = {}
+_PANEL_CACHE: dict[tuple[str, float, int, int, int, str, str], MarketPanel] = {}
+_PANEL_DISK_CACHE_VER = "v2_20261207"
+_DISK_CACHE_ARRAYS = (
+    "close",
+    "volume_lots",
+    "tri",
+    "daily_ret",
+    "bm_0050_tri",
+    "rev_yoy",
+    "rev_mom",
+    "rev_cum_yoy",
+    "rev_accel",
+    "rev_rec12",
+    "gm_q",
+    "opm_q",
+    "gm_up",
+    "opm_up",
+    "roic_q",
+    "gp_to_assets_q",
+    "f_score_q",
+    "open_px",
+    "high_px",
+    "low_px",
+    "adj_open",
+    "adj_high",
+    "adj_low",
+    "mkt_is_sii",
+    "open_locked_up",
+    "open_locked_down",
+    "avg_turnover_20d_m",
+    "above_ma60",
+    "above_ma240",
+)
+
+
+def clear_panel_cache(cache_dir: Path | None = None) -> int:
+    """清除記憶體與磁碟 mmap 面板快取（回傳刪除的磁碟快取目錄數）。"""
+    with _PANEL_LOCK:
+        _PANEL_CACHE.clear()
+    removed = 0
+    root = Path(cache_dir) if cache_dir is not None else (DEFAULT_DB.parent / ".panel_cache")
+    if root.exists():
+        for child in list(root.iterdir()):
+            if child.is_dir():
+                try:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed += 1
+                except OSError:
+                    pass
+    return removed
+
+
+def _disk_cache_enabled(store: Store, *, disk_cache: bool | None) -> bool:
+    if disk_cache is False:
+        return False
+    if str(store.path) == ":memory:" or not store.path.exists():
+        return False
+    if disk_cache is True:
+        return True
+    return os.environ.get("UANALYZE_DISABLE_DISK_CACHE") != "1"
+
+
+def _disk_cache_key(
+    store: Store,
+    *,
+    public_only: bool,
+    include_ohlc: bool,
+    include_fundamentals: bool,
+    load_from: str,
+    end_iso: str,
+) -> tuple[Path, str]:
+    st = store.path.stat()
+    raw = json.dumps(
+        [
+            str(store.path.resolve()),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+            _PANEL_DISK_CACHE_VER,
+            int(public_only),
+            int(include_ohlc),
+            int(include_fundamentals),
+            load_from,
+            end_iso,
+        ],
+        ensure_ascii=True,
+    )
+    key_hex = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+    cache_root = store.path.parent / ".panel_cache"
+    return cache_root / key_hex, key_hex
+
+
+def _load_panel_from_disk(entry_dir: Path) -> MarketPanel | None:
+    meta_path = entry_dir / "meta.json"
+    if not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("schema_ver") != _PANEL_DISK_CACHE_VER:
+            return None
+        present = set(meta.get("arrays") or [])
+        arrs: dict[str, np.ndarray | None] = {}
+        for name in _DISK_CACHE_ARRAYS:
+            if name in present:
+                arrs[name] = np.load(entry_dir / f"{name}.npy", allow_pickle=False)
+            else:
+                arrs[name] = None
+        ms: dict[str, np.ndarray] = {}
+        for k in meta.get("market_stats_keys") or []:
+            p_ms = entry_dir / f"ms__{k}.npy"
+            if p_ms.exists():
+                ms[k] = np.load(p_ms, allow_pickle=False)
+        precomp = {
+            "avg_turnover_20d_m": arrs["avg_turnover_20d_m"],
+            "above_ma60": arrs["above_ma60"],
+            "above_ma240": arrs["above_ma240"],
+        }
+        if any(v is None for v in precomp.values()):
+            precomp = None
+        return MarketPanel(
+            dates=meta["dates"],
+            codes=meta["codes"],
+            names=meta["names"],
+            industries=meta["industries"],
+            close=arrs["close"],
+            volume_lots=arrs["volume_lots"],
+            tri=arrs["tri"],
+            daily_ret=arrs["daily_ret"],
+            bm_0050_tri=arrs["bm_0050_tri"],
+            bm_name=meta["bm_name"],
+            rev_yoy=arrs["rev_yoy"],
+            rev_mom=arrs["rev_mom"],
+            rev_cum_yoy=arrs["rev_cum_yoy"],
+            rev_accel=arrs["rev_accel"],
+            rev_rec12=arrs["rev_rec12"],
+            gm_q=arrs["gm_q"],
+            opm_q=arrs["opm_q"],
+            gm_up=arrs["gm_up"],
+            opm_up=arrs["opm_up"],
+            roic_q=arrs["roic_q"],
+            f_score_q=arrs["f_score_q"],
+            gp_to_assets_q=arrs["gp_to_assets_q"],
+            data_quality=meta.get("data_quality") or {},
+            open_px=arrs["open_px"],
+            high_px=arrs["high_px"],
+            low_px=arrs["low_px"],
+            adj_open=arrs["adj_open"],
+            adj_high=arrs["adj_high"],
+            adj_low=arrs["adj_low"],
+            mkt_is_sii=arrs["mkt_is_sii"],
+            open_locked_up=arrs["open_locked_up"],
+            open_locked_down=arrs["open_locked_down"],
+            market_stats=ms,
+            _precomputed=precomp,
+        )
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _save_panel_to_disk(entry_dir: Path, panel: MarketPanel) -> bool:
+    cache_root = entry_dir.parent
+    tmp_dir = cache_root / f".tmp_{entry_dir.name}_{os.getpid()}_{threading.get_ident()}"
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        present: list[str] = []
+        for name in _DISK_CACHE_ARRAYS:
+            arr = getattr(panel, name, None)
+            if arr is not None:
+                np.save(tmp_dir / f"{name}.npy", np.asarray(arr), allow_pickle=False)
+                present.append(name)
+        ms_keys: list[str] = []
+        for k, v in (panel.market_stats or {}).items():
+            np.save(tmp_dir / f"ms__{k}.npy", np.asarray(v), allow_pickle=False)
+            ms_keys.append(k)
+        meta = {
+            "schema_ver": _PANEL_DISK_CACHE_VER,
+            "dates": panel.dates,
+            "codes": panel.codes,
+            "names": panel.names,
+            "industries": panel.industries,
+            "bm_name": panel.bm_name,
+            "data_quality": panel.data_quality,
+            "arrays": present,
+            "market_stats_keys": ms_keys,
+        }
+        (tmp_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        if entry_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        else:
+            os.replace(tmp_dir, entry_dir)
+        # 清理過期快取目錄，最多保留最近 4 份
+        entries = sorted(
+            [p for p in cache_root.iterdir() if p.is_dir() and not p.name.startswith(".tmp_")],
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for stale in entries[4:]:
+            shutil.rmtree(stale, ignore_errors=True)
+        return True
+    except (OSError, ValueError, TypeError):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False
 
 
 def _quarter_end_date(q_str: str) -> str:
@@ -122,9 +326,11 @@ class SimSpec:
     end_date: str | None = None
     rebalance: str = "monthly"               # monthly | quarterly | biweekly | weekly
     max_positions: int = 15
-    rank_by: str = "rev_yoy"                 # rev_yoy | rev_cum_yoy | roic | op_margin | f_score | composite
+    rank_by: str = "rev_yoy"                 # rev_yoy | rev_cum_yoy | roic | gp_to_assets | op_margin | f_score | composite
     weight_scheme: str = "equal"             # equal | inv_vol | hrp_cvar
     max_industry_weight: float = 0.40        # 單一產業權重上限（1.0 代表不限）
+    max_single_weight: float | None = None   # 單檔最大權重上限（None 代表不額外限縮；例如 0.15 或 0.20）
+    reallocate_clipped_weight: bool = True   # 瀑布候補遞補＋受約束迭代重正規化，消除產業／容量裁切之零息現金拖累
     exclude_construction: bool = True        # 預設隔離營建一次性交屋脈衝股
     exclude_cyclical_peak: bool = False
     # 自由條件門檻（None 代表不啟用該條件；preset 會先填入預設值再由顯式覆寫）
@@ -137,6 +343,7 @@ class SimSpec:
     require_gm_up_yoy: bool = False
     require_opm_up_yoy: bool = False
     min_roic: float | None = None
+    min_gp_to_assets: float | None = None    # Novy-Marx 毛利資產報酬率下限（%），不受帳上現金稀釋
     min_f_score: int | None = None
     require_above_ma60: bool = False
     require_above_ma240: bool = False
@@ -255,6 +462,7 @@ class MarketPanel:
         opm_up: np.ndarray,
         roic_q: np.ndarray,
         f_score_q: np.ndarray,
+        gp_to_assets_q: np.ndarray | None = None,
         data_quality: dict[str, Any] | None = None,
         open_px: np.ndarray | None = None,
         high_px: np.ndarray | None = None,
@@ -266,6 +474,7 @@ class MarketPanel:
         open_locked_up: np.ndarray | None = None,
         open_locked_down: np.ndarray | None = None,
         market_stats: dict[str, np.ndarray] | None = None,
+        _precomputed: dict[str, np.ndarray] | None = None,
     ):
         self.data_quality: dict[str, Any] = dict(data_quality or {})
         self.dates = dates
@@ -290,6 +499,7 @@ class MarketPanel:
         self.gm_up = gm_up
         self.opm_up = opm_up
         self.roic_q = roic_q
+        self.gp_to_assets_q = gp_to_assets_q if gp_to_assets_q is not None else np.full_like(roic_q, np.nan, dtype=np.float64)
         self.f_score_q = f_score_q
         self.open_px = open_px
         self.high_px = high_px
@@ -302,20 +512,27 @@ class MarketPanel:
         self.open_locked_down = open_locked_down
         self.market_stats: dict[str, np.ndarray] = dict(market_stats or {})
         self.has_ohlc: bool = adj_open is not None and adj_high is not None and adj_low is not None
+        # 台股漲跌幅制度分界（2015-06-01 前為 ±7%，之後放寬為 ±10%）
+        self.close_limit_pct = np.array([0.066 if d < "2015-06-01" else 0.096 for d in dates], dtype=np.float64)
 
-        # 預先計算日頻滾動均線（基於含息還原總報酬指數 tri，消除除權息假跌破！）與 20 日均成交值（百萬元）
-        T, N = close.shape
-        turnover_m = np.where(np.isfinite(close), close * volume_lots * 1000.0 / 1e6, 0.0)
-        csum_to = np.vstack([np.zeros((1, N)), np.cumsum(turnover_m, axis=0)])
-        w20 = 20
-        self.avg_turnover_20d_m = np.zeros((T, N), dtype=np.float64)
-        if T >= w20:
-            self.avg_turnover_20d_m[w20 - 1 :] = (csum_to[w20:] - csum_to[:-w20]) / float(w20)
-        for t in range(min(T, w20 - 1)):
-            self.avg_turnover_20d_m[t] = csum_to[t + 1] / float(t + 1)
+        if _precomputed is not None:
+            self.avg_turnover_20d_m = _precomputed["avg_turnover_20d_m"]
+            self.above_ma60 = _precomputed["above_ma60"]
+            self.above_ma240 = _precomputed["above_ma240"]
+        else:
+            # 預先計算日頻滾動均線（基於含息還原總報酬指數 tri，消除除權息假跌破！）與 20 日均成交值（百萬元）
+            T, N = close.shape
+            turnover_m = np.where(np.isfinite(close), close * volume_lots * 1000.0 / 1e6, 0.0)
+            csum_to = np.vstack([np.zeros((1, N)), np.cumsum(turnover_m, axis=0)])
+            w20 = 20
+            self.avg_turnover_20d_m = np.zeros((T, N), dtype=np.float64)
+            if T >= w20:
+                self.avg_turnover_20d_m[w20 - 1 :] = (csum_to[w20:] - csum_to[:-w20]) / float(w20)
+            for t in range(min(T, w20 - 1)):
+                self.avg_turnover_20d_m[t] = csum_to[t + 1] / float(t + 1)
 
-        self.above_ma60 = self._calc_above_ma(tri, 60)
-        self.above_ma240 = self._calc_above_ma(tri, 240)
+            self.above_ma60 = self._calc_above_ma(tri, 60)
+            self.above_ma240 = self._calc_above_ma(tri, 240)
 
     @staticmethod
     def _calc_above_ma(tri: np.ndarray, window: int) -> np.ndarray:
@@ -335,7 +552,7 @@ class MarketPanel:
         out[window - 1 :] = np.isfinite(cur) & np.isfinite(ma) & (cur >= ma)
         return out
 
-    def slice_until(self, cutoff_date: str) -> "MarketPanel":
+    def slice_until(self, cutoff_date: str) -> MarketPanel:
         """供防前視截斷自檢 `verify_no_lookahead` 使用：嚴格切掉 `> cutoff_date` 之所有未來列。"""
         idx = bisect.bisect_right(self.dates, cutoff_date)
         idx = max(2, idx)
@@ -362,6 +579,7 @@ class MarketPanel:
             opm_up=self.opm_up[sl].copy(),
             roic_q=self.roic_q[sl].copy(),
             f_score_q=self.f_score_q[sl].copy(),
+            gp_to_assets_q=self.gp_to_assets_q[sl].copy(),
             data_quality=dict(self.data_quality),
             open_px=self.open_px[sl].copy() if self.open_px is not None else None,
             high_px=self.high_px[sl].copy() if self.high_px is not None else None,
@@ -417,8 +635,9 @@ def load_market_panel(
     include_ohlc: bool = False,
     include_fundamentals: bool = True,
     lookback_years: int = 2,
+    disk_cache: bool | None = None,
 ) -> MarketPanel:
-    """從 SQLite 載入並建構 PIT 對齊之全市場日頻寬表（支援超集合記憶體快取、可選 OHLC 還原與單股索引閃電通道；public_only=True 絕不觸碰 prices 表）。"""
+    """從 SQLite 載入並建構 PIT 對齊之全市場日頻寬表（支援超集合記憶體快取、磁碟 mmap 快取、可選 OHLC 還原與單股索引閃電通道；public_only=True 絕不觸碰 prices 表）。"""
     end_iso = end_date or "2099-12-31"
     # 多往前拉 lookback_years 年確保起點日即有完整均線與最新一季財報／月營收前向填補
     lb_y = max(1, min(5, int(lookback_years)))
@@ -426,6 +645,7 @@ def load_market_panel(
     load_from = f"{y0:04d}-01-01"
 
     cache_key = None
+    disk_entry_dir: Path | None = None
     if only_codes is None and use_cache:
         sup = _find_cached_superset_panel(
             store,
@@ -447,6 +667,21 @@ def load_market_panel(
                 load_from,
                 end_iso,
             )
+            if _disk_cache_enabled(store, disk_cache=disk_cache):
+                disk_entry_dir, _ = _disk_cache_key(
+                    store,
+                    public_only=public_only,
+                    include_ohlc=include_ohlc,
+                    include_fundamentals=include_fundamentals,
+                    load_from=load_from,
+                    end_iso=end_iso,
+                )
+                cached_disk = _load_panel_from_disk(disk_entry_dir)
+                if cached_disk is not None:
+                    with _PANEL_LOCK:
+                        _PANEL_CACHE.clear()
+                        _PANEL_CACHE[cache_key] = cached_disk
+                    return cached_disk
 
     cur = store.db.cursor()
     if only_codes:
@@ -651,6 +886,7 @@ def load_market_panel(
 
     tri = np.full((T, N), np.nan, dtype=np.float64)
     daily_ret = np.zeros((T, N), dtype=np.float64)
+    adj_mult_mat = np.ones((T, N), dtype=np.float64)
     jump_up = 0
     jump_down = 0
 
@@ -687,6 +923,8 @@ def load_market_panel(
                 mult = 1.0
                 for fi in range(lo_i, hi_i):
                     mult *= ev_facs[fi]
+                if mult != 1.0:
+                    adj_mult_mat[tc, j] = mult
                 r = (col[tc] * mult) / col[tp] - 1.0
                 if r > 3.0:
                     jump_up += 1
@@ -739,6 +977,7 @@ def load_market_panel(
     gm_up = np.zeros((T, N), dtype=bool)
     opm_up = np.zeros((T, N), dtype=bool)
     roic_q = np.full((T, N), np.nan, dtype=np.float64)
+    gp_to_assets_q = np.full((T, N), np.nan, dtype=np.float64)
     f_score_q = np.full((T, N), np.nan, dtype=np.float64)
     existing_tbs = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     n_q_filed = 0
@@ -809,46 +1048,63 @@ def load_market_panel(
                 filing_map[(code, ql)] = str(fd)[:10]
 
         min_q = f"{int(d_first[:4]) - 2:04d}Q1"
-        fm_by_code: dict[int, list[tuple[str, str, float | None, float | None, float | None, float | None, float | None, float | None, float | None]]] = {}
+        fm_cols_avail = {str(r[1]).lower() for r in cur.execute("PRAGMA table_info(fin_market)")}
+        sel_tl = "total_liab" if "total_liab" in fm_cols_avail else "NULL AS total_liab"
+        sel_ncl = "non_current_liab" if "non_current_liab" in fm_cols_avail else "NULL AS non_current_liab"
+        sel_sc = "share_capital" if "share_capital" in fm_cols_avail else "NULL AS share_capital"
+        fm_sel = (
+            f"code, date, revenue_q, gross_q, op_inc_q, net_parent_q, total_assets, "
+            f"current_liab, equity_total, {sel_tl}, {sel_ncl}, {sel_sc}"
+        )
+        fm_by_code: dict[int, list[tuple[Any, ...]]] = {}
         fm_iter = (
             cur.execute(
-                f"SELECT code, date, revenue_q, gross_q, op_inc_q, net_parent_q, total_assets, current_liab, equity_total "
-                f"FROM fin_market WHERE code IN ({ph}) AND date >= ? ORDER BY code, date",
+                f"SELECT {fm_sel} FROM fin_market WHERE code IN ({ph}) AND date >= ? ORDER BY code, date",
                 (*q_codes, min_q),
             )
             if only_codes
             else cur.execute(
-                "SELECT code, date, revenue_q, gross_q, op_inc_q, net_parent_q, total_assets, current_liab, equity_total "
-                "FROM fin_market WHERE date >= ? ORDER BY code, date",
+                f"SELECT {fm_sel} FROM fin_market WHERE date >= ? ORDER BY code, date",
                 (min_q,),
             )
         )
-        for code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v in fm_iter:
-            ci = c_idx.get(code)
+        for row_fm in fm_iter:
+            ci = c_idx.get(row_fm[0])
             if ci is not None:
-                fm_by_code.setdefault(ci, []).append((code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v))
+                fm_by_code.setdefault(ci, []).append(row_fm)
 
         for ci, qseq in fm_by_code.items():
             op_by_q = {x[1]: x[4] for x in qseq}
+            gross_by_q = {x[1]: x[3] for x in qseq}
             eq_by_q = {x[1]: x[8] for x in qseq}
+            sc_by_q = {x[1]: x[11] for x in qseq}
             code_ci = stock_codes[ci]
             late_q2 = (ind_map.get(code_ci) in _LATE_Q2_INDUSTRIES) or ("KY" in (names_map.get(code_ci) or "").upper())
-            q_metrics: dict[str, tuple[float | None, float | None, float | None, float | None]] = {}
-            q_vis: list[tuple[int, float, float, bool, bool, float, float]] = []
-            for code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v in qseq:
+            q_metrics: dict[str, tuple[float | None, float | None, float | None, float | None, float | None]] = {}
+            q_vis: list[tuple[int, float, float, bool, bool, float, float, float]] = []
+            for code, ql, rev_v, gross_v, op_v, net_v, ta_v, cl_v, eq_v, tl_v, ncl_v, sc_v in qseq:
                 gm = (float(gross_v) / float(rev_v) * 100.0) if (rev_v and rev_v > 0 and gross_v is not None) else None
                 opm = (float(op_v) / float(rev_v) * 100.0) if (rev_v and rev_v > 0 and op_v is not None) else None
                 roa = (float(net_v) / float(ta_v)) if (ta_v and ta_v > 0 and net_v is not None) else None
                 aturn = (float(rev_v) / float(ta_v)) if (ta_v and ta_v > 0 and rev_v is not None) else None
-                q_metrics[ql] = (gm, opm, roa, aturn)
+                liab_r = (float(tl_v) / float(ta_v)) if (ta_v and ta_v > 0 and tl_v is not None) else None
+                q_metrics[ql] = (gm, opm, roa, aturn, liab_r)
 
                 roic_val = np.nan
+                gp_assets_val = np.nan
                 if ta_v and ta_v > 0:
                     op_4 = [op_by_q.get(_q_shift(ql, -k)) for k in range(4)]
                     if all(x is not None for x in op_4):
-                        inv_cap = float(ta_v) - float(cl_v or 0.0)
+                        # 避免扣除短期有息負債將分母壓扁獎勵高短債槓桿：以股東權益＋非流動負債與總資產 35% 作為投入資本下界
+                        base_cap = float(ta_v) - float(cl_v or 0.0)
+                        eq_ncl = (float(eq_v) if eq_v is not None else 0.0) + (float(ncl_v) if ncl_v is not None else 0.0)
+                        inv_cap = max(base_cap, eq_ncl, float(ta_v) * 0.35)
                         if inv_cap > 0:
                             roic_val = (sum(float(x) for x in op_4) * 0.80) / inv_cap * 100.0
+                    gross_4 = [gross_by_q.get(_q_shift(ql, -k)) for k in range(4)]
+                    if all(x is not None for x in gross_4):
+                        # Novy-Marx 毛利資產報酬率（Gross Profitability = TTM Gross Profit / Total Assets）
+                        gp_assets_val = sum(float(x) for x in gross_4) / float(ta_v) * 100.0
 
                 ly_ql = f"{int(ql[:4]) - 1:04d}{ql[4:]}" if len(ql) == 6 and ql[:4].isdigit() else ""
                 ly_m = q_metrics.get(ly_ql)
@@ -870,11 +1126,21 @@ def load_market_panel(
                     f_pts += 1
                 if aturn is not None and ly_m and ly_m[3] is not None and aturn > ly_m[3]:
                     f_pts += 1
-                if eq_v and ta_v and float(ta_v) > 0 and (float(eq_v) / float(ta_v)) >= 0.45:
+                # 第 8 分：優先比對真實負債比年減（缺去年同期 total_liab 時退回保守權益比 >= 45%）
+                if liab_r is not None and ly_m and ly_m[4] is not None:
+                    if liab_r <= ly_m[4]:
+                        f_pts += 1
+                elif eq_v and ta_v and float(ta_v) > 0 and (float(eq_v) / float(ta_v)) >= 0.45:
                     f_pts += 1
-                prev_eq = eq_by_q.get(_q_shift(ql, -1))
-                if prev_eq and eq_v and float(eq_v) >= float(prev_eq):
-                    f_pts += 1
+                # 第 9 分：真實「未發新股稀釋」（share_capital 未膨脹；絕不拿權益上升冒充而獎勵現金增資）
+                ref_sc = sc_by_q.get(ly_ql) or sc_by_q.get(_q_shift(ql, -1))
+                if sc_v is not None and float(sc_v) > 0 and ref_sc is not None and float(ref_sc) > 0:
+                    if float(sc_v) <= float(ref_sc) * 1.005:
+                        f_pts += 1
+                else:
+                    prev_eq = eq_by_q.get(_q_shift(ql, -1))
+                    if prev_eq and eq_v and float(eq_v) >= float(prev_eq):
+                        f_pts += 1
 
                 filed_raw = filing_map.get((code, ql))
                 q_end = _quarter_end_date(ql)
@@ -896,10 +1162,11 @@ def load_market_panel(
                     g_up,
                     o_up,
                     roic_val,
+                    gp_assets_val,
                     float(f_pts),
                 ))
             q_vis.sort(key=lambda x: x[0])
-            for k, (t_start, vgm, vopm, vgu, vou, vroic, vf) in enumerate(q_vis):
+            for k, (t_start, vgm, vopm, vgu, vou, vroic, vgpa, vf) in enumerate(q_vis):
                 nxt_t = q_vis[k + 1][0] if k + 1 < len(q_vis) else T
                 t_end = min(nxt_t, t_start + 135)
                 if t_end <= t_start:
@@ -909,6 +1176,7 @@ def load_market_panel(
                 gm_up[t_start:t_end, ci] = vgu
                 opm_up[t_start:t_end, ci] = vou
                 roic_q[t_start:t_end, ci] = vroic
+                gp_to_assets_q[t_start:t_end, ci] = vgpa
                 f_score_q[t_start:t_end, ci] = vf
 
     # 若啟用 OHLC，依真實有報價日之 TRI/Close 比例建構還原開高低價與台股漲跌停鎖死矩陣（2015-06-01 起由 7% 放寬至 10%）
@@ -926,20 +1194,25 @@ def load_market_panel(
         adj_high = np.where(np.isfinite(high_px) & (high_px > 0), high_px * scale, np.nan)
         adj_low = np.where(np.isfinite(low_px) & (low_px > 0), low_px * scale, np.nan)
         prev_close = np.vstack([np.full((1, N), np.nan), close[:-1]]) if T > 1 else np.full((T, N), np.nan)
+        # 以 crash_adj 還原係數反推除權息／分割當日平盤參考價，避免除息或拆股黑 K 被誤判成一字跌停鎖死
+        ref_prev_close = np.where(np.isfinite(prev_close) & (adj_mult_mat > 0), prev_close / adj_mult_mat, prev_close)
         lim_pct = np.array([0.065 if d < "2015-06-01" else 0.095 for d in dates], dtype=np.float64)[:, None]
-        open_locked_up = (
+        is_flat_bar = (
             np.isfinite(open_px)
-            & np.isfinite(prev_close)
+            & np.isfinite(high_px)
             & np.isfinite(low_px)
-            & (open_px >= prev_close * (1.0 + lim_pct))
             & (np.abs(open_px - low_px) <= 1e-6)
+            & (np.abs(open_px - high_px) <= 1e-6)
+        )
+        open_locked_up = (
+            is_flat_bar
+            & np.isfinite(ref_prev_close)
+            & (open_px >= ref_prev_close * (1.0 + lim_pct))
         )
         open_locked_down = (
-            np.isfinite(open_px)
-            & np.isfinite(prev_close)
-            & np.isfinite(high_px)
-            & (open_px <= prev_close * (1.0 - lim_pct))
-            & (np.abs(open_px - high_px) <= 1e-6)
+            is_flat_bar
+            & np.isfinite(ref_prev_close)
+            & (open_px <= ref_prev_close * (1.0 - lim_pct))
         )
         # 補齊 mkt_is_sii：若 market_quotes 部分列未填 market，退回 names 表
         if mkt_is_sii is not None and not np.any(mkt_is_sii):
@@ -947,20 +1220,29 @@ def load_market_panel(
                 cj = c_idx.get(c_n)
                 if cj is not None:
                     mkt_is_sii[cj] = True
-        # 同步載入 market_stats（大盤融資融券、外資期貨、PCR 等）供開放策略原語直接使用
+        # 同步載入 market_stats（大盤融資融券、外資期貨、PCR 與 Phase 2 衍生品／自營商雙軌）供開放策略原語直接使用
         if "market_stats" in existing_tbs:
-            ms_cols = ("sii_margin_amt", "sii_margin_shares", "sii_short_shares", "otc_margin_amt", "taifex_foreign_net_oi", "taifex_pcr_oi", "vix")
+            wanted_ms_cols = (
+                "sii_margin_amt", "sii_margin_shares", "sii_short_shares", "otc_margin_amt",
+                "taifex_foreign_net_oi", "taifex_pcr_oi", "vix",
+                "txo_net_gex_100m", "txo_zero_gamma", "txo_call_wall", "txo_put_wall",
+                "txo_max_pain", "txo_charm_txf", "twvix",
+                "sii_dealer_prop_bn", "sii_dealer_hedge_bn", "otc_dealer_prop_bn", "otc_dealer_hedge_bn",
+            )
+            avail_ms = {str(r[1]).lower() for r in cur.execute("PRAGMA table_info(market_stats)")}
+            ms_cols = tuple(c for c in wanted_ms_cols if c in avail_ms)
             ms_buf = {k: np.full(T, np.nan, dtype=np.float64) for k in ms_cols}
-            for row in cur.execute(
-                f"SELECT date, {', '.join(ms_cols)} FROM market_stats WHERE date >= ? AND date <= ?",
-                (d_first, d_last),
-            ):
-                ti = d_idx.get(row[0])
-                if ti is None:
-                    continue
-                for k_i, k_name in enumerate(ms_cols, start=1):
-                    if row[k_i] is not None:
-                        ms_buf[k_name][ti] = float(row[k_i])
+            if ms_cols:
+                for row in cur.execute(
+                    f"SELECT date, {', '.join(ms_cols)} FROM market_stats WHERE date >= ? AND date <= ?",
+                    (d_first, d_last),
+                ):
+                    ti = d_idx.get(row[0])
+                    if ti is None:
+                        continue
+                    for k_i, k_name in enumerate(ms_cols, start=1):
+                        if row[k_i] is not None:
+                            ms_buf[k_name][ti] = float(row[k_i])
             market_stats_arr = ms_buf
 
     panel = MarketPanel(
@@ -984,6 +1266,7 @@ def load_market_panel(
         gm_up=gm_up,
         opm_up=opm_up,
         roic_q=roic_q,
+        gp_to_assets_q=gp_to_assets_q,
         f_score_q=f_score_q,
         open_px=open_px,
         high_px=high_px,
@@ -1018,6 +1301,8 @@ def load_market_panel(
         },
     )
     if cache_key is not None:
+        if disk_entry_dir is not None and (disk_cache is True or (T >= 100 and N >= 10)):
+            _save_panel_to_disk(disk_entry_dir, panel)
         with _PANEL_LOCK:
             _PANEL_CACHE.clear()
             _PANEL_CACHE[cache_key] = panel
@@ -1107,6 +1392,8 @@ def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec, 
         elig &= panel.opm_up[t_sig]
     if spec.min_roic is not None:
         elig &= np.isfinite(panel.roic_q[t_sig]) & (panel.roic_q[t_sig] >= float(spec.min_roic))
+    if spec.min_gp_to_assets is not None:
+        elig &= np.isfinite(panel.gp_to_assets_q[t_sig]) & (panel.gp_to_assets_q[t_sig] >= float(spec.min_gp_to_assets))
     if spec.min_f_score is not None:
         elig &= np.isfinite(panel.f_score_q[t_sig]) & (panel.f_score_q[t_sig] >= float(spec.min_f_score))
     if spec.require_above_ma60:
@@ -1124,6 +1411,8 @@ def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec, 
         scores = np.nan_to_num(panel.rev_cum_yoy[t_sig, cand_idx], nan=-999.0)
     elif rk == "roic":
         scores = np.nan_to_num(panel.roic_q[t_sig, cand_idx], nan=-999.0)
+    elif rk == "gp_to_assets":
+        scores = np.nan_to_num(panel.gp_to_assets_q[t_sig, cand_idx], nan=-999.0)
     elif rk == "op_margin":
         scores = np.nan_to_num(panel.opm_q[t_sig, cand_idx], nan=-999.0)
     elif rk == "f_score":
@@ -1147,7 +1436,48 @@ def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec, 
 
     # 穩定排序（同分依股票代號升冪）
     order = sorted(range(len(cand_idx)), key=lambda i: (-float(scores[i]), panel.codes[int(cand_idx[i])]))
-    picked = [int(cand_idx[i]) for i in order[: spec.max_positions]]
+    ordered_all = [int(cand_idx[i]) for i in order]
+
+    cap_m = float(spec.capital_twd) * max(0.0, float(nav_mult)) / 1e6 if (spec.capital_twd > 0 and spec.max_vol_participation > 0) else 0.0
+    single_cap = float(spec.max_single_weight) if (spec.max_single_weight is not None and spec.max_single_weight > 0) else 1.0
+    has_ind_cap = 0.05 < spec.max_industry_weight < 0.999
+
+    def _stock_cap(ci: int) -> float:
+        c_lim = single_cap
+        if cap_m > 0:
+            max_alloc_m = float(panel.avg_turnover_20d_m[t_sig, ci]) * float(spec.max_vol_participation)
+            c_lim = min(c_lim, max(0.0, max_alloc_m / cap_m))
+        return c_lim
+
+    # 瀑布式選股：嚴格維持 len(picked) <= spec.max_positions；當單一產業於組合內已滿載或個股容量為 0 時跳過冗餘同業，由候補遞補
+    if spec.reallocate_clipped_weight and len(ordered_all) > spec.max_positions and (has_ind_cap or cap_m > 0):
+        picked: list[int] = []
+        skipped: list[int] = []
+        base_slot_w = 1.0 / float(spec.max_positions)
+        ind_est: dict[str, float] = {}
+        for ci in ordered_all:
+            if len(picked) >= spec.max_positions:
+                break
+            sc = _stock_cap(ci)
+            if sc <= 1e-5:
+                continue
+            ind = panel.industries.get(panel.codes[ci]) or ""
+            if has_ind_cap and ind and ind_est.get(ind, 0.0) >= spec.max_industry_weight - 1e-7:
+                skipped.append(ci)
+                continue
+            picked.append(ci)
+            if ind:
+                ind_est[ind] = ind_est.get(ind, 0.0) + min(base_slot_w, sc)
+        # 若跨產業候補仍不足 max_positions，再依原排名補回被跳過的標的（維持原最高總倉位）
+        for ci in skipped:
+            if len(picked) >= spec.max_positions:
+                break
+            picked.append(ci)
+        if not picked:
+            picked = ordered_all[: spec.max_positions]
+    else:
+        picked = ordered_all[: spec.max_positions]
+
     k = len(picked)
     if k == 0:
         return {}
@@ -1170,27 +1500,47 @@ def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec, 
     else:
         w_arr = np.full(k, 1.0 / k, dtype=np.float64)
 
-    # 產業權重上限裁切（單一產業不超過 max_industry_weight；超出部分保留為現金或重分配至未滿產業）
-    if 0.05 < spec.max_industry_weight < 0.999:
-        # 沒有產業分類的個股各自獨立，不合併成同一個「未分類」產業吃上限
-        ind_sum: dict[str, float] = {}
-        for idx_p, ci in enumerate(picked):
-            ind = panel.industries.get(panel.codes[ci]) or ""
-            if ind:
-                ind_sum[ind] = ind_sum.get(ind, 0.0) + float(w_arr[idx_p])
-        for idx_p, ci in enumerate(picked):
-            ind = panel.industries.get(panel.codes[ci]) or ""
-            if ind and ind_sum[ind] > spec.max_industry_weight:
-                w_arr[idx_p] *= spec.max_industry_weight / ind_sum[ind]
+    stock_caps = np.array([_stock_cap(ci) for ci in picked], dtype=np.float64)
+    inds_picked = [panel.industries.get(panel.codes[ci]) or "" for ci in picked]
 
-    # 成交量參與率裁切（單檔配置金額 <= 近 20 日均成交值 * max_vol_participation；配置金額以訊號日當期淨值計）
-    if spec.capital_twd > 0 and spec.max_vol_participation > 0:
-        cap_m = float(spec.capital_twd) * max(0.0, float(nav_mult)) / 1e6
-        for idx_p, ci in enumerate(picked):
-            max_alloc_m = float(panel.avg_turnover_20d_m[t_sig, ci]) * float(spec.max_vol_participation)
-            max_w = max_alloc_m / cap_m if cap_m > 0 else 1.0
-            if w_arr[idx_p] > max_w:
-                w_arr[idx_p] = max(0.0, max_w)
+    # 受約束迭代裁切＋剩餘權重重分配（Water-filling）：嚴守個股與產業上限，同時把裁切餘額重分配給未碰頂標的
+    max_iters = 8 if spec.reallocate_clipped_weight else 1
+    for _ in range(max_iters):
+        capped_inds: set[str] = set()
+        if has_ind_cap:
+            ind_sum: dict[str, float] = {}
+            for idx_p, ind in enumerate(inds_picked):
+                if ind:
+                    ind_sum[ind] = ind_sum.get(ind, 0.0) + float(w_arr[idx_p])
+            for idx_p, ind in enumerate(inds_picked):
+                if ind and ind_sum[ind] > spec.max_industry_weight + 1e-9:
+                    w_arr[idx_p] *= spec.max_industry_weight / ind_sum[ind]
+                    capped_inds.add(ind)
+                elif ind and ind_sum[ind] >= spec.max_industry_weight - 1e-7:
+                    capped_inds.add(ind)
+
+        w_arr = np.minimum(w_arr, stock_caps)
+        if not spec.reallocate_clipped_weight:
+            break
+
+        rem = 1.0 - float(np.sum(w_arr))
+        if rem <= 1e-6:
+            break
+        free_mask = np.array(
+            [
+                (w_arr[idx_p] < stock_caps[idx_p] - 1e-7)
+                and (not inds_picked[idx_p] or inds_picked[idx_p] not in capped_inds)
+                and (w_arr[idx_p] > 1e-9)
+                for idx_p in range(k)
+            ],
+            dtype=bool,
+        )
+        if not np.any(free_mask):
+            break
+        free_sum = float(np.sum(w_arr[free_mask]))
+        if free_sum <= 1e-9:
+            break
+        w_arr[free_mask] += rem * (w_arr[free_mask] / free_sum)
 
     return {picked[i]: float(w_arr[i]) for i in range(k) if w_arr[i] > 1e-5}
 
@@ -1318,7 +1668,8 @@ def _simulate_core(panel: MarketPanel, spec: SimSpec, *, cost_mult: float = 1.0)
                 px_today = panel.close[t, ci]
                 vol_today = panel.volume_lots[t, ci]
                 ret_today = panel.daily_ret[t, ci]
-                can_sell = np.isfinite(px_today) and px_today > 0 and vol_today > 0 and ret_today > -0.096
+                close_lim = float(panel.close_limit_pct[t])
+                can_sell = np.isfinite(px_today) and px_today > 0 and vol_today > 0 and ret_today > -close_lim
                 if not can_sell:
                     limit_delayed_sells += 1
                     delayed_rsn = sell_reason if is_stop_flag else ("換倉調降權重順延" if tgt_w > 1e-5 else "定期換倉順延")
@@ -1358,7 +1709,8 @@ def _simulate_core(panel: MarketPanel, spec: SimSpec, *, cost_mult: float = 1.0)
                     px_today = panel.close[t, ci]
                     vol_today = panel.volume_lots[t, ci]
                     ret_today = panel.daily_ret[t, ci]
-                    can_buy = np.isfinite(px_today) and px_today > 0 and vol_today > 0 and ret_today < 0.096
+                    close_lim = float(panel.close_limit_pct[t])
+                    can_buy = np.isfinite(px_today) and px_today > 0 and vol_today > 0 and ret_today < close_lim
                     if not can_buy:
                         limit_blocked_buys += 1
                         continue

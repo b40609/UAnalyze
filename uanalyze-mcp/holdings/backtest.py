@@ -96,11 +96,44 @@ def run_crash_parameter_backtest(
     for r in store.db.execute("SELECT code, date, kind, factor FROM crash_adj ORDER BY date"):
         adj_by_code.setdefault(r["code"], []).append(dict(r))
 
-    rev_date = store.latest_date("revenue")
+    # 全歷史 revenue 聯集補齊已下市／消失股之歷史產業分類（不再只讀最新單月致已下市科技股 100% 被剔除）
     ind_map: dict[str, str] = {}
+    latest_rev_codes: set[str] = set()
+    rev_date = store.latest_date("revenue")
     if rev_date:
         for r in store.db.execute("SELECT code, industry FROM revenue WHERE date=?", (rev_date,)):
-            ind_map[r["code"]] = r["industry"] or ""
+            if r["industry"]:
+                ind_map[r["code"]] = r["industry"]
+                latest_rev_codes.add(r["code"])
+    hist_filled = 0
+    for r in store.db.execute(
+        "SELECT code, industry FROM revenue WHERE industry IS NOT NULL AND industry != '' ORDER BY date DESC"
+    ):
+        c_h = r["code"]
+        if c_h not in ind_map:
+            ind_map[c_h] = r["industry"]
+            hist_filled += 1
+
+    # 計算歷次事件之含息 0050 一年還原報酬（若本機 market_quotes 或 crash_prices 具備 0050 報價，消除不含息基準偏誤）
+    existing_tbs = {r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    bm0050_px: dict[str, float] = {}
+    for tbl_bm in ("crash_prices", "market_quotes"):
+        if tbl_bm not in existing_tbs:
+            continue
+        for r in store.db.execute(
+            f"SELECT date, close FROM {tbl_bm} WHERE code='0050' AND date IN ({ph}) AND close > 0",
+            tuple(needed_dates),
+        ):
+            bm0050_px.setdefault(r["date"], float(r["close"]))
+    bm0050_adjs = adj_by_code.get("0050") or []
+    ev_bm0050_1y: dict[str, float | None] = {}
+    for ev in evs:
+        p0, p1 = bm0050_px.get(ev["trough"]), bm0050_px.get(ev["y1"])
+        if p0 and p1:
+            r50, _ = adjusted_return(p0, p1, bm0050_adjs, ev["trough"], ev["y1"])
+            ev_bm0050_1y[ev["id"]] = round(r50, 2) if r50 is not None else None
+        else:
+            ev_bm0050_1y[ev["id"]] = None
 
     # 預先計算每檔股票在每次事件之波段跌幅、3M/6M/1Y 還原報酬與谷底價
     # 同時記錄「谷底當日有交易但 1 年後失聯／下市無報價」之樣本（以 -100% 歸零下界納入保守稽核，透明揭露存活者偏差邊界）
@@ -212,9 +245,11 @@ def run_crash_parameter_backtest(
                     selected.append(row)
 
             all_trades.extend(selected)
+            bm50_1y = ev_bm0050_1y.get(ev["id"])
             per_event.append({
                 "event": ev["name"],
                 "taiex_1y": ev["taiex_1y"],
+                "bm_0050_tri_1y": bm50_1y,
                 **_summarize_trades(selected),
             })
 
@@ -224,16 +259,23 @@ def run_crash_parameter_backtest(
             for pe in per_event
             if pe.get("avg_1y") is not None and pe.get("taiex_1y") is not None
         ]
+        event_excess_0050 = [
+            round(pe["avg_1y"] - pe["bm_0050_tri_1y"], 2)
+            for pe in per_event
+            if pe.get("avg_1y") is not None and pe.get("bm_0050_tri_1y") is not None
+        ]
         # 關鍵防自欺原則：必須以「非重疊崩盤事件組合均值」為獨立樣本，絕不拿同次崩盤多檔個股當獨立樣本！
         sg_ret = evaluate_return_series(event_means, annualize_per_year=1.0, k_strategies=4)
         sg_ex = evaluate_return_series(event_excess, annualize_per_year=1.0, k_strategies=4)
+        sg_ex_0050 = evaluate_return_series(event_excess_0050, annualize_per_year=1.0, k_strategies=4) if event_excess_0050 else None
+        use_0050_ex = len(event_excess_0050) == len(event_means) and len(event_excess_0050) > 0
         alert = build_negative_expectancy_alert(
             event_means,
-            excess_vs_0050_pct=event_excess,
+            excess_vs_0050_pct=event_excess_0050 if use_0050_ex else event_excess,
             label="崩盤策略",
             min_periods=3,
             is_net=False,
-            benchmark_label="加權指數（價格指數不含息）",
+            benchmark_label="含息 0050 TRI" if use_0050_ex else "加權指數（價格指數不含息）",
         )
         return {
             "overall": _summarize_trades(all_trades),
@@ -242,6 +284,7 @@ def run_crash_parameter_backtest(
                 "unit": "non_overlapping_crash_events",
                 "event_returns": sg_ret,
                 "event_excess_vs_taiex": sg_ex,
+                "event_excess_vs_0050_tri": sg_ex_0050,
                 "negative_expectancy_alert": alert,
             },
         }
@@ -307,16 +350,20 @@ def run_crash_parameter_backtest(
             f"加入過去歷史崩盤勝率＋科技上游＋股價防呆（D 組）後，1 年中位報酬 {sD['med_1y']:+}%、勝率 {sD['win_rate_1y']}%、擊敗大盤率 {sD['beat_taiex_rate_1y']}%、踩雷率降至 {sD['blowup_rate_1y']}%。"
         )
     insights.append(
-        "本回測採嚴格 Walk-Forward（測試每次崩盤時，只看「該次崩盤發生前」已實現的歷史反彈紀錄，杜絕未來視 Look-Ahead Bias）；"
-        "但因目前資料庫以現行掛牌普通股為主，早期事件仍具一定存活者偏差，實務上務必搭配最新累計營收與本業獲利純度交叉驗證。"
+        "本回測於歷史勝率篩選採嚴格 Walk-Forward（僅用該次崩盤前之歷史反彈紀錄），並以全歷史 revenue 補齊消失／下市股產業分類；"
+        "惟進場點以事後確認之各次崩盤谷底（trough）作條件式反彈基準，實戰左側承接須額外考量由 -18% 續跌至谷底之回撤風險，並以含息 0050 TRI 為對照口徑。"
     )
 
     total_imputed = sum(x["missing_1y_imputed_minus100_count"] for x in survivorship_per_event)
+    unclassified_codes = sum(1 for c in px_by_code if not ind_map.get(c))
     survivorship_audit = {
         "includes_historical_trough_listings": True,
+        "trough_timing_caveat": "進場日為事後確認之歷史崩盤最低點（trough），屬條件式谷底反彈統計，不含左側接刀過程之額外回撤",
         "missing_1y_policy": "當次崩盤谷底有官方收盤但 1 年後失聯／下市無報價者，一律按 -100.0% 歸零下界計入報酬與踩雷率",
         "total_imputed_delisted_samples": total_imputed,
-        "industry_label_boundary": "產業別取自本機 revenue 表（公開歷史日行情不含當期歷史產業重分類紀錄，惟零引用 2026 人工個股覆寫表）",
+        "historical_industry_filled_count": hist_filled,
+        "unclassified_code_count": unclassified_codes,
+        "industry_label_boundary": "產業別取自全歷史 revenue 表聯集（優先最新月並回填歷史已下市股最後所屬產業，零引用人工覆寫名單）",
         "by_event": survivorship_per_event,
     }
 

@@ -67,6 +67,7 @@ OFFLINE_TESTS: tuple[str, ...] = (
     "test_architecture_boundaries.py",
     "test_phase2_microstructure.py",
     "test_phase3_living_knowledge.py",
+    "test_felix_p0_fixes.py",
 )
 
 # 不在必跑清單的 test_*.py，以及原因（會連外或是早期手動腳本）。新增檔案必須登記在上面或這裡。
@@ -123,6 +124,8 @@ def main(argv=None) -> int:
     # P1-6 測試隔離加固：避免先 import holdings 再 import unittest 的測試讀入本機真實 .env 或 Windows 憑證庫
     env["UANALYZE_DOTENV"] = "0"
     env["UANALYZE_WINCRED"] = "0"
+    # P2-1 測試隔離：離線測試禁止寫入 private/data/.panel_cache
+    env["UANALYZE_DISABLE_DISK_CACHE"] = "1"
     before = {} if a.no_private_check else _private_snapshot()
     failed: list[str] = []
     for name in targets:

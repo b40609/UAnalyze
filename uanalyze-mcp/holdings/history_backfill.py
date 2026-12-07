@@ -496,6 +496,80 @@ def backfill_quotes_online(
     }
 
 
+def repair_missing_ohl_online(
+    store: Store | None = None,
+    *,
+    since_date: str = "2026-11-25",
+    max_days: int = 30,
+    today: dt.date | None = None,
+    src: MarketSource | None = None,
+    log=print,
+) -> dict[str, Any]:
+    """補回 `market_quotes` 中普通股 `open / high / low` 遭抹空為 NULL 之交易日。"""
+    store = store or Store()
+    today = today or dt.date.today()
+    src = src or MarketSource(today=today)
+    targets = [
+        (str(r[0]), str(r[1]))
+        for r in store.db.execute(
+            """
+            SELECT date, market
+            FROM market_quotes
+            WHERE date >= ? AND length(code) = 4 AND code NOT LIKE '0%' AND open IS NULL
+            GROUP BY date, market
+            HAVING COUNT(*) >= 10
+            ORDER BY date ASC, market ASC
+            """,
+            (since_date,),
+        ).fetchall()
+    ]
+    repaired_days: list[str] = []
+    rows_written = 0
+    errors: list[str] = []
+    for iso, mkt in targets[: max(1, int(max_days) * 2)]:
+        if mkt not in ("sii", "otc"):
+            continue
+        try:
+            raw_rows = src.day("quotes", mkt, dt.date.fromisoformat(iso))
+        except (PublicDataError, OSError, ValueError, KeyError) as e:
+            errors.append(f"{iso} {mkt}: {e}")
+            continue
+        mq = [
+            {
+                "code": r["code"],
+                "date": iso,
+                "market": mkt,
+                "open": r.get("open"),
+                "high": r.get("high"),
+                "low": r.get("low"),
+                "close": r.get("close"),
+                "volume": r.get("volume"),
+                "src": r.get("src"),
+            }
+            for r in raw_rows
+            if _is_stock_or_etf_code(r.get("code")) and r.get("close") is not None
+        ]
+        if mq:
+            n = store.upsert("market_quotes", mq)
+            rows_written += n
+            repaired_days.append(f"{iso}:{mkt}")
+            log(f"[ohl_repair] {iso} {mkt.upper()}：補寫 {n} 檔完整 OHLCV")
+    remaining_nulls = int(
+        store.db.execute(
+            "SELECT COUNT(*) FROM market_quotes WHERE date >= ? AND length(code) = 4 AND code NOT LIKE '0%' AND open IS NULL",
+            (since_date,),
+        ).fetchone()[0]
+    )
+    return {
+        "since_date": since_date,
+        "targets_found": len(targets),
+        "repaired": repaired_days,
+        "rows_written": rows_written,
+        "remaining_null_open_rows": remaining_nulls,
+        "errors": errors,
+    }
+
+
 def backfill_corp_adj_online(
     store: Store | None = None,
     *,
@@ -813,6 +887,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hydrate-local", action="store_true", help="從本機官方歷史分片庫高速融合 13+ 年日 K 與 15 年月營收")
     ap.add_argument("--backfill-adj", action="store_true", help="補齊 2004～2006 上市官方除權息還原係數（每年 1 次請求）")
     ap.add_argument("--backfill-quotes", action="store_true", help="向更早年份（2004/2007）線上斷點續傳全市場日 OHLCV")
+    ap.add_argument("--repair-missing-ohl", action="store_true", help="補回 market_quotes 普通股 open/high/low 缺漏交易日")
+    ap.add_argument("--since-date", default="2026-11-25", help="搭配 --repair-missing-ohl 掃描起始日（預設 2026-11-25）")
     ap.add_argument("--earliest-date", default="2004-02-11", help="日行情最早回溯目標日（預設 2004-02-11）")
     ap.add_argument("--max-days", type=int, default=15, help="單次線上日行情最多回補幾個交易日")
     ap.add_argument("--calendar-max-requests", type=int, default=40,
@@ -838,6 +914,8 @@ def main(argv: list[str] | None = None) -> int:
         res = hydrate_local_archives(st)
         print(json.dumps(res["status"], ensure_ascii=False, indent=2))
         return 0
+    if args.repair_missing_ohl:
+        return _emit(repair_missing_ohl_online(st, since_date=args.since_date, max_days=args.max_days))
     if args.backfill_quotes:
         # 先補官方交易日曆（含週六補行交易日；每月 1 次請求、走同一套限流與快取，補齊後每晚只多 1～2 次）
         cal_res = sync_trading_calendar(st, max_requests=args.calendar_max_requests)

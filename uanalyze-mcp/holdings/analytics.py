@@ -194,14 +194,28 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
         })
     risk_contrib.sort(key=lambda x: -x["risk_pct"])
 
-    # ── 模組 B：反事實調倉沙盒（近 2 年對齊時間序列＋一鍵劇本） ──
+    # ── 模組 B：反事實調倉沙盒（近 2 年對齊時間序列＋一鍵劇本；使用除權息／分割還原價，錨定最新真實收盤） ──
     all_dates = sorted({d for cm in close_maps.values() for d in cm})
     # 只取所有上市櫃中至少有半數有交易價的日期（通常近 499 天全滿）
     valid_dates = [d for d in all_dates if sum(1 for c in codes if d in close_maps[c]) >= max(2, n // 2)]
     series = {}
     for code in codes:
         cm = close_maps[code]
-        series[code] = [round(cm[d], 2) if d in cm else None for d in valid_dates]
+        rm = ret_maps[code]
+        ds = sorted(cm)
+        adj_cm: dict[str, float] = {}
+        if ds:
+            # 錨定最後一日真實收盤價，沿除權息／分割還原日報酬往回反推連續序列，消除除息／拆股假斷崖
+            adj_cm[ds[-1]] = float(cm[ds[-1]])
+            for idx in range(len(ds) - 1, 0, -1):
+                d_cur = ds[idx]
+                d_prev = ds[idx - 1]
+                r_cur = rm.get(d_cur)
+                if r_cur is not None and (1.0 + r_cur) > 1e-6:
+                    adj_cm[d_prev] = adj_cm[d_cur] / (1.0 + r_cur)
+                else:
+                    adj_cm[d_prev] = float(cm[d_prev])
+        series[code] = [round(adj_cm[d], 2) if d in adj_cm else None for d in valid_dates]
 
     # 定位近 1 年（最近 250 天）最大回撤區間（用於「最近急跌段」一鍵重播）
     recent_start = max(0, len(valid_dates) - 250)
