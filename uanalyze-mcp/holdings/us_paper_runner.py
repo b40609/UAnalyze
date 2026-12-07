@@ -196,9 +196,9 @@ def _new_track_state(
         "start_date": start_date,
         "last_date": start_date,
         "trading_days_since_rebal": 0,
-        "cash_usd": round(initial_cash, 4),
+        "cash_usd": round(initial_cash, 6),
         "positions": {},
-        "last_known_prices": {},
+        "last_priced_dates": {},
         "missing_streaks": {},
         "nav_usd": round(initial_cash, 2),
         "ret_pct": 0.0,
@@ -237,41 +237,88 @@ def _step_track_one_day(
     eod_reason: str | None,
     cash_rf_annual: float = CASH_RF_ANNUAL,
 ) -> list[tuple[str, str]]:
-    """推進單一軌道一個美股交易日：1) 若有 pending_order 於當日開盤模擬結算；2) 收盤估值與計息；3) 收盤掛次日單。"""
+    """推進單一軌道一個美股交易日（尺度不變市值比值帳：對拆股與除息整段重刷 100% 免疫）。
+
+    positions 儲存各持倉於前次結算收盤之美元市值（USD），last_priced_dates 記錄對應之最後有效報價日期 d_ref；
+    每次推進皆以當次同一批 DB 快照內之價格比值（p_open(d)/p_close(d_ref)、p_close(d)/p_open(d) 或 p_close(d)/p_close(d_ref)）更新市值。
+    """
     deviations: list[tuple[str, str]] = []
     d_cash = cash_rf_annual / 252.0
     cost_rate = float(track["cost_bps_one_way"]) / 10000.0
     cash = float(track["cash_usd"])
-    positions: dict[str, float] = {k: float(v) for k, v in (track.get("positions") or {}).items() if float(v) > 1e-12}
-    last_px: dict[str, float] = {k: float(v) for k, v in (track.get("last_known_prices") or {}).items()}
-    streaks: dict[str, int] = {k: int(v) for k, v in (track.get("missing_streaks") or {}).items()}
+    prev_track_date = str(track.get("last_date") or date_str)
+    positions: dict[str, float] = {
+        k: float(v) for k, v in (track.get("positions") or {}).items() if float(v) > 1e-9
+    }
+    last_dates: dict[str, str] = {
+        k: str(v) for k, v in (track.get("last_priced_dates") or {}).items() if k in positions and v
+    }
+    for sym in positions:
+        last_dates.setdefault(sym, prev_track_date)
+    streaks: dict[str, int] = {k: int(v) for k, v in (track.get("missing_streaks") or {}).items() if k in positions}
     total_fees = float(track.get("total_fees_usd") or 0.0)
     total_interest = float(track.get("total_interest_usd") or 0.0)
 
-    def _px_on_day(sym: str) -> tuple[float, float, bool]:
+    def _bar_on(sym: str, d_key: str) -> tuple[float, float] | None:
         lk = price_lookups.get(sym)
-        bar = lk.get(date_str) if lk is not None else None
+        bar = lk.get(d_key) if lk is not None else None
         if bar is not None and bar[0] > 0 and bar[1] > 0:
-            return bar[0], bar[1], True
-        fallback = last_px.get(sym, 0.0)
-        return fallback, fallback, False
+            return bar[0], bar[1]
+        return None
 
+    def _ref_close(sym: str) -> float | None:
+        d_ref = last_dates.get(sym)
+        if not d_ref:
+            return None
+        b_ref = _bar_on(sym, d_ref)
+        if b_ref is not None:
+            return b_ref[1]
+        lk = price_lookups.get(sym)
+        if not lk:
+            return None
+        earlier = [dk for dk in lk if dk <= d_ref and lk[dk][1] > 0]
+        return lk[max(earlier)][1] if earlier else None
+
+    def _handle_missing_day(sym: str, held_val: float) -> float | None:
+        nonlocal cash, total_fees
+        st_cnt = streaks.get(sym, 0) + 1
+        streaks[sym] = st_cnt
+        if st_cnt > MAX_STALE_TRADING_DAYS:
+            liq_val = held_val * max(0.0, 1.0 - TERMINAL_HAIRCUT - cost_rate)
+            fee_liq = held_val * cost_rate
+            cash += liq_val
+            total_fees += fee_liq
+            streaks.pop(sym, None)
+            last_dates.pop(sym, None)
+            deviations.append(
+                (
+                    "stale_delist_liquidation",
+                    f"{track['track_id']} 標的 {sym} 連續缺價逾 {MAX_STALE_TRADING_DAYS} 交易日，按終端折價模擬結清",
+                )
+            )
+            return None
+        return held_val
+
+    new_positions: dict[str, float] = {}
     pending = track.get("pending_order")
     if isinstance(pending, dict):
         # 1) 隔夜半日現金利息
         ov_int = cash * (d_cash * 0.5)
         cash += ov_int
 
-        # 2) 開盤市值評估
+        # 2) 既有持倉由 d_ref 收盤按同一批 DB 還原價比值推進至今日開盤
         open_vals: dict[str, float] = {}
         tradable_held: set[str] = set()
-        for sym, units in list(positions.items()):
-            p_o, _p_c, ok = _px_on_day(sym)
-            if ok:
+        today_bars: dict[str, tuple[float, float]] = {}
+        for sym, v_prev in positions.items():
+            b_now = _bar_on(sym, date_str)
+            p_ref = _ref_close(sym)
+            if b_now is not None and p_ref is not None and p_ref > 0:
+                today_bars[sym] = b_now
                 tradable_held.add(sym)
-                open_vals[sym] = units * p_o
-            elif p_o > 0:
-                open_vals[sym] = units * p_o
+                open_vals[sym] = v_prev * (b_now[0] / p_ref)
+            else:
+                open_vals[sym] = v_prev
         nav_open = cash + sum(open_vals.values())
 
         raw_targets: dict[str, float] = {
@@ -281,8 +328,9 @@ def _step_track_one_day(
         }
         valid_targets: dict[str, float] = {}
         for sym, tw in sorted(raw_targets.items()):
-            p_o, p_c, ok = _px_on_day(sym)
-            if ok and p_o > 0 and p_c > 0:
+            b_now = today_bars.get(sym) or _bar_on(sym, date_str)
+            if b_now is not None:
+                today_bars[sym] = b_now
                 valid_targets[sym] = tw
             else:
                 deviations.append(
@@ -298,27 +346,26 @@ def _step_track_one_day(
             cur_val = open_vals.get(sym, 0.0)
             deltas[sym] = tgt_val - cur_val
 
+        post_open_vals: dict[str, float] = dict(open_vals)
+
         # 先執行縮減部位釋放現金
         sell_fee_sum = 0.0
         traded_notional = 0.0
         for sym, dv in deltas.items():
             if dv >= -1e-6:
                 continue
-            p_o, _p_c, _ok = _px_on_day(sym)
-            sell_amt = min(open_vals.get(sym, 0.0), -dv)
+            sell_amt = min(post_open_vals.get(sym, 0.0), -dv)
             fee = sell_amt * cost_rate
             cash += sell_amt - fee
             sell_fee_sum += fee
             traded_notional += sell_amt
-            if valid_targets.get(sym, 0.0) <= 1e-9:
-                positions.pop(sym, None)
+            rem_val = post_open_vals.get(sym, 0.0) - sell_amt
+            if valid_targets.get(sym, 0.0) <= 1e-9 or rem_val <= 1e-9:
+                post_open_vals.pop(sym, None)
                 streaks.pop(sym, None)
+                last_dates.pop(sym, None)
             else:
-                new_u = max(0.0, positions.get(sym, 0.0) - sell_amt / p_o)
-                if new_u <= 1e-12:
-                    positions.pop(sym, None)
-                else:
-                    positions[sym] = new_u
+                post_open_vals[sym] = rem_val
 
         # 再執行建立／擴增部位（嚴格防透支：cash >= 0）
         want_buy = sum(dv for dv in deltas.values() if dv > 1e-6)
@@ -330,24 +377,36 @@ def _step_track_one_day(
         for sym, dv in deltas.items():
             if dv <= 1e-6 or buy_scale <= 0.0:
                 continue
-            p_o, _p_c, _ok = _px_on_day(sym)
             buy_amt = dv * buy_scale
             fee = buy_amt * cost_rate
             cash -= buy_amt + fee
             buy_fee_sum += fee
             traded_notional += buy_amt
-            positions[sym] = positions.get(sym, 0.0) + (buy_amt / p_o)
+            post_open_vals[sym] = post_open_vals.get(sym, 0.0) + buy_amt
 
         if abs(cash) < 1e-6:
             cash = 0.0
         if cash < -1e-3:
             raise AssertionError(f"{track['track_id']} 紙上帳本現金異常為負：{cash}")
 
+        # 3) 盤中半日現金利息與開盤至收盤市值推進
         in_int = cash * (d_cash * 0.5)
         cash += in_int
         total_interest += ov_int + in_int
         day_fee = sell_fee_sum + buy_fee_sum
         total_fees += day_fee
+
+        for sym in sorted(post_open_vals):
+            v_post = post_open_vals[sym]
+            b_now = today_bars.get(sym)
+            if b_now is not None and b_now[0] > 0 and b_now[1] > 0:
+                new_positions[sym] = round(v_post * (b_now[1] / b_now[0]), 6)
+                last_dates[sym] = date_str
+                streaks[sym] = 0
+            else:
+                kept = _handle_missing_day(sym, v_post)
+                if kept is not None:
+                    new_positions[sym] = round(kept, 6)
 
         if traded_notional > 1e-2 or not raw_targets:
             trades = list(track.get("trades") or [])
@@ -369,34 +428,20 @@ def _step_track_one_day(
         cash += day_int
         total_interest += day_int
 
-    # 收盤估值與連續缺價／下市保護檢查
-    pos_val_close = 0.0
-    for sym in sorted(positions):
-        units = positions[sym]
-        _p_o, p_c, ok = _px_on_day(sym)
-        if ok and p_c > 0:
-            last_px[sym] = p_c
-            streaks[sym] = 0
-            pos_val_close += units * p_c
-        else:
-            st_cnt = streaks.get(sym, 0) + 1
-            streaks[sym] = st_cnt
-            ref_px = last_px.get(sym, 0.0)
-            if st_cnt > MAX_STALE_TRADING_DAYS:
-                liq_val = units * ref_px * max(0.0, 1.0 - TERMINAL_HAIRCUT - cost_rate)
-                fee_liq = units * ref_px * cost_rate
-                cash += liq_val
-                total_fees += fee_liq
-                positions.pop(sym, None)
-                streaks.pop(sym, None)
-                deviations.append(
-                    (
-                        "stale_delist_liquidation",
-                        f"{track['track_id']} 標的 {sym} 連續缺價逾 {MAX_STALE_TRADING_DAYS} 交易日，按終端折價模擬結清",
-                    )
-                )
+        for sym in sorted(positions):
+            v_prev = positions[sym]
+            b_now = _bar_on(sym, date_str)
+            p_ref = _ref_close(sym)
+            if b_now is not None and p_ref is not None and p_ref > 0:
+                new_positions[sym] = round(v_prev * (b_now[1] / p_ref), 6)
+                last_dates[sym] = date_str
+                streaks[sym] = 0
             else:
-                pos_val_close += units * ref_px
+                kept = _handle_missing_day(sym, v_prev)
+                if kept is not None:
+                    new_positions[sym] = round(kept, 6)
+
+    pos_val_close = sum(new_positions.values())
 
     nav_close = cash + pos_val_close
     init_c = float(track["initial_cash_usd"])
@@ -431,10 +476,10 @@ def _step_track_one_day(
     track.update(
         {
             "last_date": date_str,
-            "cash_usd": round(cash, 4),
-            "positions": positions,
-            "last_known_prices": {k: v for k, v in last_px.items() if k in positions},
-            "missing_streaks": {k: v for k, v in streaks.items() if k in positions and v > 0},
+            "cash_usd": round(cash, 6),
+            "positions": new_positions,
+            "last_priced_dates": {k: v for k, v in last_dates.items() if k in new_positions},
+            "missing_streaks": {k: v for k, v in streaks.items() if k in new_positions and v > 0},
             "nav_usd": round(nav_close, 2),
             "ret_pct": round(ret_pct, 2),
             "exposure_pct": round(exp_pct, 2),
@@ -449,7 +494,7 @@ def _step_track_one_day(
             "nav_usd": round(nav_close, 2),
             "ret_pct": round(ret_pct, 2),
             "exposure_pct": round(exp_pct, 2),
-            "holding_count": len(positions),
+            "holding_count": len(new_positions),
             "bm_spy_ret_pct": round(bm_spy_ret_pct, 2),
             "bm_qqq_ret_pct": round(bm_qqq_ret_pct, 2),
         }
@@ -648,8 +693,6 @@ def step_us_dual_engine_ledger(
             sma150_m=sma150_m,
             sma200_m=sma200_m,
         )
-        spy_c0 = spy_lk[latest_d][1]
-        qqq_c0 = qqq_lk.get(latest_d, (0.0, 0.0))[1]
         tracks_spec = SPEC_US_DUAL_ENGINE["tracks"]
         new_ledger: dict[str, Any] = {
             "mode": "PAPER_MOCK_ONLY",
@@ -657,9 +700,13 @@ def step_us_dual_engine_ledger(
             "freeze_manifest": manifest_now,
             "start_date": latest_d,
             "last_date": latest_d,
-            "start_benchmarks": {
-                "SPY_adj_close": round(spy_c0, 6),
-                "QQQ_adj_close": round(qqq_c0, 6),
+            "benchmark_multipliers": {
+                "SPY": 1.0,
+                "QQQ": 1.0,
+            },
+            "benchmark_last_dates": {
+                "SPY": latest_d,
+                "QQQ": latest_d if latest_d in qqq_lk else "",
             },
             "tracks": {
                 TRACK_DEFENSIVE: _new_track_state(
@@ -709,18 +756,36 @@ def step_us_dual_engine_ledger(
             f"核心程式雜湊由 {str(base_code_sha)[:12]} 變更為 {manifest_now['code_sha256'][:12]}",
         )
 
+    start_d = str(out.get("start_date") or out["last_date"])
     prev_last = str(out["last_date"])
     new_dates = [d for d in avail_dates if d > prev_last]
-    spy_c0 = float((out.get("start_benchmarks") or {}).get("SPY_adj_close") or spy_lk[new_dates[0]][1])
-    qqq_c0 = float((out.get("start_benchmarks") or {}).get("QQQ_adj_close") or 0.0)
-    last_qqq_c = qqq_c0
+    bm_mults: dict[str, float] = {
+        "SPY": float((out.get("benchmark_multipliers") or {}).get("SPY", 1.0)),
+        "QQQ": float((out.get("benchmark_multipliers") or {}).get("QQQ", 1.0)),
+    }
+    bm_last_d: dict[str, str] = {
+        "SPY": str((out.get("benchmark_last_dates") or {}).get("SPY") or prev_last),
+        "QQQ": str((out.get("benchmark_last_dates") or {}).get("QQQ") or prev_last),
+    }
+
+    def _advance_bm_mult(sym_bm: str, lk_bm: dict[str, tuple[float, float]], d_now: str) -> float:
+        # 同一批 DB 快照內優先以 adj_close(d_now) / adj_close(start_d) 直接計算，對拆股與除息整段重刷 100% 尺度不變
+        if start_d in lk_bm and d_now in lk_bm and lk_bm[start_d][1] > 0 and lk_bm[d_now][1] > 0:
+            mult = lk_bm[d_now][1] / lk_bm[start_d][1]
+            bm_mults[sym_bm] = mult
+            bm_last_d[sym_bm] = d_now
+            return mult
+        d_prev_bm = bm_last_d.get(sym_bm) or ""
+        if d_prev_bm in lk_bm and d_now in lk_bm and lk_bm[d_prev_bm][1] > 0 and lk_bm[d_now][1] > 0:
+            bm_mults[sym_bm] *= lk_bm[d_now][1] / lk_bm[d_prev_bm][1]
+            bm_last_d[sym_bm] = d_now
+        return bm_mults[sym_bm]
 
     for d in new_dates:
-        spy_c = spy_lk[d][1]
-        if d in qqq_lk and qqq_lk[d][1] > 0:
-            last_qqq_c = qqq_lk[d][1]
-        bm_spy_ret = (spy_c / spy_c0 - 1.0) * 100.0 if spy_c0 > 0 else 0.0
-        bm_qqq_ret = (last_qqq_c / qqq_c0 - 1.0) * 100.0 if qqq_c0 > 0 and last_qqq_c > 0 else 0.0
+        spy_mult = _advance_bm_mult("SPY", spy_lk, d)
+        qqq_mult = _advance_bm_mult("QQQ", qqq_lk, d)
+        bm_spy_ret = (spy_mult - 1.0) * 100.0
+        bm_qqq_ret = (qqq_mult - 1.0) * 100.0
 
         # 防守腿（日頻）
         tr_def = out["tracks"][TRACK_DEFENSIVE]
@@ -802,6 +867,8 @@ def step_us_dual_engine_ledger(
         for k_dev, d_dev in devs_rs:
             _append_deviation(out, d, k_dev, d_dev)
 
+    out["benchmark_multipliers"] = {k: round(v, 8) for k, v in bm_mults.items()}
+    out["benchmark_last_dates"] = bm_last_d
     out["last_date"] = latest_d
     return {
         "ok": True,

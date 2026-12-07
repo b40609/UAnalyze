@@ -238,6 +238,47 @@ class TestUsPaperRunner(unittest.TestCase):
                 self.assertNotIn(norm_p, norm, f"輸出誤觸禁用詞：{phrase}")
             self.assertIsNone(re.search(r"\$[^$\n]+\$|\\\(|\\\[|\\frac\b|\\times\b", combined_text), "輸出不得含 LaTeX 數學語法")
 
+    def test_04_split_and_dividend_full_rebase_scale_invariance(self) -> None:
+        """R1 跨家審查回歸測試：拆股（10:1 / 1:5）與除息導致 Yahoo 整段重刷 adj_close 後，三軌 NAV 與 SPY/QQQ 基準報酬 100% 尺度不變。"""
+        dates = _make_trading_dates("2024-01-02", 300)
+        with tempfile.TemporaryDirectory() as td:
+            db_ctrl = Path(td) / "ctrl.db"
+            db_reb = Path(td) / "rebased.db"
+            led_ctrl = Path(td) / "ctrl_ledger.json"
+            led_reb = Path(td) / "reb_ledger.json"
+            _seed_synthetic_us_db(db_ctrl, dates)
+            _seed_synthetic_us_db(db_reb, dates)
+
+            # 1) 兩組皆於 dates[270] 建帳並推進至 dates[275]（三軌皆已持有實際部位）
+            for db_p, led_p in ((db_ctrl, led_ctrl), (db_reb, led_reb)):
+                upr.run_us_daily(db_path=db_p, ledger_path=led_p, do_sync=False, as_of_date=dates[270], log=lambda *_a: None)
+                upr.run_us_daily(db_path=db_p, ledger_path=led_p, do_sync=False, as_of_date=dates[275], log=lambda *_a: None)
+
+            # 2) 於實驗組模擬 Yahoo 整段重刷：ACT02 10:1 拆股（÷10）、ACT05 1:5 反拆（×5）、SPY 2% 除息（×0.98）、QQQ 1.5% 除息（×0.985）
+            conn = uu.connect(db_reb)
+            try:
+                for sym, factor in (("ACT02", 0.1), ("ACT05", 5.0), ("SPY", 0.98), ("QQQ", 0.985)):
+                    conn.execute(
+                        "UPDATE us_prices SET open=open*?, high=high*?, low=low*?, close=close*?, adj_close=adj_close*? WHERE symbol=?",
+                        (factor, factor, factor, factor, factor, sym),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # 3) 繼續推進非調倉日（dates[276]）並跨過月頻調倉成交日（dates[293]），驗證兩組完全一致
+            for step_d in (dates[276], dates[293]):
+                r_ctrl = upr.run_us_daily(db_path=db_ctrl, ledger_path=led_ctrl, do_sync=False, as_of_date=step_d, log=lambda *_a: None)
+                r_reb = upr.run_us_daily(db_path=db_reb, ledger_path=led_reb, do_sync=False, as_of_date=step_d, log=lambda *_a: None)
+                self.assertTrue(r_ctrl["ok"] and r_reb["ok"])
+                for tid in (upr.TRACK_DEFENSIVE, upr.TRACK_OFFENSIVE_FIP, upr.TRACK_OFFENSIVE_RS):
+                    tc = r_ctrl["summary"]["tracks"][tid]
+                    tr = r_reb["summary"]["tracks"][tid]
+                    self.assertAlmostEqual(tr["nav_usd"], tc["nav_usd"], places=2, msg=f"{tid}@{step_d} 拆股除息重刷後 NAV 失真")
+                    self.assertAlmostEqual(tr["ret_pct"], tc["ret_pct"], places=2)
+                    self.assertAlmostEqual(tr["bm_spy_ret_pct"], tc["bm_spy_ret_pct"], places=2)
+                    self.assertAlmostEqual(tr["bm_qqq_ret_pct"], tc["bm_qqq_ret_pct"], places=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
