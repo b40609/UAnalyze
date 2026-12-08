@@ -11,6 +11,10 @@
 日常更新僅透過免金鑰 Yahoo Finance（經 PublicHttp 白名單與節流）增量抓取 SPY、QQQ 與現行在榜 NDX / SOX 成分股，
 零費用且零消耗 Tiingo 免費月配額；同日重跑完全冪等，跨日補跑依 SPY 交易日曆逐日確定性推進。
 
+資料就緒閘門（只在有同步的排程路徑生效，不改任何策略規則）：同步後若某個待記帳交易日有代號「前一交易日有報價、當日卻缺報價」
+（Yahoo 限流、連線中斷或個別代號資料晚到），帳本只推進到資料齊全的最後一天，其餘留給下一次排程補跑；
+同一個交易日最多等 MAX_DATA_WAIT_RUNS 個排程日，超過就視為來源本身沒有資料（停牌、下市），照原規則記帳並留下偏離紀錄。
+
 用法（於 uanalyze-mcp/ 執行）：
   python -X utf8 -m holdings.us_paper_runner              # 增量同步現行美股與 ETF 日 K 並推進三軌紙上帳本
   python -X utf8 -m holdings.us_paper_runner --no-sync    # 零網路，僅以本機 us_market.db 現有資料推進或檢視
@@ -20,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import math
@@ -29,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from public_data import PublicHttp
+from public_data import PublicDataError, PublicHttp
 
 from . import us_strategies as _us
 from . import us_universe as _uu
@@ -47,6 +52,10 @@ TOP_N = 10
 MAX_SINGLE_WEIGHT = 0.15
 MAX_STALE_TRADING_DAYS = 10
 TERMINAL_HAIRCUT = 0.10
+# 資料就緒閘門：同一個待記帳交易日最多等幾個排程日（同一天重跑只算一次）；等待期間帳本一個位元都不動，
+# 之後補跑與逐日跑結果相同，所以等待不影響帳本內容，只影響多晚看到。超過就視為來源本身沒有資料，照原規則記帳。
+MAX_DATA_WAIT_RUNS = 3
+_PRICE_ROW_OK = "source IN ('tiingo','yahoo') AND close > 0 AND adj_close > 0"
 
 TRACK_DEFENSIVE = "defensive_spy_carver_ibs"
 TRACK_OFFENSIVE_FIP = "offensive_ndx_sox_fip_stage2"
@@ -156,7 +165,10 @@ def _append_deviation(ledger: dict[str, Any], date_str: str, kind: str, detail: 
 
 
 def verify_deviation_chain(ledger: dict[str, Any]) -> bool:
-    """驗證只增不改偏離日誌之 SHA-256 雜湊鏈完整性。"""
+    """驗證只增不改偏離日誌之 SHA-256 雜湊鏈完整性。
+
+    抓得到：改寫任一筆、刪除或調換中間任一筆。抓不到：從尾端刪掉最後幾筆或整個清空（雜湊鏈沒有外部錨點）。
+    """
     prev_h = GENESIS_HASH
     for entry in ledger.get("deviation_log") or []:
         if not isinstance(entry, dict) or entry.get("prev_hash") != prev_h:
@@ -880,6 +892,125 @@ def step_us_dual_engine_ledger(
     }
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    """先寫同目錄暫存檔再換名：寫到一半被中止時，原檔保持完整，不會留下截斷的 JSON。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def data_wait_path(ledger_path: Path) -> Path:
+    """資料就緒閘門的等待紀錄檔（帳本旁、只在等待期間存在；不是帳本的一部分）。"""
+    return ledger_path.with_name(ledger_path.stem + ".datawait.json")
+
+
+def find_data_gap(
+    conn: sqlite3.Connection,
+    ledger: dict[str, Any] | None,
+    *,
+    as_of_date: str | None = None,
+    skip_dates: frozenset[str] = frozenset(),
+) -> dict[str, Any] | None:
+    """唯讀檢查待記帳交易日的資料是否到齊；回傳第一個有缺的交易日，齊全回 None。
+
+    「有缺」= 某代號前一個交易日有報價、當日卻沒有。檢查對象：當日在榜的 NDX∪SOX 成分股、QQQ、
+    帳本現有持倉與待執行模擬單的標的（SPY 本身就是交易日曆）。前一交易日就沒有報價的代號不算缺，
+    所以停牌或下市的代號只會擋在它第一個缺價日。skip_dates 是已等滿上限、放行的交易日。
+    回傳 blocked_date（第一個有缺的交易日）、symbols（缺價代號）、safe_as_of（在它之前資料齊全的最後一個待記帳日，沒有則 None）。
+    """
+    spy_dates = [
+        str(r[0])
+        for r in conn.execute(f"SELECT d FROM us_prices WHERE symbol = 'SPY' AND {_PRICE_ROW_OK} ORDER BY d")
+        if as_of_date is None or str(r[0]) <= as_of_date
+    ]
+    if ledger is None:
+        if len(spy_dates) < 2:
+            return None
+        prev, new_dates = spy_dates[-2], spy_dates[-1:]
+    else:
+        prev = str(ledger.get("last_date") or "")
+        new_dates = [d for d in spy_dates if d > prev]
+    if not prev or not new_dates:
+        return None
+
+    have: dict[str, set[str]] = {}
+    for sym, d in conn.execute(
+        f"SELECT symbol, d FROM us_prices WHERE d >= ? AND d <= ? AND {_PRICE_ROW_OK}",
+        (prev, new_dates[-1]),
+    ):
+        have.setdefault(str(d), set()).add(str(sym).upper())
+    members = [
+        (str(sym).upper(), str(s_d), str(e_d))
+        for sym, s_d, e_d in conn.execute(
+            "SELECT symbol, start_date, COALESCE(end_date, '9999-12-31') FROM us_index_members "
+            "WHERE index_code IN ('NDX', 'SOX')"
+        )
+    ]
+    watched: set[str] = {"QQQ"}
+    for tr in ((ledger or {}).get("tracks") or {}).values():
+        watched.update(str(k).upper() for k in (tr.get("positions") or {}))
+        watched.update(str(k).upper() for k in ((tr.get("pending_order") or {}).get("targets") or {}))
+
+    safe: str | None = None
+    day_before = prev
+    for d in new_dates:
+        need = {sym for sym, s_d, e_d in members if s_d <= d < e_d} | watched
+        missing = sorted((need & have.get(day_before, set())) - have.get(d, set()))
+        if missing and d not in skip_dates:
+            return {"blocked_date": d, "symbols": missing, "safe_as_of": safe}
+        safe, day_before = d, d
+    return None
+
+
+def resolve_data_wait(
+    conn: sqlite3.Connection,
+    ledger: dict[str, Any] | None,
+    ledger_path: Path,
+    *,
+    as_of_date: str | None,
+    today: dt.date,
+    log=print,
+) -> dict[str, Any] | None:
+    """資料就緒閘門：資料有缺且還沒等滿上限時回傳等待資訊（含本次可以安全推進到哪一天），否則回 None。
+
+    等待次數以排程日計（同一天重跑不多算），記在帳本旁的等待紀錄檔；資料到齊或放行後該檔即刪除。
+    """
+    wait_p = data_wait_path(ledger_path)
+    state: dict[str, Any] = {}
+    if wait_p.exists():
+        try:
+            loaded = json.loads(wait_p.read_text(encoding="utf-8"))
+            state = loaded if isinstance(loaded, dict) else {}
+        except ValueError:
+            state = {}
+    today_s = today.isoformat()
+    released: set[str] = set()
+    gap = find_data_gap(conn, ledger, as_of_date=as_of_date)
+    while gap is not None:
+        same = state.get("blocked_date") == gap["blocked_date"]
+        run_days = sorted({*(state.get("run_days") or []), today_s}) if same else [today_s]
+        if len(run_days) <= MAX_DATA_WAIT_RUNS:
+            new_state = {
+                "blocked_date": gap["blocked_date"],
+                "symbols": gap["symbols"],
+                "run_days": run_days,
+                "max_wait_runs": MAX_DATA_WAIT_RUNS,
+            }
+            if new_state != state:
+                _write_text_atomic(wait_p, json.dumps(new_state, ensure_ascii=False, indent=2))
+            return {**new_state, "safe_as_of": gap["safe_as_of"]}
+        log(
+            f"[美股雙引擎紙上追蹤] {gap['blocked_date']} 已等 {MAX_DATA_WAIT_RUNS} 個排程日仍缺 {len(gap['symbols'])} 檔報價"
+            f"（{'、'.join(gap['symbols'][:8])}），視為來源沒有資料，照原規則記帳"
+        )
+        released.add(gap["blocked_date"])
+        state = {}
+        gap = find_data_gap(conn, ledger, as_of_date=as_of_date, skip_dates=frozenset(released))
+    wait_p.unlink(missing_ok=True)
+    return None
+
+
 def run_us_daily(
     *,
     db_path: Path = _uu.DEFAULT_DB,
@@ -887,44 +1018,80 @@ def run_us_daily(
     http: PublicHttp | None = None,
     do_sync: bool = True,
     as_of_date: str | None = None,
+    today: dt.date | None = None,
     log=print,
 ) -> dict[str, Any]:
-    """日常美股收盤後執行入口：1) 選配免金鑰 Yahoo 增量同步現行在榜成分股與 SPY/QQQ；2) 推進並落盤三軌紙上帳本。"""
+    """日常美股收盤後執行入口：1) 選配免金鑰 Yahoo 增量同步現行在榜成分股與 SPY/QQQ；2) 推進並落盤三軌紙上帳本。
+
+    有同步時多一道資料就緒閘門（見 resolve_data_wait）：資料沒到齊的交易日先不記，留給下一次排程補跑。
+    today 只用來數等待了幾個排程日（測試可傳入）。
+    """
     conn = _uu.connect(db_path)
     try:
         sync_info = None
+        sync_error: str | None = None
         if do_sync:
             http_client = http or PublicHttp()
-            sync_info = _uu.sync_yahoo_prices(
-                conn,
-                http_client,
-                index_codes=("NDX", "SOX"),
-                etfs=("SPY", "QQQ"),
-                active_only=True,
-            )
+            try:
+                sync_info = _uu.sync_yahoo_prices(
+                    conn,
+                    http_client,
+                    index_codes=("NDX", "SOX"),
+                    etfs=("SPY", "QQQ"),
+                    active_only=True,
+                )
+            except (OSError, PublicDataError) as e:  # 連線中斷、逾時等；已寫入的代號保留，缺的由閘門擋住
+                conn.rollback()
+                sync_error = f"{type(e).__name__}: {e}"[:200]
+                log(f"[美股雙引擎紙上追蹤] Yahoo 同步中斷（{sync_error}），改以本機現有資料檢查是否到齊")
 
         existing = (
             json.loads(ledger_path.read_text(encoding="utf-8"))
             if ledger_path.exists()
             else None
         )
-        step_res = step_us_dual_engine_ledger(conn, existing, as_of_date=as_of_date)
+        wait_info = None
+        step_as_of = as_of_date
+        if do_sync:
+            wait_info = resolve_data_wait(
+                conn, existing, ledger_path, as_of_date=as_of_date, today=today or dt.date.today(), log=log
+            )
+        if wait_info is not None:
+            syms = wait_info["symbols"]
+            log(
+                f"[美股雙引擎紙上追蹤] 資料未到齊，{wait_info['blocked_date']} 起先不記帳：{len(syms)} 檔前一交易日有報價、當日缺報價"
+                f"（{'、'.join(syms[:8])}{'…' if len(syms) > 8 else ''}）；第 {len(wait_info['run_days'])}/{MAX_DATA_WAIT_RUNS} 個排程日等待"
+                + ("，本次 Yahoo 同步遇到限流" if (sync_info or {}).get("rate_limited") else "")
+                + "，下一次排程補跑"
+            )
+            if existing is None:
+                return {
+                    "ok": True,
+                    "initialized": False,
+                    "idempotent_noop": True,
+                    "days_advanced": 0,
+                    "sync": {k: v for k, v in (sync_info or {}).items() if k != "synced"} if sync_info else None,
+                    "sync_error": sync_error,
+                    "data_wait": wait_info,
+                    "summary": summarize_us_ledger(None),
+                    "disclaimer": DISCLAIMER,
+                }
+            step_as_of = wait_info["safe_as_of"] or str(existing.get("last_date") or "")
+        step_res = step_us_dual_engine_ledger(conn, existing, as_of_date=step_as_of)
         if not step_res.get("ok"):
             log(f"[美股雙引擎紙上追蹤] 暫停：{step_res.get('reason')}")
             return {
                 "ok": False,
                 "reason": step_res.get("reason"),
                 "sync": sync_info,
+                "sync_error": sync_error,
+                "data_wait": wait_info,
                 "disclaimer": DISCLAIMER,
             }
 
         updated = step_res["ledger"]
         if not step_res.get("idempotent_noop"):
-            ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            ledger_path.write_text(
-                json.dumps(updated, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            _write_text_atomic(ledger_path, json.dumps(updated, ensure_ascii=False, indent=2))
 
         summary = summarize_us_ledger(updated)
         tr_map = summary["tracks"] or {}
@@ -940,6 +1107,8 @@ def run_us_daily(
             "idempotent_noop": bool(step_res.get("idempotent_noop")),
             "days_advanced": step_res.get("days_advanced", 0),
             "sync": {k: v for k, v in (sync_info or {}).items() if k != "synced"} if sync_info else None,
+            "sync_error": sync_error,
+            "data_wait": wait_info,
             "summary": summary,
             "disclaimer": DISCLAIMER,
         }
@@ -996,6 +1165,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.status:
         existing = json.loads(ledger_p.read_text(encoding="utf-8")) if ledger_p.exists() else None
         summary = summarize_us_ledger(existing)
+        wait_p = data_wait_path(ledger_p)
+        if wait_p.exists():
+            try:
+                summary["data_wait"] = json.loads(wait_p.read_text(encoding="utf-8"))
+            except ValueError:
+                summary["data_wait"] = {"error": "等待紀錄檔無法解析"}
         if want_json:
             print(json.dumps(summary, ensure_ascii=False, indent=2))
         else:
@@ -1015,7 +1190,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_text_summary(res["summary"])
     else:
         print(DISCLAIMER)
-    return 0 if res.get("ok") else 1
+    return 0 if res.get("ok") and not res.get("sync_error") else 1
 
 
 if __name__ == "__main__":
