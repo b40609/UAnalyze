@@ -1583,20 +1583,21 @@ function opsProblems(st, nowMs) {
     const label = j.label || job, last = j.last, run = j.running;
     const started = run ? opsMs(run.started_at) : null;
     const maxMin = typeof j.max_minutes === 'number' ? j.max_minutes : 180;
-    let kind = '', text = null;
+    let kind = '', text = null, at = '';
     if (started !== null && nowMs - started > maxMin * 60000) {
-      kind = 'stuck'; text = `${label}：${opsWhen(run.started_at)} 開始後一直沒有結束紀錄`;
+      kind = 'stuck'; at = run.started_at; text = `${label}：${opsWhen(at)} 開始後一直沒有結束紀錄`;
     } else if (last && last.aborted) {
-      kind = 'aborted'; text = `${label}：${opsWhen(last.started_at)} 開始的那一輪沒有跑完（沒有結束紀錄）`;
+      kind = 'aborted'; at = last.started_at; text = `${label}：${opsWhen(at)} 開始的那一輪沒有跑完（沒有結束紀錄）`;
     } else if (last && last.exit !== 0 && last.exit != null) {
-      kind = 'failed'; text = `${label}：${opsWhen(last.started_at)} 那一輪結束碼 ${last.exit}` + (last.detail ? `（${last.detail}）` : '');
-    } else if (!run && last && typeof j.expect_hours === 'number' && j.expect_hours > 0) {
+      const detail = String(last.detail || '').trim();
+      kind = 'failed'; at = last.started_at; text = `${label}：${opsWhen(at)} 那一輪結束碼 ${last.exit}` + (detail ? `（${detail}）` : '');
+    } else if (started === null && last && typeof j.expect_hours === 'number' && j.expect_hours > 0) {
       const ref = opsMs(last.finished_at) ?? opsMs(last.started_at);
       if (ref !== null && nowMs - ref > j.expect_hours * 3600000) {
         kind = 'stale'; text = `${label}：已經 ${Math.floor((nowMs - ref) / 86400000)} 天沒有跑（上次 ${opsWhen(last.finished_at || last.started_at)}）`;
       }
     }
-    if (text) out.push({job, kind, text, log: j.log || '', started_at: (run || last || {}).started_at || ''});
+    if (text) out.push({job, kind, text, log: j.log || '', started_at: at || ''});  // started_at：出問題的那一輪，不是正在跑的這一輪
   }
   return out;
 }

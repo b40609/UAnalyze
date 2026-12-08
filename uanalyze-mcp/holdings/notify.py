@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import hashlib
+import http.client
 
 from . import ops_status
 from .build import OUT
@@ -42,6 +43,9 @@ RESEARCH_SYNC_STATE = PRIVATE / "data" / "research_sync_state.json"
 FRESHNESS_STATE_PATH = PRIVATE / "data" / "freshness_state.json"
 EXIT_NO_CHANNEL = 3  # 有訊息要推但沒有設定推播管道
 MAX_OPS_REPORTED = 100  # notify_state.json 裡保留的「已補報」簽章筆數上限
+MAX_CATCHUP_LINES = 8  # 一次補報最多逐筆列幾輪；更早的合成一行（斷網好幾天後恢復時不洗版）
+MAX_CATCHUP_TEXT = 200  # 單筆補報文字長度上限
+TELEGRAM_CHUNK_CHARS = 3500  # Telegram 單則訊息上限 4,096 字元；留餘裕，超過就拆成多則依序送
 
 _QUIET_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*[-–~]\s*(\d{1,2}):(\d{2})$")
 _DATE_HDR_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
@@ -461,6 +465,38 @@ def send_telegram(text: str, token: str, chat_id: str, opener=None) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def split_for_telegram(text: str, limit: int = TELEGRAM_CHUNK_CHARS) -> list[str]:
+    """把訊息拆成每則不超過 limit 字元的幾段，盡量在換行處切；單行就超過時硬切。"""
+    parts: list[str] = []
+    cur = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if cur and len(cur) + 1 + len(line) > limit:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur.strip():
+        parts.append(cur)
+    return parts
+
+
+def catchup_lines(catchup: list[dict[str, Any]]) -> list[str]:
+    """補報要列出的文字：最近 MAX_CATCHUP_LINES 輪逐筆列，更早的合成一行。"""
+    shown = catchup[-MAX_CATCHUP_LINES:]
+    older = len(catchup) - len(shown)
+    lines = [f"補報｜另有 {older} 輪更早的排程失敗沒有逐筆列出（看本機儀表板的排程異常提示）"] if older > 0 else []
+    for c in shown:
+        t = str(c["text"])
+        lines.append(t if len(t) <= MAX_CATCHUP_TEXT else t[: MAX_CATCHUP_TEXT - 1] + "…")
+    return lines
+
+
 def _read_json_optional(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
@@ -509,8 +545,9 @@ def main(argv=None) -> int:
     prev_state = _read_json_optional(state_p)
     has_own_alerts = bool(ops_alerts)
     ops_doc = ops_status.load(Path(a.ops_status)) if a.ops_catchup else None
-    catchup = ops_status.unreported(ops_doc, (prev_state or {}).get("ops_reported")) if a.ops_catchup else []
-    ops_alerts += [c["text"] for c in catchup]
+    catchup = (ops_status.unreported(ops_doc, (prev_state or {}).get("ops_reported"), self_job=a.ops_self)
+               if a.ops_catchup else [])
+    ops_alerts += catchup_lines(catchup)
 
     data = _read_json_optional(Path(a.data))
     research = _read_json_optional(Path(a.research))
@@ -585,16 +622,16 @@ def main(argv=None) -> int:
         )
         return EXIT_NO_CHANNEL
     try:
-        res = send_telegram(msg, token, chat_id)
-    except (urllib.error.URLError, OSError, ValueError) as e:
+        # 太長就拆成多則依序送；全部送達才算成功（中途失敗下次整批重送，寧可重複不可漏報）
+        ok = all(bool(send_telegram(part, token, chat_id).get("ok")) for part in split_for_telegram(msg))
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         # 斷網或對方沒回應：不寫任何狀態，下次連得上時由 --ops-catchup 補報
         print(f"Telegram 推播送不出去（{type(e).__name__}: {e}）；排程異常會在下次連得上時補報", file=sys.stderr)
         return 1
-    ok = bool(res.get("ok"))
     print(f"Telegram 推播完成：ok={ok}")
-    # 送達才記「已報」：補報的每一輪，加上呼叫端這一輪（它的異常就是這次帶進來的 --ops-alert）
+    # 送達才記「已報」：補報的每一輪，加上呼叫端這一輪（它的異常就是這次帶進來的 --ops-alert，或這次送出的合規攔截告警）
     sent_sigs = [c["sig"] for c in catchup] if ok else []
-    if ok and has_own_alerts and a.ops_self:
+    if ok and (has_own_alerts or compliance_blocked) and a.ops_self:
         self_sig = ops_status.running_sig(ops_doc, a.ops_self)
         if self_sig:
             sent_sigs.append(self_sig)

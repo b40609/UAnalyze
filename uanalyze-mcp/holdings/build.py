@@ -113,7 +113,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     store = store or Store()
     today = today or dt.date.today()
     weights_only = holdings is not None
-    local_page = out.is_relative_to(OUT)  # 本機儀表板（含子組合頁）才帶排程健康狀態；測試與對外分享用的輸出不帶
+    local_page = out.resolve().is_relative_to(OUT.resolve())  # 本機儀表板（含子組合頁）才帶排程健康狀態；測試與對外分享用的輸出不帶
     if with_cards is None:
         with_cards = local_page
     if weights_only:
