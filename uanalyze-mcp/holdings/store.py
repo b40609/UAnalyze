@@ -99,6 +99,35 @@ RENAME = {"foreign": "foreign_net"}
 # 等鎖秒數：Python 預設 5 秒。2026-11-28 22:30 夜間回補在申報日寫入時，因另一支程式正長時間讀同一個 market.db，
 # 等滿 5 秒仍拿不到寫入鎖，直接拋出 `database is locked` 中止。排程與研究批次都可以多等，拉長到 60 秒。
 SQLITE_BUSY_TIMEOUT_S = 60.0
+# 第一次把既有資料庫轉成 WAL 需要短暫獨佔；有人正在用就先不轉、下次開檔再試，不讓每次開檔都為了轉換等滿 60 秒。
+WAL_SWITCH_WAIT_MS = 2000
+# 離線測試用：關閉連線時不把 WAL 併回主檔。run_tests.py 會設這個環境變數，
+# 測試只是「開正式資料庫來讀」時就不會動到主檔的修改時間；測試真的寫入則會留在 -wal 裡被抓到。
+NO_CKPT_ON_CLOSE_ENV = "UANALYZE_SQLITE_NO_CKPT_ON_CLOSE"
+
+
+def enable_wal(db: sqlite3.Connection) -> str:
+    """把檔案資料庫的日誌模式切到 WAL，回傳切換後的模式（`wal`、`delete`、`memory`…）。
+
+    根因（2026-12-07 22:30 全歷史回補 exit 2）：預設的 rollback journal 模式下，寫入方 commit 要拿獨佔鎖，
+    只要有任何連線還讀著沒放（長時間回測、沒讀完的游標），就得等；等滿 60 秒直接 `database is locked`。
+    WAL 模式下讀取方不擋寫入方、寫入方也不擋讀取方，這一類等待整個消失。模式寫在資料庫檔頭，轉一次永久有效。
+    切換失敗（有人正在用、唯讀媒體）不算錯：維持原模式照常運作，下次開檔再試。
+
+    什麼時候切：新建的資料庫一開始就是 WAL；既有的資料庫在「第一次真的要寫入」時才切（見 `Store.upsert`）。
+    只是開來讀的行程（MCP 查詢、回測、離線測試讀正式資料庫）不會去改資料庫檔頭。
+    """
+    try:
+        mode = str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        if mode not in ("wal", "memory"):
+            db.execute(f"PRAGMA busy_timeout = {WAL_SWITCH_WAIT_MS}")
+            try:
+                mode = str(db.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
+            finally:
+                db.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_S * 1000)}")
+        return mode
+    except sqlite3.Error:
+        return "unknown"
 
 
 class Store:
@@ -109,15 +138,24 @@ class Store:
             uri = f"file:{self.path.resolve().as_posix()}?mode=ro"
             self.db = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_S)
             self.db.row_factory = sqlite3.Row
+            self._wal_pending = False
             self._mq_has_ohl = self._detect_mq_ohl()
             return
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), timeout=SQLITE_BUSY_TIMEOUT_S)
         self.db.row_factory = sqlite3.Row
+        is_file = str(path) != ":memory:"
+        if is_file and os.environ.get(NO_CKPT_ON_CLOSE_ENV) == "1" and hasattr(self.db, "setconfig"):
+            self.db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         existing_tables = {
             r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        # 新建的資料庫直接用 WAL；既有的留到第一次寫入再切（_wal_pending）
+        self._wal_pending = is_file
+        if is_file and not existing_tables:
+            enable_wal(self.db)
+            self._wal_pending = False
         created_any = False
         for t, cols in SCHEMA.items():
             if t not in existing_tables:
@@ -162,7 +200,15 @@ class Store:
         except sqlite3.Error:
             return False
 
+    def _before_write(self) -> None:
+        """既有資料庫第一次要寫入時才切 WAL（切換不能在交易中進行；失敗就維持原模式，下一個寫入行程再試）。"""
+        if self._wal_pending:
+            self._wal_pending = False
+            if not self.db.in_transaction:
+                enable_wal(self.db)
+
     def upsert(self, table: str, rows: list[dict], codes: set[str] | None = None) -> int:
+        self._before_write()
         cols = [c.split()[0] for c in SCHEMA[table].split(",")]
         cols = [c.strip() for c in cols]
         if table == "market_quotes":
@@ -196,6 +242,7 @@ class Store:
     def mark(self, kind: str, market: str, date: str, rows: int, fetched_at: str | None = None):
         """fetched_at 預設為現在時間；呼叫端注入 today 做時間比較時要一併傳入，兩邊才用同一個時鐘。"""
         import datetime as dt
+        self._before_write()
         self.db.execute("INSERT OR REPLACE INTO fetch_log VALUES (?,?,?,?,?)",
                         (kind, market, date, rows, fetched_at or dt.datetime.now().isoformat(timespec="seconds")))
         self.db.commit()
