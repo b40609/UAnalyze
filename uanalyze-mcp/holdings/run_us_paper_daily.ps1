@@ -11,7 +11,12 @@ $log = Join-Path $repo 'private\data\us_paper_track.log'
 New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
 Set-Location (Join-Path $repo 'uanalyze-mcp')
 "=== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-File -Append -Encoding utf8 $log
+try { . (Join-Path $PSScriptRoot 'ops_status.ps1') } catch { function Update-OpsStatus { } }
+Update-OpsStatus -Repo $repo -Job 'run_us_paper_daily' -Phase start -Label '美股紙上模擬追蹤' -LogName 'us_paper_track.log' -MaxMinutes 60 -ExpectHours 100
 python -X utf8 -m holdings.us_paper_runner 2>&1 | Out-File -Append -Encoding utf8 $log
 $code = $LASTEXITCODE
 "us_paper_runner exit $code" | Out-File -Append -Encoding utf8 $log
+$opsDetail = ''
+if ($code -ne 0) { $opsDetail = "us_paper_runner exit $code" }
+Update-OpsStatus -Repo $repo -Job 'run_us_paper_daily' -Phase finish -ExitCode $code -Detail $opsDetail
 exit $code

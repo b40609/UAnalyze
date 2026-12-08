@@ -12,7 +12,12 @@ $log = Join-Path $repo 'private\data\tdcc_weekly.log'
 New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
 Set-Location (Join-Path $repo 'uanalyze-mcp')
 "=== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-File -Append -Encoding utf8 $log
+try { . (Join-Path $PSScriptRoot 'ops_status.ps1') } catch { function Update-OpsStatus { } }
+Update-OpsStatus -Repo $repo -Job 'run_tdcc_weekly' -Phase start -Label 'TDCC 每週歸檔' -LogName 'tdcc_weekly.log' -MaxMinutes 60 -ExpectHours 200
 python -X utf8 -m holdings.tdcc_archive 2>&1 | Out-File -Append -Encoding utf8 $log
 $code = $LASTEXITCODE
 "tdcc_archive exit $code" | Out-File -Append -Encoding utf8 $log
+$opsDetail = ''
+if ($code -ne 0) { $opsDetail = "tdcc_archive exit $code" }
+Update-OpsStatus -Repo $repo -Job 'run_tdcc_weekly' -Phase finish -ExitCode $code -Detail $opsDetail
 exit $code

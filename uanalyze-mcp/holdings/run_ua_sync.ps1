@@ -23,6 +23,8 @@ $log = Join-Path $repo 'private\data\ua_sync.log'
 New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
 Set-Location (Join-Path $repo 'uanalyze-mcp')
 "=== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [TablesOnly=$TablesOnly]" | Out-File -Append -Encoding utf8 $log
+try { . (Join-Path $PSScriptRoot 'ops_status.ps1') } catch { function Update-OpsStatus { } }
+Update-OpsStatus -Repo $repo -Job 'run_ua_sync' -Phase start -Label '優分析低頻同步' -LogName 'ua_sync.log' -MaxMinutes 90 -ExpectHours 100
 if ($TablesOnly) {
     python -X utf8 -m holdings.ua_sync --tables-only 2>&1 | Out-File -Append -Encoding utf8 $log
 } else {
@@ -30,4 +32,7 @@ if ($TablesOnly) {
 }
 $uaCode = $LASTEXITCODE
 "ua_sync exit $uaCode" | Out-File -Append -Encoding utf8 $log
+$opsDetail = ''
+if ($uaCode -ne 0) { $opsDetail = "ua_sync exit $uaCode" }
+Update-OpsStatus -Repo $repo -Job 'run_ua_sync' -Phase finish -ExitCode $uaCode -Detail $opsDetail
 exit $uaCode

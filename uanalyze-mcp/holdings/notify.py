@@ -19,6 +19,7 @@ import os
 import re
 import ssl
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -26,6 +27,7 @@ from typing import Any
 
 import hashlib
 
+from . import ops_status
 from .build import OUT
 from .debate import assert_clean_debate
 from .portfolio import PRIVATE
@@ -39,6 +41,7 @@ STATE_PATH = OUT / "notify_state.json"
 RESEARCH_SYNC_STATE = PRIVATE / "data" / "research_sync_state.json"
 FRESHNESS_STATE_PATH = PRIVATE / "data" / "freshness_state.json"
 EXIT_NO_CHANNEL = 3  # 有訊息要推但沒有設定推播管道
+MAX_OPS_REPORTED = 100  # notify_state.json 裡保留的「已補報」簽章筆數上限
 
 _QUIET_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*[-–~]\s*(\d{1,2}):(\d{2})$")
 _DATE_HDR_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
@@ -468,6 +471,18 @@ def _read_json_optional(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _carry_ops_reported(state: dict[str, Any], prev_state: dict[str, Any] | None,
+                        new_sigs: list[str] | None = None, now: _dt.datetime | None = None) -> dict[str, Any]:
+    """把「已補報過的排程失敗」簽章帶進要寫回的狀態（任何一條寫狀態檔的路徑都不能把它洗掉）。"""
+    reported = dict((prev_state or {}).get("ops_reported") or {}) if isinstance((prev_state or {}).get("ops_reported"), dict) else {}
+    stamp = (now or _dt.datetime.now()).isoformat(timespec="seconds")
+    for sig in new_sigs or []:
+        reported[sig] = stamp
+    if reported:
+        state["ops_reported"] = dict(list(reported.items())[-MAX_OPS_REPORTED:])
+    return state
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="盤後異常變化 Telegram 推播（整合持股變化與 5.0 研究訊號）")
     ap.add_argument("--data", default=str(OUT / "data.json"), help="持股儀表板 data.json 路徑（選用）")
@@ -483,8 +498,19 @@ def main(argv=None) -> int:
     ap.add_argument("--ops-alert", action="append", default=[], metavar="TEXT",
                     help="排程異常說明（可重複）；有帶就一定會組出訊息，給 run_daily.ps1 回報失敗步驟")
     ap.add_argument("--ops-only", action="store_true", help="只推排程異常，不讀持股與研究訊號（build 失敗時避免重送舊變化）")
+    ap.add_argument("--ops-catchup", action="store_true",
+                    help="補報：讀排程健康狀態檔，把之前失敗或中斷、還沒成功推過的排程一併推出（斷網當天沒送到的隔天補上）")
+    ap.add_argument("--ops-status", default=str(ops_status.STATUS_PATH), help="排程健康狀態檔路徑（搭配 --ops-catchup）")
+    ap.add_argument("--ops-self", default="", metavar="JOB",
+                    help="呼叫這次推播的排程名稱：它這一輪的異常已用 --ops-alert 帶入，送達後記成已報，隔天不重複補報")
     a = ap.parse_args(argv)
     ops_alerts = [str(x).strip() for x in (a.ops_alert or []) if str(x).strip()]
+    state_p = Path(a.state)
+    prev_state = _read_json_optional(state_p)
+    has_own_alerts = bool(ops_alerts)
+    ops_doc = ops_status.load(Path(a.ops_status)) if a.ops_catchup else None
+    catchup = ops_status.unreported(ops_doc, (prev_state or {}).get("ops_reported")) if a.ops_catchup else []
+    ops_alerts += [c["text"] for c in catchup]
 
     data = _read_json_optional(Path(a.data))
     research = _read_json_optional(Path(a.research))
@@ -496,8 +522,6 @@ def main(argv=None) -> int:
         print(f"找不到 {a.data} 與 {a.research}，略過推播")
         return 0
 
-    state_p = Path(a.state)
-    prev_state = _read_json_optional(state_p)
     _, cur_state = extract_research_signals(
         research, prev_state, sync_state=sync_state, freshness_state=freshness_state
     )
@@ -530,6 +554,7 @@ def main(argv=None) -> int:
             merged_idle = dict(cur_state)
             if isinstance((prev_state or {}).get("sent_fingerprints"), dict):
                 merged_idle["sent_fingerprints"] = dict(prev_state["sent_fingerprints"])
+            _carry_ops_reported(merged_idle, prev_state)
             if prev_state != merged_idle:
                 state_p.parent.mkdir(parents=True, exist_ok=True)
                 state_p.write_text(json.dumps(merged_idle, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -559,9 +584,25 @@ def main(argv=None) -> int:
             file=sys.stderr,
         )
         return EXIT_NO_CHANNEL
-    res = send_telegram(msg, token, chat_id)
+    try:
+        res = send_telegram(msg, token, chat_id)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        # 斷網或對方沒回應：不寫任何狀態，下次連得上時由 --ops-catchup 補報
+        print(f"Telegram 推播送不出去（{type(e).__name__}: {e}）；排程異常會在下次連得上時補報", file=sys.stderr)
+        return 1
     ok = bool(res.get("ok"))
     print(f"Telegram 推播完成：ok={ok}")
+    # 送達才記「已報」：補報的每一輪，加上呼叫端這一輪（它的異常就是這次帶進來的 --ops-alert）
+    sent_sigs = [c["sig"] for c in catchup] if ok else []
+    if ok and has_own_alerts and a.ops_self:
+        self_sig = ops_status.running_sig(ops_doc, a.ops_self)
+        if self_sig:
+            sent_sigs.append(self_sig)
+    if ok and sent_sigs and (a.ops_only or compliance_blocked):
+        # 這兩種情況不更新研究基準狀態，只補記已報簽章
+        only_ops = _carry_ops_reported(dict(prev_state or {}), prev_state, sent_sigs, now)
+        state_p.parent.mkdir(parents=True, exist_ok=True)
+        state_p.write_text(json.dumps(only_ops, ensure_ascii=False, indent=2), encoding="utf-8")
     if ok and not a.ops_only and not compliance_blocked:
         # 若當日 research 檔缺席導致 cur_state 為空，以 prev_state 為底只更新 sent_fingerprints，絕不洗掉既有基準
         merged_state = dict(cur_state) if cur_state else dict(prev_state or {})
@@ -569,6 +610,7 @@ def main(argv=None) -> int:
         sent_fps[fp] = now.isoformat(timespec="seconds")
         # 僅保留最近 50 筆指紋避免狀態檔膨脹
         merged_state["sent_fingerprints"] = dict(list(sent_fps.items())[-50:])
+        _carry_ops_reported(merged_state, prev_state, sent_sigs, now)
         state_p.parent.mkdir(parents=True, exist_ok=True)
         state_p.write_text(json.dumps(merged_state, ensure_ascii=False, indent=2), encoding="utf-8")
     return 1 if (compliance_blocked or not ok) else 0
