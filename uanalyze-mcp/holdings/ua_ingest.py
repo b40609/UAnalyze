@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .portfolio import PRIVATE
-from .ua_sync import ANNUAL, QUARTER, SKIP_BODY, UA_DIR, merge_snapshot, parse_consensus
+from .ua_sync import SKIP_BODY, UA_DIR, merge_snapshot, parse_consensus
 from .ua_tables import (
     EXTRAS_DIR,
     MARKET_TABLES_DIR,

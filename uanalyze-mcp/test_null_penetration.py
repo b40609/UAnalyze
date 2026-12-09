@@ -1,6 +1,4 @@
-import os
 import sys
-import json
 import traceback
 from pathlib import Path
 
@@ -67,7 +65,7 @@ def test_null_penetration():
                 print(f"    [STRING FORMAT BUG] 發現破壞性字串格式化: {detected}")
                 findings.append({"module": "Reporter.scorecard", "stock": test_code, "bug": "字串格式化污染", "patterns": detected})
             else:
-                print(f"    [PASS] 評分卡格式化正常 (未發現 None% 污染)")
+                print("    [PASS] 評分卡格式化正常 (未發現 None% 污染)")
                 
             # 檢查評分卡首行
             print("    評分卡第一行:", scorecard.splitlines()[0] if scorecard else "EMPTY")
@@ -84,7 +82,7 @@ def test_null_penetration():
                 print(f"    [STRING FORMAT BUG] 投審會備忘錄發現字串格式化污染: {detected}")
                 findings.append({"module": "Reporter.institutional", "stock": test_code, "bug": "字串格式化污染", "patterns": detected})
             else:
-                print(f"    [PASS] 投審會備忘錄格式化正常")
+                print("    [PASS] 投審會備忘錄格式化正常")
         except Exception as e:
             print(f"    [CRITICAL CRASH] generate_institutional_report({test_code}) 崩潰:")
             traceback.print_exc()

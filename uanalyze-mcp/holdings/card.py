@@ -1610,7 +1610,7 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
             L += ["", f"**DCF 因果檢驗**：{dc['reason']}"]
         sens = c.get("sensitivity")
         if sens:
-            L += ["", f"**二維 DCF 敏感度矩陣（WACC × 第 1～5 年成長率）**", f"- {sens['note']}",
+            L += ["", "**二維 DCF 敏感度矩陣（WACC × 第 1～5 年成長率）**", f"- {sens['note']}",
                   "| WACC \\ 成長率 | " + " | ".join(f"{g}%" for g in sens["growths"]) + " |",
                   "| :--- | " + " | ".join(":---:" for _ in sens["growths"]) + " |"]
             for w, row in zip(sens["waccs"], sens["rows"]):

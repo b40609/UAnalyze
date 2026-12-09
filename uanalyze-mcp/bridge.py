@@ -186,7 +186,7 @@ def handle_request():
                 print("\n".join(L))
 
         elif tool_name == "uanalyze_key_branches":
-            from holdings.metrics import PRICE_DAYS, branch_metrics, price_metrics
+            from holdings.metrics import PRICE_DAYS, branch_metrics
             from holdings.portfolio import PRIVATE
             from holdings.store import Store
             code = str(args.get("stock_code", "")).strip()

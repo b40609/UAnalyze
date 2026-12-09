@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import datetime as dt
 import html as html_lib
 import io
 import json
@@ -49,7 +48,6 @@ from .pdf_export import (
 from .peers import compare_peers, resolve_supply_chain
 from .portfolio import Holding, Lot, PRIVATE, _cb_underlying, _f, latest_holdings_csv, local_portfolios
 from .quality_gate import (
-    FINANCIAL_OR_LEASING_CODES,
     _is_financial_model,
     assert_dossier_quality,
     validate_portfolio_dossier,

@@ -9,8 +9,6 @@ UAnalyze 即時行情源與全台股 API 雙源容災引擎 - 終極實盤驗收
 """
 
 import sys
-import os
-import json
 import time
 from pathlib import Path
 
@@ -77,7 +75,7 @@ def run_acceptance_tests():
 
     # 特別驗證萬潤 6187 的跌停現價 694.0 元
     q_6187 = quotes_result["6187"]
-    print(f"\n★ 萬潤 (6187) 核心現價驗證:")
+    print("\n★ 萬潤 (6187) 核心現價驗證:")
     print(f"   預期市價: 694.0 元, 實測市價: {q_6187['current_price']} 元 -> 一致: {q_6187['current_price'] == 694.0}")
     print(f"   預期跌幅: -9.99%, 實測跌幅: {q_6187['change_pct']}% -> 跌停確立: {q_6187['is_limit_down']}")
     assert q_6187["current_price"] == 694.0, f"萬潤市價非 694.0: {q_6187['current_price']}"

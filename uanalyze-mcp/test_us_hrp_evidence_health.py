@@ -29,7 +29,6 @@ from holdings import portfolio_hrp as hrp_mod
 from holdings import research_lab as rl_mod
 from holdings import share as sh_mod
 from holdings import us_supply_chain as us_mod
-from holdings import workbench as wb_mod
 from holdings.source_tier import TIER_PUBLIC, TIER_UA_DATA
 from holdings.store import Store
 import public_data as pd_mod

@@ -23,7 +23,6 @@ import statistics
 import sys
 from typing import Any
 
-from .card import G2_LOW, GT, R, dcf_value, implied_growth
 from .fundamentals import compute_stock_fundamental_profile
 from .ontology import (
     _implied_growth_fcf_calibrated,
@@ -187,7 +186,7 @@ def what_if_dcf(
         g1_src = "使用者指定拉桿增速"
     elif rv.get("cum_yoy") is not None:
         g1_pct = round(max(-10.0, min(30.0, float(rv["cum_yoy"]))), 1)
-        g1_src = f"預設帶入最新累計營收年增（夾在 -10%～30%）"
+        g1_src = "預設帶入最新累計營收年增（夾在 -10%～30%）"
     else:
         g1_pct = 10.0
         g1_src = "無月營收基準，預設 10% 示範"

@@ -239,7 +239,7 @@ def score_six_pillars(row: dict, store: Store | None = None) -> dict[str, Any]:
                 v_notes.append(f"循環股 PE 在歷史下緣（第 {pe_pos['pct']} 百分位，提防高峰）")
             elif pe_zone == "歷史上緣":
                 v_pos += 1
-                v_notes.append(f"循環股 PE 在歷史上緣（谷底區）")
+                v_notes.append("循環股 PE 在歷史上緣（谷底區）")
             else:
                 v_notes.append(f"PE 近 5 年第 {pe_pos['pct']} 百分位")
         elif cls != "轉機":
