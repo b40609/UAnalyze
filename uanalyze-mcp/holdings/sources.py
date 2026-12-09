@@ -498,19 +498,34 @@ def parse_tpex_capred(raw: bytes, src: str) -> list[dict]:
     return out
 
 
+PER_MONTH_FIELDS = ("日期", "本益比", "股價淨值比", "殖利率(%)")
+
+
 def parse_stock_per_month(raw: bytes, code: str, src: str) -> list[dict]:
-    """個股一個月的每日本益比、股價淨值比、殖利率（TWSE BWIBBU 或 TPEx peQryStock）。"""
+    """個股一個月的每日本益比、股價淨值比、殖利率（TWSE BWIBBU 或 TPEx peQryStock）。
+
+    上櫃一次回兩張表：每日本益比表，加一張「股利所屬年度」對照表（永遠有 1 列）。要用欄位認表：
+    該月沒有資料時（新掛牌股往前補歷史）第一張是空的，不能因此改拿第二張來解析——
+    2026-12-08 每日更新就是這樣在找「日期」欄時中斷的。欄位真的對不上（來源改版）才丟錯誤。
+    """
     j = _json(raw)
     if "tables" in j:
-        t = _tpex_table(raw) or {}
-        f, data = t.get("fields") or [], t.get("data") or []
+        tabs = [t for t in (j.get("tables") or []) if isinstance(t, dict)]
+        t = next((t for t in tabs if all(k in (t.get("fields") or []) for k in PER_MONTH_FIELDS)), None)
+        if t is None:
+            if not any(t.get("data") for t in tabs):
+                return []
+            raise ValueError(f"個股本益比月表欄位契約不相符（{code}）：{[t.get('fields') for t in tabs]}")
+        f, data = t["fields"], t.get("data") or []
     elif j.get("stat") == "OK":
-        f, data = j["fields"], j.get("data") or []
+        f, data = j.get("fields") or [], j.get("data") or []
+        if data and any(k not in f for k in PER_MONTH_FIELDS):
+            raise ValueError(f"個股本益比月表欄位契約不相符（{code}）：{f}")
     else:
         return []
     if not data:
         return []
-    i_d, i_pe, i_pb, i_y = f.index("日期"), f.index("本益比"), f.index("股價淨值比"), f.index("殖利率(%)")
+    i_d, i_pe, i_pb, i_y = (f.index(k) for k in PER_MONTH_FIELDS)
     return [{"code": code, "date": _roc_any(r[i_d]), "pe": num(r[i_pe]), "pb": num(r[i_pb]), "yield": num(r[i_y]),
              "src": src} for r in data]
 

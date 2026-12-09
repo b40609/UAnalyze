@@ -282,7 +282,10 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.update:
         from .update import run
-        run(include_research=not a.skip_research)
+        updated = run(include_research=not a.skip_research)
+        per_errors = (updated or {}).get("per_history_errors") or []
+        if per_errors:  # 河流圖歷史缺幾個月不擋總表，但要讓排程知道來源格式可能變了
+            soft.append(f"本益比歷史有 {len(per_errors)} 個月份解析失敗（第一筆：{per_errors[0]}）")
         if has_holdings_csv():
             if a.with_ua:
                 try:
