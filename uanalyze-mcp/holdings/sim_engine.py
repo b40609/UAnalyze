@@ -48,14 +48,14 @@ from .stat_guard import (
     temporal_holdout_check,
     walk_forward_efficiency,
 )
-from .store import DEFAULT_DB, Store, plausible_adj_factor
+from .store import DEFAULT_DB, Store, db_change_key, plausible_adj_factor
 from .trial_ledger import record_trial, summarize_trials
 
 OUT_DIR = PRIVATE / "dashboard"
 
 # 記憶體寬表快取（供本機互動伺服器連續毫秒級重跑不同參數，執行緒安全、上限 1 份超集合、DB mtime 變動自動失效）
 _PANEL_LOCK = threading.Lock()
-_PANEL_CACHE: dict[tuple[str, float, int, int, int, str, str], MarketPanel] = {}
+_PANEL_CACHE: dict[tuple, MarketPanel] = {}  # 鍵：路徑、資料庫指紋（db_change_key）、載入參數
 _PANEL_DISK_CACHE_VER = "v2_20261207"
 _DISK_CACHE_ARRAYS = (
     "close",
@@ -126,12 +126,10 @@ def _disk_cache_key(
     load_from: str,
     end_iso: str,
 ) -> tuple[Path, str]:
-    st = store.path.stat()
     raw = json.dumps(
         [
             str(store.path.resolve()),
-            int(st.st_size),
-            int(st.st_mtime_ns),
+            *db_change_key(store.path),  # 主檔＋-wal：WAL 模式下新寫入先進 -wal，只看主檔會命中過期快取
             _PANEL_DISK_CACHE_VER,
             int(public_only),
             int(include_ohlc),
@@ -605,7 +603,7 @@ def _find_cached_superset_panel(
     if str(store.path) == ":memory:" or not store.path.exists():
         return None
     db_id = str(store.path.resolve())
-    mt = round(store.path.stat().st_mtime, 2)
+    mt = db_change_key(store.path)
     pub_i = int(public_only)
     req_ohlc = int(include_ohlc)
     req_fund = int(include_fundamentals)
@@ -660,7 +658,7 @@ def load_market_panel(
         if str(store.path) != ":memory:" and store.path.exists():
             cache_key = (
                 str(store.path.resolve()),
-                round(store.path.stat().st_mtime, 2),
+                db_change_key(store.path),
                 int(public_only),
                 int(include_ohlc),
                 int(include_fundamentals),
