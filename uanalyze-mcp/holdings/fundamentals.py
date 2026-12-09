@@ -991,7 +991,7 @@ def _fund_cache_db(store: Store) -> Path | None:
 
     和日頻寬表快取同一個開關：`:memory:` 不快取；離線測試設 UANALYZE_DISABLE_DISK_CACHE=1 關閉。
     這條連線有還沒提交的寫入時也不用快取：快取對應的是磁碟上已提交的內容，和這條連線看到的不一樣。"""
-    if os.environ.get("UANALYZE_DISABLE_DISK_CACHE") == "1" or _FUND_CODE_FP is None:
+    if os.environ.get("UANALYZE_DISABLE_DISK_CACHE") == "1" or _fund_code_fingerprint() is None:
         return None
     try:
         if store.db.in_transaction:

@@ -441,11 +441,13 @@ class TestDiskCache(unittest.TestCase):
             with _CountCompute() as cnt, mock.patch.object(F, "_save_fund_cache") as save:
                 F.compute_market_fundamentals(st)
                 F.compute_market_fundamentals(st)
+            self.assertFalse(F._fund_cache_enabled(st), ":memory: 不快取")
+            self.assertIsNone(F._fund_db_path(st))
         finally:
             st.db.close()
         self.assertEqual(cnt.calls, 2)
         save.assert_not_called()
-        self.assertFalse(F._fund_cache_enabled(st), ":memory: 不快取")
+        self.assertFalse(F._fund_cache_enabled(st), "已經關閉的連線不快取（也不能因此丟例外）")
         gone = Store(self.db, readonly=True)
         try:
             with mock.patch.object(F, "_fund_db_path", return_value=self.td / "not_there.db"):
@@ -453,7 +455,17 @@ class TestDiskCache(unittest.TestCase):
             with mock.patch.object(F, "_fund_db_path", return_value=None):
                 self.assertFalse(F._fund_cache_enabled(gone), "問不到實際開著哪個檔就不快取")
             self.assertTrue(F._fund_cache_enabled(gone))
-            self.assertEqual(F._fund_db_path(gone).resolve(), self.db.resolve())
+            self.assertEqual(F._fund_db_path(gone), self.db.resolve())
+            if os.name == "nt":  # 檔名不分大小寫的系統：同一個檔換一種大小寫寫法開，也要整理成同一個路徑（才會對到同一個快取檔）
+                # 用一般連線開（唯讀連線在 Store 裡已經先整理過路徑）；比字串，因為 Windows 的 Path 相等本來就不分大小寫
+                shouty = Store(str(self.db.resolve()).upper())
+                try:
+                    self.assertNotEqual(str(shouty.path), str(self.db.resolve()))
+                    self.assertEqual(str(F._fund_db_path(shouty)), str(self.db.resolve()))
+                    self.assertEqual(F._fund_cache_file(F._fund_db_path(shouty)).name,
+                                     F._fund_cache_file(F._fund_db_path(gone)).name)
+                finally:
+                    shouty.db.close()
             asked = mock.Mock(path=self.db)
             asked.db.execute.side_effect = sqlite3.OperationalError("disk I/O error")
             self.assertIsNone(F._fund_db_path(asked), "問不到就回 None，不能退回去猜 store.path")
@@ -628,6 +640,9 @@ class TestDiskCache(unittest.TestCase):
                 self.assertEqual(n, 1, "沒有程式指紋時每次都重算")
                 self.assertEqual(_dump(out), _dump(expect))
             self.assertEqual(self._cache_files(), [], "沒有程式指紋時不能存快取（鍵裡會少一個維度）")
+        with mock.patch.object(F, "_fund_code_fingerprint", return_value=None):  # 指紋只有一個出口：換掉函式也一樣停用
+            _, n = self._run()
+            self.assertEqual((n, self._cache_files()), (1, []))
 
     def test_query_failure_on_the_extra_connection_falls_back_to_the_callers(self):
         """審查 R2 阻擋 2：另開的連線開得起來、查到一半才失敗，也要退回呼叫端連線，而且不存快取。"""
