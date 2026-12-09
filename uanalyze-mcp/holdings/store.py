@@ -167,14 +167,17 @@ def enable_wal(db: sqlite3.Connection) -> str:
 
 
 class Store:
-    def __init__(self, path: Path | str = DEFAULT_DB, *, readonly: bool = False):
+    def __init__(self, path: Path | str = DEFAULT_DB, *, readonly: bool = False,
+                 busy_timeout_s: float | None = None):
         self.path = Path(path)
         self.readonly = bool(readonly)
+        # 等鎖上限：預設 60 秒；只想「拿得到就用、拿不到就算了」的呼叫端可以給很短的值。
+        timeout = SQLITE_BUSY_TIMEOUT_S if busy_timeout_s is None else float(busy_timeout_s)
         if self.readonly and str(path) != ":memory:":
             # 路徑要先做 URI 跳脫：資料夾名稱裡的 # 會把後面的 ?mode=ro 整段變成片段（唯讀失效，還會在上層建出空檔），
             # % 會被當成跳脫字元解碼成別的路徑。
             uri = f"file:{quote(self.path.resolve().as_posix(), safe='/:')}?mode=ro"
-            self.db = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_S)
+            self.db = sqlite3.connect(uri, uri=True, timeout=timeout)
             self.db.row_factory = sqlite3.Row
             self._wal_pending = False
             self._wal_retry_at = 0.0
@@ -183,7 +186,7 @@ class Store:
             return
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path), timeout=SQLITE_BUSY_TIMEOUT_S)
+        self.db = sqlite3.connect(str(path), timeout=timeout)
         self.db.row_factory = sqlite3.Row
         is_file = str(path) != ":memory:"
         if is_file and os.environ.get(NO_CKPT_ON_CLOSE_ENV) == "1" and hasattr(self.db, "setconfig"):

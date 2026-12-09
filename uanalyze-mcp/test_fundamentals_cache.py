@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -447,10 +448,15 @@ class TestDiskCache(unittest.TestCase):
         self.assertFalse(F._fund_cache_enabled(st), ":memory: 不快取")
         gone = Store(self.db, readonly=True)
         try:
-            gone.path = self.td / "not_there.db"
-            self.assertFalse(F._fund_cache_enabled(gone), "資料庫檔不在就不快取")
-            gone.path = self.db
+            with mock.patch.object(F, "_fund_db_path", return_value=self.td / "not_there.db"):
+                self.assertFalse(F._fund_cache_enabled(gone), "資料庫檔不在就不快取")
+            with mock.patch.object(F, "_fund_db_path", return_value=None):
+                self.assertFalse(F._fund_cache_enabled(gone), "問不到實際開著哪個檔就不快取")
             self.assertTrue(F._fund_cache_enabled(gone))
+            self.assertEqual(F._fund_db_path(gone).resolve(), self.db.resolve())
+            asked = mock.Mock(path=self.db)
+            asked.db.execute.side_effect = sqlite3.OperationalError("disk I/O error")
+            self.assertIsNone(F._fund_db_path(asked), "問不到就回 None，不能退回去猜 store.path")
         finally:
             gone.db.close()
 
@@ -507,10 +513,10 @@ class TestDiskCache(unittest.TestCase):
             cf.unlink()
         real = F.Store
         for err in (sqlite3.OperationalError("unable to open database file"), PermissionError("denied")):
-            def flaky(path=self.db, *, readonly=False, _err=err):
+            def flaky(path=self.db, *, readonly=False, _err=err, **kw):
                 if readonly:
                     raise _err
-                return real(path, readonly=readonly)
+                return real(path, readonly=readonly, **kw)
 
             st = real(self.db)
             try:
@@ -594,6 +600,134 @@ class TestDiskCache(unittest.TestCase):
                 self.assertIsNotNone(got, f"第 {rnd} 輪：快取檔壞了（{rets}）")
                 self.assertEqual(got[0], payloads[len(got[0])], f"第 {rnd} 輪")
             self.assertEqual([p.name for p in cp.parent.iterdir() if p.name.endswith(".tmp")], [], f"第 {rnd} 輪留下暫存檔")
+
+    def test_import_survives_when_the_package_folder_cannot_be_scanned(self):
+        """審查 R2 阻擋 1：載入時掃程式指紋失敗（某支檔被鎖、剛好被刪）不能讓 import 失敗；這個行程改成不用快取。"""
+        probe = (
+            "import sys; from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "real = Path.stat\n"
+            "def stat(p, *a, **kw):\n"
+            "    if p.name == 'update.py':\n"
+            "        raise PermissionError('locked by scanner')\n"
+            "    return real(p, *a, **kw)\n"
+            "Path.stat = stat\n"
+            "from holdings import fundamentals as F\n"
+            "Path.stat = real\n"
+            "print('fp', F._FUND_CODE_FP)\n"
+        )
+        proc = subprocess.run([sys.executable, "-X", "utf8", "-c", probe, str(MCP_DIR)],
+                              capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "fp None"), proc.stderr[-400:])
+        expect, _ = self._run()
+        for cf in self._cache_files():
+            cf.unlink()
+        with mock.patch.object(F, "_FUND_CODE_FP", None):
+            for _ in range(2):
+                out, n = self._run()
+                self.assertEqual(n, 1, "沒有程式指紋時每次都重算")
+                self.assertEqual(_dump(out), _dump(expect))
+            self.assertEqual(self._cache_files(), [], "沒有程式指紋時不能存快取（鍵裡會少一個維度）")
+
+    def test_query_failure_on_the_extra_connection_falls_back_to_the_callers(self):
+        """審查 R2 阻擋 2：另開的連線開得起來、查到一半才失敗，也要退回呼叫端連線，而且不存快取。"""
+        expect, _ = self._run()
+        for cf in self._cache_files():
+            cf.unlink()
+        real = F._compute_public_market_fundamentals
+        seen: list[bool] = []
+
+        def flaky(store):
+            seen.append(store.readonly)
+            if store.readonly:
+                raise sqlite3.OperationalError("database is locked")
+            return real(store)
+
+        st = Store(self.db)  # 呼叫端是一般連線，另開的那條是唯讀，用這個分辨
+        try:
+            with mock.patch.object(F, "_compute_public_market_fundamentals", flaky):
+                out = F.compute_market_fundamentals(st)
+        finally:
+            st.db.close()
+        self.assertEqual(seen, [True, False])
+        self.assertEqual(_dump(out), _dump(expect))
+        self.assertEqual(self._cache_files(), [])
+
+    def test_extra_connection_does_not_stall_a_reader_and_a_waiting_writer(self):
+        """審查 R2 阻擋 2 的原始重現（不用 mock）：舊式日誌模式下，呼叫端握著沒讀完的游標、另一邊有寫入在等提交。
+
+        另開的連線排不進去；它若照預設等 60 秒，讀的人等它、寫的人等讀的人，三方一起卡到逾時。"""
+        con = sqlite3.connect(str(self.db))
+        try:
+            self.assertEqual(con.execute("PRAGMA journal_mode=delete").fetchone()[0], "delete")
+        finally:
+            con.close()
+        with mock.patch.dict(os.environ, {"UANALYZE_DISABLE_DISK_CACHE": "1"}):
+            expect, _ = self._run()
+        reader = Store(self.db, readonly=True)
+        cur = reader.db.execute("SELECT code FROM revenue")
+        self.assertIsNotNone(cur.fetchone())
+        started, wres = threading.Event(), {}
+
+        def writer():
+            w = sqlite3.connect(str(self.db), timeout=20.0)
+            try:
+                w.execute("BEGIN IMMEDIATE")
+                w.execute("UPDATE names SET name = name || '改'")  # 內容要真的變，提交時才需要等讀鎖
+                started.set()
+                w.commit()  # 要等讀的人放掉讀鎖
+                wres.update(ok=True, done_at=time.perf_counter())
+            except sqlite3.Error as e:
+                wres.update(ok=False, err=repr(e))
+            finally:
+                w.close()
+
+        wt = threading.Thread(target=writer)
+        wt.start()
+        try:
+            self.assertTrue(started.wait(10))
+            time.sleep(0.3)  # 讓寫入方進到「等讀鎖放掉」的狀態，新的讀取從這時起排不進去
+            t0 = time.perf_counter()
+            out = F.compute_market_fundamentals(reader)
+            t_end = time.perf_counter()
+            took = t_end - t0
+        finally:
+            cur.close()
+            reader.db.close()
+            wt.join(30)
+        self.assertEqual(_dump(out), _dump(expect), "呼叫端握著讀鎖，看到的是寫入前的內容")
+        self.assertLess(took, 8.0, "不能為了另開連線等到鎖逾時")
+        self.assertEqual(wres.get("ok"), True, wres)
+        self.assertGreater(wres["done_at"], t_end, "這題要成立，寫入方必須真的被讀的人擋到算完之後")
+        self.assertEqual(self._cache_files(), [], "沒用新連線算的結果不存快取")
+
+    def test_relative_path_store_after_the_process_changes_directory(self):
+        """審查 R2 阻擋 2：用相對路徑開檔後行程換了工作目錄，快取、指紋與另開的連線都要跟著「實際開著的那個檔」。"""
+        expect, _ = self._run()
+        a, b = self.td / "dir_a", self.td / "dir_b"
+        a.mkdir()
+        b.mkdir()
+        shutil.copyfile(self.db, a / "market.db")
+        sqlite3.connect(str(b / "market.db")).close()  # 另一個資料夾裡同名的空資料庫
+        home = os.getcwd()
+        try:
+            os.chdir(a)
+            st = Store("market.db")
+            try:
+                os.chdir(b)
+                calls = []
+                for _ in range(2):
+                    with _CountCompute() as cnt:
+                        out = F.compute_market_fundamentals(st)
+                    self.assertEqual(_dump(out), _dump(expect))
+                    calls.append(cnt.calls)
+            finally:
+                st.db.close()
+        finally:
+            os.chdir(home)
+        self.assertEqual(calls, [1, 0])
+        self.assertEqual(len(list((a / F.FUND_CACHE_DIRNAME).iterdir())), 1, "快取放在實際那個資料庫旁邊")
+        self.assertFalse((b / F.FUND_CACHE_DIRNAME).exists(), "不能對另一個資料夾的同名檔建快取")
 
 
 class TestRecentQuoteDatesProperty(unittest.TestCase):

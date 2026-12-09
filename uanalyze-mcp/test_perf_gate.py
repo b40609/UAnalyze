@@ -4,7 +4,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import io
+import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -98,6 +101,26 @@ class TestGateOnSyntheticDb(unittest.TestCase):
 
         with mock.patch.object(G.subprocess, "run", fake_run), self.assertRaises(RuntimeError):
             G.measure(self.db)
+
+    def test_measuring_does_not_merge_a_pending_wal_into_the_main_file(self):
+        """PR #5 審查 R1／R2 非阻擋：端到端那一段的 bridge.py 開的是一般連線，量測不能因此把 -wal 併回、改寫主檔。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            shutil.copyfile(self.db, db)
+            wal = db.with_name("market.db-wal")
+            con = sqlite3.connect(str(db))
+            try:
+                self.assertEqual(con.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                con.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)  # 關閉時不併回：留下有內容的 -wal
+                con.execute("UPDATE names SET name = name || '改'")  # 內容要真的變：寫回一模一樣的值 SQLite 不會動到頁面
+                con.commit()
+            finally:
+                con.close()
+            self.assertGreater(wal.stat().st_size, 0, "這題要成立，量測前必須真的有未併回的 -wal")
+            before = (hashlib.sha256(db.read_bytes()).hexdigest(), wal.stat().st_size)
+            m = G.measure(db)
+            self.assertEqual(m["universe"], 500.0)
+            self.assertEqual((hashlib.sha256(db.read_bytes()).hexdigest(), wal.stat().st_size), before)
 
 
 if __name__ == "__main__":
