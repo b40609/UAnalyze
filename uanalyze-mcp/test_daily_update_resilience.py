@@ -516,6 +516,22 @@ class TestBadResponsesDoNotStayInThePermanentCache(unittest.TestCase):
                 with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "locked")):
                     self.assertFalse(http.invalidate(url), "兩個檔都刪不掉")
                 self.assertTrue(http.fetch(url, ttl=None)[1]["from_cache"], "刪不掉時快取照舊可用")
+                real_unlink = Path.unlink
+                for locked_idx, label in ((0, "先刪的那個檔被鎖"), (1, "後刪的那個檔被鎖")):
+                    http.fetch(url, ttl=None)
+                    self.assertEqual(len(list(Path(td).iterdir())), 2, label)
+                    tried: list[Path] = []
+
+                    def unlink(p, *a, _i=locked_idx, _tried=tried, **kw):
+                        _tried.append(p)
+                        if len(_tried) - 1 == _i:
+                            raise PermissionError(13, "locked")
+                        return real_unlink(p, *a, **kw)
+
+                    with mock.patch.object(Path, "unlink", unlink):
+                        self.assertTrue(http.invalidate(url), f"{label}：另一個刪掉了就算清掉")
+                    self.assertEqual((len(tried), len(list(Path(td).iterdir()))), (2, 1), label)
+                    self.assertFalse(http.fetch(url, ttl=None)[1]["from_cache"], f"{label}：剩一個檔不能再當成快取")
                 self.assertTrue(http.invalidate(url))
                 self.assertEqual(list(Path(td).iterdir()), [])
 
