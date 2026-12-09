@@ -937,26 +937,35 @@ FUND_CACHE_VER = "v1_20261209"
 FUND_CACHE_DIRNAME = ".fund_cache"
 # 最近幾個報價交易日就夠算「近 60 日最新收盤」與「20 日報酬」
 RECENT_QUOTE_DAYS = 60
+_PKG_DIR = Path(__file__).resolve().parent
 _FUND_CODE_FP: str | None = None
 
 
 def _fund_code_fingerprint() -> str:
-    """會影響寬表內容的程式檔指紋（本檔＋ontology.py 的內容雜湊）；程式一改，舊快取自動作廢。"""
+    """程式指紋：holdings/ 底下每一支 .py 的檔名、大小與修改時間。任何一支變了，舊快取就作廢。
+
+    寬表內容除了本檔，還取決於 ontology.py（商業模式分類、反推成長率）與 peers.py（供應鏈成員表決定分類）。
+    與其列一份「目前知道的相依檔」清單、哪天漏列就回傳舊算法的結果，不如整個套件都看：
+    多作廢幾次只是多重算一次，漏作廢才是錯。只查檔案資訊不讀內容，68 個檔約 2 毫秒。"""
     global _FUND_CODE_FP
     if _FUND_CODE_FP is None:
         h = hashlib.sha256()
-        here = Path(__file__).resolve().parent
-        for name in ("fundamentals.py", "ontology.py"):
-            h.update((here / name).read_bytes())
+        for p in sorted(_PKG_DIR.glob("*.py")):
+            st = p.stat()
+            h.update(f"{p.name}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
         _FUND_CODE_FP = h.hexdigest()[:20]
     return _FUND_CODE_FP
 
 
 def _fund_cache_enabled(store: Store) -> bool:
-    """和日頻寬表快取同一個開關：`:memory:` 不快取；離線測試設 UANALYZE_DISABLE_DISK_CACHE=1 關閉。"""
+    """和日頻寬表快取同一個開關：`:memory:` 不快取；離線測試設 UANALYZE_DISABLE_DISK_CACHE=1 關閉。
+
+    這條連線有還沒提交的寫入時也不用快取：快取對應的是磁碟上已提交的內容，和這條連線看到的不一樣。"""
     if os.environ.get("UANALYZE_DISABLE_DISK_CACHE") == "1":
         return False
-    return str(store.path) != ":memory:" and store.path.exists()
+    if str(store.path) == ":memory:" or not store.path.exists():
+        return False
+    return not store.db.in_transaction
 
 
 def _fund_cache_file(store: Store) -> Path:
@@ -1048,15 +1057,22 @@ def compute_market_fundamentals(
             cache_path = key = None
     if cached is not None:
         universe, meta = cached
-    else:
+    elif cache_path is None or key is None:
         universe, meta = _compute_public_market_fundamentals(store)
-        if cache_path is not None and key is not None:
-            try:
-                unchanged = _fund_cache_key(store) == key  # 計算期間資料庫有寫入就不存（多條查詢不在同一個快照）
-            except OSError:
-                unchanged = False
-            if unchanged:
-                _save_fund_cache(cache_path, key, universe, meta)
+    else:
+        # 要存成快取的結果一律用新開的唯讀連線算：呼叫端的連線可能還停在較早的讀取快照
+        # （例如有沒讀完的游標），拿它算出來的舊資料會被存到「現在」的指紋底下。
+        fresh = Store(store.path, readonly=True)
+        try:
+            universe, meta = _compute_public_market_fundamentals(fresh)
+        finally:
+            fresh.db.close()
+        try:
+            unchanged = _fund_cache_key(store) == key  # 計算期間資料庫有寫入就不存（多條查詢不在同一個快照）
+        except OSError:
+            unchanged = False
+        if unchanged:
+            _save_fund_cache(cache_path, key, universe, meta)
 
     if include_ua_tables:
         for rec in universe:

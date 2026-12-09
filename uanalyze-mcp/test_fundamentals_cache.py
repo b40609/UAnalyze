@@ -214,6 +214,7 @@ class TestDiskCache(unittest.TestCase):
 
     def test_code_or_format_change_invalidates_cache(self):
         self._run()
+        self.assertEqual(len(F._fund_code_fingerprint()), 20)
         for attr, val in (("_FUND_CODE_FP", "0" * 20), ("FUND_CACHE_VER", "v0_test")):
             with mock.patch.object(F, attr, val):
                 _, n = self._run()
@@ -223,17 +224,105 @@ class TestDiskCache(unittest.TestCase):
             _, n = self._run()
             self.assertEqual(n, 0)
 
-    def test_code_fingerprint_covers_both_source_files(self):
-        """程式指紋真的是讀 fundamentals.py 與 ontology.py 的內容算的（任一檔內容不同，指紋就不同）。"""
-        with mock.patch.object(F, "_FUND_CODE_FP", None):
-            base = F._fund_code_fingerprint()
-        real_read = Path.read_bytes
-        for name in ("fundamentals.py", "ontology.py"):
-            def fake(self, _name=name):
-                data = real_read(self)
-                return data + b"\n# changed" if self.name == _name else data
-            with mock.patch.object(F, "_FUND_CODE_FP", None), mock.patch.object(Path, "read_bytes", fake):
-                self.assertNotEqual(F._fund_code_fingerprint(), base, name)
+    def test_code_fingerprint_covers_every_module_in_the_package(self):
+        """程式指紋看整個 holdings/ 的 .py：任何一支被改（大小或時間變了）、新增、刪除，指紋都要變。"""
+        for name in ("fundamentals.py", "ontology.py", "peers.py"):  # 寬表內容實際用到的三支都在被看的資料夾裡
+            self.assertTrue((F._PKG_DIR / name).is_file(), name)
+        pkg = self.td / "pkg"
+        pkg.mkdir()
+        for name in ("a.py", "b.py", "notes.txt"):
+            (pkg / name).write_text("x = 1\n", encoding="utf-8")
+
+        def fp() -> str:
+            with mock.patch.object(F, "_FUND_CODE_FP", None), mock.patch.object(F, "_PKG_DIR", pkg):
+                return F._fund_code_fingerprint()
+
+        seen = [fp()]
+        self.assertEqual(fp(), seen[0], "沒有任何改動，指紋不能變")
+        (pkg / "notes.txt").write_text("不是程式", encoding="utf-8")
+        self.assertEqual(fp(), seen[0], "不是 .py 的檔不算")
+        def grow_keeping_mtime():
+            keep = (pkg / "b.py").stat().st_mtime_ns
+            (pkg / "b.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+            os.utime(pkg / "b.py", ns=(keep, keep))
+
+        steps = {
+            "b.py 內容變長但時間不變": grow_keeping_mtime,
+            "b.py 改名成 d.py（大小與時間都不變）": lambda: (pkg / "b.py").rename(pkg / "d.py"),
+            "a.py 大小不變只有時間變": lambda: os.utime(pkg / "a.py", ns=(1, (pkg / "a.py").stat().st_mtime_ns + 10**9)),
+            "新增 c.py": lambda: (pkg / "c.py").write_text("", encoding="utf-8"),
+            "刪掉 a.py": lambda: (pkg / "a.py").unlink(),
+        }
+        for label, do in steps.items():
+            do()
+            now = fp()
+            self.assertNotIn(now, seen, label)
+            seen.append(now)
+
+    def test_supply_chain_table_in_peers_changes_the_classification(self):
+        """記錄一個不明顯的相依：商業模式分類會查 peers.SUPPLY_CHAINS（寬表的 business_model_id 由它決定），
+        所以程式指紋不能只看 fundamentals.py 與 ontology.py。"""
+        from holdings import ontology, peers
+
+        def classify_all() -> dict[str, str]:
+            with mock.patch.object(ontology, "_SUPPLY_CHAIN_CODE_CACHE", None):
+                codes = sorted(ontology._get_supply_chain_code_map())
+                return {c: ontology.classify_business_model(c, "其他")["id"] for c in codes}
+
+        with_chains = classify_all()
+        self.assertTrue(with_chains, "供應鏈表是空的，這題驗不到東西")
+        with mock.patch.object(peers, "SUPPLY_CHAINS", {}), mock.patch.object(ontology, "_SUPPLY_CHAIN_CODE_CACHE", None):
+            without = {c: ontology.classify_business_model(c, "其他")["id"] for c in with_chains}
+        moved = [c for c in with_chains if with_chains[c] != without[c]]
+        self.assertTrue(moved, "拿掉供應鏈表後沒有任何一檔的分類改變：相依不存在了，可以把這題與說明一起更新")
+
+    def test_uncommitted_writes_bypass_the_cache(self):
+        """呼叫端連線有還沒提交的寫入：它看到的和磁碟上不同，不能讀快取、也不能把結果存成快取。"""
+        (u0, _), _ = self._run()  # 快取已暖
+        base_pe = next(x for x in u0 if x["code"] == "2330")["pe"]
+        (cf,) = self._cache_files()
+        before = cf.read_bytes()
+        st = Store(self.db)
+        try:
+            per_date = st.latest_date("per")
+            st.db.execute("UPDATE per SET pe=55.5 WHERE code='2330' AND date=?", (per_date,))
+            self.assertTrue(st.db.in_transaction)
+            with _CountCompute() as cnt:
+                u1, _ = F.compute_market_fundamentals(st)
+            self.assertEqual(cnt.calls, 1, "有未提交寫入時不能讀快取")
+            self.assertEqual(next(x for x in u1 if x["code"] == "2330")["pe"], 55.5, "要看到這條連線自己還沒提交的值")
+            self.assertEqual(cf.read_bytes(), before, "未提交的資料不能寫進快取檔")
+            st.db.rollback()
+            with _CountCompute() as cnt:
+                u2, _ = F.compute_market_fundamentals(st)
+            self.assertEqual((cnt.calls, next(x for x in u2 if x["code"] == "2330")["pe"]), (0, base_pe))
+        finally:
+            st.db.close()
+
+    def test_stale_read_snapshot_of_the_caller_is_not_cached_under_the_current_key(self):
+        """WAL 模式下，呼叫端連線若有沒讀完的游標，會一直停在較早的快照。
+        這時別人提交了新資料：存進快取的必須是新資料，不能把舊快照的內容存到新的指紋底下。"""
+        con = sqlite3.connect(str(self.db))
+        try:
+            self.assertEqual(con.execute("PRAGMA journal_mode = wal").fetchone()[0], "wal")
+            reader = Store(self.db, readonly=True)
+            try:
+                cur = reader.db.execute("SELECT code FROM revenue")  # 讀一列就停：這條連線的快照被釘住
+                self.assertIsNotNone(cur.fetchone())
+                per_date = con.execute("SELECT MAX(date) FROM per").fetchone()[0]
+                con.execute("UPDATE per SET pe=66.6 WHERE code='2330' AND date=?", (per_date,))
+                con.commit()
+                pinned = reader.db.execute("SELECT pe FROM per WHERE code='2330' AND date=?", (per_date,)).fetchone()[0]
+                self.assertNotEqual(pinned, 66.6, "這題要成立，呼叫端連線必須真的還看著舊快照")
+                u1, _ = F.compute_market_fundamentals(reader)
+                self.assertEqual(next(x for x in u1 if x["code"] == "2330")["pe"], 66.6)
+                self.assertIsNotNone(cur.fetchone())
+            finally:
+                reader.db.close()
+            (u2, _), n = self._run()
+            self.assertEqual((n, next(x for x in u2 if x["code"] == "2330")["pe"]), (0, 66.6), "快取裡存的是舊快照")
+        finally:
+            con.close()
 
     def test_corrupt_or_foreign_cache_file_falls_back_to_recompute(self):
         fresh, _ = self._run()
