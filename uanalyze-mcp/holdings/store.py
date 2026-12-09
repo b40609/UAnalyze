@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 # crash_adj 還原係數的合理範圍（讀取端共用）：除權息、減資約 0.05～20；官方分割表到 50（00631L 22 拆 1、00685L 24 拆 1）。
@@ -104,6 +105,24 @@ WAL_SWITCH_WAIT_MS = 2000
 # 離線測試用：關閉連線時不把 WAL 併回主檔。run_tests.py 會設這個環境變數，
 # 測試只是「開正式資料庫來讀」時就不會動到主檔的修改時間；測試真的寫入則會留在 -wal 裡被抓到。
 NO_CKPT_ON_CLOSE_ENV = "UANALYZE_SQLITE_NO_CKPT_ON_CLOSE"
+# 切換沒成功（有人正在讀）時，隔這麼久才再試，免得長時間寫入的排程每一筆都為了切換多等 2 秒。
+WAL_RETRY_EVERY_S = 15.0
+# -wal 併回主檔後留在磁碟上的大小上限；沒設的話長時間讀取期間長大的 -wal 不會縮回去。
+WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def db_change_key(path) -> tuple[int, int, int, int]:
+    """資料庫「內容有沒有變」的指紋：主檔與 `-wal` 各自的大小與修改時間。拿來當快取鍵。
+
+    WAL 模式下新寫入先進 `-wal`，主檔要等併回（checkpoint）才變；只看主檔會把過期的快取當成新的。"""
+    p = Path(path)
+    st = p.stat()
+    try:
+        w = p.with_name(p.name + "-wal").stat()
+        wal = (int(w.st_size), int(w.st_mtime_ns))
+    except OSError:
+        wal = (0, 0)
+    return (int(st.st_size), int(st.st_mtime_ns), *wal)
 
 
 def enable_wal(db: sqlite3.Connection) -> str:
@@ -120,11 +139,12 @@ def enable_wal(db: sqlite3.Connection) -> str:
     try:
         mode = str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         if mode not in ("wal", "memory"):
+            waited = int(db.execute("PRAGMA busy_timeout").fetchone()[0])
             db.execute(f"PRAGMA busy_timeout = {WAL_SWITCH_WAIT_MS}")
             try:
                 mode = str(db.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
             finally:
-                db.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_S * 1000)}")
+                db.execute(f"PRAGMA busy_timeout = {waited}")  # 還原成這條連線原本的等鎖時間
         return mode
     except sqlite3.Error:
         return "unknown"
@@ -139,6 +159,8 @@ class Store:
             self.db = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_S)
             self.db.row_factory = sqlite3.Row
             self._wal_pending = False
+            self._wal_retry_at = 0.0
+            self._wal_retry_after_commit = False
             self._mq_has_ohl = self._detect_mq_ohl()
             return
         if str(path) != ":memory:":
@@ -151,11 +173,14 @@ class Store:
         existing_tables = {
             r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        # 新建的資料庫直接用 WAL；既有的留到第一次寫入再切（_wal_pending）
+        if is_file:
+            self.db.execute(f"PRAGMA journal_size_limit = {WAL_SIZE_LIMIT_BYTES}")  # 只影響這條連線，不改資料庫檔
+        # 新建的資料庫直接用 WAL；既有的留到第一次寫入再切（_wal_pending，切成功才清掉）
         self._wal_pending = is_file
+        self._wal_retry_at = 0.0
+        self._wal_retry_after_commit = False
         if is_file and not existing_tables:
-            enable_wal(self.db)
-            self._wal_pending = False
+            self._wal_pending = enable_wal(self.db) != "wal"
         created_any = False
         for t, cols in SCHEMA.items():
             if t not in existing_tables:
@@ -200,15 +225,25 @@ class Store:
         except sqlite3.Error:
             return False
 
-    def _before_write(self) -> None:
-        """既有資料庫第一次要寫入時才切 WAL（切換不能在交易中進行；失敗就維持原模式，下一個寫入行程再試）。"""
-        if self._wal_pending:
+    def _try_wal(self, *, after_commit: bool = False) -> None:
+        """既有資料庫要寫入時才切 WAL，切成功才算數（`upsert`、`mark` 寫入前與提交後各呼叫一次）。
+
+        - 切換不能在交易中進行，交易中就先跳過，等提交後那一次。
+        - 寫入前沒切成（有人正在讀）：這筆寫入提交後馬上再試一次——能提交代表剛剛沒有人擋著，通常就會成功。
+        - 提交後還是沒切成：隔 WAL_RETRY_EVERY_S 再試，不讓長時間寫入的排程每一筆都多等。
+        """
+        if not self._wal_pending or self.db.in_transaction:
+            return
+        if time.monotonic() < self._wal_retry_at and not (after_commit and self._wal_retry_after_commit):
+            return
+        self._wal_retry_after_commit = not after_commit
+        if enable_wal(self.db) in ("wal", "memory"):
             self._wal_pending = False
-            if not self.db.in_transaction:
-                enable_wal(self.db)
+        else:
+            self._wal_retry_at = time.monotonic() + WAL_RETRY_EVERY_S
 
     def upsert(self, table: str, rows: list[dict], codes: set[str] | None = None) -> int:
-        self._before_write()
+        self._try_wal()
         cols = [c.split()[0] for c in SCHEMA[table].split(",")]
         cols = [c.strip() for c in cols]
         if table == "market_quotes":
@@ -233,6 +268,7 @@ class Store:
             self.db.execute(sql, [r.get(c) for c in cols])
             n += 1
         self.db.commit()
+        self._try_wal(after_commit=True)
         return n
 
     def fetched(self, kind: str, market: str, date: str) -> bool:
@@ -242,10 +278,11 @@ class Store:
     def mark(self, kind: str, market: str, date: str, rows: int, fetched_at: str | None = None):
         """fetched_at 預設為現在時間；呼叫端注入 today 做時間比較時要一併傳入，兩邊才用同一個時鐘。"""
         import datetime as dt
-        self._before_write()
+        self._try_wal()
         self.db.execute("INSERT OR REPLACE INTO fetch_log VALUES (?,?,?,?,?)",
                         (kind, market, date, rows, fetched_at or dt.datetime.now().isoformat(timespec="seconds")))
         self.db.commit()
+        self._try_wal(after_commit=True)
 
     def series(self, table: str, code: str, limit: int = 400) -> list[dict]:
         rows = self.db.execute(f"SELECT * FROM {table} WHERE code=? ORDER BY date DESC LIMIT ?", (code, limit))

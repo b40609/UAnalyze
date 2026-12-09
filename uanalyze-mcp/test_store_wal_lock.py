@@ -7,15 +7,19 @@
 涵蓋：
 1. 重現：舊模式下「有人讀著不放」時寫入方 commit 必定 `database is locked`；寫到一半時讀取方也讀不到。
 2. 修正：`Store` 第一次寫入把既有資料庫切到 WAL；同一個情境寫入成功，讀取方讀到一致的資料。
-3. 邊界：只讀不會改資料庫檔頭；切換當下有人在用就先不切、照常寫入；新建資料庫直接是 WAL；唯讀連線照常可用。
-4. 測試守門：開正式資料庫來讀不會動到主檔；真的寫入一定被抓到（`run_tests._private_changes`）。
+3. 邊界：只讀不會改資料庫檔頭；切換當下有人在用就先不切、照常寫入，提交後與冷卻時間到再試，切成功才算數；
+   新建資料庫直接是 WAL；唯讀連線照常可用。
+4. 快取鍵：只有 -wal 變、主檔沒變時，指紋與寬表快取都要看得出資料變了。
+5. 測試守門：開正式資料庫來讀不會動到主檔；真的寫入、或還沒併回的 -wal 內容不見了，一定被抓到（`run_tests._private_changes`）。
 """
 from __future__ import annotations
 
+import datetime as dt
 import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -171,20 +175,118 @@ class TestWalFix(unittest.TestCase):
             self.assertEqual(_mode(db), "delete")
             self.assertEqual((db.stat().st_size, db.stat().st_mtime_ns, db.read_bytes()), before)
 
-    def test_conversion_blocked_by_active_reader_is_skipped_quickly_and_retried_next_time(self):
+    def test_switch_blocked_by_reader_gives_up_quickly_and_restores_the_lock_wait(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "market.db"
             _make_legacy_db(db)
             reader, cur = _hold_read(db)
+            raw = sqlite3.connect(str(db), timeout=7.5)  # 一條等鎖時間和 Store 不一樣的連線
+            try:
+                with mock.patch.object(store_mod, "WAL_SWITCH_WAIT_MS", 200):
+                    t0 = time.monotonic()
+                    self.assertEqual(store_mod.enable_wal(raw), "unknown", "有人讀著時切換要快速放棄，不能卡住")
+                    self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertEqual(raw.execute("PRAGMA busy_timeout").fetchone()[0], 7500, "切換失敗後等鎖時間要還原成原本的")
+                _release(reader, cur)
+                self.assertEqual(store_mod.enable_wal(raw), "wal")
+                self.assertEqual(raw.execute("PRAGMA busy_timeout").fetchone()[0], 7500, "切換成功後等鎖時間也要還原")
+            finally:
+                raw.close()
+
+    def test_long_lived_writer_converts_right_after_the_blocking_reader_leaves(self):
+        """審查 R1 第 3 項：排程用同一個 Store 連續寫幾百次。第一次寫入時剛好有人在讀、切換沒成功，
+        不能就此放棄：這筆寫入一提交（代表讀取方已經放手）就要再試一次並切成功。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            _make_legacy_db(db)
+            with mock.patch.object(store_mod, "WAL_SWITCH_WAIT_MS", 150), mock.patch.object(store_mod, "SQLITE_BUSY_TIMEOUT_S", 20.0):
+                st = Store(db)
+                reading = threading.Event()
+
+                def brief_reader():  # 讀取方 0.8 秒後才放手：比切換願意等的 0.15 秒久（連線要在同一條執行緒開與關）
+                    conn, cur = _hold_read(db)
+                    reading.set()
+                    time.sleep(0.8)
+                    _release(conn, cur)
+
+                t = threading.Thread(target=brief_reader)
+                t.start()
+                try:
+                    self.assertTrue(reading.wait(10))
+                    st.upsert("names", [{"code": "8001", "market": "sii", "name": "第一筆"}])  # 寫入前切換失敗 → 等讀取方 → 提交 → 再試
+                finally:
+                    t.join()
+                self.assertFalse(st._wal_pending, "提交後那一次要切成功")
+                self.assertEqual(_mode(db), "wal")
+                reader2, cur2 = _hold_read(db)  # 之後再有人長時間讀，寫入不再被擋
+                try:
+                    t0 = time.monotonic()
+                    st.upsert("names", [{"code": "8002", "market": "sii", "name": "第二筆"}])
+                    self.assertLess(time.monotonic() - t0, 5.0)
+                finally:
+                    _release(reader2, cur2)
+                    st.db.close()
+
+    def test_failed_switch_is_retried_later_but_not_on_every_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            _make_legacy_db(db)
             st = Store(db)
-            with mock.patch.object(store_mod, "WAL_SWITCH_WAIT_MS", 200):
-                t0 = time.monotonic()
-                self.assertEqual(store_mod.enable_wal(st.db), "unknown", "有人讀著時切換要快速放棄，不能卡住")
-                self.assertLess(time.monotonic() - t0, 2.0)
-            _release(reader, cur)
-            st.upsert("names", [{"code": "9999", "market": "sii", "name": "讀取方放手後照常寫入"}])
-            st.db.close()
-            self.assertEqual(_mode(db), "wal", "讀取方放手後，下一次寫入就切換成功")
+            calls: list[float] = []
+
+            def cannot_switch(_db):
+                calls.append(time.monotonic())
+                return "unknown"
+
+            try:
+                with mock.patch.object(store_mod, "enable_wal", side_effect=cannot_switch):
+                    st.upsert("names", [{"code": "8001", "market": "sii", "name": "一"}])
+                    self.assertEqual(len(calls), 2, "寫入前試一次，提交後再試一次")
+                    for i in range(5):
+                        st.upsert("names", [{"code": f"81{i:02d}", "market": "sii", "name": "多筆"}])
+                        st.mark("probe", "sii", f"2026-12-0{i + 1}", 1)
+                    self.assertEqual(len(calls), 2, "還在冷卻時間內，不能每一筆都再試（每試一次最多多等 2 秒）")
+                    self.assertTrue(st._wal_pending)
+                    st._wal_retry_at = 0.0  # 冷卻時間到
+                    st.upsert("names", [{"code": "8200", "market": "sii", "name": "冷卻後"}])
+                    self.assertEqual(len(calls), 4)
+                st._wal_retry_at = 0.0
+                st.mark("probe", "sii", "2026-12-09", 1)  # mark 也會帶動切換
+                self.assertFalse(st._wal_pending)
+                self.assertEqual(_mode(db), "wal")
+            finally:
+                st.db.close()
+
+    def test_first_write_inside_a_transaction_converts_after_it_commits(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            _make_legacy_db(db)
+            st = Store(db)
+            try:
+                st.db.execute("INSERT OR REPLACE INTO names VALUES ('7001', 'sii', '呼叫端自己先開了交易')")
+                self.assertTrue(st.db.in_transaction)
+                st.upsert("names", [{"code": "7002", "market": "sii", "name": "同一筆交易"}])
+                self.assertFalse(st._wal_pending, "交易中不能切，但提交後要補切")
+                self.assertEqual(_mode(db), "wal")
+                self.assertEqual(st.db.execute("SELECT COUNT(*) FROM names WHERE code IN ('7001','7002')").fetchone()[0], 2)
+            finally:
+                st.db.close()
+
+    def test_wal_file_is_trimmed_after_checkpoint(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            with mock.patch.object(store_mod, "WAL_SIZE_LIMIT_BYTES", 32 * 1024):
+                st = Store(db)
+            try:
+                self.assertEqual(st.db.execute("PRAGMA journal_size_limit").fetchone()[0], 32 * 1024)
+                st.upsert("names", [{"code": f"{i:05d}", "market": "sii", "name": "撐大預寫日誌" * 20} for i in range(4000)])
+                wal = db.with_name("market.db-wal")
+                self.assertGreater(wal.stat().st_size, 32 * 1024)
+                st.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                st.upsert("names", [{"code": "99999", "market": "sii", "name": "併回後的第一筆"}])
+                self.assertLessEqual(wal.stat().st_size, 32 * 1024, "併回主檔後 -wal 不能一直維持撐大後的大小")
+            finally:
+                st.db.close()
 
     def test_new_database_starts_in_wal_and_memory_db_is_untouched(self):
         with tempfile.TemporaryDirectory() as td:
@@ -212,6 +314,80 @@ class TestWalFix(unittest.TestCase):
             chk = Store(db, readonly=True)
             self.assertEqual(chk.db.execute("SELECT high FROM market_quotes").fetchone()[0], 2)
             chk.db.close()
+
+
+class TestCacheKeySeesWalWrites(unittest.TestCase):
+    """審查 R1 第 1 項：WAL 模式下新寫入先進 -wal，主檔不變。拿主檔的大小與時間當快取鍵會一直命中過期資料。"""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {store_mod.NO_CKPT_ON_CLOSE_ENV: "0"}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_change_key_moves_when_only_the_wal_changed(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            st = Store(db)
+            st.upsert("names", [{"code": "2330", "market": "sii", "name": "台積電"}])
+            st.db.close()
+            self.assertEqual(store_mod.db_change_key(db)[2:], (0, 0), "沒有 -wal 時後兩格是 0")
+            reader = Store(db, readonly=True)  # 有人開著，寫入方關閉時就不會把 -wal 併回主檔
+            writer = Store(db)
+            try:
+                keys = [store_mod.db_change_key(db)]
+                main_before = (db.stat().st_size, db.stat().st_mtime_ns)
+                for i in range(3):  # 寫入方連線一直開著、連寫三筆：每一筆都要讓指紋改變
+                    time.sleep(0.02)
+                    writer.upsert("names", [{"code": f"900{i}", "market": "sii", "name": "新"}])
+                    keys.append(store_mod.db_change_key(db))
+                self.assertEqual((db.stat().st_size, db.stat().st_mtime_ns), main_before, "這題要成立，主檔必須真的沒變")
+                self.assertEqual(len(set(keys)), 4, keys)
+                # 併回主檔後 -wal 從頭覆寫、大小可能不變：仍然要看得出變化
+                writer.db.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()
+                after_ckpt = store_mod.db_change_key(db)
+                time.sleep(0.02)
+                writer.upsert("names", [{"code": "9100", "market": "sii", "name": "併回後"}])
+                self.assertNotEqual(store_mod.db_change_key(db), after_ckpt)
+            finally:
+                writer.db.close()
+                reader.db.close()
+
+    def test_market_panel_cache_is_not_stale_after_a_wal_only_write(self):
+        from holdings import sim_engine as sim_mod
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"UANALYZE_DISABLE_DISK_CACHE": "0"}, clear=False):
+            db = Path(td) / "market.db"
+            days, d = [], dt.date(2025, 1, 2)
+            while len(days) < 25:
+                if d.weekday() < 5:
+                    days.append(d.isoformat())
+                d += dt.timedelta(days=1)
+            st = Store(db)
+            st.upsert("names", [{"code": "0050", "market": "sii", "name": "台灣50"}, {"code": "2330", "market": "sii", "name": "台積電"}])
+            st.upsert("market_quotes", [{"code": c, "date": iso, "market": "sii", "open": 100.0 + i, "high": 101.0 + i, "low": 99.0 + i,
+                                         "close": 100.0 + i, "volume": 5000.0, "src": "t"} for i, iso in enumerate(days) for c in ("0050", "2330")])
+            st.db.close()
+            ro = Store(db, readonly=True)
+            try:
+                first = sim_mod.load_market_panel(ro, start_date=days[0], use_cache=True, disk_cache=True)
+                self.assertEqual(first.dates[-1], days[-1])
+                main_before = (db.stat().st_size, db.stat().st_mtime_ns)
+                time.sleep(0.05)
+                w = Store(db)
+                w.upsert("market_quotes", [{"code": c, "date": "2025-02-10", "market": "sii", "open": 200.0, "high": 201.0, "low": 199.0,
+                                            "close": 200.0, "volume": 9000.0, "src": "t"} for c in ("0050", "2330")])
+                w.db.close()
+                self.assertEqual((db.stat().st_size, db.stat().st_mtime_ns), main_before, "這題要成立，新資料必須只在 -wal 裡")
+                self.assertEqual(sim_mod.load_market_panel(ro, start_date=days[0], use_cache=True, disk_cache=True).dates[-1],
+                                 "2025-02-10", "記憶體快取不能回舊資料")
+                with sim_mod._PANEL_LOCK:
+                    sim_mod._PANEL_CACHE.clear()
+                self.assertEqual(sim_mod.load_market_panel(ro, start_date=days[0], use_cache=True, disk_cache=True).dates[-1],
+                                 "2025-02-10", "磁碟快取不能回舊資料")
+            finally:
+                ro.db.close()
+                with sim_mod._PANEL_LOCK:
+                    sim_mod._PANEL_CACHE.clear()
 
 
 def _snapshot(folder: Path) -> dict[str, tuple[int, int]]:
@@ -276,12 +452,38 @@ class TestOfflineTestGuardUnderWal(unittest.TestCase):
                 st.db.close()
             self.assertEqual(run_tests._private_changes(before, _snapshot(td)), ["market.db-wal"])
 
+    def test_losing_unmerged_wal_content_is_flagged(self):
+        """審查 R1 第 2 項：用真的資料庫走一遍——-wal 被清空或刪掉後查詢少了一筆，守門必須報出來。"""
+        with tempfile.TemporaryDirectory() as tds:
+            td = Path(tds)
+            db = self._wal_db_with_pending_frames(td)
+            wal = td / "market.db-wal"
+
+            def count() -> int:
+                c = Store(db, readonly=True)
+                try:
+                    return c.db.execute("SELECT COUNT(*) FROM names").fetchone()[0]
+                finally:
+                    c.db.close()
+
+            self.assertEqual(count(), 2)
+            before = _snapshot(td)
+            wal.write_bytes(b"")
+            self.assertEqual(count(), 1, "這題要成立，清空 -wal 必須真的讓資料少一筆")
+            self.assertIn("market.db-wal", run_tests._private_changes(before, _snapshot(td)))
+            wal.unlink()
+            self.assertIn("market.db-wal", run_tests._private_changes(before, _snapshot(td)))
+
     def test_rules_for_sidecar_files(self):
         f = run_tests._private_changes
         self.assertEqual(f({"a.db": (10, 1)}, {"a.db": (10, 1), "a.db-shm": (32768, 5), "a.db-wal": (0, 5)}), [],
                          "開檔產生的空 -wal 與 -shm 不算寫入")
-        self.assertEqual(f({"a.db": (10, 1), "a.db-wal": (100, 1), "a.db-shm": (32768, 1)}, {"a.db": (10, 1)}), [],
-                         "附屬檔被清掉本身不算；若真的併回主檔，主檔會變、另外被抓到")
+        self.assertEqual(f({"a.db": (10, 1), "a.db-wal": (0, 1), "a.db-shm": (32768, 1)}, {"a.db": (10, 1)}), [],
+                         "空的 -wal 與 -shm 被清掉不算")
+        self.assertEqual(f({"a.db": (10, 1), "a.db-wal": (100, 1), "a.db-shm": (32768, 1)}, {"a.db": (10, 1)}), ["a.db-wal"],
+                         "原本有內容的 -wal 被刪掉：還沒併回主檔的正式資料不見了，一定要抓到")
+        self.assertEqual(f({"a.db": (10, 1), "a.db-wal": (100, 1)}, {"a.db": (10, 1), "a.db-wal": (0, 2)}), ["a.db-wal"],
+                         "原本有內容的 -wal 被清空也一樣")
         self.assertEqual(f({"a.db": (10, 1), "a.db-wal": (100, 1)}, {"a.db": (10, 1), "a.db-wal": (200, 2)}), ["a.db-wal"])
         self.assertEqual(f({"a.db": (10, 1)}, {"a.db": (10, 2)}), ["a.db"])
         self.assertEqual(f({"x.json": (1, 1)}, {}), ["x.json"], "一般檔案被刪掉要算")

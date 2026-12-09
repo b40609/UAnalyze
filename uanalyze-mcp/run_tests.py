@@ -115,7 +115,8 @@ def _private_changes(before: dict[str, tuple[int, int]], after: dict[str, tuple[
     """兩份快照之間「算數的」變動。SQLite WAL 模式的附屬檔另外處理，避免「只是開來讀」被當成寫入：
 
     - `-shm`（共享記憶體索引）：任何連線開檔都會動到它，不含資料，一律不看。
-    - `-wal`（預寫日誌）：只讀不會讓它變大。空的（0 位元組）新檔或被刪掉都不算；有內容而且和之前不同才算寫入。
+    - `-wal`（預寫日誌）：只讀不會改它的內容。前後都是「沒有或空的（0 位元組）」才不算；
+      其餘一律算：變大或被改寫是寫入；原本有內容卻被刪掉或清空，是還沒併回主檔的正式資料不見了。
     - 主檔與其他所有檔案：大小或修改時間不同就算。測試行程已設 UANALYZE_SQLITE_NO_CKPT_ON_CLOSE=1，
       關閉連線時不會把既有的 -wal 併回主檔，所以主檔在只讀時不會變。
     """
@@ -123,7 +124,7 @@ def _private_changes(before: dict[str, tuple[int, int]], after: dict[str, tuple[
     for k in sorted(set(before) | set(after)):
         if before.get(k) == after.get(k) or k.endswith("-shm"):
             continue
-        if k.endswith("-wal") and (k not in after or after[k][0] == 0):
+        if k.endswith("-wal") and before.get(k, (0, 0))[0] == 0 and after.get(k, (0, 0))[0] == 0:
             continue
         changed.append(k)
     return changed
