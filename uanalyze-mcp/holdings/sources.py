@@ -507,27 +507,38 @@ def parse_stock_per_month(raw: bytes, code: str, src: str) -> list[dict]:
     上櫃一次回兩張表：每日本益比表，加一張「股利所屬年度」對照表（永遠有 1 列）。要用欄位認表：
     該月沒有資料時（新掛牌股往前補歷史）第一張是空的，不能因此改拿第二張來解析——
     2026-12-08 每日更新就是這樣在找「日期」欄時中斷的。欄位真的對不上（來源改版）才丟錯誤。
+
+    看不懂的回應一律丟 ValueError（不是 JSON 物件、tables 不是「物件的清單」、欄位或資料列對不上），
+    不會丟別種例外，也不會把看不懂當成沒資料。呼叫端（`update.per_history`）只接 ValueError 這一類。
     """
     j = _json(raw)
-    if "tables" in j:
-        tabs = [t for t in (j.get("tables") or []) if isinstance(t, dict)]
-        t = next((t for t in tabs if all(k in (t.get("fields") or []) for k in PER_MONTH_FIELDS)), None)
-        if t is None:
+    if not isinstance(j, dict):
+        raise ValueError(f"個股本益比月表回應不是 JSON 物件（{code}）：{type(j).__name__}")
+    tabs = j.get("tables")
+    if tabs is not None:
+        if not isinstance(tabs, list) or not all(isinstance(t, dict) for t in tabs):
+            raise ValueError(f"個股本益比月表欄位契約不相符（{code}）：tables 不是物件的清單")
+        hits = [t for t in tabs if isinstance(t.get("fields"), list) and all(k in t["fields"] for k in PER_MONTH_FIELDS)]
+        if not hits:
             if not any(t.get("data") for t in tabs):
                 return []
             raise ValueError(f"個股本益比月表欄位契約不相符（{code}）：{[t.get('fields') for t in tabs]}")
+        t = next((t for t in hits if t.get("data")), hits[0])
         f, data = t["fields"], t.get("data") or []
     elif j.get("stat") == "OK":
         f, data = j.get("fields") or [], j.get("data") or []
-        if data and any(k not in f for k in PER_MONTH_FIELDS):
+        if data and (not isinstance(f, list) or any(k not in f for k in PER_MONTH_FIELDS)):
             raise ValueError(f"個股本益比月表欄位契約不相符（{code}）：{f}")
     else:
         return []
     if not data:
         return []
     i_d, i_pe, i_pb, i_y = (f.index(k) for k in PER_MONTH_FIELDS)
-    return [{"code": code, "date": _roc_any(r[i_d]), "pe": num(r[i_pe]), "pb": num(r[i_pb]), "yield": num(r[i_y]),
-             "src": src} for r in data]
+    try:
+        return [{"code": code, "date": _roc_any(r[i_d]), "pe": num(r[i_pe]), "pb": num(r[i_pb]), "yield": num(r[i_y]),
+                 "src": src} for r in data]
+    except (AttributeError, IndexError, KeyError, TypeError) as e:
+        raise ValueError(f"個股本益比月表資料列看不懂（{code}）：{type(e).__name__}: {e}") from e
 
 
 # ── 解析：TDCC 集保股權分散表 ─────────────────────────────────────────
@@ -694,7 +705,14 @@ class MarketSource:
         else:
             url = f"{TPEX}/afterTrading/peQryStock?code={code}&date={slash(month_first)}&response=json"
         raw, _ = self._get(url, d)
-        return parse_stock_per_month(raw, code, url)
+        try:
+            return parse_stock_per_month(raw, code, url)
+        except ValueError:
+            # 看不懂的回應（維護頁、截斷的 JSON、欄位對不上）不能留在快取裡：過去月份是永久快取，
+            # 留著的話來源恢復後這個月也永遠補不回來，而且每天都告警。清掉，下一輪重抓。
+            if hasattr(self.http, "invalidate"):
+                self.http.invalidate(url)
+            raise
 
     def esb(self) -> list[dict]:
         raw, _ = self.http.fetch(TPEX_ESB, ttl=6 * 3600)

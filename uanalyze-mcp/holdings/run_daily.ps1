@@ -2,7 +2,7 @@
 # 手動執行：pwsh -File uanalyze-mcp\holdings\run_daily.ps1
 # 僅供排程使用：這支會連網同步全市場、對外發佈朋友持股頁並推播。只是要看組合診斷請用唯讀入口（見 AGENTS.md 路由表第 8 列）。
 # 結束碼：0 全部成功；10 build 失敗；11 不變量測試失敗；12 新鮮度沒通過；13 發佈失敗（含研究頁匯出失敗）；
-#         14 推播失敗或應推而沒推；15 其他都成功，但分點或優分析同步失敗（build exit 3，總表照常發佈）。
+#         14 推播失敗或應推而沒推；15 其他都成功，但分點、優分析同步或本益比歷史有失敗（build exit 3，總表照常發佈）。
 # 注意：使用 Continue + $LASTEXITCODE 檢查，避免 Windows PowerShell 5.1 下 Python 輸出 stderr warning 時 2>&1 觸發中止。
 $ErrorActionPreference = 'Continue'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -31,11 +31,11 @@ $freshCode = $LASTEXITCODE
 "freshness exit $freshCode" | Out-File -Append -Encoding utf8 $log
 # 2. 若已啟用 auto_publish，自動加密發佈朋友持股頁與（已啟用之）5.0 研究工作檯 research.html
 #    發佈條件：build 成功、不變量測試通過、新鮮度沒有 block。任何一項不成立就不發佈，並把原因寫進 log。
-#    build exit 3 是軟失敗（總表已建好，只有分點或優分析同步失敗）：照常發佈，另外推一則異常。
+#    build exit 3 是軟失敗（總表已建好，只有分點、優分析同步或本益比歷史失敗）：照常發佈，另外推一則異常。
 $buildSoft = ($buildCode -eq 3)
 $buildHard = ($buildCode -ne 0 -and -not $buildSoft)
 $softAlerts = @()
-if ($buildSoft) { $softAlerts += "總表已更新，但分點或優分析同步失敗（build exit 3，詳見 daily.log）" }
+if ($buildSoft) { $softAlerts += "總表已更新，但有步驟失敗：分點、優分析同步或本益比歷史（build exit 3，詳見 daily.log 的 BUILD PARTIAL 那一行）" }
 $blockReasons = @()
 if ($buildHard) { $blockReasons += "build exit $buildCode" }
 if ($invCode -ne 0) { $blockReasons += "不變量測試失敗（invariants exit $invCode）" }

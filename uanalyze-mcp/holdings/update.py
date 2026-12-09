@@ -82,8 +82,9 @@ def per_history(store: Store, src: MarketSource, holdings, today: dt.date, years
                 errors: list[str] | None = None) -> int:
     """本益比河流圖用：個股近 N 年每日本益比，逐月抓（過去月份永久快取；第一次每檔約 60 個請求）。
 
-    單一月份的回應解析不了（來源改版、欄位對不上）就略過那個月並記進 errors，不讓整個每日更新中斷：
-    河流圖歷史是加值資料，少一個月只是圖上缺一段。連不上來源之類的錯誤照舊往上丟。
+    單一月份的回應解析不了（來源改版、欄位對不上、回了維護頁）就略過那個月並記進 errors，不讓整個每日更新中斷：
+    河流圖歷史是加值資料，少一個月只是圖上缺一段。解析器看不懂時一律丟 ValueError（見 `parse_stock_per_month`），
+    所以這裡只接 ValueError；連不上來源（PublicDataError）與程式錯誤照舊往上丟。
     """
     n = 0
     failed: list[str] = []
@@ -99,7 +100,7 @@ def per_history(store: Store, src: MarketSource, holdings, today: dt.date, years
                 continue
             try:
                 rows = src.per_month(h.code, h.market, m0)
-            except (ValueError, KeyError, IndexError, TypeError) as e:
+            except ValueError as e:
                 failed.append(f"{h.code} {ym}：{type(e).__name__}: {e}"[:200])
                 continue
             store.upsert("per", rows)
