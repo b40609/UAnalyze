@@ -15,6 +15,8 @@ $log = Join-Path $repo 'private\data\daily.log'
 New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
 Set-Location (Join-Path $repo 'uanalyze-mcp')
 "=== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-File -Append -Encoding utf8 $log
+try { . (Join-Path $PSScriptRoot 'ops_status.ps1') } catch { function Update-OpsStatus { } }
+Update-OpsStatus -Repo $repo -Job 'run_daily' -Phase start -Label '每日盤後更新' -LogName 'daily.log' -MaxMinutes 120 -ExpectHours 100
 # 1. 盤後增量更新（全市場行情/籌碼/月營收/季報彙總/五維體制/新公告日因子 + 重建 index.html、regime.html、research.html）
 python -X utf8 -m holdings.build --update 2>&1 | Out-File -Append -Encoding utf8 $log
 $buildCode = $LASTEXITCODE
@@ -57,10 +59,10 @@ foreach ($r in $softAlerts) { $notifyArgs += @('--ops-alert', $r) }
 if ($shareCode -eq 5) { $notifyArgs += @('--ops-alert', "朋友持股頁已發佈，但研究工作檯匯出失敗，線上研究頁仍是上一版（share exit 5）") }
 elseif ($shareCode -ne 0) { $notifyArgs += @('--ops-alert', "發佈失敗或被新鮮度閘門擋下（share exit $shareCode）") }
 if ($buildHard) { $notifyArgs += '--ops-only' }
-python -X utf8 -m holdings.notify @notifyArgs 2>&1 | Out-File -Append -Encoding utf8 $log
+python -X utf8 -m holdings.notify --ops-catchup --ops-self run_daily @notifyArgs 2>&1 | Out-File -Append -Encoding utf8 $log
 $notifyCode = $LASTEXITCODE
 "notify exit $notifyCode" | Out-File -Append -Encoding utf8 $log
-# 4. 結束碼與本次執行摘要：排程器的「上次執行結果」與 private\data\last_run.json 只看這裡
+# 4. 結束碼與本次執行摘要：排程器的「上次執行結果」與 private\data\last_run.json 只看這裡（跨排程的總覽另見 ops_status.json）
 $final = 0
 if ($buildHard) { $final = 10 }
 elseif ($invCode -ne 0) { $final = 11 }
@@ -82,4 +84,9 @@ $summary = [ordered]@{
 }
 [System.IO.File]::WriteAllText((Join-Path $repo 'private\data\last_run.json'), ($summary | ConvertTo-Json -Depth 4), $utf8NoBom)
 "run_daily exit $final" | Out-File -Append -Encoding utf8 $log
+# 5. 排程健康狀態（離線寫入，build 失敗時儀表板靠旁路 ops_status.js 仍看得到）
+$opsDetail = @($blockReasons) + @($softAlerts)
+if ($shareCode -ne 0) { $opsDetail += "share exit $shareCode" }
+if ($notifyCode -ne 0) { $opsDetail += "推播步驟回報異常（notify exit $notifyCode）" }
+Update-OpsStatus -Repo $repo -Job 'run_daily' -Phase finish -ExitCode $final -Detail ($opsDetail -join '；')
 exit $final

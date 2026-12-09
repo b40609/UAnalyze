@@ -1,7 +1,8 @@
 """組持股總表與提醒，輸出本機儀表板。
 
 輸出（都在 private/dashboard/，gitignore）：
-- data.json：總表、提醒、組合集中度
+- data.json：總表、提醒、組合集中度、排程健康狀態
+- ops_status.js：排程健康狀態旁路檔（index.html 每次開啟都讀；總表重建失敗時舊頁面仍看得到最新狀態）
 - index.html：dashboard.html 模板塞入 data.json
 - state.json：上次看到的月營收月份（判斷「新公布」）
 
@@ -17,6 +18,7 @@ import sys
 from pathlib import Path
 
 from . import alerts as al
+from . import ops_status
 from .analytics import build_action_playbook, compute_portfolio_analytics
 from .debate import attach_debates, load_debates
 from .metrics import PRICE_DAYS, branch_metrics, chip_metrics, price_metrics, ua_metrics
@@ -111,8 +113,9 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     store = store or Store()
     today = today or dt.date.today()
     weights_only = holdings is not None
+    local_page = out.resolve().is_relative_to(OUT.resolve())  # 本機儀表板（含子組合頁）才帶排程健康狀態；測試與對外分享用的輸出不帶
     if with_cards is None:
-        with_cards = out.is_relative_to(OUT)
+        with_cards = local_page
     if weights_only:
         asof = today.isoformat()
     else:
@@ -231,6 +234,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     data = {
         "title": title, "mode": "weights" if weights_only else "holdings", "nav": nav or [],
         "ua_notice": ua_notice(),
+        "ops_status": ops_status.load() if local_page else None,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "holdings_asof": asof, "ua_asof": next(iter(ua_now.values()), {}).get("_asof"),
         "last_trading_day": store.latest_date("prices"), "missing_codes": missing,
@@ -251,6 +255,9 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     out.mkdir(parents=True, exist_ok=True)
     (out / "data.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     tpl = inject_os_ui((HERE / "dashboard.html").read_text(encoding="utf-8"))
+    tpl = tpl.replace(ops_status.SCRIPT_PLACEHOLDER, ops_status.script_tag(out, OUT) if local_page else "")
+    if local_page:
+        ops_status.write_js()
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     (out / "index.html").write_text(tpl.replace("/*__DATA__*/null", payload), encoding="utf-8")
     state_f.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")

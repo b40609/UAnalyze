@@ -14,6 +14,8 @@ $log = Join-Path $repo 'private\data\history_backfill.log'
 New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
 Set-Location (Join-Path $repo 'uanalyze-mcp')
 "=== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-File -Append -Encoding utf8 $log
+try { . (Join-Path $PSScriptRoot 'ops_status.ps1') } catch { function Update-OpsStatus { } }
+Update-OpsStatus -Repo $repo -Job 'run_history_backfill' -Phase start -Label '全歷史回補' -LogName 'history_backfill.log' -MaxMinutes 200 -ExpectHours 36
 
 $steps = @(
     @{ name = 'adj';            args = @('--backfill-adj') },
@@ -24,15 +26,17 @@ $steps = @(
     @{ name = 'filing_all';     args = @('--backfill-filing-dates', '--all-market', '--max-requests', '600') }
 )
 $final = 0
+$failedSteps = @()
 foreach ($s in $steps) {
     python -X utf8 -m holdings.history_backfill @($s.args) 2>&1 | Out-File -Append -Encoding utf8 $log
     $code = $LASTEXITCODE
     "$($s.name) exit $code" | Out-File -Append -Encoding utf8 $log
-    if ($code -ne 0) { $final = 2 }
+    if ($code -ne 0) { $final = 2; $failedSteps += "$($s.name) exit $code" }
 }
 python -X utf8 -m holdings.taifex_hist --sync --earliest-ym 2014-01 --max-months 24 2>&1 | Out-File -Append -Encoding utf8 $log
 $taifexCode = $LASTEXITCODE
 "taifex_hist exit $taifexCode" | Out-File -Append -Encoding utf8 $log
-if ($taifexCode -ne 0) { $final = 2 }
+if ($taifexCode -ne 0) { $final = 2; $failedSteps += "taifex_hist exit $taifexCode" }
 "history_backfill exit $final" | Out-File -Append -Encoding utf8 $log
+Update-OpsStatus -Repo $repo -Job 'run_history_backfill' -Phase finish -ExitCode $final -Detail ($failedSteps -join '；')
 exit $final

@@ -39,6 +39,8 @@ header{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:2
 h1{font-size:20px;font-weight:500;margin:0}
 .meta{color:var(--muted);font:12px/1.5 var(--mono)}
 .notice{background:var(--warn-weak);color:var(--warn);border-radius:8px;padding:8px 12px;font-size:13px;margin:-12px 0 20px}
+.notice-line{display:block;overflow-wrap:anywhere}
+.notice-line + .notice-line{margin-top:4px}
 .num{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .up{color:var(--up)}.down{color:var(--down)}.mut{color:var(--muted)}
 .j-good{color:var(--good)}.j-bad{color:var(--bad)}
@@ -390,6 +392,7 @@ details.pl-fold[open] summary::after{content:'收合 ▾'}
 <aside class="detail" id="detail" aria-hidden="true"></aside>
 
 <script async src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js" integrity="sha384-OK7vELvjHdhUFi31JYioPIcRHTROLdcDa6ZsNWgvgLaKj+9JqhU0Ad8g4wz3CXjA" crossorigin="anonymous"></script>
+<!--__OPS_STATUS_JS__-->
 <script>
 const DATA = /*__DATA__*/null;
 const $ = s => document.querySelector(s);
@@ -1565,6 +1568,63 @@ function setPrivacyMode(on) {
   try { localStorage.setItem('ua_privacy_mode', on ? '1' : '0'); } catch (e) {}
 }
 
+// 排程健康狀態：判斷規則與 Python 端相同（兩邊文字一致由離線測試鎖住）。
+// 資料優先用旁路檔（每支排程結束時都會重寫，總表重建失敗時也是最新的），其次才是建置當下寫進 DATA 的快照。
+function opsWhen(ts) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(ts || '');
+  return m ? `${m[2]}-${m[3]} ${m[4]}:${m[5]}` : '時間不明';
+}
+function opsMs(ts) { const t = Date.parse(ts || ''); return Number.isFinite(t) ? t : null; }
+function opsProblems(st, nowMs) {
+  const out = [];
+  const jobs = (st && typeof st.jobs === 'object' && st.jobs) || {};
+  for (const [job, j] of Object.entries(jobs)) {
+    if (!j || typeof j !== 'object') continue;
+    const label = j.label || job, last = j.last, run = j.running;
+    const started = run ? opsMs(run.started_at) : null;
+    const maxMin = typeof j.max_minutes === 'number' ? j.max_minutes : 180;
+    let kind = '', text = null, at = '';
+    if (started !== null && nowMs - started > maxMin * 60000) {
+      kind = 'stuck'; at = run.started_at; text = `${label}：${opsWhen(at)} 開始後一直沒有結束紀錄`;
+    } else if (last && last.aborted) {
+      kind = 'aborted'; at = last.started_at; text = `${label}：${opsWhen(at)} 開始的那一輪沒有跑完（沒有結束紀錄）`;
+    } else if (last && last.exit !== 0 && last.exit != null) {
+      const detail = String(last.detail || '').trim();
+      kind = 'failed'; at = last.started_at; text = `${label}：${opsWhen(at)} 那一輪結束碼 ${last.exit}` + (detail ? `（${detail}）` : '');
+    } else if (started === null && last && typeof j.expect_hours === 'number' && j.expect_hours > 0) {
+      const ref = opsMs(last.finished_at) ?? opsMs(last.started_at);
+      if (ref !== null && nowMs - ref > j.expect_hours * 3600000) {
+        kind = 'stale'; text = `${label}：已經 ${Math.floor((nowMs - ref) / 86400000)} 天沒有跑（上次 ${opsWhen(last.finished_at || last.started_at)}）`;
+      }
+    }
+    if (text) out.push({job, kind, text, log: j.log || '', started_at: at || ''});  // started_at：出問題的那一輪，不是正在跑的這一輪
+  }
+  return out;
+}
+function noticeLines(nowMs) {
+  const lines = [];
+  if (DATA.ua_notice) lines.push(DATA.ua_notice);
+  if (DATA.shared) return lines;  // 對外分享頁不顯示本機排程狀態
+  const st = (typeof window !== 'undefined' && window.__OPS_STATUS__) || DATA.ops_status;
+  const ops = opsProblems(st, nowMs);
+  if (!ops.length) return lines;
+  lines.push(`排程異常 ${ops.length} 項（這台電腦的排程自己記下的結果）：`);
+  ops.forEach(p => lines.push(`・${p.text}` + (p.log ? `｜詳見 private/data/${p.log}` : '')));
+  const daily = ops.find(p => p.job === 'run_daily' && p.kind !== 'stale');
+  const builtMs = opsMs(DATA.generated_at), failedMs = daily ? opsMs(daily.started_at) : null;
+  if (daily && builtMs !== null && failedMs !== null && builtMs < failedMs) {
+    lines.push(`這一頁是 ${opsWhen(DATA.generated_at)} 產生的，之後的更新沒有成功，數字可能是舊的。`);
+  }
+  return lines;
+}
+function renderNotice() {
+  const el = $('#notice');
+  const lines = noticeLines(Date.now());
+  el.textContent = '';
+  lines.forEach(t => { const s = document.createElement('span'); s.className = 'notice-line'; s.textContent = t; el.appendChild(s); });
+  el.hidden = !lines.length;
+}
+
 function init() {
   try { if (localStorage.getItem('ua_privacy_mode') === '1') setPrivacyMode(true); } catch (e) {}
   const privBtn = $('#btnPrivacy');
@@ -1577,7 +1637,7 @@ function init() {
   $('#nav').innerHTML = navItems.map(n => `<a href="${esc(n.href)}" style="color:var(--accent);margin-right:10px;display:inline-flex;align-items:center;min-height:44px">${esc(n.name)}</a>`).join('');
   $('#nav').hidden = !navItems.length;
   updateHeaderMeta();
-  if (DATA.ua_notice) { $('#notice').textContent = DATA.ua_notice; $('#notice').hidden = false; }
+  renderNotice();
   stats();
   alertList($('#changes'), DATA.changes);
   watchGroups($('#watch'), DATA.watch);

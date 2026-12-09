@@ -32,6 +32,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from . import ops_status
 from .build import HERE, UA_DIR, build
 from .debate import build_data_draft
 from .os_ui import inject_os_ui
@@ -115,6 +116,7 @@ def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
     d = copy.deepcopy(data)
     d["nav"] = []
     d["ua_notice"] = None
+    d["ops_status"] = None  # 本機排程健康狀態（含 log 檔名與失敗細節）不對外
     d["shared"] = True
     d["public_only"] = bool(public_only)
 
@@ -195,6 +197,7 @@ def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
 def render_html(data: dict) -> str:
     """將資料 dict 塞入 dashboard.html 模板，回傳完整單檔 HTML。"""
     tpl = inject_os_ui((HERE / "dashboard.html").read_text(encoding="utf-8"))
+    tpl = tpl.replace(ops_status.SCRIPT_PLACEHOLDER, "")  # 對外頁面不引用本機的 ops_status.js
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace("</", "<\\/")
     return tpl.replace("/*__DATA__*/null", payload)
 
