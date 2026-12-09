@@ -78,9 +78,16 @@ def refresh_names(src: MarketSource, store: Store, today: dt.date, log) -> dt.da
     return None
 
 
-def per_history(store: Store, src: MarketSource, holdings, today: dt.date, years: int = 5, log=print) -> int:
-    """本益比河流圖用：個股近 N 年每日本益比，逐月抓（過去月份永久快取；第一次每檔約 60 個請求）。"""
+def per_history(store: Store, src: MarketSource, holdings, today: dt.date, years: int = 5, log=print,
+                errors: list[str] | None = None) -> int:
+    """本益比河流圖用：個股近 N 年每日本益比，逐月抓（過去月份永久快取；第一次每檔約 60 個請求）。
+
+    單一月份的回應解析不了（來源改版、欄位對不上、回了維護頁）就略過那個月並記進 errors，不讓整個每日更新中斷：
+    河流圖歷史是加值資料，少一個月只是圖上缺一段。解析器看不懂時一律丟 ValueError（見 `parse_stock_per_month`），
+    所以這裡只接 ValueError；連不上來源（PublicDataError）與程式錯誤照舊往上丟。
+    """
     n = 0
+    failed: list[str] = []
     for h in holdings:
         if not h.code or h.market not in ("sii", "otc"):
             continue
@@ -91,9 +98,18 @@ def per_history(store: Store, src: MarketSource, holdings, today: dt.date, years
             ym = m0.strftime("%Y-%m")
             if have.get(ym, 0) >= 8 and ym != today.strftime("%Y-%m"):
                 continue
-            store.upsert("per", src.per_month(h.code, h.market, m0))
+            try:
+                rows = src.per_month(h.code, h.market, m0)
+            except ValueError as e:
+                failed.append(f"{h.code} {ym}：{type(e).__name__}: {e}"[:200])
+                continue
+            store.upsert("per", rows)
             n += 1
     log(f"本益比歷史完成：本次新抓 {n} 個月份")
+    if failed:
+        log(f"本益比歷史有 {len(failed)} 個月份解析失敗、已略過（第一筆：{failed[0]}）")
+        if errors is not None:
+            errors.extend(failed)
     return n
 
 
@@ -346,8 +362,9 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
         log(f"集保完成（全市場）：{n} 檔")
 
     # 5. 個股 5 年本益比歷史與個股精細季報（僅對有持股／觀察清單執行）
+    per_errors: list[str] = []
     if codes:
-        per_history(store, src, holdings, today, log=log)
+        per_history(store, src, holdings, today, log=log, errors=per_errors)
         from . import fin_update
         fin_update.run(store, holdings, log=log)
 
@@ -357,7 +374,8 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
         research_sync = sync_research_base(store, today, src=src, log=log)
 
     return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes),
-            "missing": missing, "market_only": not bool(codes), "research_sync": research_sync}
+            "missing": missing, "market_only": not bool(codes), "research_sync": research_sync,
+            "per_history_errors": per_errors}
 
 
 def main(argv=None):

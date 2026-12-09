@@ -265,11 +265,11 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
 
 
 EXIT_HARD_FAILURE = 1  # regime.html 或 research.html 建不出來：推播會讀到昨天的研究資料，這次不該發佈
-EXIT_SOFT_FAILURE = 3  # 總表已建好，但分點或優分析同步失敗：照常發佈，排程另外推一則異常
+EXIT_SOFT_FAILURE = 3  # 總表已建好，但有加值步驟失敗（分點、優分析同步、本益比歷史）：照常發佈，排程另外推一則異常
 
 
 def main(argv=None) -> int:
-    """結束碼：0 全部成功；1 研究頁建置失敗（硬失敗）；3 只有分點或優分析同步失敗（軟失敗）。
+    """結束碼：0 全部成功；1 研究頁建置失敗（硬失敗）；3 只有分點、優分析同步或本益比歷史失敗（軟失敗）。
 
     以前這些子步驟的例外都只印一行就回 0，排程全綠、沒有人知道（2026-11-27 審查 F-04）。
     """
@@ -282,7 +282,10 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.update:
         from .update import run
-        run(include_research=not a.skip_research)
+        updated = run(include_research=not a.skip_research)
+        per_errors = (updated or {}).get("per_history_errors") or []
+        if per_errors:  # 河流圖歷史缺幾個月不擋總表，但要讓排程知道來源格式可能變了
+            soft.append(f"本益比歷史有 {len(per_errors)} 個月份解析失敗（第一筆：{per_errors[0]}）")
         if has_holdings_csv():
             if a.with_ua:
                 try:
