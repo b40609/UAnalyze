@@ -377,6 +377,86 @@ class TestCacheKeySeesWalWrites(unittest.TestCase):
                 self.assertEqual(store_mod.db_change_key(db), base, f"連線關閉後（readonly={readonly}）")
             self.assertTrue(saw_empty_wal, "這題要成立，開檔查詢必須真的生出過空的 -wal")
 
+    def test_strict_change_key_refuses_to_guess_when_the_wal_cannot_be_inspected(self):
+        """PR #5 審查 R1 非阻擋 1：-wal 在但查不到資訊時，預設值和「沒有未併回寫入」長得一樣；strict 要丟例外。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            st = Store(db)
+            st.upsert("names", [{"code": "2330", "market": "sii", "name": "台積電"}])
+            st.db.close()
+            base = store_mod.db_change_key(db)
+            self.assertEqual(store_mod.db_change_key(db, strict=True), base, "沒有 -wal（查無此檔）兩種模式都當成 0")
+            real_stat = Path.stat
+
+            def stat(p, *a, **kw):
+                if p.name.endswith("-wal"):
+                    raise PermissionError("locked by scanner")
+                return real_stat(p, *a, **kw)
+
+            with mock.patch.object(Path, "stat", stat):
+                self.assertEqual(store_mod.db_change_key(db), base, "既有呼叫端的行為不變")
+                with self.assertRaises(PermissionError):
+                    store_mod.db_change_key(db, strict=True)
+
+    def test_read_only_open_escapes_the_path_in_the_uri(self):
+        """PR #5 審查 R1 阻擋 1：資料夾名稱含 # 或 % 時，唯讀連線要開到同一個檔、真的唯讀、不在旁邊建出空檔。"""
+        with tempfile.TemporaryDirectory() as td:
+            for dname in ("proj#1", "rate%20test", "a b", "100%", "研究 #2"):
+                base = Path(td) / dname
+                base.mkdir()
+                db = base / "market.db"
+                st = Store(db)
+                st.upsert("names", [{"code": "2330", "market": "sii", "name": dname}])
+                st.db.close()
+                before = sorted(p.name for p in Path(td).iterdir())
+                ro = Store(db, readonly=True)
+                try:
+                    self.assertEqual(ro.names()["2330"]["name"], dname)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        ro.db.execute("INSERT INTO names(code, market, name) VALUES ('1', 'sii', 'x')")
+                finally:
+                    ro.db.close()
+                self.assertEqual(sorted(p.name for p in Path(td).iterdir()), before, dname)
+
+    def test_checkpoint_between_the_two_stats_never_yields_an_older_states_key(self):
+        """PR #3 審查 R3 非阻擋 1：指紋要查主檔與 -wal 兩個檔，兩次查詢之間剛好併回主檔時，
+        不能拿到「寫入之前那個狀態」的指紋（會命中更舊的快取）。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            st = Store(db)
+            st.upsert("names", [{"code": "2330", "market": "sii", "name": "台積電"}])
+            st.db.close()
+            before_write = store_mod.db_change_key(db)  # 狀態 0：只有主檔
+            reader = Store(db, readonly=True)  # 有人開著，-wal 才會留著
+            writer = Store(db)
+            try:
+                time.sleep(0.02)
+                writer.upsert("names", [{"code": "9001", "market": "sii", "name": "新"}])
+                in_wal = store_mod.db_change_key(db)  # 狀態 1：新資料在 -wal，主檔沒變
+                self.assertEqual(in_wal[:2], before_write[:2], "這題要成立，新資料必須還在 -wal")
+                self.assertNotEqual(in_wal[2:], (0, 0))
+                time.sleep(0.02)
+                real_stat = Path.stat
+                seen: list[str] = []
+
+                def stat_then_checkpoint(self_, *a, **kw):
+                    res = real_stat(self_, *a, **kw)
+                    if self_.name.startswith("market.db") and not seen:  # 第一個檔查完之後，馬上併回主檔
+                        seen.append(self_.name)
+                        row = writer.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        self.assertEqual(row[0], 0, "這題要成立，併回主檔必須真的做完")
+                    return res
+
+                with mock.patch.object(Path, "stat", stat_then_checkpoint):
+                    racy = store_mod.db_change_key(db)
+                self.assertEqual(len(seen), 1)
+                after = store_mod.db_change_key(db)  # 狀態 2：新資料已在主檔
+                self.assertNotEqual(after[:2], before_write[:2], "這題要成立，併回後主檔必須真的變了")
+                self.assertNotEqual(racy, before_write, "拿到了寫入之前那個狀態的指紋")
+            finally:
+                writer.db.close()
+                reader.db.close()
+
     def test_market_panel_disk_cache_survives_read_only_reopens(self):
         """審查 R2：寬表磁碟快取只建一次。中間夾幾次沒有寫入的開關檔，之後還是要命中。"""
         from holdings import sim_engine as sim_mod
