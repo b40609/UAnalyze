@@ -30,7 +30,6 @@ from .card import build_card, market_metrics
 from .charts import build_stock_chart_pack
 from .contract_canary import run_offline_canary
 from .history_backfill import compute_consensus_revision_radar, get_history_coverage_status
-from .portfolio import PRIVATE
 from .sim_engine import render_backtest_html, run_backtest, run_stock_event_study
 from .store import DEFAULT_DB, Store
 from .trade_review import DEFAULT_LEDGER_PATH, analyze_trade_records, parse_broker_csv_with_stats, verify_kol_claim
@@ -341,12 +340,12 @@ def main(argv: list[str] | None = None) -> int:
     port = _find_free_port(args.port)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_handler())
     url = f"http://127.0.0.1:{port}/research.html"
-    print(f"============================================================")
-    print(f" UAnalyze 6.0 本機即時工作檯已啟動（純本機迴路 127.0.0.1）")
+    print("============================================================")
+    print(" UAnalyze 6.0 本機即時工作檯已啟動（純本機迴路 127.0.0.1）")
     print(f" 網址：{url}")
-    print(f" 支援：全市場 2,000+ 檔即時 7 圖隨查、13 年自訂回測、對帳單 CSV 覆盤")
-    print(f" 按 Ctrl+C 或直接關閉此視窗即可停止服務。")
-    print(f"============================================================")
+    print(" 支援：全市場 2,000+ 檔即時 7 圖隨查、13 年自訂回測、對帳單 CSV 覆盤")
+    print(" 按 Ctrl+C 或直接關閉此視窗即可停止服務。")
+    print("============================================================")
     if not args.no_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:

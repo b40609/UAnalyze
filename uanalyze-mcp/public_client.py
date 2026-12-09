@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import json
-import os
 import statistics
 
 from public_data import PublicData, PublicDataError, TWSE_OPENAPI, TPEX_OPENAPI, _normalize_row, to_number

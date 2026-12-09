@@ -16,7 +16,6 @@ import datetime as _dt
 import hashlib
 import http.client
 import html as _html
-import io
 import json
 import os
 import re
@@ -252,15 +251,20 @@ class PublicHttp:
                 attempt += 1
 
     def invalidate(self, url: str, data: dict | None = None) -> bool:
-        """刪除指定請求的本機快取（例如當日尚未公布之空資料表，避免隔日被永久快取鎖死）。"""
+        """刪除指定請求的本機快取（例如當日尚未公布之空資料表，避免隔日被永久快取鎖死）。
+
+        刪不掉（檔案正被防毒或另一支排程開著）不算錯：清快取只是善後，不能讓它把整趟每日更新中斷。
+        內容檔與 meta 檔只要刪掉其中一個，這筆快取就不會再命中；兩個都刪不掉就留到下一輪再清。"""
         body = urllib.parse.urlencode(data).encode("ascii") if data else None
         cf = self._cache_file(url, body)
         meta_f = cf.with_suffix(".json")
         removed = False
         for p in (cf, meta_f):
-            if p.exists():
+            try:
                 p.unlink()
                 removed = True
+            except OSError:  # 含檔案本來就不在
+                pass
         return removed
 
     def fetch(

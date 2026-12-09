@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import subprocess
 import sys
 import tempfile
@@ -16,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from holdings.debate import BANNED_PHRASES, SYCOPHANCY_PHRASES
 from holdings.factor_lab import (
-    classify_pit_strategies,
     format_factor_lab_markdown,
     quarter_effective_start,
     quarter_statutory_deadline,

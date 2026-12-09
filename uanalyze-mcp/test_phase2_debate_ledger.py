@@ -25,7 +25,7 @@ from holdings.research_lab import (
     stock_debate,
 )
 from holdings.share import sanitize_for_share
-from holdings.source_tier import TIER_PUBLIC, TIER_UA_AI, TIER_UA_DATA
+from holdings.source_tier import TIER_PUBLIC, TIER_UA_AI
 from holdings.store import Store
 
 

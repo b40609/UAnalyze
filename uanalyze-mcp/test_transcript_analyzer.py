@@ -10,8 +10,6 @@ UAnalyze 工作包 D 端對端實測腳本 (test_transcript_analyzer.py)
 """
 
 import sys
-import os
-import json
 from pathlib import Path
 
 # 加入當前目錄到 path
@@ -55,7 +53,7 @@ def run_tests():
         report_md = analyzer.format_markdown_report(res)
         assert len(report_md) > 200, "Markdown 報告長度過短"
 
-        print(f" -> 成功解析！")
+        print(" -> 成功解析！")
         print(f"    標題: {res.get('title')}")
         print(f"    行數: {res.get('total_lines')} 行")
         print(f"    情緒定調: {res['sentiment']['sentiment_label']} (淨得分: {score})")

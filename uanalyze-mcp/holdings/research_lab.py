@@ -30,9 +30,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .card import G2_LOW, implied_growth
 from .debate import assert_clean_debate
-from .fundamentals import compute_market_fundamentals, compute_stock_fundamental_profile
+from .fundamentals import compute_stock_fundamental_profile
 from .ontology import classify_business_model
 from .peers import compare_peers, resolve_supply_chain
 from .portfolio import PRIVATE

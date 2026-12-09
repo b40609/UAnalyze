@@ -75,7 +75,7 @@ class TestPhase0Fixes(unittest.TestCase):
             self.assertEqual(len(list(Path(td).glob("*.bin"))), 0, "當日空回應應自動清除，不應留在快取")
 
             # B. 模擬既有歷史遺留毒快取：11-25 當日寫入的空快取仍存在磁碟上
-            url = f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?date=20261125&selectType=ALL&response=json"
+            url = "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?date=20261125&selectType=ALL&response=json"
             cf = http._cache_file(url, None)
             cf.parent.mkdir(parents=True, exist_ok=True)
             cf.write_bytes(payloads["empty"])

@@ -15,12 +15,11 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import statistics
 import sys
 from typing import Any
 
 from .crash import TECH_UPSTREAM_INDUSTRIES, compute_crash_ranking
-from .ontology import build_funnel_trace, classify_business_model, screen_with_perturbation
+from .ontology import build_funnel_trace, screen_with_perturbation
 from .regime import compute_regime_snapshot
 from .store import Store
 
@@ -370,7 +369,7 @@ def _blind_spot_audit(snapshot: dict[str, Any], meta: dict[str, Any], routing: d
     known_facts = [
         f"五維體制基準日 {snapshot['asof_date']}：{syn['regime_label']}（壓力分 {syn['stress_score']}/100）。",
         f"全市場公開掃描涵蓋 {meta['universe_size']} 檔上市櫃普通股（月營收 {meta['rev_date']}、評價 {meta['per_date']}、法人 {meta['insti_days']} 交易日）。",
-        f"已套用商業模式本體論適配器與 ±20% 門檻梯度＋Near-Misses 遺珠探針。",
+        "已套用商業模式本體論適配器與 ±20% 門檻梯度＋Near-Misses 遺珠探針。",
     ]
     known_gaps: list[str] = []
     if not dims["1_macro"]["ndc"].get("available"):

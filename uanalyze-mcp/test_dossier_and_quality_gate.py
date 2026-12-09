@@ -31,8 +31,6 @@ from holdings.dossier import (
 )
 from holdings.ontology import classify_business_model
 from holdings.portfolio import (
-    Holding,
-    Lot,
     local_portfolios,
     resolve_codes,
 )

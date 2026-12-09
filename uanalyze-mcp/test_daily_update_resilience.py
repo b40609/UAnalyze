@@ -430,7 +430,7 @@ class TestBadResponsesDoNotStayInThePermanentCache(unittest.TestCase):
 
     MONTH = dt.date(2026, 11, 1)
 
-    def _two_days(self, bodies: list[bytes], market: str = "otc"):
+    def _two_days(self, bodies: list[bytes], market: str = "otc", locked=lambda p: False):
         """同一個過去月份連跑兩天（第二天換一個新的來源物件，快取目錄同一個）。回傳（兩天的錯誤清單, 連網次數, 寫入筆數）。"""
         calls: list[str] = []
 
@@ -438,7 +438,14 @@ class TestBadResponsesDoNotStayInThePermanentCache(unittest.TestCase):
             calls.append(req.full_url)
             return _Resp(bodies[min(len(calls) - 1, len(bodies) - 1)])
 
-        with tempfile.TemporaryDirectory() as td, \
+        real_unlink = Path.unlink
+
+        def unlink(self_, missing_ok=False):
+            if locked(self_):  # 模擬檔案正被別的行程開著：Windows 上刪檔會丟 PermissionError
+                raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+            return real_unlink(self_, missing_ok=missing_ok)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(Path, "unlink", unlink), \
                 mock.patch.dict(public_data.HOST_MIN_INTERVAL, {"www.tpex.org.tw": 0.0, "www.twse.com.tw": 0.0}), \
                 mock.patch.object(public_data, "DEFAULT_MIN_INTERVAL", 0.0), \
                 mock.patch.object(update_mod, "month_starts", return_value=[self.MONTH]):
@@ -483,6 +490,34 @@ class TestBadResponsesDoNotStayInThePermanentCache(unittest.TestCase):
     def test_good_past_month_is_fetched_once(self):
         errors, calls, rows = self._two_days([self._good(), b"<html>"])
         self.assertEqual((errors, calls, rows), ([[], []], 1, 11))
+
+    def test_cache_file_locked_while_clearing_does_not_abort_the_run(self):
+        """PR #4 審查 R2 非阻擋 1：清壞快取時檔案被鎖住（防毒、另一支排程），刪檔的 OSError 不能穿出去中斷每日更新。
+        兩個檔都刪不掉：這個月照樣記成解析失敗、其餘照跑；快取還在，所以第二天不會重新連網，仍然回報同一個月。"""
+        errors, calls, rows = self._two_days([b"<html>maintenance</html>", self._good()], locked=lambda p: True)
+        self.assertEqual((len(errors[0]), len(errors[1]), calls, rows), (1, 1, 1, 0))
+
+    def test_cache_cleared_when_only_one_of_the_two_files_is_locked(self):
+        """內容檔與 meta 檔只要刪掉一個，壞快取就不再命中：第二天重新連網並補回來。"""
+        for label, locked in (("meta 檔被鎖", lambda p: p.suffix == ".json"), ("內容檔被鎖", lambda p: p.suffix != ".json")):
+            errors, calls, rows = self._two_days([b"<html>maintenance</html>", self._good()], locked=locked)
+            self.assertEqual((len(errors[0]), errors[1], calls, rows), (1, [], 2, 11), label)
+
+    def test_invalidate_reports_whether_anything_was_removed(self):
+        with tempfile.TemporaryDirectory() as td:
+            http = public_data.PublicHttp(cache_dir=Path(td), opener=lambda req, **_kw: _Resp(b'{"ok": 1}'))
+            http.retry_delays = ()
+            url = "https://www.tpex.org.tw/x?y=1"
+            with mock.patch.dict(public_data.HOST_MIN_INTERVAL, {"www.tpex.org.tw": 0.0}), \
+                    mock.patch.object(public_data, "DEFAULT_MIN_INTERVAL", 0.0):
+                self.assertFalse(http.invalidate(url), "本來就沒有快取")
+                http.fetch(url, ttl=None)
+                self.assertEqual(len(list(Path(td).iterdir())), 2)
+                with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "locked")):
+                    self.assertFalse(http.invalidate(url), "兩個檔都刪不掉")
+                self.assertTrue(http.fetch(url, ttl=None)[1]["from_cache"], "刪不掉時快取照舊可用")
+                self.assertTrue(http.invalidate(url))
+                self.assertEqual(list(Path(td).iterdir()), [])
 
 
 if __name__ == "__main__":

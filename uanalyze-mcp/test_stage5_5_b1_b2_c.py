@@ -18,7 +18,6 @@ if str(ROOT) not in sys.path:
 import mops_audit_service as mas
 import public_data as pd_mod
 from holdings import deep_events as de
-from holdings import peers as peers_mod
 from holdings import us_supply_chain as us_mod
 from holdings.store import Store
 from uanalyze_transcript_analyzer import UAnalyzeTranscriptAnalyzer

@@ -272,7 +272,7 @@ def build_data_draft(
         else "容易跟著大盤與同族群一起上下震盪"
     )
     p_why = (
-        f"興櫃標的公開資料少、成交量較小，判斷容易失準。" if row.get("market") == "esb"
+        "興櫃標的公開資料少、成交量較小，判斷容易失準。" if row.get("market") == "esb"
         else f"{p_con}，短期走勢與基本面仍需持續確認。"
     )
     return {

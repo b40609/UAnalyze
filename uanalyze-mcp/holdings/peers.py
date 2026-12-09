@@ -30,12 +30,10 @@ import datetime as dt
 import json
 import statistics
 import sys
-from pathlib import Path
 from typing import Any
 
-from .card import G2_LOW, GT, R, implied_growth
+from .card import G2_LOW, implied_growth
 from .fundamentals import compute_market_fundamentals
-from .ontology import classify_business_model
 from .portfolio import PRIVATE
 from .store import Store
 

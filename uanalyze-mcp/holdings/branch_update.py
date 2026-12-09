@@ -14,7 +14,7 @@ import json
 import sys
 
 from . import branches as br
-from .portfolio import PRIVATE, load, resolve_codes, universe
+from .portfolio import PRIVATE, universe
 from .store import Store
 
 KEY_FILE = PRIVATE / "data" / "key_branches.json"

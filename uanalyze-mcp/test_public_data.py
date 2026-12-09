@@ -1,5 +1,4 @@
 """離線驗證：公開資料層（解析、白名單、快取、來源標註）。不連網，樣本錄自 2026-11-20 的實際回應。"""
-import json
 import ssl
 import sys
 import tempfile

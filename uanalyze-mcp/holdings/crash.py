@@ -22,7 +22,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
-import math
 import statistics
 import sys
 from pathlib import Path
@@ -950,7 +949,7 @@ def format_markdown(report: dict[str, Any], *, show_details: int = 5) -> str:
     rows = report.get("rows") or []
 
     L = [
-        f"# 【M3 崩盤選股】全市場崩盤漲跌統計與條件檢驗",
+        "# 【M3 崩盤選股】全市場崩盤漲跌統計與條件檢驗",
         f"**基準事件**：{ev_label} ｜ **大漲認定門檻**：低點後 1 年還原 >= +{report['rebound_threshold_pct']:.0f}% ｜ "
         f"**資料來源**：TWSE／TPEx 官方歷史行情、除權息與減資表",
         f"**全市場掃描**：{sm.get('total_universe', 0)} 檔 ｜ **符合林區三條件**：{sm.get('core_matched', 0)} 檔 ｜ "
