@@ -5,6 +5,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 # crash_adj 還原係數的合理範圍（讀取端共用）：除權息、減資約 0.05～20；官方分割表到 50（00631L 22 拆 1、00685L 24 拆 1）。
 ADJ_FACTOR_MIN = 0.02
@@ -111,7 +112,7 @@ WAL_RETRY_EVERY_S = 15.0
 WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 
 
-def db_change_key(path) -> tuple[int, int, int, int]:
+def db_change_key(path, *, strict: bool = False) -> tuple[int, int, int, int]:
     """資料庫「內容有沒有變」的指紋：主檔與 `-wal` 各自的大小與修改時間。拿來當快取鍵。
 
     WAL 模式下新寫入先進 `-wal`，主檔要等併回（checkpoint）才變；只看主檔會把過期的快取當成新的。
@@ -120,15 +121,22 @@ def db_change_key(path) -> tuple[int, int, int, int]:
 
     先看 `-wal` 再看主檔：兩次查詢之間若剛好併回主檔（checkpoint），拿到的是「有內容的 -wal＋新主檔」，
     這組值從來不是任何一個穩定狀態的指紋，頂多讓快取多失效一次。反過來（先主檔後 -wal）會拿到
-    「舊主檔＋沒有 -wal」，那正好是寫入之前那個狀態的指紋，會命中更舊的快取。"""
+    「舊主檔＋沒有 -wal」，那正好是寫入之前那個狀態的指紋，會命中更舊的快取。
+
+    `-wal` 在但查不到檔案資訊（權限、防毒、正在被刪）時，預設當成沒有 `-wal`（既有呼叫端的行為不變）；
+    那組值和「還沒有任何未併回寫入」的指紋相同，拿來判斷「可不可以回傳快取」並不安全，
+    所以這種用途要傳 strict=True：查不到就丟 OSError，由呼叫端改走重算。"""
     p = Path(path)
     wal = (0, 0)
     try:
         w = p.with_name(p.name + "-wal").stat()
         if w.st_size > 0:
             wal = (int(w.st_size), int(w.st_mtime_ns))
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError:
+        if strict:
+            raise
     st = p.stat()
     return (int(st.st_size), int(st.st_mtime_ns), *wal)
 
@@ -163,7 +171,9 @@ class Store:
         self.path = Path(path)
         self.readonly = bool(readonly)
         if self.readonly and str(path) != ":memory:":
-            uri = f"file:{self.path.resolve().as_posix()}?mode=ro"
+            # 路徑要先做 URI 跳脫：資料夾名稱裡的 # 會把後面的 ?mode=ro 整段變成片段（唯讀失效，還會在上層建出空檔），
+            # % 會被當成跳脫字元解碼成別的路徑。
+            uri = f"file:{quote(self.path.resolve().as_posix(), safe='/:')}?mode=ro"
             self.db = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_S)
             self.db.row_factory = sqlite3.Row
             self._wal_pending = False

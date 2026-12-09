@@ -377,6 +377,47 @@ class TestCacheKeySeesWalWrites(unittest.TestCase):
                 self.assertEqual(store_mod.db_change_key(db), base, f"連線關閉後（readonly={readonly}）")
             self.assertTrue(saw_empty_wal, "這題要成立，開檔查詢必須真的生出過空的 -wal")
 
+    def test_strict_change_key_refuses_to_guess_when_the_wal_cannot_be_inspected(self):
+        """PR #5 審查 R1 非阻擋 1：-wal 在但查不到資訊時，預設值和「沒有未併回寫入」長得一樣；strict 要丟例外。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            st = Store(db)
+            st.upsert("names", [{"code": "2330", "market": "sii", "name": "台積電"}])
+            st.db.close()
+            base = store_mod.db_change_key(db)
+            self.assertEqual(store_mod.db_change_key(db, strict=True), base, "沒有 -wal（查無此檔）兩種模式都當成 0")
+            real_stat = Path.stat
+
+            def stat(p, *a, **kw):
+                if p.name.endswith("-wal"):
+                    raise PermissionError("locked by scanner")
+                return real_stat(p, *a, **kw)
+
+            with mock.patch.object(Path, "stat", stat):
+                self.assertEqual(store_mod.db_change_key(db), base, "既有呼叫端的行為不變")
+                with self.assertRaises(PermissionError):
+                    store_mod.db_change_key(db, strict=True)
+
+    def test_read_only_open_escapes_the_path_in_the_uri(self):
+        """PR #5 審查 R1 阻擋 1：資料夾名稱含 # 或 % 時，唯讀連線要開到同一個檔、真的唯讀、不在旁邊建出空檔。"""
+        with tempfile.TemporaryDirectory() as td:
+            for dname in ("proj#1", "rate%20test", "a b", "100%", "研究 #2"):
+                base = Path(td) / dname
+                base.mkdir()
+                db = base / "market.db"
+                st = Store(db)
+                st.upsert("names", [{"code": "2330", "market": "sii", "name": dname}])
+                st.db.close()
+                before = sorted(p.name for p in Path(td).iterdir())
+                ro = Store(db, readonly=True)
+                try:
+                    self.assertEqual(ro.names()["2330"]["name"], dname)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        ro.db.execute("INSERT INTO names(code, market, name) VALUES ('1', 'sii', 'x')")
+                finally:
+                    ro.db.close()
+                self.assertEqual(sorted(p.name for p in Path(td).iterdir()), before, dname)
+
     def test_checkpoint_between_the_two_stats_never_yields_an_older_states_key(self):
         """PR #3 審查 R3 非阻擋 1：指紋要查主檔與 -wal 兩個檔，兩次查詢之間剛好併回主檔時，
         不能拿到「寫入之前那個狀態」的指紋（會命中更舊的快取）。"""

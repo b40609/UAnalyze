@@ -15,9 +15,12 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -234,8 +237,7 @@ class TestDiskCache(unittest.TestCase):
             (pkg / name).write_text("x = 1\n", encoding="utf-8")
 
         def fp() -> str:
-            with mock.patch.object(F, "_FUND_CODE_FP", None), mock.patch.object(F, "_PKG_DIR", pkg):
-                return F._fund_code_fingerprint()
+            return F._scan_code_fingerprint(pkg)
 
         seen = [fp()]
         self.assertEqual(fp(), seen[0], "沒有任何改動，指紋不能變")
@@ -459,6 +461,139 @@ class TestDiskCache(unittest.TestCase):
         self._run()
         st1 = self.db.stat()
         self.assertEqual((st0.st_size, st0.st_mtime_ns), (st1.st_size, st1.st_mtime_ns))
+
+    def test_code_fingerprint_is_taken_when_the_module_loads(self):
+        """審查 R1 非阻擋 2：指紋要對應「行程記憶體裡的程式」，所以模組一載入就算好，之後不再重掃磁碟。"""
+        probe = ("import sys; sys.path.insert(0, sys.argv[1]); from holdings import fundamentals as F; "
+                 "fp = F._FUND_CODE_FP; assert isinstance(fp, str) and len(fp) == 20, fp; "
+                 "assert fp == F._scan_code_fingerprint(F._PKG_DIR); print('ok')")
+        proc = subprocess.run([sys.executable, "-X", "utf8", "-c", probe, str(MCP_DIR)],
+                              capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "ok"), proc.stderr[-400:])
+        pkg = self.td / "other_pkg"
+        pkg.mkdir()
+        (pkg / "a.py").write_text("x = 1\n", encoding="utf-8")
+        with mock.patch.object(F, "_PKG_DIR", pkg):  # 載入之後磁碟上的程式變了：這個行程的指紋不跟著變
+            self.assertEqual(F._fund_code_fingerprint(), F._FUND_CODE_FP)
+
+    def test_db_folder_name_with_uri_special_characters(self):
+        """審查 R1 阻擋 1：資料夾名稱含 #、%、空白或中文時，快取開著也要算得出來、不能在旁邊多建出檔案。"""
+        expect, _ = self._run()
+        for dname in ("proj#1", "rate%20test", "a b", "100%", "研究 #2"):
+            base = self.td / "special" / dname
+            base.mkdir(parents=True)
+            db = base / "market.db"
+            shutil.copyfile(self.db, db)
+            siblings = sorted(p.name for p in base.parent.iterdir())
+            calls = []
+            for _ in range(2):
+                st = Store(db)
+                try:
+                    with _CountCompute() as cnt:
+                        out = F.compute_market_fundamentals(st)
+                finally:
+                    st.db.close()
+                self.assertEqual(_dump(out), _dump(expect), dname)
+                calls.append(cnt.calls)
+            self.assertEqual(calls, [1, 0], f"{dname}：第二次要命中快取")
+            self.assertEqual(sorted(p.name for p in base.parent.iterdir()), siblings, f"{dname}：上層資料夾多了東西")
+            self.assertEqual(sorted(p.name for p in base.iterdir() if not p.name.startswith("market.db")),
+                             [F.FUND_CACHE_DIRNAME], dname)
+
+    def test_failing_to_open_the_extra_read_only_connection_falls_back_to_the_callers(self):
+        """審查 R1 阻擋 1：為了存快取另開的唯讀連線開不起來時，改用呼叫端的連線算，這次不存快取。"""
+        expect, _ = self._run()
+        for cf in self._cache_files():
+            cf.unlink()
+        real = F.Store
+        for err in (sqlite3.OperationalError("unable to open database file"), PermissionError("denied")):
+            def flaky(path=self.db, *, readonly=False, _err=err):
+                if readonly:
+                    raise _err
+                return real(path, readonly=readonly)
+
+            st = real(self.db)
+            try:
+                with mock.patch.object(F, "Store", flaky), _CountCompute() as cnt:
+                    out = F.compute_market_fundamentals(st)
+            finally:
+                st.db.close()
+            self.assertEqual(cnt.calls, 1, repr(err))
+            self.assertEqual(_dump(out), _dump(expect), repr(err))
+            self.assertEqual(self._cache_files(), [], f"{err!r}：沒有用新連線算的結果不能存成快取")
+        _, n = self._run()
+        self.assertEqual((n, len(self._cache_files())), (1, 1), "恢復正常後照常存快取")
+
+    def test_unknowable_wal_state_bypasses_the_cache(self):
+        """審查 R1 非阻擋 1：-wal 在但查不到檔案資訊時，不能當成「沒有未併回的寫入」去命中舊快取。"""
+        expect, _ = self._run()
+        (cf,) = self._cache_files()
+        saved = cf.read_bytes()
+        real_stat = Path.stat
+
+        def stat(p, *a, **kw):
+            if p.name.endswith("-wal"):
+                raise PermissionError("locked by scanner")
+            return real_stat(p, *a, **kw)
+
+        with mock.patch.object(Path, "stat", stat):
+            out, n = self._run()
+        self.assertEqual(n, 1, "查不到 -wal 狀態時要重算")
+        self.assertEqual(_dump(out), _dump(expect))
+        self.assertEqual(cf.read_bytes(), saved, "這一次也不能改寫快取檔")
+        _, n = self._run()
+        self.assertEqual(n, 0)
+
+    def test_every_save_uses_its_own_temp_file(self):
+        """審查 R1 阻擋 2：暫存檔名要每次、每條執行緒都不同；共用同一個會交錯寫出壞掉的快取檔。"""
+        cp = self.td / F.FUND_CACHE_DIRNAME / "fund_names.json"
+        seen: list[str] = []
+        real_replace = os.replace
+
+        def recording(src, dst):
+            seen.append(Path(src).name)
+            return real_replace(src, dst)
+
+        def save():
+            self.assertTrue(F._save_fund_cache(cp, ["k"], [{"code": "2330"}], {"universe_size": 1}))
+
+        with mock.patch.object(F.os, "replace", recording):
+            save()
+            save()  # 同一條執行緒連存兩次
+            for _ in range(2):  # 執行緒結束後識別碼可能被重複使用，所以名字還要帶隨機碼
+                t = threading.Thread(target=save)
+                t.start()
+                t.join()
+        self.assertEqual(len(seen), 4)
+        self.assertEqual(len(set(seen)), 4, seen)
+        self.assertTrue(all(n.startswith(cp.name + ".") and n.endswith(".tmp") for n in seen), seen)
+        self.assertEqual(sorted(p.name for p in cp.parent.iterdir()), [cp.name], "不留暫存檔")
+
+    def test_two_threads_saving_at_once_never_leave_a_corrupt_cache(self):
+        """審查 R1 阻擋 2 的原始重現：兩條執行緒同時存大小不同的內容，正式快取檔必須永遠是其中一份完整的。"""
+        cp = self.td / F.FUND_CACHE_DIRNAME / "fund_mt.json"
+        key = ["v", "fp", "3.x", 1, 2, 0, 0]
+        big = [{"code": f"{1000 + i}", "name": "A" * 200, "price": float(i)} for i in range(1500)]
+        small = [{"code": "2330", "name": "台積電", "price": 1000.0}]
+        payloads = {len(big): big, len(small): small}
+        for rnd in range(20):
+            bar = threading.Barrier(2)
+            rets: list[bool] = []
+
+            def work(u, _bar=bar, _rets=rets):
+                _bar.wait()
+                _rets.append(F._save_fund_cache(cp, key, u, {"universe_size": len(u)}))
+
+            ts = [threading.Thread(target=work, args=(u,)) for u in (big, small)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            if any(rets):  # 兩邊同時換名時 Windows 可能讓其中一邊失敗（回 False），那不算錯；寫壞才算
+                got = F._load_fund_cache(cp, key)
+                self.assertIsNotNone(got, f"第 {rnd} 輪：快取檔壞了（{rets}）")
+                self.assertEqual(got[0], payloads[len(got[0])], f"第 {rnd} 輪")
+            self.assertEqual([p.name for p in cp.parent.iterdir() if p.name.endswith(".tmp")], [], f"第 {rnd} 輪留下暫存檔")
 
 
 class TestRecentQuoteDatesProperty(unittest.TestCase):

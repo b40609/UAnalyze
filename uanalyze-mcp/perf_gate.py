@@ -109,7 +109,10 @@ def build_synthetic_db(path: Path, *, codes: int = SYNTH_CODES, months: int = SY
 
 
 def measure(db: Path) -> dict[str, float]:
-    """量冷、暖、端到端三個數字（秒）。資料庫只讀；快取寫在資料庫旁邊的 .fund_cache。"""
+    """量冷、暖、端到端三個數字（秒）。快取寫在資料庫旁邊的 .fund_cache。
+
+    本函式自己只開唯讀連線；端到端那一段的 bridge.py 子行程開的是一般連線（和正式呼叫一樣），
+    所以設成關閉時不把 -wal 併回主檔，免得光是量測就改寫資料庫主檔。要量正式資料仍請對複本跑。"""
     from holdings import fundamentals as F
     from holdings.store import Store
 
@@ -133,7 +136,7 @@ def measure(db: Path) -> dict[str, float]:
     warm_runs = [once("on") for _ in range(3)]
     warm = statistics.median(t for t, _ in warm_runs)
     env = dict(os.environ, UANALYZE_DB_PATH=str(db), UANALYZE_DISABLE_DISK_CACHE="0",
-               UANALYZE_DOTENV="0", UANALYZE_WINCRED="0", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+               UANALYZE_SQLITE_NO_CKPT_ON_CLOSE="1", UANALYZE_DOTENV="0", UANALYZE_WINCRED="0", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     payload = json.dumps({"tool": "uanalyze_market_screen", "args": {"strategy": "roic_moat", "limit": 20, "format": "json"}})
     bridge_runs = []
     for _ in range(2):

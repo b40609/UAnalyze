@@ -30,8 +30,11 @@ import hashlib
 import json
 import math
 import os
+import sqlite3
 import statistics
 import sys
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -938,22 +941,27 @@ FUND_CACHE_DIRNAME = ".fund_cache"
 # 最近幾個報價交易日就夠算「近 60 日最新收盤」與「20 日報酬」
 RECENT_QUOTE_DAYS = 60
 _PKG_DIR = Path(__file__).resolve().parent
-_FUND_CODE_FP: str | None = None
 
 
-def _fund_code_fingerprint() -> str:
-    """程式指紋：holdings/ 底下每一支 .py 的檔名、大小與修改時間。任何一支變了，舊快取就作廢。
+def _scan_code_fingerprint(pkg_dir: Path) -> str:
+    """程式指紋：資料夾底下每一支 .py 的檔名、大小與修改時間。任何一支變了，舊快取就作廢。
 
     寬表內容除了本檔，還取決於 ontology.py（商業模式分類、反推成長率）與 peers.py（供應鏈成員表決定分類）。
     與其列一份「目前知道的相依檔」清單、哪天漏列就回傳舊算法的結果，不如整個套件都看：
     多作廢幾次只是多重算一次，漏作廢才是錯。只查檔案資訊不讀內容，68 個檔約 2 毫秒。"""
-    global _FUND_CODE_FP
-    if _FUND_CODE_FP is None:
-        h = hashlib.sha256()
-        for p in sorted(_PKG_DIR.glob("*.py")):
-            st = p.stat()
-            h.update(f"{p.name}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
-        _FUND_CODE_FP = h.hexdigest()[:20]
+    h = hashlib.sha256()
+    for p in sorted(pkg_dir.glob("*.py")):
+        st = p.stat()
+        h.update(f"{p.name}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
+    return h.hexdigest()[:20]
+
+
+# 模組一載入就算，不等到第一次用：指紋要對應「這個行程記憶體裡的程式」。
+# 若延到第一次呼叫才算，行程啟動後、第一次呼叫前磁碟上的 .py 被更新，就會把舊程式算出的結果存到新程式的指紋底下。
+_FUND_CODE_FP: str = _scan_code_fingerprint(_PKG_DIR)
+
+
+def _fund_code_fingerprint() -> str:
     return _FUND_CODE_FP
 
 
@@ -974,9 +982,11 @@ def _fund_cache_file(store: Store) -> Path:
 
 
 def _fund_cache_key(store: Store) -> list[Any]:
-    """快取鍵：資料庫指紋（主檔＋-wal）、程式指紋、快取格式版本、Python 版本。"""
+    """快取鍵：資料庫指紋（主檔＋-wal）、程式指紋、快取格式版本、Python 版本。
+
+    `-wal` 的狀態查不到時丟 OSError（strict）：呼叫端會改走重算，不拿「當它沒有 -wal」的鍵去命中舊快取。"""
     return [FUND_CACHE_VER, _fund_code_fingerprint(), f"{sys.version_info[0]}.{sys.version_info[1]}",
-            *db_change_key(store.path)]
+            *db_change_key(store.path, strict=True)]
 
 
 def _load_fund_cache(path: Path, key: list[Any]) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
@@ -999,8 +1009,11 @@ def _save_fund_cache(path: Path, key: list[Any], universe: list[dict[str, Any]],
     """先寫同目錄暫存檔再換名；任何失敗（唯讀媒體、被鎖住）都只是不快取，不影響回傳。
 
     存之前先確認「寫出去再讀回來」和原物件完全相等：JSON 存不了的東西（NaN、tuple、非字串鍵）
-    讀回來會變樣，遇到就乾脆不存，寧可每次重算也不回傳走樣的資料。"""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    讀回來會變樣，遇到就乾脆不存，寧可每次重算也不回傳走樣的資料。
+
+    暫存檔名每次都不同（行程、執行緒、隨機碼）：本機工作檯是多執行緒伺服器，兩條執行緒共用同一個暫存檔
+    會交錯寫出壞掉的 JSON，再被換名成正式快取檔。"""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         text = json.dumps({"key": key, "universe": universe, "meta": meta}, ensure_ascii=False)
         back = json.loads(text)
@@ -1062,17 +1075,24 @@ def compute_market_fundamentals(
     else:
         # 要存成快取的結果一律用新開的唯讀連線算：呼叫端的連線可能還停在較早的讀取快照
         # （例如有沒讀完的游標），拿它算出來的舊資料會被存到「現在」的指紋底下。
-        fresh = Store(store.path, readonly=True)
+        # 新連線開不起來（權限、路徑解析不了）不能弄壞原本算得出來的呼叫：退回用呼叫端的連線算，這次不存快取。
         try:
-            universe, meta = _compute_public_market_fundamentals(fresh)
-        finally:
-            fresh.db.close()
-        try:
-            unchanged = _fund_cache_key(store) == key  # 計算期間資料庫有寫入就不存（多條查詢不在同一個快照）
-        except OSError:
-            unchanged = False
-        if unchanged:
-            _save_fund_cache(cache_path, key, universe, meta)
+            fresh = Store(store.path, readonly=True)
+        except (sqlite3.Error, OSError):
+            fresh = None
+        if fresh is None:
+            universe, meta = _compute_public_market_fundamentals(store)
+        else:
+            try:
+                universe, meta = _compute_public_market_fundamentals(fresh)
+            finally:
+                fresh.db.close()
+            try:
+                unchanged = _fund_cache_key(store) == key  # 計算期間資料庫有寫入就不存（多條查詢不在同一個快照）
+            except OSError:
+                unchanged = False
+            if unchanged:
+                _save_fund_cache(cache_path, key, universe, meta)
 
     if include_ua_tables:
         for rec in universe:
