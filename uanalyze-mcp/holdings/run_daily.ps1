@@ -87,6 +87,6 @@ $summary = [ordered]@{
 # 5. 排程健康狀態（離線寫入，build 失敗時儀表板靠旁路 ops_status.js 仍看得到）
 $opsDetail = @($blockReasons) + @($softAlerts)
 if ($shareCode -ne 0) { $opsDetail += "share exit $shareCode" }
-if ($notifyCode -ne 0) { $opsDetail += "推播沒有送出（notify exit $notifyCode）" }
+if ($notifyCode -ne 0) { $opsDetail += "推播步驟回報異常（notify exit $notifyCode）" }
 Update-OpsStatus -Repo $repo -Job 'run_daily' -Phase finish -ExitCode $final -Detail ($opsDetail -join '；')
 exit $final
