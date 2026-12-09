@@ -114,14 +114,18 @@ WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 def db_change_key(path) -> tuple[int, int, int, int]:
     """資料庫「內容有沒有變」的指紋：主檔與 `-wal` 各自的大小與修改時間。拿來當快取鍵。
 
-    WAL 模式下新寫入先進 `-wal`，主檔要等併回（checkpoint）才變；只看主檔會把過期的快取當成新的。"""
+    WAL 模式下新寫入先進 `-wal`，主檔要等併回（checkpoint）才變；只看主檔會把過期的快取當成新的。
+    空的 `-wal`（0 位元組）和沒有 `-wal` 是同一件事：光是開檔查詢就會生出一個空檔、最後一條連線關閉時又刪掉，
+    把它的時間算進來，沒有任何寫入也會讓快取每次都失效。"""
     p = Path(path)
     st = p.stat()
+    wal = (0, 0)
     try:
         w = p.with_name(p.name + "-wal").stat()
-        wal = (int(w.st_size), int(w.st_mtime_ns))
+        if w.st_size > 0:
+            wal = (int(w.st_size), int(w.st_mtime_ns))
     except OSError:
-        wal = (0, 0)
+        pass
     return (int(st.st_size), int(st.st_mtime_ns), *wal)
 
 

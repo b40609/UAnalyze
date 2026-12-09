@@ -55,7 +55,7 @@ OUT_DIR = PRIVATE / "dashboard"
 
 # 記憶體寬表快取（供本機互動伺服器連續毫秒級重跑不同參數，執行緒安全、上限 1 份超集合、DB mtime 變動自動失效）
 _PANEL_LOCK = threading.Lock()
-_PANEL_CACHE: dict[tuple[str, float, int, int, int, str, str], MarketPanel] = {}
+_PANEL_CACHE: dict[tuple, MarketPanel] = {}  # 鍵：路徑、資料庫指紋（db_change_key）、載入參數
 _PANEL_DISK_CACHE_VER = "v2_20261207"
 _DISK_CACHE_ARRAYS = (
     "close",

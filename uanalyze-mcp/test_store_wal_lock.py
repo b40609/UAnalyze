@@ -282,7 +282,9 @@ class TestWalFix(unittest.TestCase):
                 st.upsert("names", [{"code": f"{i:05d}", "market": "sii", "name": "撐大預寫日誌" * 20} for i in range(4000)])
                 wal = db.with_name("market.db-wal")
                 self.assertGreater(wal.stat().st_size, 32 * 1024)
-                st.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                # 用 RESTART：它只把寫入位置拉回檔頭、不縮檔（TRUNCATE 自己就會清空，測不出上限有沒有作用）
+                st.db.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()
+                self.assertGreater(wal.stat().st_size, 32 * 1024, "這題要成立，併回後 -wal 必須還是撐大的")
                 st.upsert("names", [{"code": "99999", "market": "sii", "name": "併回後的第一筆"}])
                 self.assertLessEqual(wal.stat().st_size, 32 * 1024, "併回主檔後 -wal 不能一直維持撐大後的大小")
             finally:
@@ -351,6 +353,83 @@ class TestCacheKeySeesWalWrites(unittest.TestCase):
             finally:
                 writer.db.close()
                 reader.db.close()
+
+    def test_read_only_open_and_close_does_not_move_the_change_key(self):
+        """審查 R2：WAL 模式下光是開檔查詢就會生出 0 位元組的 -wal，關閉時又刪掉。沒有寫入，指紋就不能動。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            st = Store(db)
+            st.upsert("names", [{"code": "2330", "market": "sii", "name": "台積電"}])
+            st.db.close()
+            wal = db.with_name("market.db-wal")
+            base = store_mod.db_change_key(db)
+            self.assertEqual(base[2:], (0, 0))
+            saw_empty_wal = False
+            for readonly in (True, False, True, False):
+                time.sleep(0.02)
+                s = Store(db, readonly=readonly)
+                try:
+                    self.assertEqual(len(s.names()), 1)
+                    saw_empty_wal = saw_empty_wal or (wal.exists() and wal.stat().st_size == 0)
+                    self.assertEqual(store_mod.db_change_key(db), base, f"連線開著（readonly={readonly}）")
+                finally:
+                    s.db.close()
+                self.assertEqual(store_mod.db_change_key(db), base, f"連線關閉後（readonly={readonly}）")
+            self.assertTrue(saw_empty_wal, "這題要成立，開檔查詢必須真的生出過空的 -wal")
+
+    def test_market_panel_disk_cache_survives_read_only_reopens(self):
+        """審查 R2：寬表磁碟快取只建一次。中間夾幾次沒有寫入的開關檔，之後還是要命中。"""
+        from holdings import sim_engine as sim_mod
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"UANALYZE_DISABLE_DISK_CACHE": "0"}, clear=False):
+            db = Path(td) / "market.db"
+            days, d = [], dt.date(2025, 1, 2)
+            while len(days) < 25:
+                if d.weekday() < 5:
+                    days.append(d.isoformat())
+                d += dt.timedelta(days=1)
+            st = Store(db)
+            st.upsert("names", [{"code": "0050", "market": "sii", "name": "台灣50"}, {"code": "2330", "market": "sii", "name": "台積電"}])
+            st.upsert("market_quotes", [{"code": c, "date": iso, "market": "sii", "open": 100.0 + i, "high": 101.0 + i, "low": 99.0 + i,
+                                         "close": 100.0 + i, "volume": 5000.0, "src": "t"} for i, iso in enumerate(days) for c in ("0050", "2330")])
+            st.db.close()
+            saves, hits = [], []
+            real_save, real_load = sim_mod._save_panel_to_disk, sim_mod._load_panel_from_disk
+
+            def spy_save(path, panel):
+                saves.append(path.name)
+                return real_save(path, panel)
+
+            def spy_load(path):
+                got = real_load(path)
+                hits.append(got is not None)
+                return got
+
+            def load_once(readonly: bool):
+                with sim_mod._PANEL_LOCK:
+                    sim_mod._PANEL_CACHE.clear()  # 模擬另一個行程：只剩磁碟快取可用
+                s = Store(db, readonly=readonly)
+                try:
+                    return sim_mod.load_market_panel(s, start_date=days[0], use_cache=True, disk_cache=True)
+                finally:
+                    s.db.close()
+
+            try:
+                with mock.patch.object(sim_mod, "_save_panel_to_disk", side_effect=spy_save), \
+                        mock.patch.object(sim_mod, "_load_panel_from_disk", side_effect=spy_load):
+                    self.assertEqual(load_once(False).dates[-1], days[-1])
+                    for readonly in (True, False, True):
+                        time.sleep(0.02)
+                        probe = Store(db)  # 像 MCP 工具那樣：預設可寫的連線，只查不寫
+                        probe.names()
+                        probe.db.close()
+                        time.sleep(0.02)
+                        self.assertEqual(load_once(readonly).dates[-1], days[-1])
+                self.assertEqual(len(saves), 1, f"沒有寫入就不該重建磁碟快取：{saves}")
+                self.assertEqual(hits, [False, True, True, True], "第一次沒有快取，之後三次都要命中")
+            finally:
+                with sim_mod._PANEL_LOCK:
+                    sim_mod._PANEL_CACHE.clear()
 
     def test_market_panel_cache_is_not_stale_after_a_wal_only_write(self):
         from holdings import sim_engine as sim_mod
