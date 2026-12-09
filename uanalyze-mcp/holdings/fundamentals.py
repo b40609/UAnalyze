@@ -26,10 +26,15 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
+import os
+import sqlite3
 import statistics
 import sys
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from public_data import PublicData, PublicDataError  # noqa: E402
 
 from .ontology import build_funnel_trace, classify_business_model, screen_with_perturbation  # noqa: E402
-from .store import Store  # noqa: E402
+from .store import Store, db_change_key  # noqa: E402
 
 DISCLAIMER = (
     "免責聲明：本全市場基本面篩選與財務體質拆解完全由官方公開財報與月營收數據確定性計算，"
@@ -926,18 +931,173 @@ def _compute_single_fin_metrics(
     return out
 
 
+# ── 全市場寬表磁碟快取（2026-12-09 夜間衝刺階段 D）────────────────────────────
+# 為什麼：每個 MCP 工具呼叫都是一個新的 python 行程（server.js → bridge.py），同一份資料庫每次都要把
+# 月營收 42 萬列、季報 9 萬列重讀重算一遍，正式資料庫實測約 7 秒。資料庫一天只在排程時段變動，
+# 所以把「純公開層」的結果存在資料庫旁邊，資料庫指紋沒變就直接讀回。
+# 只存純公開層：優分析私有欄位每次呼叫才疊上去，快取檔裡永遠不會有私有資料。
+FUND_CACHE_VER = "v1_20261209"
+FUND_CACHE_DIRNAME = ".fund_cache"
+# 最近幾個報價交易日就夠算「近 60 日最新收盤」與「20 日報酬」
+RECENT_QUOTE_DAYS = 60
+# 為了存快取另開的唯讀連線只等這麼久的鎖：拿不到就改用呼叫端自己的連線算（和加快取之前一樣），不拖住任何人。
+FUND_FRESH_BUSY_TIMEOUT_S = 0.25
+_PKG_DIR = Path(__file__).resolve().parent
+
+
+def _scan_code_fingerprint(pkg_dir: Path) -> str:
+    """程式指紋：資料夾底下每一支 .py 的檔名、大小與修改時間。任何一支變了，舊快取就作廢。
+
+    寬表內容除了本檔，還取決於 ontology.py（商業模式分類、反推成長率）與 peers.py（供應鏈成員表決定分類）。
+    與其列一份「目前知道的相依檔」清單、哪天漏列就回傳舊算法的結果，不如整個套件都看：
+    多作廢幾次只是多重算一次，漏作廢才是錯。只查檔案資訊不讀內容，68 個檔約 2 毫秒。"""
+    h = hashlib.sha256()
+    for p in sorted(pkg_dir.glob("*.py")):
+        st = p.stat()
+        h.update(f"{p.name}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
+    return h.hexdigest()[:20]
+
+
+# 模組一載入就算，不等到第一次用：指紋要對應「這個行程記憶體裡的程式」。
+# 若延到第一次呼叫才算，行程啟動後、第一次呼叫前磁碟上的 .py 被更新，就會把舊程式算出的結果存到新程式的指紋底下。
+# 掃不了（某支檔被鎖、剛好被刪、壞掉的連結）就記成 None，這個行程整個不用快取；絕不能因此讓 import 失敗。
+try:
+    _FUND_CODE_FP: str | None = _scan_code_fingerprint(_PKG_DIR)
+except OSError:
+    _FUND_CODE_FP = None
+
+
+def _fund_code_fingerprint() -> str | None:
+    return _FUND_CODE_FP
+
+
+def _fund_db_path(store: Store) -> Path | None:
+    """這條連線實際開著的資料庫檔（直接問 SQLite，不看 store.path）；`:memory:` 或問不到回 None。
+
+    store.path 可能是相對路徑：開檔之後行程換了工作目錄，它就會指到別的檔，
+    拿它去找快取、算指紋或另開連線，都會對到另一個資料庫。"""
+    try:
+        for _seq, name, file in store.db.execute("PRAGMA database_list"):
+            if name == "main":
+                # SQLite 回的是絕對路徑但照開檔時的寫法（大小寫、捷徑）；整理成同一種寫法，同一個檔才會對到同一個快取檔
+                return Path(file).resolve() if file else None
+    except (sqlite3.Error, OSError):
+        pass
+    return None
+
+
+def _fund_cache_db(store: Store) -> Path | None:
+    """可以用快取時回傳資料庫檔路徑，否則回 None。
+
+    和日頻寬表快取同一個開關：`:memory:` 不快取；離線測試設 UANALYZE_DISABLE_DISK_CACHE=1 關閉。
+    這條連線有還沒提交的寫入時也不用快取：快取對應的是磁碟上已提交的內容，和這條連線看到的不一樣。"""
+    if os.environ.get("UANALYZE_DISABLE_DISK_CACHE") == "1" or _FUND_CODE_FP is None:
+        return None
+    try:
+        if store.db.in_transaction:
+            return None
+    except sqlite3.Error:  # 連線已經關掉：不用快取，讓後面的查詢照原樣報錯
+        return None
+    db_path = _fund_db_path(store)
+    return db_path if db_path is not None and db_path.exists() else None
+
+
+def _fund_cache_enabled(store: Store) -> bool:
+    return _fund_cache_db(store) is not None
+
+
+def _fund_cache_file(db_path: Path) -> Path:
+    db_id = hashlib.sha256(str(db_path).encode("utf-8")).hexdigest()[:12]
+    return db_path.parent / FUND_CACHE_DIRNAME / f"fund_{db_id}.json"
+
+
+def _fund_cache_key(db_path: Path) -> list[Any]:
+    """快取鍵：資料庫指紋（主檔＋-wal）、程式指紋、快取格式版本、Python 版本。
+
+    `-wal` 的狀態查不到時丟 OSError（strict）：呼叫端會改走重算，不拿「當它沒有 -wal」的鍵去命中舊快取。"""
+    return [FUND_CACHE_VER, _fund_code_fingerprint(), f"{sys.version_info[0]}.{sys.version_info[1]}",
+            *db_change_key(db_path, strict=True)]
+
+
+def _compute_on_fresh_connection(db_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    """用新開的唯讀連線算一次寬表；連線開不起來、拿不到鎖、查詢失敗都回 None（呼叫端改用自己的連線算）。
+
+    只等很短的鎖：舊式日誌模式下，呼叫端連線若握著讀鎖、另一邊又有寫入在等，新連線永遠排不進去，
+    等下去只會三方一起卡到逾時。連線是「用到才真的讀檔」，開檔成功不代表讀得到，
+    所以查詢階段的資料庫錯誤也一樣回 None（寬表只用到 names／latest_date 與直接查詢，不受開檔時的欄位偵測影響）。"""
+    try:
+        fresh = Store(db_path, readonly=True, busy_timeout_s=FUND_FRESH_BUSY_TIMEOUT_S)
+    except (sqlite3.Error, OSError):
+        return None
+    try:
+        return _compute_public_market_fundamentals(fresh)
+    except sqlite3.Error:
+        return None
+    finally:
+        fresh.db.close()
+
+
+def _load_fund_cache(path: Path, key: list[Any]) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    """讀快取；檔案不在、壞掉、鍵不符都回 None（改走重算），絕不因為快取丟例外。"""
+    try:
+        j = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(j, dict) or j.get("key") != key:
+        return None
+    universe, meta = j.get("universe"), j.get("meta")
+    if not isinstance(universe, list) or not isinstance(meta, dict):
+        return None
+    if meta.get("universe_size") != len(universe) or not all(isinstance(x, dict) for x in universe):
+        return None
+    return universe, meta
+
+
+def _save_fund_cache(path: Path, key: list[Any], universe: list[dict[str, Any]], meta: dict[str, Any]) -> bool:
+    """先寫同目錄暫存檔再換名；任何失敗（唯讀媒體、被鎖住）都只是不快取，不影響回傳。
+
+    存之前先確認「寫出去再讀回來」和原物件完全相等：JSON 存不了的東西（NaN、tuple、非字串鍵）
+    讀回來會變樣，遇到就乾脆不存，寧可每次重算也不回傳走樣的資料。
+
+    暫存檔名每次都不同（行程、執行緒、隨機碼）：本機工作檯是多執行緒伺服器，兩條執行緒共用同一個暫存檔
+    會交錯寫出壞掉的 JSON，再被換名成正式快取檔。"""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        text = json.dumps({"key": key, "universe": universe, "meta": meta}, ensure_ascii=False)
+        back = json.loads(text)
+        if back["universe"] != universe or back["meta"] != meta:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except (OSError, ValueError, TypeError):
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _recent_quote_dates(db, n: int = RECENT_QUOTE_DAYS) -> list[str]:
+    """market_quotes 最近 n 個報價日（舊→新）。只走日期索引的尾端，不掃整張表（正式庫 868 萬列）。"""
+    rows = db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date DESC LIMIT ?", (int(n),)).fetchall()
+    return [r[0] for r in reversed(rows)]
+
+
 def compute_market_fundamentals(
     store: Store | None = None,
     *,
     include_ua_tables: bool = False,
     ua_tables_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """一次讀取本機 market.db，毫秒級組裝全市場 4 碼上市櫃基本面＋月營收＋估值＋籌碼寬表。
+    """一次讀取本機 market.db，組裝全市場 4 碼上市櫃基本面＋月營收＋估值＋籌碼寬表。
     include_ua_tables=False（預設）：100% 純官方公開層，確保外部分享零外洩；
     include_ua_tables=True：額外掛載本機 Phase 1a 優分析 2 張整表欄位（每筆標註 source_tier='ua_private_data'）。
+
+    純公開層有磁碟快取（資料庫與程式都沒變就直接讀回）；每次回傳的都是全新的物件，呼叫端可以放心修改。
     """
     store = store or Store()
-    names = store.names()
     ua_mkt_stocks: dict[str, dict[str, Any]] = {}
     ua_mkt_asof = None
     if include_ua_tables:
@@ -945,6 +1105,59 @@ def compute_market_fundamentals(
         t_data = load_market_tables(ua_tables_dir if ua_tables_dir is not None else MARKET_TABLES_DIR)
         ua_mkt_stocks = t_data.get("stocks") or {}
         ua_mkt_asof = t_data.get("asof")
+
+    cached = None
+    cache_path: Path | None = None
+    key: list[Any] | None = None
+    db_path = _fund_cache_db(store)
+    if db_path is not None:
+        try:
+            cache_path = _fund_cache_file(db_path)
+            key = _fund_cache_key(db_path)  # 先取指紋再讀資料：讀到一半資料庫變了，存下的鍵只會是舊的、之後不會再命中
+            cached = _load_fund_cache(cache_path, key)
+        except OSError:
+            cache_path = key = None
+    if cached is not None:
+        universe, meta = cached
+    else:
+        # 要存成快取的結果一律用新開的唯讀連線算：呼叫端的連線可能還停在較早的讀取快照
+        # （例如有沒讀完的游標），拿它算出來的舊資料會被存到「現在」的指紋底下。
+        # 新連線這條路任何一步不通，都不能弄壞原本算得出來的呼叫：退回用呼叫端的連線算，這次不存快取。
+        fresh_result = None
+        if db_path is not None and cache_path is not None and key is not None:
+            fresh_result = _compute_on_fresh_connection(db_path)
+        if fresh_result is None:
+            universe, meta = _compute_public_market_fundamentals(store)
+        else:
+            universe, meta = fresh_result
+            try:
+                unchanged = _fund_cache_key(db_path) == key  # 計算期間資料庫有寫入就不存（多條查詢不在同一個快照）
+            except OSError:
+                unchanged = False
+            if unchanged:
+                _save_fund_cache(cache_path, key, universe, meta)
+
+    if include_ua_tables:
+        for rec in universe:
+            if rec["code"] not in ua_mkt_stocks:
+                continue
+            um = ua_mkt_stocks[rec["code"]]
+            ov = um.get("order_visibility") or {}
+            rec["ua_market"] = um
+            rec["ua_sub_industry"] = um.get("sub_industry")
+            rec["ua_eps_cagr_est"] = um.get("eps_growth_cagr_est")
+            rec["ua_inv_sales_trend"] = ov.get("inv_sales_trend")
+            rec["ua_rev_trend"] = ov.get("rev_trend")
+            rec["ua_cl_to_rev_pct"] = ov.get("cl_to_rev_pct")
+        meta["ua_tables_enabled"] = True
+        meta["ua_tables_asof"] = ua_mkt_asof
+        meta["ua_tables_matched"] = sum(1 for x in universe if "ua_market" in x)
+    return universe, meta
+
+
+def _compute_public_market_fundamentals(store: Store) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """純官方公開層的全市場寬表（不含任何優分析私有欄位）；`compute_market_fundamentals` 的重算路徑。"""
+    names = store.names()
 
     # 1. 全市場 fin_market 分組（按季度舊→新）
     fm_by_code: dict[str, list[dict[str, Any]]] = {}
@@ -994,7 +1207,7 @@ def compute_market_fundamentals(
             t20_map[r["code"]] = round(float(r["tn"] or 0.0), 1)
 
     # 6. 最新收盤價、個股自身最新報價日與 20 日報酬
-    q_dates = [r[0] for r in store.db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date")]
+    q_dates = _recent_quote_dates(store.db)  # 下面只用到最後 60 個、最後 20 個與最後一個報價日
     px_now: dict[str, float] = {}
     px_date_map: dict[str, str] = {}
     ret20_map: dict[str, float] = {}
@@ -1079,15 +1292,6 @@ def compute_market_fundamentals(
         }
         rec.update(rv_m)
         rec.update(fn_m)
-        if include_ua_tables and c in ua_mkt_stocks:
-            um = ua_mkt_stocks[c]
-            ov = um.get("order_visibility") or {}
-            rec["ua_market"] = um
-            rec["ua_sub_industry"] = um.get("sub_industry")
-            rec["ua_eps_cagr_est"] = um.get("eps_growth_cagr_est")
-            rec["ua_inv_sales_trend"] = ov.get("inv_sales_trend")
-            rec["ua_rev_trend"] = ov.get("rev_trend")
-            rec["ua_cl_to_rev_pct"] = ov.get("cl_to_rev_pct")
         universe.append(rec)
 
     meta = {
@@ -1102,9 +1306,9 @@ def compute_market_fundamentals(
         "per_date": per_date,
         "quote_date": q_dates[-1] if q_dates else None,
         "insti_days": len(insti_dates),
-        "ua_tables_enabled": bool(include_ua_tables),
-        "ua_tables_asof": ua_mkt_asof,
-        "ua_tables_matched": sum(1 for x in universe if "ua_market" in x) if include_ua_tables else 0,
+        "ua_tables_enabled": False,
+        "ua_tables_asof": None,
+        "ua_tables_matched": 0,
     }
     return universe, meta
 
