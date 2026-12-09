@@ -116,9 +116,12 @@ def db_change_key(path) -> tuple[int, int, int, int]:
 
     WAL 模式下新寫入先進 `-wal`，主檔要等併回（checkpoint）才變；只看主檔會把過期的快取當成新的。
     空的 `-wal`（0 位元組）和沒有 `-wal` 是同一件事：光是開檔查詢就會生出一個空檔、最後一條連線關閉時又刪掉，
-    把它的時間算進來，沒有任何寫入也會讓快取每次都失效。"""
+    把它的時間算進來，沒有任何寫入也會讓快取每次都失效。
+
+    先看 `-wal` 再看主檔：兩次查詢之間若剛好併回主檔（checkpoint），拿到的是「有內容的 -wal＋新主檔」，
+    這組值從來不是任何一個穩定狀態的指紋，頂多讓快取多失效一次。反過來（先主檔後 -wal）會拿到
+    「舊主檔＋沒有 -wal」，那正好是寫入之前那個狀態的指紋，會命中更舊的快取。"""
     p = Path(path)
-    st = p.stat()
     wal = (0, 0)
     try:
         w = p.with_name(p.name + "-wal").stat()
@@ -126,6 +129,7 @@ def db_change_key(path) -> tuple[int, int, int, int]:
             wal = (int(w.st_size), int(w.st_mtime_ns))
     except OSError:
         pass
+    st = p.stat()
     return (int(st.st_size), int(st.st_mtime_ns), *wal)
 
 

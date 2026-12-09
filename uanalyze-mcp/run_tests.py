@@ -34,6 +34,8 @@ OFFLINE_TESTS: tuple[str, ...] = (
     "test_daily_update_resilience.py",
     "test_regime_4_0.py",
     "test_fundamentals_stage1.py",
+    "test_fundamentals_cache.py",
+    "test_perf_gate.py",
     "test_stage2_peers_valuation.py",
     "test_stage3_research_workbench.py",
     "test_stage4_factor_lab.py",

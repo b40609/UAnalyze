@@ -932,13 +932,14 @@ class TestLayer4GoldenQueriesAndRepoGovernance(unittest.TestCase):
             self.assertIn("→", screen_obj["funnel_summary"])
 
         # GQ20：舊世代 bridge.py 入口底層轉接至 5.0 引擎（透過 subprocess 驗證真實 JSON I/O）
-        # 等待上限 120 秒：這題驗的是「有沒有轉接到 5.0 引擎」，不是速度。正式資料庫上空機實測約 12 秒
-        # （幾乎都花在 compute_market_fundamentals 全市場重算），原本的 20 秒在 2026-12-08 18:30 機器忙的時候逾時，
-        # 整輪每日更新因此被判不變量失敗。速度另由效能閘門管，不靠這裡的逾時。
+        # 等待上限 60 秒：這題驗的是「有沒有轉接到 5.0 引擎」，不是速度；上限只用來擋卡死。
+        # 原本的 20 秒在 2026-12-08 18:30 機器忙的時候逾時（當時每次都要全市場重算），整輪每日更新被判不變量失敗。
+        # 2026-12-09 起寬表有磁碟快取：正式資料庫上實測快取命中約 0.5 秒、資料庫剛更新後第一次（重算）約 5 秒，
+        # 60 秒有十倍以上餘裕。速度由 perf_gate.py（test_perf_gate.py）管，不靠這裡的逾時。
         proc_peer = subprocess.run(
             [sys.executable, "-X", "utf8", str(MCP_DIR / "bridge.py")],
             input=json.dumps({"tool": "uanalyze_peer_matrix", "args": {"stock_code": "3017", "format": "json"}}),
-            text=True, encoding="utf-8", capture_output=True, timeout=120,
+            text=True, encoding="utf-8", capture_output=True, timeout=60,
         )
         self.assertEqual(proc_peer.returncode, 0, proc_peer.stderr)
         peer_out = json.loads(proc_peer.stdout)

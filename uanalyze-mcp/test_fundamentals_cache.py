@@ -1,0 +1,417 @@
+"""全市場基本面寬表（compute_market_fundamentals）：特性測試＋磁碟快取回歸測試（夜間衝刺階段 C／D，2026-12-09）。
+
+守三件事：
+1. 特性（characterization）：黃金夾具上的輸出雜湊是「加快取之前」的程式算出來的，寫死在這裡；
+   之後不管怎麼加速，公開層與優分析疊加層的輸出（含欄位順序）都不能變。
+2. 快取只是加速：命中時回傳的內容與重算完全相同；資料庫或程式一變就不能再命中；
+   快取壞掉、寫不進去、被停用都只是退回重算；快取檔裡不得出現優分析私有欄位。
+3. 報價日只取尾端 60 天的寫法，與「掃整張表取最後 60 天」在任意資料下相同。
+
+全離線：只用 `:memory:` 夾具與暫存資料夾裡的資料庫檔，不碰 private/。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+MCP_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(MCP_DIR))
+
+from holdings import fundamentals as F
+from holdings.store import Store
+from test_system_invariants import _build_golden_fixture_store
+
+# 這兩個雜湊是在 d74b65c（加快取之前）的程式上，對同一份黃金夾具算出來的（連跑兩次相同）。
+# 不要為了讓測試變綠而更新它們：除非是刻意改變寬表內容，而且在提交說明裡寫清楚改了什麼。
+GOLDEN_PUBLIC_SHA = "e20dd211fa3256c19b1a1d86fb675880671120be2a09da1ed4773ef87c5bc396"
+GOLDEN_UA_SHA = "1c395c547ad684266a85553537332e6529872980908116b2528790051e614cb8"
+
+UA_FIXTURE = {
+    "asof": "2026-11-27",
+    "stocks": {
+        "3017": {"sub_industry": "散熱模組", "eps_growth_cagr_est": 31.5,
+                 "order_visibility": {"inv_sales_trend": "下降", "rev_trend": "上升", "cl_to_rev_pct": 12.3}},
+        "2330": {"sub_industry": "晶圓代工", "eps_growth_cagr_est": 22.0},
+        "0000": {"sub_industry": "不存在"},
+    },
+}
+
+
+def _sha(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _dump(obj) -> str:
+    """含欄位順序的完整序列化；兩份結果「完全相同」用它比。"""
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _write_ua_dir(td: Path) -> Path:
+    d = td / "ua_tables"
+    d.mkdir()
+    (d / "latest.json").write_text(json.dumps(UA_FIXTURE, ensure_ascii=False), encoding="utf-8")
+    return d
+
+
+def _golden_file_db(td: Path) -> Path:
+    """把 `:memory:` 黃金夾具整份複製成暫存資料夾裡的資料庫檔（快取只對檔案資料庫生效）。"""
+    src = _build_golden_fixture_store()
+    p = td / "market.db"
+    dst = sqlite3.connect(str(p))
+    try:
+        src.db.backup(dst)
+    finally:
+        dst.close()
+        src.db.close()
+    return p
+
+
+class _CacheOn:
+    """測試行程裡 run_tests.py 會設 UANALYZE_DISABLE_DISK_CACHE=1；要測快取時暫時打開。"""
+
+    def __enter__(self):
+        self._p = mock.patch.dict(os.environ, {"UANALYZE_DISABLE_DISK_CACHE": "0"})
+        self._p.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._p.stop()
+
+
+class _CountCompute:
+    """數「真的重算」了幾次（包住重算函式，不改它的行為）。"""
+
+    def __enter__(self):
+        self.calls = 0
+        real = F._compute_public_market_fundamentals
+
+        def wrapped(store):
+            self.calls += 1
+            return real(store)
+
+        self._p = mock.patch.object(F, "_compute_public_market_fundamentals", wrapped)
+        self._p.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._p.stop()
+
+
+class TestGoldenCharacterization(unittest.TestCase):
+    def test_public_output_is_byte_identical_to_pre_cache_code(self):
+        st = _build_golden_fixture_store()
+        try:
+            u, m = F.compute_market_fundamentals(st)
+        finally:
+            st.db.close()
+        self.assertEqual(len(u), 20)
+        self.assertEqual(_sha([u, m]), GOLDEN_PUBLIC_SHA)
+
+    def test_ua_overlay_output_is_byte_identical_to_pre_cache_code(self):
+        st = _build_golden_fixture_store()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                u, m = F.compute_market_fundamentals(st, include_ua_tables=True, ua_tables_dir=_write_ua_dir(Path(td)))
+        finally:
+            st.db.close()
+        self.assertEqual(m["ua_tables_matched"], 2)
+        self.assertEqual(_sha([u, m]), GOLDEN_UA_SHA)
+
+    def test_same_golden_output_through_cache_miss_and_hit(self):
+        """檔案資料庫、快取開著：第一次（重算並存檔）與第二次（讀快取）都要等於寫死的黃金雜湊。"""
+        with tempfile.TemporaryDirectory() as td, _CacheOn():
+            db = _golden_file_db(Path(td))
+            ua_dir = _write_ua_dir(Path(td))
+            for label in ("miss", "hit"):
+                st = Store(db, readonly=True)
+                try:
+                    with _CountCompute() as cnt:
+                        pub = F.compute_market_fundamentals(st)
+                        ua = F.compute_market_fundamentals(st, include_ua_tables=True, ua_tables_dir=ua_dir)
+                finally:
+                    st.db.close()
+                self.assertEqual(_sha(list(pub)), GOLDEN_PUBLIC_SHA, label)
+                self.assertEqual(_sha(list(ua)), GOLDEN_UA_SHA, label)
+                self.assertEqual(cnt.calls, 1 if label == "miss" else 0, f"{label}：重算次數不對")
+
+
+class TestDiskCache(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = Path(self._td.name)
+        self.db = _golden_file_db(self.td)
+        self._on = _CacheOn()
+        self._on.__enter__()
+        self.addCleanup(self._td.cleanup)
+        self.addCleanup(self._on.__exit__)
+
+    def _run(self, *, readonly: bool = True, **kw):
+        st = Store(self.db, readonly=readonly)
+        try:
+            with _CountCompute() as cnt:
+                out = F.compute_market_fundamentals(st, **kw)
+            return out, cnt.calls
+        finally:
+            st.db.close()
+
+    def _cache_files(self) -> list[Path]:
+        d = self.db.parent / F.FUND_CACHE_DIRNAME
+        return sorted(d.glob("*")) if d.exists() else []
+
+    def test_hit_returns_identical_content_without_recompute(self):
+        fresh, n1 = self._run()
+        cached, n2 = self._run()
+        self.assertEqual((n1, n2), (1, 0))
+        self.assertEqual(_dump(cached), _dump(fresh), "命中快取的內容（含欄位順序）要與重算完全相同")
+        self.assertEqual(len(self._cache_files()), 1, "每個資料庫只留一個快取檔，不留暫存檔")
+        # 型別也要一樣（JSON 讀回來不能把整數變小數、把布林變整數）
+        for a, b in zip(fresh[0], cached[0]):
+            self.assertEqual([type(v) for v in a.values()], [type(v) for v in b.values()], a["code"])
+
+    def test_each_call_returns_fresh_objects(self):
+        """呼叫端會直接改回傳的 dict（選股器會加欄位）；改過的東西不能從快取漏到下一次呼叫。"""
+        (u1, m1), _ = self._run()
+        clean = _dump([u1, m1])
+        u1[0]["price"] = -1
+        u1[0]["polluted"] = True
+        u1.pop()
+        m1["universe_size"] = -1
+        (u2, m2), n = self._run()
+        self.assertEqual(n, 0)
+        self.assertEqual(_dump([u2, m2]), clean)
+
+    def test_db_write_invalidates_cache(self):
+        """資料庫一有寫入（不管是直接進主檔還是先進 -wal），下一次呼叫必須看到新資料。"""
+        (u0, _), _ = self._run()
+        before = next(x for x in u0 if x["code"] == "2330")
+        for mode, pe in (("delete", 77.7), ("wal", 88.8)):
+            con = sqlite3.connect(str(self.db))
+            try:
+                self.assertEqual(con.execute(f"PRAGMA journal_mode = {mode}").fetchone()[0], mode)
+                self._run()  # 先讓快取對目前的內容暖起來
+                per_date = con.execute("SELECT MAX(date) FROM per").fetchone()[0]
+                con.execute("UPDATE per SET pe=? WHERE code='2330' AND date=?", (pe, per_date))
+                con.commit()
+                (u1, _), n = self._run()
+                (u2, _), n2 = self._run()  # 寫入方還開著、資料庫沒有再變：這一次要命中
+            finally:
+                con.close()  # WAL 模式下最後一條連線關閉會把 -wal 併回主檔，指紋會再變一次
+            self.assertEqual(n, 1, f"{mode}：資料庫變了卻沒有重算")
+            after = next(x for x in u1 if x["code"] == "2330")
+            self.assertNotEqual(before["pe"], pe)
+            self.assertEqual(after["pe"], pe, f"{mode}：讀到過期的快取")
+            self.assertEqual((n2, next(x for x in u2 if x["code"] == "2330")["pe"]), (0, pe), mode)
+            (u3, _), _ = self._run()  # 併回主檔之後（指紋變了、內容沒變）仍是新資料
+            self.assertEqual(next(x for x in u3 if x["code"] == "2330")["pe"], pe, mode)
+
+    def test_code_or_format_change_invalidates_cache(self):
+        self._run()
+        for attr, val in (("_FUND_CODE_FP", "0" * 20), ("FUND_CACHE_VER", "v0_test")):
+            with mock.patch.object(F, attr, val):
+                _, n = self._run()
+                self.assertEqual(n, 1, f"{attr} 變了卻還命中舊快取")
+            _, n = self._run()  # 換回原本的鍵：上一步已經把檔案覆寫成別的鍵，要重算一次
+            self.assertEqual(n, 1)
+            _, n = self._run()
+            self.assertEqual(n, 0)
+
+    def test_code_fingerprint_covers_both_source_files(self):
+        """程式指紋真的是讀 fundamentals.py 與 ontology.py 的內容算的（任一檔內容不同，指紋就不同）。"""
+        with mock.patch.object(F, "_FUND_CODE_FP", None):
+            base = F._fund_code_fingerprint()
+        real_read = Path.read_bytes
+        for name in ("fundamentals.py", "ontology.py"):
+            def fake(self, _name=name):
+                data = real_read(self)
+                return data + b"\n# changed" if self.name == _name else data
+            with mock.patch.object(F, "_FUND_CODE_FP", None), mock.patch.object(Path, "read_bytes", fake):
+                self.assertNotEqual(F._fund_code_fingerprint(), base, name)
+
+    def test_corrupt_or_foreign_cache_file_falls_back_to_recompute(self):
+        fresh, _ = self._run()
+        (cf,) = self._cache_files()
+        good = cf.read_text(encoding="utf-8")
+        j = json.loads(good)
+        bad_variants = {
+            "截斷": good[: len(good) // 2],
+            "空檔": "",
+            "不是物件": "[1, 2, 3]",
+            "鍵對但內容不是清單": json.dumps({"key": j["key"], "universe": {}, "meta": j["meta"]}),
+            "鍵對但 universe 是數字": json.dumps({"key": j["key"], "universe": 20, "meta": j["meta"]}),
+            "鍵對但 meta 是清單": json.dumps({"key": j["key"], "universe": j["universe"], "meta": []}),
+            "鍵對但檔數對不上": json.dumps({"key": j["key"], "universe": j["universe"][:-1], "meta": j["meta"]}),
+            "鍵對但混進不是 dict 的列": json.dumps({"key": j["key"], "universe": [*j["universe"][:-1], 5], "meta": j["meta"]}),
+            "鍵是別的資料庫狀態": json.dumps({**j, "key": [*j["key"][:-1], j["key"][-1] + 1]}),
+        }
+        for label, text in bad_variants.items():
+            cf.write_text(text, encoding="utf-8")
+            out, n = self._run()
+            self.assertEqual(n, 1, f"{label}：壞快取被當成命中")
+            self.assertEqual(_dump(out), _dump(fresh), label)
+            self.assertEqual(cf.read_text(encoding="utf-8"), good, f"{label}：重算後要把快取檔修好")
+
+    def test_cache_write_failure_never_breaks_the_call(self):
+        fresh, _ = self._run()
+        (cf,) = self._cache_files()
+        cf.unlink()
+        for label, patcher in (
+            ("換名失敗", mock.patch.object(F.os, "replace", side_effect=PermissionError("locked"))),
+            ("寫暫存檔失敗", mock.patch.object(Path, "write_text", side_effect=OSError("disk full"))),
+            ("建資料夾失敗", mock.patch.object(Path, "mkdir", side_effect=PermissionError("ro"))),
+        ):
+            with patcher:
+                out, n = self._run()
+            self.assertEqual(n, 1, label)
+            self.assertEqual(_dump(out), _dump(fresh), label)
+            self.assertEqual(self._cache_files(), [], f"{label}：失敗後不能留下半個檔或暫存檔")
+        out, n = self._run()
+        self.assertEqual(n, 1)
+        self.assertEqual(len(self._cache_files()), 1)
+
+    def test_unreadable_cache_never_breaks_the_call(self):
+        fresh, _ = self._run()
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("locked")):
+            out, n = self._run()
+        self.assertEqual(n, 1)
+        self.assertEqual(_dump(out), _dump(fresh))
+
+    def test_not_saved_when_db_changes_during_compute(self):
+        """重算到一半資料庫被寫入：多條查詢可能跨了兩個狀態，這份結果不能存成快取。"""
+        real = F._compute_public_market_fundamentals
+
+        def compute_then_db_changes(store):
+            out = real(store)
+            con = sqlite3.connect(str(self.db))
+            try:
+                con.execute("UPDATE per SET pe=pe WHERE code='2330'")
+                con.commit()
+            finally:
+                con.close()
+            os.utime(self.db, ns=(1, self.db.stat().st_mtime_ns + 5_000_000_000))
+            return out
+
+        st = Store(self.db, readonly=True)
+        try:
+            with mock.patch.object(F, "_compute_public_market_fundamentals", compute_then_db_changes):
+                F.compute_market_fundamentals(st)
+        finally:
+            st.db.close()
+        self.assertEqual(self._cache_files(), [])
+
+    def test_unserializable_result_is_not_cached(self):
+        """JSON 存不了或讀回來會走樣的東西（NaN、tuple、非字串鍵）一律不存，照樣回傳重算結果。"""
+        real = F._compute_public_market_fundamentals
+        for label, poison in (("NaN", float("nan")), ("tuple", (1, 2)), ("非字串鍵", {1: "a"}), ("set", {1})):
+            def poisoned(store, _v=poison):
+                u, m = real(store)
+                u[0]["poison"] = _v
+                return u, m
+            st = Store(self.db, readonly=True)
+            try:
+                with mock.patch.object(F, "_compute_public_market_fundamentals", poisoned):
+                    u, _ = F.compute_market_fundamentals(st)
+            finally:
+                st.db.close()
+            self.assertIn("poison", u[0], label)
+            self.assertEqual(self._cache_files(), [], f"{label}：走樣的資料被存成快取")
+
+    def test_private_ua_fields_never_reach_the_cache_file(self):
+        ua_dir = _write_ua_dir(self.td)
+        (u, m), n = self._run(include_ua_tables=True, ua_tables_dir=ua_dir)  # 第一次就帶優分析：重算後存檔
+        self.assertEqual((n, m["ua_tables_matched"]), (1, 2))
+        self.assertTrue(any("ua_market" in x for x in u))
+        (cf,) = self._cache_files()
+        text = cf.read_text(encoding="utf-8")
+        for needle in ("ua_market", "ua_sub_industry", "ua_eps_cagr_est", "散熱模組", "晶圓代工", "2026-11-27"):
+            self.assertNotIn(needle, text, "快取檔裡出現優分析私有欄位")
+        self.assertFalse(json.loads(text)["meta"]["ua_tables_enabled"])
+        (u2, m2), n2 = self._run()  # 之後不帶優分析：命中快取，而且完全沒有私有欄位
+        self.assertEqual(n2, 0)
+        self.assertFalse(any(k.startswith("ua_") for x in u2 for k in x))
+        self.assertEqual((m2["ua_tables_enabled"], m2["ua_tables_asof"], m2["ua_tables_matched"]), (False, None, 0))
+
+    def test_disabled_by_env_and_for_memory_db(self):
+        with mock.patch.dict(os.environ, {"UANALYZE_DISABLE_DISK_CACHE": "1"}):
+            _, n1 = self._run()
+            _, n2 = self._run()
+        self.assertEqual((n1, n2), (1, 1))
+        self.assertEqual(self._cache_files(), [])
+        st = _build_golden_fixture_store()
+        try:
+            with _CountCompute() as cnt, mock.patch.object(F, "_save_fund_cache") as save:
+                F.compute_market_fundamentals(st)
+                F.compute_market_fundamentals(st)
+        finally:
+            st.db.close()
+        self.assertEqual(cnt.calls, 2)
+        save.assert_not_called()
+        self.assertFalse(F._fund_cache_enabled(st), ":memory: 不快取")
+        gone = Store(self.db, readonly=True)
+        try:
+            gone.path = self.td / "not_there.db"
+            self.assertFalse(F._fund_cache_enabled(gone), "資料庫檔不在就不快取")
+            gone.path = self.db
+            self.assertTrue(F._fund_cache_enabled(gone))
+        finally:
+            gone.db.close()
+
+    def test_read_only_store_does_not_touch_the_database_file(self):
+        """快取寫在資料庫旁邊的資料夾；資料庫檔本身（大小、修改時間）不能因為查詢而變。"""
+        st0 = self.db.stat()
+        self._run()
+        self._run()
+        st1 = self.db.stat()
+        self.assertEqual((st0.st_size, st0.st_mtime_ns), (st1.st_size, st1.st_mtime_ns))
+
+
+class TestRecentQuoteDatesProperty(unittest.TestCase):
+    def test_tail_query_equals_full_scan_tail(self):
+        """任意報價日集合（0～150 天、同日多檔、亂序寫入）：尾端查詢 == 全表去重排序後取最後 n 個。"""
+        rnd = random.Random(20261209)
+        for case in range(120):
+            con = sqlite3.connect(":memory:")
+            con.execute("CREATE TABLE market_quotes (code TEXT, date TEXT, close REAL, PRIMARY KEY (code, date))")
+            if case % 2:
+                con.execute("CREATE INDEX idx_market_quotes_date ON market_quotes(date)")
+            n_days = rnd.choice([0, 1, 4, 5, 19, 20, 21, 59, 60, 61, rnd.randint(0, 150)])
+            days = [f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}" for i in rnd.sample(range(336), n_days)]
+            rows = [(f"{rnd.randint(1000, 1030)}", d, rnd.choice([0.0, 10.0])) for d in days for _ in range(rnd.randint(1, 3))]
+            rnd.shuffle(rows)
+            con.executemany("INSERT OR REPLACE INTO market_quotes VALUES (?,?,?)", rows)
+            full = [r[0] for r in con.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date")]
+            for n in (1, 5, 20, F.RECENT_QUOTE_DAYS):
+                self.assertEqual(F._recent_quote_dates(con, n), full[-n:], f"case={case} n={n} days={n_days}")
+            self.assertEqual(F._recent_quote_dates(con), full[-60:])
+            con.close()
+
+    def test_prices_and_ret20_unchanged_when_history_is_short_or_long(self):
+        """報價日天數跨過 5／20／60 這幾個門檻時，price／price_date／ret_20d 與「掃整張表」的舊寫法相同。"""
+        def old_recent(db, n=F.RECENT_QUOTE_DAYS):
+            return [r[0] for r in db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date")]
+
+        for keep_days in (0, 1, 4, 5, 19, 20, 21, 59, 60, 61, 200):
+            st = _build_golden_fixture_store()
+            try:
+                all_days = [r[0] for r in st.db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date")]
+                if keep_days < len(all_days):
+                    cutoff = all_days[-keep_days] if keep_days else "9999-12-31"
+                    st.db.execute("DELETE FROM market_quotes WHERE date < ?", (cutoff,))
+                    st.db.commit()
+                new = F.compute_market_fundamentals(st)
+                with mock.patch.object(F, "_recent_quote_dates", old_recent):
+                    old = F.compute_market_fundamentals(st)
+            finally:
+                st.db.close()
+            self.assertEqual(_dump(new), _dump(old), f"保留 {keep_days} 個報價日")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
