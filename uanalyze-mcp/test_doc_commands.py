@@ -25,6 +25,7 @@ import run_tests
 
 DOCS = ("AGENTS.md", "CLAUDE.md", "README.md", "NOW.md")
 CMD_RE = re.compile(r"python -X utf8 -m (holdings\.[a-z_0-9]+)((?: [^`<\n|]*(?:<[^>\n]+>)?[^`<\n|]*)*)")
+RUN_TESTS_CMD_RE = re.compile(r"python -X utf8 uanalyze-mcp/run_tests\.py((?:[ \t]+[^\s`<|\n（；。]+)*)")
 PLACEHOLDERS = {"<策略>": "roic_moat", "<代號>": "6187", "<題材或代號>": "水冷"}
 
 
@@ -137,6 +138,30 @@ class TestSingleTestEntry(unittest.TestCase):
             self.assertIn("uanalyze-mcp/run_tests.py", text, f"{doc} 沒有指向單一測試入口")
             stale = sorted(set(re.findall(r"uanalyze-mcp/(test_[a-z_0-9]+\.py)", text)) - {"test_system_invariants.py"})
             self.assertEqual(stale, [], f"{doc} 還留著自己的一份測試清單，會跟 run_tests.py 漂移")
+
+    def test_docs_document_fast_tier_and_full_gate_requirement(self):
+        full_re = re.compile(r"python -X utf8 uanalyze-mcp/run_tests\.py(?:\s*$|[`#\r\n（])", re.MULTILINE)
+        for doc in ("AGENTS.md", "CLAUDE.md", "README.md"):
+            text = _read_doc_with_at_imports(doc)
+            self.assertIn("python -X utf8 uanalyze-mcp/run_tests.py --fast", text, f"{doc} 缺少 --fast 快層指令說明")
+            self.assertIsNotNone(full_re.search(text), f"{doc} 缺少不帶 --fast 的完整版 run_tests.py 指令")
+            self.assertIn("開發中可用 `--fast`，提交／合併前仍必跑完整版 `run_tests.py`", text,
+                          f"{doc} 缺少快層與提交／合併前必跑完整版的規範說明")
+        self.assertFalse(parse_only("run_tests", ["--not-a-real-flag"])[0])
+        seen_argvs: set[tuple[str, ...]] = set()
+        for doc in DOCS:
+            p = REPO / doc
+            if not p.exists():
+                continue
+            text = _read_doc_with_at_imports(doc)
+            for m in RUN_TESTS_CMD_RE.finditer(text):
+                rest = re.split(r"\s+#", m.group(1))[0].strip()
+                argv = shlex.split(rest)
+                seen_argvs.add(tuple(argv))
+                ok, why = parse_only("run_tests", argv)
+                self.assertTrue(ok, f"{doc}: python -X utf8 uanalyze-mcp/run_tests.py {rest} → {why}")
+        self.assertIn((), seen_argvs)
+        self.assertIn(("--fast",), seen_argvs)
 
     def test_at_import_rejects_missing_or_outside_target(self):
         with mock.patch.object(Path, "read_text", return_value="@MISSING_DOC.md\n"):

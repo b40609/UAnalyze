@@ -187,7 +187,7 @@ python -X utf8 -m holdings.build
 | 檢視自己持股的歷史崩盤反彈彈性對照 | `python -X utf8 -m holdings.crash --holdings` |
 | 重抓一年逐日分點並重算量化關鍵分點（約 1 小時） | `python -X utf8 -m holdings.branch_update --rescan` |
 | 6.0 單股或整包組合（含 `private/portfolios_local/*.csv`）全 8 大模組複合編譯、條件式有效前緣與離線互動工作檯 | `python -X utf8 -m holdings.dossier stock 6187` / `python -X utf8 -m holdings.dossier portfolio --cash-target 20` |
-| 執行全套離線單元測試（零外網請求） | `python -X utf8 uanalyze-mcp/run_tests.py` |
+| 執行離線單元測試（零外網請求；開發中可用 `--fast`，提交／合併前仍必跑完整版 `run_tests.py`） | `python -X utf8 uanalyze-mcp/run_tests.py`（快層：`python -X utf8 uanalyze-mcp/run_tests.py --fast`） |
 
 ---
 

@@ -30,6 +30,7 @@ sys.path.insert(0, str(HERE))
 from holdings import build as build_mod
 from holdings import notify, ops_status, share
 from holdings.store import Store
+from run_tests import slow_case
 
 HOLD = HERE / "holdings"
 
@@ -51,6 +52,7 @@ def _status(td: Path) -> dict:
     return json.loads((td / "private" / "data" / "ops_status.json").read_text(encoding="utf-8-sig"))
 
 
+@slow_case
 @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh"), "需要 Windows 與 pwsh")
 class TestScheduleScriptsWriteOpsStatus(unittest.TestCase):
     """把腳本複製到暫存目錄，用假的 python 實跑：不連網、不碰正式的 private/。"""

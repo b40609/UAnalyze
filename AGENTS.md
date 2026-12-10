@@ -67,8 +67,11 @@
 # 1. 四層自動化防呆與邏輯不變量稽核閘門（Schema 契約 + 數學不變量 + 防前視偏誤 + 20 題黃金題庫）
 python -X utf8 uanalyze-mcp/test_system_invariants.py
 
-# 2. 全套離線測試：單一入口（清單只寫在 run_tests.py；會一併檢查測試有沒有改到 private/ 正式資料）
+# 2. 快層離線測試（開發中反覆驗證用：跳過 SLOW_CASES 慢項並平行跑；--fast --list 可看跳過項目）
+python -X utf8 uanalyze-mcp/run_tests.py --fast
+
+# 3. 全套離線測試：單一入口（提交／合併前必跑完整版；清單只寫在 run_tests.py，並檢查測試有沒有改到 private/ 正式資料）
 python -X utf8 uanalyze-mcp/run_tests.py
 ```
 
-測試清單只維護在 `uanalyze-mcp/run_tests.py` 的 `OFFLINE_TESTS`（`--list` 可列出）；新增測試檔要登記在那裡，或寫進 `EXCLUDED` 並註明原因，否則 `test_doc_commands.py` 會紅。
+開發中可用 `--fast`，提交／合併前仍必跑完整版 `run_tests.py`。測試清單只維護在 `uanalyze-mcp/run_tests.py` 的 `OFFLINE_TESTS`（`--list` 可列出）；新增測試檔要登記在那裡，或寫進 `EXCLUDED` 並註明原因，否則 `test_doc_commands.py` 會紅。
