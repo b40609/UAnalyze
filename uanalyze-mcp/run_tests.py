@@ -163,16 +163,28 @@ def _private_changes(before: dict[str, tuple[int, int]], after: dict[str, tuple[
     return changed
 
 
-def has_populated_db(db_path: Path) -> bool:
-    """確認路徑上是否真的有含公開行情與名稱表的資料庫（排除不存在、0-byte 或只有空表的空殼檔）。"""
+def has_populated_db(db_path: Path, *, required_code: str | None = None) -> bool:
+    """確認路徑上是否真的有完整的 5.0 資料庫（排除不存在、0-byte、空表或僅含部分表的殘缺庫）。"""
     try:
         if not db_path.is_file() or db_path.stat().st_size <= 0:
             return False
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         try:
-            has_names = conn.execute("SELECT 1 FROM names LIMIT 1").fetchone() is not None
-            has_quotes = conn.execute("SELECT 1 FROM market_quotes WHERE close > 0 LIMIT 1").fetchone() is not None
-            return has_names and has_quotes
+            if required_code is None:
+                checks = (
+                    ("SELECT 1 FROM names LIMIT 1", ()),
+                    ("SELECT 1 FROM market_quotes WHERE close > 0 LIMIT 1", ()),
+                    ("SELECT 1 FROM revenue LIMIT 1", ()),
+                    ("SELECT 1 FROM fin_market LIMIT 1", ()),
+                )
+            else:
+                checks = (
+                    ("SELECT 1 FROM names WHERE code = ? LIMIT 1", (required_code,)),
+                    ("SELECT 1 FROM market_quotes WHERE code = ? AND close > 0 LIMIT 1", (required_code,)),
+                    ("SELECT 1 FROM revenue WHERE code = ? LIMIT 1", (required_code,)),
+                    ("SELECT 1 FROM fin_market WHERE code = ? LIMIT 1", (required_code,)),
+                )
+            return all(conn.execute(sql, params).fetchone() is not None for sql, params in checks)
         finally:
             conn.close()
     except (OSError, sqlite3.Error):

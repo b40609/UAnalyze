@@ -265,10 +265,19 @@ class TestNoOfficialDbIsolation(unittest.TestCase):
                 conn.commit()
                 conn.close()
                 self.assertTrue(run_tests._needs_db_isolation({}))
-                # 寫入實際資料列才視為有效正式資料庫
+                # 僅含名稱與行情但缺少 revenue / fin_market 的殘缺庫仍要隔離
                 conn = sqlite3.connect(db)
                 conn.execute("INSERT INTO names VALUES ('3017', 'sii', '奇鋐')")
                 conn.execute("INSERT INTO market_quotes VALUES ('3017', '2026-12-01', 600.0)")
+                conn.commit()
+                conn.close()
+                self.assertTrue(run_tests._needs_db_isolation({}))
+                # 寫齊 5.0 核心四表資料列才視為有效正式資料庫
+                conn = sqlite3.connect(db)
+                conn.execute("CREATE TABLE revenue (code TEXT, date TEXT, revenue REAL)")
+                conn.execute("CREATE TABLE fin_market (code TEXT, date TEXT, revenue_q REAL)")
+                conn.execute("INSERT INTO revenue VALUES ('3017', '2026-10', 1000.0)")
+                conn.execute("INSERT INTO fin_market VALUES ('3017', '2026Q3', 3000.0)")
                 conn.commit()
                 conn.close()
                 self.assertFalse(run_tests._needs_db_isolation({}))
@@ -336,6 +345,22 @@ class TestNoOfficialDbIsolation(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
             )
             self.assertEqual(r1.returncode, 0, f"空表空殼失敗：\n{r1.stdout}\n{r1.stderr}")
+
+            # 情境 C：僅有名稱與行情（缺 3017 或缺 revenue／fin_market）的殘缺庫
+            db_partial = Path(td) / "partial.db"
+            conn = sqlite3.connect(db_partial)
+            conn.execute("CREATE TABLE names (code TEXT, market TEXT, name TEXT)")
+            conn.execute("CREATE TABLE market_quotes (code TEXT, date TEXT, close REAL)")
+            conn.execute("INSERT INTO names VALUES ('2330', 'sii', '台積電')")
+            conn.execute("INSERT INTO market_quotes VALUES ('2330', '2026-12-01', 1000.0)")
+            conn.commit()
+            conn.close()
+            r2 = subprocess.run(
+                [sys.executable, "-X", "utf8", "-c", probe],
+                cwd=HERE, env={**base_env, "UANALYZE_DB_PATH": str(db_partial)},
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            )
+            self.assertEqual(r2.returncode, 0, f"殘缺庫失敗：\n{r2.stdout}\n{r2.stderr}")
 
 
 if __name__ == "__main__":

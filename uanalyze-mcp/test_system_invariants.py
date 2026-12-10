@@ -948,7 +948,7 @@ class TestLayer4GoldenQueriesAndRepoGovernance(unittest.TestCase):
         # 不但違反全離線原則，還會等到逾時。有正式資料庫時照舊讀它。
         with tempfile.TemporaryDirectory(prefix="gq20-", ignore_cleanup_errors=True) as td:
             env = dict(os.environ)
-            if not has_populated_db(DEFAULT_DB):
+            if not has_populated_db(DEFAULT_DB, required_code="3017"):
                 fixture_db = sqlite3.connect(Path(td) / "market.db")
                 self.store.db.backup(fixture_db)
                 fixture_db.close()
