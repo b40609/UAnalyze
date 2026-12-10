@@ -416,6 +416,37 @@ class TestNoOfficialDbIsolation(unittest.TestCase):
             )
             self.assertEqual(r4.returncode, 0, f"黃金夾具缺 yoy 失敗：\n{r4.stdout}\n{r4.stderr}")
 
+            # 情境 F（R3 P1 回歸）：完整黃金夾具僅缺 margin 表或缺索引，GQ20 不可沿用並由 Store() 建回表改寫原檔
+            import hashlib
+            for drop_label, drop_sql in (
+                ("drop_margin", "DROP TABLE margin"),
+                ("drop_idx", "DROP INDEX idx_market_quotes_date"),
+            ):
+                db_drop = Path(td) / f"{drop_label}.db"
+                fx2 = inv._build_golden_fixture_store()
+                try:
+                    dst = sqlite3.connect(db_drop)
+                    try:
+                        fx2.db.backup(dst)
+                        dst.execute(drop_sql)
+                        dst.commit()
+                    finally:
+                        dst.close()
+                finally:
+                    fx2.db.close()
+                self.assertFalse(run_tests.has_populated_db(db_drop, required_code="3017"), f"{drop_label} 不應判為完整庫")
+                sha_before = hashlib.sha256(db_drop.read_bytes()).hexdigest()
+                rf = subprocess.run(
+                    [sys.executable, "-X", "utf8", "-c", probe],
+                    cwd=HERE, env={**base_env, "UANALYZE_DB_PATH": str(db_drop), "UANALYZE_SQLITE_NO_CKPT_ON_CLOSE": "1"},
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+                )
+                self.assertEqual(rf.returncode, 0, f"{drop_label} GQ20 失敗：\n{rf.stdout}\n{rf.stderr}")
+                self.assertEqual(
+                    hashlib.sha256(db_drop.read_bytes()).hexdigest(), sha_before,
+                    f"{drop_label} GQ20 不得改寫原始資料庫檔案",
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

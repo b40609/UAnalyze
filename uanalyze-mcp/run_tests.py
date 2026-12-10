@@ -163,12 +163,11 @@ def _private_changes(before: dict[str, tuple[int, int]], after: dict[str, tuple[
     return changed
 
 
-_CORE_SCHEMA_TABLES = ("names", "market_quotes", "revenue", "fin_market", "fin", "per", "insti")
 _REAL_HERE = HERE
 
 
 def has_populated_db(db_path: Path, *, required_code: str | None = None) -> bool:
-    """確認路徑上是否真的有完整結構與資料的 5.0 資料庫（排除不存在、0-byte、空表、缺表或缺少 SCHEMA 必要欄位的殘缺庫）。"""
+    """確認路徑上是否真的有完整結構與資料的 5.0 資料庫（排除不存在、0-byte、缺表／缺欄／缺索引或無資料的殘缺庫，避免 Store() 開庫建表改寫原檔）。"""
     try:
         if not db_path.is_file() or db_path.stat().st_size <= 0:
             return False
@@ -178,11 +177,16 @@ def has_populated_db(db_path: Path, *, required_code: str | None = None) -> bool
 
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         try:
-            for tbl in _CORE_SCHEMA_TABLES:
-                expected_cols = {c.strip().split()[0] for c in SCHEMA[tbl].split(",") if c.strip()}
+            for tbl, ddl in SCHEMA.items():
+                expected_cols = {c.strip().split()[0] for c in ddl.split(",") if c.strip()}
                 actual_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if not expected_cols.issubset(actual_cols):
                     return False
+            has_idx = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_market_quotes_date' LIMIT 1"
+            ).fetchone() is not None
+            if not has_idx:
+                return False
             if required_code is None:
                 checks = (
                     ("SELECT 1 FROM names LIMIT 1", ()),
