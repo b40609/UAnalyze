@@ -48,7 +48,7 @@ from holdings import (  # noqa: E402
     valuation,
 )
 from holdings.store import DEFAULT_DB, Store  # noqa: E402
-from run_tests import slow_case
+from run_tests import has_populated_db, slow_case
 
 
 LATEX_PATTERNS = [
@@ -948,7 +948,7 @@ class TestLayer4GoldenQueriesAndRepoGovernance(unittest.TestCase):
         # 不但違反全離線原則，還會等到逾時。有正式資料庫時照舊讀它。
         with tempfile.TemporaryDirectory(prefix="gq20-", ignore_cleanup_errors=True) as td:
             env = dict(os.environ)
-            if not DEFAULT_DB.exists():
+            if not has_populated_db(DEFAULT_DB):
                 fixture_db = sqlite3.connect(Path(td) / "market.db")
                 self.store.db.backup(fixture_db)
                 fixture_db.close()

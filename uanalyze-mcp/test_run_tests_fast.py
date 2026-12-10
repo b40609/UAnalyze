@@ -11,6 +11,7 @@ import ast
 import contextlib
 import io
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -73,7 +74,8 @@ class TestFastAndFullModes(unittest.TestCase):
 
     def test_fast_sets_flag_runs_in_parallel_and_says_what_it_skipped(self):
         rec = _Recorder()
-        code, out = _main(["--fast", "--no-private-check"], rec)
+        with mock.patch("os.cpu_count", return_value=4):
+            code, out = _main(["--fast", "--no-private-check"], rec)
         self.assertEqual(code, 0)
         self.assertEqual(set(rec.envs), set(run_tests.OFFLINE_TESTS), "快層也跑每一支，只跳過支裡登記的慢項")
         self.assertTrue(all(e.get(run_tests.FAST_ENV) == "1" for e in rec.envs.values()))
@@ -83,6 +85,18 @@ class TestFastAndFullModes(unittest.TestCase):
         for cases in run_tests.SLOW_CASES.values():
             for case in cases:
                 self.assertIn(case, out, f"快層沒有列出跳過的慢項 {case}")
+
+    def test_duplicate_targets_do_not_swallow_earlier_failure(self):
+        """R1 P1-1 回歸：重複指定同一測試檔時，第一次失敗不可被第二次成功覆寫吞掉。"""
+        codes = iter((1, 0))
+        rec = _Recorder()
+        rec.run_one = lambda name, env, iso: _fake_result(next(codes))
+        target = run_tests.OFFLINE_TESTS[0]
+        code, out = _main(["--jobs", "1", "--no-private-check", target, target], rec)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"FAIL  {target}", out)
+        self.assertIn(f"PASS  {target}", out)
+        self.assertIn("1/2 支通過", out)
 
     def test_jobs_overrides_worker_count(self):
         rec = _Recorder()
@@ -233,14 +247,95 @@ class TestNoOfficialDbIsolation(unittest.TestCase):
         self.assertIn("market.db", out)
 
     def test_existing_official_db_or_explicit_path_is_not_redirected(self):
+        """R1 P1-2 回歸：不存在、0-byte 或僅含空表的空殼檔仍要隔離；僅含實際公開行情的正式庫或顯式路徑不改導。"""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             priv = Path(td) / "private"
             (priv / "data").mkdir(parents=True)
+            db = priv / "data" / "market.db"
             with mock.patch.object(run_tests, "PRIVATE", priv):
                 self.assertTrue(run_tests._needs_db_isolation({}))
                 self.assertFalse(run_tests._needs_db_isolation({"UANALYZE_DB_PATH": "X:/official/market.db"}))
-                (priv / "data" / "market.db").write_bytes(b"")
+                # 0-byte 空殼檔不可被當成正式資料庫
+                db.write_bytes(b"")
+                self.assertTrue(run_tests._needs_db_isolation({}))
+                # 僅含空表結構的 SQLite 空殼庫也不可被當成正式資料庫
+                conn = sqlite3.connect(db)
+                conn.execute("CREATE TABLE names (code TEXT, market TEXT, name TEXT)")
+                conn.execute("CREATE TABLE market_quotes (code TEXT, date TEXT, close REAL)")
+                conn.commit()
+                conn.close()
+                self.assertTrue(run_tests._needs_db_isolation({}))
+                # 寫入實際資料列才視為有效正式資料庫
+                conn = sqlite3.connect(db)
+                conn.execute("INSERT INTO names VALUES ('3017', 'sii', '奇鋐')")
+                conn.execute("INSERT INTO market_quotes VALUES ('3017', '2026-12-01', 600.0)")
+                conn.commit()
+                conn.close()
                 self.assertFalse(run_tests._needs_db_isolation({}))
+
+    def test_gq20_uses_golden_fixture_and_never_touches_network_on_empty_shell_db(self):
+        """R1 P1-2 回歸：DEFAULT_DB 為 0-byte 或空表空殼檔時，GQ20 必自動備份黃金夾具且零對外網路呼叫。"""
+        probe = textwrap.dedent('''
+            import subprocess, sys, unittest
+            from pathlib import Path
+            from unittest.mock import patch
+            import test_system_invariants as inv
+
+            real_run = subprocess.run
+            child_guard = """
+            import runpy, sys
+            def reject_network(event, args):
+                if event in {"socket.getaddrinfo", "socket.connect"}:
+                    print(f"BLOCKED outbound {event}: {args[:2]!r}", file=sys.stderr, flush=True)
+                    raise SystemExit(86)
+            sys.addaudithook(reject_network)
+            runpy.run_path(sys.argv[1], run_name="__main__")
+            """
+
+            def guarded_run(args, **kwargs):
+                bridge = str(Path(args[-1]).resolve())
+                return real_run([args[0], "-X", "utf8", "-c", child_guard, bridge], **kwargs)
+
+            suite = unittest.TestSuite([
+                inv.TestLayer4GoldenQueriesAndRepoGovernance("test_gq20_legacy_bridge_routes_to_5_0_engine"),
+            ])
+            with patch.object(subprocess, "run", side_effect=guarded_run):
+                res = unittest.TextTestRunner(verbosity=2).run(suite)
+            raise SystemExit(0 if res.wasSuccessful() else 1)
+        ''')
+        base_env = {
+            **os.environ,
+            "PYTHONUTF8": "1",
+            "UANALYZE_DOTENV": "0",
+            "UANALYZE_WINCRED": "0",
+            "UANALYZE_REMOTE_ENABLED": "0",
+            "UANALYZE_DISABLE_DISK_CACHE": "1",
+        }
+        base_env.pop(run_tests.FAST_ENV, None)
+        with tempfile.TemporaryDirectory(prefix="gq20-shell-", ignore_cleanup_errors=True) as td:
+            # 情境 A：0-byte 空殼檔
+            db_zero = Path(td) / "zero.db"
+            db_zero.write_bytes(b"")
+            r0 = subprocess.run(
+                [sys.executable, "-X", "utf8", "-c", probe],
+                cwd=HERE, env={**base_env, "UANALYZE_DB_PATH": str(db_zero)},
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            )
+            self.assertEqual(r0.returncode, 0, f"0-byte 空殼失敗：\n{r0.stdout}\n{r0.stderr}")
+
+            # 情境 B：僅有空表結構的 SQLite 檔
+            db_empty = Path(td) / "empty_tables.db"
+            conn = sqlite3.connect(db_empty)
+            conn.execute("CREATE TABLE names (code TEXT, market TEXT, name TEXT)")
+            conn.execute("CREATE TABLE market_quotes (code TEXT, date TEXT, close REAL)")
+            conn.commit()
+            conn.close()
+            r1 = subprocess.run(
+                [sys.executable, "-X", "utf8", "-c", probe],
+                cwd=HERE, env={**base_env, "UANALYZE_DB_PATH": str(db_empty)},
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            )
+            self.assertEqual(r1.returncode, 0, f"空表空殼失敗：\n{r1.stdout}\n{r1.stderr}")
 
 
 if __name__ == "__main__":

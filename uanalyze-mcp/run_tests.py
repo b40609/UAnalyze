@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -162,10 +163,26 @@ def _private_changes(before: dict[str, tuple[int, int]], after: dict[str, tuple[
     return changed
 
 
+def has_populated_db(db_path: Path) -> bool:
+    """確認路徑上是否真的有含公開行情與名稱表的資料庫（排除不存在、0-byte 或只有空表的空殼檔）。"""
+    try:
+        if not db_path.is_file() or db_path.stat().st_size <= 0:
+            return False
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            has_names = conn.execute("SELECT 1 FROM names LIMIT 1").fetchone() is not None
+            has_quotes = conn.execute("SELECT 1 FROM market_quotes WHERE close > 0 LIMIT 1").fetchone() is not None
+            return has_names and has_quotes
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return False
+
+
 def _needs_db_isolation(env: dict[str, str]) -> bool:
-    """沒指定 UANALYZE_DB_PATH、checkout 裡也沒有正式資料庫（例如新開的 worktree）時要隔離：
+    """沒指定 UANALYZE_DB_PATH、checkout 裡也沒有實質正式資料庫（含不存在、0-byte 或空表空殼）時要隔離：
     否則測試經由 `Store()` 預設路徑會在 private/data/ 建出空的 market.db，下一輪還會被當成正式資料庫。"""
-    return not env.get("UANALYZE_DB_PATH") and not (PRIVATE / "data" / "market.db").exists()
+    return not env.get("UANALYZE_DB_PATH") and not has_populated_db(PRIVATE / "data" / "market.db")
 
 
 def _run_one(name: str, env: dict[str, str], isolate_db: bool) -> tuple[subprocess.CompletedProcess, float]:
@@ -228,8 +245,8 @@ def main(argv=None) -> int:
     failed: list[str] = []
     t_all = time.time()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = {name: pool.submit(_run_one, name, env, isolate_db) for name in targets}
-        for name, fut in futures.items():  # 依清單順序回報；同時跑時，先跑完的等前面的回報完才印
+        futures = [(name, pool.submit(_run_one, name, env, isolate_db)) for name in targets]
+        for name, fut in futures:  # 依清單順序回報（保留重複指定）；同時跑時，先跑完的等前面的回報完才印
             r, secs = fut.result()
             ok = r.returncode == 0
             print(f"{'PASS' if ok else 'FAIL'}  {name}  ({secs:.1f}s, exit {r.returncode})", flush=True)

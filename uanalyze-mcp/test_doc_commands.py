@@ -25,7 +25,7 @@ import run_tests
 
 DOCS = ("AGENTS.md", "CLAUDE.md", "README.md", "NOW.md")
 CMD_RE = re.compile(r"python -X utf8 -m (holdings\.[a-z_0-9]+)((?: [^`<\n|]*(?:<[^>\n]+>)?[^`<\n|]*)*)")
-RUN_TESTS_CMD_RE = re.compile(r"python -X utf8 uanalyze-mcp/run_tests\.py((?: [^\s`<|\n（；。]+)*)")
+RUN_TESTS_CMD_RE = re.compile(r"python -X utf8 uanalyze-mcp/run_tests\.py((?:[ \t]+[^\s`<|\n（；。]+)*)")
 PLACEHOLDERS = {"<策略>": "roic_moat", "<代號>": "6187", "<題材或代號>": "水冷"}
 
 
