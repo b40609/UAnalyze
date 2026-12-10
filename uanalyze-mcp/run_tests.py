@@ -163,13 +163,26 @@ def _private_changes(before: dict[str, tuple[int, int]], after: dict[str, tuple[
     return changed
 
 
+_CORE_SCHEMA_TABLES = ("names", "market_quotes", "revenue", "fin_market", "fin", "per", "insti")
+_REAL_HERE = HERE
+
+
 def has_populated_db(db_path: Path, *, required_code: str | None = None) -> bool:
-    """確認路徑上是否真的有完整的 5.0 資料庫（排除不存在、0-byte、空表或僅含部分表的殘缺庫）。"""
+    """確認路徑上是否真的有完整結構與資料的 5.0 資料庫（排除不存在、0-byte、空表、缺表或缺少 SCHEMA 必要欄位的殘缺庫）。"""
     try:
         if not db_path.is_file() or db_path.stat().st_size <= 0:
             return False
+        if str(_REAL_HERE) not in sys.path:
+            sys.path.insert(0, str(_REAL_HERE))
+        from holdings.store import SCHEMA
+
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         try:
+            for tbl in _CORE_SCHEMA_TABLES:
+                expected_cols = {c.strip().split()[0] for c in SCHEMA[tbl].split(",") if c.strip()}
+                actual_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if not expected_cols.issubset(actual_cols):
+                    return False
             if required_code is None:
                 checks = (
                     ("SELECT 1 FROM names LIMIT 1", ()),

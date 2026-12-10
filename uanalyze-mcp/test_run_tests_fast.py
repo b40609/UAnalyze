@@ -272,7 +272,7 @@ class TestNoOfficialDbIsolation(unittest.TestCase):
                 conn.commit()
                 conn.close()
                 self.assertTrue(run_tests._needs_db_isolation({}))
-                # 寫齊 5.0 核心四表資料列才視為有效正式資料庫
+                # 具備四張核心表但缺少必要欄位（如 revenue.yoy）或缺少 fin/per/insti 表的殘缺庫仍要隔離
                 conn = sqlite3.connect(db)
                 conn.execute("CREATE TABLE revenue (code TEXT, date TEXT, revenue REAL)")
                 conn.execute("CREATE TABLE fin_market (code TEXT, date TEXT, revenue_q REAL)")
@@ -280,6 +280,18 @@ class TestNoOfficialDbIsolation(unittest.TestCase):
                 conn.execute("INSERT INTO fin_market VALUES ('3017', '2026Q3', 3000.0)")
                 conn.commit()
                 conn.close()
+                self.assertTrue(run_tests._needs_db_isolation({}))
+                # 寫齊符合 Store.SCHEMA 完整欄位的 7 張核心表與資料列，才視為有效正式資料庫
+                db.unlink()
+                from holdings.store import Store
+                st = Store(db)
+                try:
+                    st.upsert("names", [{"code": "3017", "market": "sii", "name": "奇鋐"}])
+                    st.upsert("market_quotes", [{"code": "3017", "date": "2026-12-01", "market": "sii", "close": 600.0}])
+                    st.upsert("revenue", [{"code": "3017", "date": "2026-10", "revenue": 1000.0, "yoy": 20.0}])
+                    st.upsert("fin_market", [{"code": "3017", "date": "2026Q3", "market": "sii", "revenue_q": 3000.0}])
+                finally:
+                    st.db.close()
                 self.assertFalse(run_tests._needs_db_isolation({}))
 
     def test_gq20_uses_golden_fixture_and_never_touches_network_on_empty_shell_db(self):
@@ -361,6 +373,48 @@ class TestNoOfficialDbIsolation(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
             )
             self.assertEqual(r2.returncode, 0, f"殘缺庫失敗：\n{r2.stdout}\n{r2.stderr}")
+
+            # 情境 D（R2 P1 回歸）：四張核心表都有 3017，但缺少 revenue.yoy 等必要欄位
+            db_missing_cols = Path(td) / "missing_cols.db"
+            conn = sqlite3.connect(db_missing_cols)
+            conn.executescript("""
+                CREATE TABLE names (code TEXT PRIMARY KEY, market TEXT, name TEXT);
+                CREATE TABLE market_quotes (code TEXT, date TEXT, close REAL, PRIMARY KEY (code, date));
+                CREATE TABLE revenue (code TEXT, date TEXT, revenue REAL, PRIMARY KEY (code, date));
+                CREATE TABLE fin_market (code TEXT, date TEXT, revenue_q REAL, PRIMARY KEY (code, date));
+                INSERT INTO names VALUES ('3017', 'sii', '奇鋐');
+                INSERT INTO market_quotes VALUES ('3017', '2026-12-01', 600.0);
+                INSERT INTO revenue VALUES ('3017', '2026-10', 1000.0);
+                INSERT INTO fin_market VALUES ('3017', '2026Q3', 3000.0);
+            """)
+            conn.close()
+            r3 = subprocess.run(
+                [sys.executable, "-X", "utf8", "-c", probe],
+                cwd=HERE, env={**base_env, "UANALYZE_DB_PATH": str(db_missing_cols)},
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            )
+            self.assertEqual(r3.returncode, 0, f"缺欄四表失敗：\n{r3.stdout}\n{r3.stderr}")
+
+            # 情境 E（R2 P1 回歸）：完整黃金夾具僅移除 revenue.yoy 欄位
+            import test_system_invariants as inv
+            db_drop_yoy = Path(td) / "drop_yoy.db"
+            fx = inv._build_golden_fixture_store()
+            try:
+                dst = sqlite3.connect(db_drop_yoy)
+                try:
+                    fx.db.backup(dst)
+                    dst.execute("ALTER TABLE revenue DROP COLUMN yoy")
+                    dst.commit()
+                finally:
+                    dst.close()
+            finally:
+                fx.db.close()
+            r4 = subprocess.run(
+                [sys.executable, "-X", "utf8", "-c", probe],
+                cwd=HERE, env={**base_env, "UANALYZE_DB_PATH": str(db_drop_yoy)},
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            )
+            self.assertEqual(r4.returncode, 0, f"黃金夾具缺 yoy 失敗：\n{r4.stdout}\n{r4.stderr}")
 
 
 if __name__ == "__main__":
