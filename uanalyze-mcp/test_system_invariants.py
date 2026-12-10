@@ -14,10 +14,13 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import json
+import os
 import random
 import re
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -45,6 +48,7 @@ from holdings import (  # noqa: E402
     valuation,
 )
 from holdings.store import DEFAULT_DB, Store  # noqa: E402
+from run_tests import slow_case
 
 
 LATEX_PATTERNS = [
@@ -426,6 +430,7 @@ class TestLayer1CrossModuleContracts(unittest.TestCase):
         for cid in peers.SUPPLY_CHAINS:
             self.assertIn(cid, ontology._CHAIN_MODEL_DEFAULT, f"供應鏈 {cid} 未設定預設商業模式映射")
 
+    @slow_case
     def test_local_real_db_contracts_if_present(self) -> None:
         if not DEFAULT_DB.exists():
             return
@@ -931,17 +936,28 @@ class TestLayer4GoldenQueriesAndRepoGovernance(unittest.TestCase):
                 self.assertEqual(prev_s["remaining"] - cur_s["dropped"], cur_s["remaining"], "GQ19 失敗：漏斗帳本扣除數量不守恆")
             self.assertIn("→", screen_obj["funnel_summary"])
 
+    @slow_case
+    def test_gq20_legacy_bridge_routes_to_5_0_engine(self) -> None:
         # GQ20：舊世代 bridge.py 入口底層轉接至 5.0 引擎（透過 subprocess 驗證真實 JSON I/O）
         # 等待上限 120 秒：這題驗的是「有沒有轉接到 5.0 引擎」，不是速度；上限只用來擋卡死。
         # 原本的 20 秒在 2026-12-08 18:30 機器忙的時候逾時（當時每次都要全市場重算），整輪每日更新被判不變量失敗。
         # 2026-12-09 起寬表有磁碟快取：命中時不到 1 秒；資料庫剛更新後第一次，或離線測試關掉快取時仍要全市場重算，
         # 同一台機器不同時段實測 4～12 秒。上限不收緊：它比等資料庫鎖的上限（60 秒）寬，兩者重疊時還有緩衝。
         # 速度由 perf_gate.py（test_perf_gate.py）管，不靠這裡的逾時。
-        proc_peer = subprocess.run(
-            [sys.executable, "-X", "utf8", str(MCP_DIR / "bridge.py")],
-            input=json.dumps({"tool": "uanalyze_peer_matrix", "args": {"stock_code": "3017", "format": "json"}}),
-            text=True, encoding="utf-8", capture_output=True, timeout=120,
-        )
+        # 沒有正式資料庫（新開的 worktree）時改讀黃金夾具：空庫會讓 bridge.py 退回舊版分析器去連網抓資料，
+        # 不但違反全離線原則，還會等到逾時。有正式資料庫時照舊讀它。
+        with tempfile.TemporaryDirectory(prefix="gq20-", ignore_cleanup_errors=True) as td:
+            env = dict(os.environ)
+            if not DEFAULT_DB.exists():
+                fixture_db = sqlite3.connect(Path(td) / "market.db")
+                self.store.db.backup(fixture_db)
+                fixture_db.close()
+                env["UANALYZE_DB_PATH"] = str(Path(td) / "market.db")
+            proc_peer = subprocess.run(
+                [sys.executable, "-X", "utf8", str(MCP_DIR / "bridge.py")],
+                input=json.dumps({"tool": "uanalyze_peer_matrix", "args": {"stock_code": "3017", "format": "json"}}),
+                text=True, encoding="utf-8", capture_output=True, timeout=120, env=env,
+            )
         self.assertEqual(proc_peer.returncode, 0, proc_peer.stderr)
         peer_out = json.loads(proc_peer.stdout)
         self.assertEqual(peer_out.get("engine"), "5.0_supply_chain_peers", "GQ20 失敗：uanalyze_peer_matrix 未轉接 5.0 引擎")
