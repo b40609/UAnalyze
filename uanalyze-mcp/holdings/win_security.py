@@ -180,6 +180,75 @@ def win_cred_delete(key: str) -> bool:
     return bool(adv.CredDeleteW(target, _CRED_TYPE_GENERIC, 0))
 
 
+def win_cred_write_pair(service: str, username: str, password: str) -> bool:
+    """寫入 (username, password) 至 Windows Credential Manager（UAnalyze/secret/<service>），由系統 DPAPI 加密保護。"""
+    if not is_windows():
+        return False
+    target = _normalize_target(service)
+    uname = str(username or "").strip()
+    pwd = str(password or "")
+    if not uname or any(ch in uname for ch in ("\r", "\n", "\x00")):
+        raise ValueError("帳號不可為空或含控制字元")
+    if not pwd or "\x00" in pwd:
+        raise ValueError("密碼不可為空或含空字元")
+    raw = pwd.encode("utf-16-le")
+    buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    cred = _CREDENTIALW()
+    cred.Flags = 0
+    cred.Type = _CRED_TYPE_GENERIC
+    cred.TargetName = target
+    cred.Comment = f"UAnalyze account credential ({service})"
+    cred.CredentialBlobSize = len(raw)
+    cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
+    cred.Persist = _CRED_PERSIST_LOCAL_MACHINE
+    cred.UserName = uname
+
+    adv = _advapi32()
+    adv.CredWriteW.argtypes = [ctypes.POINTER(_CREDENTIALW), wt.DWORD]
+    adv.CredWriteW.restype = wt.BOOL
+    return bool(adv.CredWriteW(ctypes.byref(cred), 0))
+
+
+def win_cred_read_pair(service: str) -> tuple[str, str] | None:
+    """從 Windows Credential Manager 讀取 (username, password)；不存在、欄位缺漏或無法解鎖時回傳 None（絕不印出密文）。"""
+    if not is_windows():
+        return None
+    try:
+        target = _normalize_target(service)
+    except ValueError:
+        return None
+    adv = _advapi32()
+    adv.CredReadW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.POINTER(_CREDENTIALW))]
+    adv.CredReadW.restype = wt.BOOL
+    adv.CredFree.argtypes = [ctypes.c_void_p]
+    adv.CredFree.restype = None
+
+    pcred = ctypes.POINTER(_CREDENTIALW)()
+    ok = adv.CredReadW(target, _CRED_TYPE_GENERIC, 0, ctypes.byref(pcred))
+    if not ok or not pcred:
+        return None
+    try:
+        c = pcred.contents
+        uname = str(c.UserName or "").strip()
+        size = int(c.CredentialBlobSize)
+        if not uname or size <= 0 or not c.CredentialBlob:
+            return None
+        raw = ctypes.string_at(c.CredentialBlob, size)
+        pwd = raw.decode("utf-16-le", errors="strict")
+        if not pwd:
+            return None
+        return (uname, pwd)
+    except Exception:
+        return None
+    finally:
+        adv.CredFree(pcred)
+
+
+def win_cred_delete_pair(service: str) -> bool:
+    """刪除 UAnalyze/secret/<service> 帳號密碼憑證。"""
+    return win_cred_delete(service)
+
+
 # ── 二、純 ctypes Win32 SE_DACL_PROTECTED 受保護檔案權限 ────────────────────
 
 def _get_current_user_sid_bytes() -> bytes:

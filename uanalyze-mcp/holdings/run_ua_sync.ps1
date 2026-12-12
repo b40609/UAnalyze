@@ -5,6 +5,8 @@
 # 2026-11-28 起排程「UAnalyze 優分析低頻同步」改為完整同步（不帶 -TablesOnly）：使用者要求導航員分類必須自動讀，
 # 而分類只在逐檔切換股票時隨頁載入（/api/guides），所以每晚頁面動作由 2 個變成約 30 個（間隔 15～45 秒、約 16 分鐘）。
 # 舊設定備份：private\data\schedule_backup_2026-11-28\。
+# 2026-12-12 起依 KAI 拍板啟用 --relogin-auto：遇 session 過期時自 Windows Credential Manager 讀取帳密自動代填（每日最多 1 次），
+# 遇 captcha／密碼錯誤／非預期頁面立即停止不重試並回傳非零結束碼寫入 ops_status.json 告警。
 # 不管排程怎麼設，個股共識停更超過 2 個交易日時，18:30 的新鮮度檢查會列進 alert 並由盤後推播提醒，不會再靜默停更。
 # 手動執行：
 #   pwsh -NoProfile -File uanalyze-mcp\holdings\run_ua_sync.ps1
@@ -26,9 +28,9 @@ Set-Location (Join-Path $repo 'uanalyze-mcp')
 try { . (Join-Path $PSScriptRoot 'ops_status.ps1') } catch { function Update-OpsStatus { } }
 Update-OpsStatus -Repo $repo -Job 'run_ua_sync' -Phase start -Label '優分析低頻同步' -LogName 'ua_sync.log' -MaxMinutes 90 -ExpectHours 100
 if ($TablesOnly) {
-    python -X utf8 -m holdings.ua_sync --tables-only 2>&1 | Out-File -Append -Encoding utf8 $log
+    python -X utf8 -m holdings.ua_sync --tables-only --relogin-auto 2>&1 | Out-File -Append -Encoding utf8 $log
 } else {
-    python -X utf8 -m holdings.ua_sync --phase1a 2>&1 | Out-File -Append -Encoding utf8 $log
+    python -X utf8 -m holdings.ua_sync --phase1a --relogin-auto 2>&1 | Out-File -Append -Encoding utf8 $log
 }
 $uaCode = $LASTEXITCODE
 "ua_sync exit $uaCode" | Out-File -Append -Encoding utf8 $log

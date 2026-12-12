@@ -42,6 +42,9 @@
 - 2026-11-25 紙上模擬追蹤自動化排程與白話策略手冊落地：
   - 新增 `holdings/paper_runner.py` 與 `holdings/run_paper_daily.ps1`（註冊 Windows 排程 `UAnalyze 紙上模擬追蹤`，週一至週五 19:00 執行，純 Mock 嚴禁實盤下單）：每日增量同步 `0050`／`00631L` 官方日 K 並強制通過 `leveraged_pair_check` 2x 殘差防呆，執行路線 A 15 均線週五收盤三階遲滯切換（週一至週四不提前切檔）滾動記帳至 `private/data/paper_ledgers/route_a_ledger.json`；同時內建路線 B1 每月 10～11 日自動狀態機（`sync-month` → `signal` → 次交易日 `settle`）。`test_stage5_6_redteam_guards.py` 擴充至 15/15 PASS。
   - 新增 `docs/量化策略進出場機制白話手冊-2026-11-25.md`，整理路線 A、B1 與路線 B2（跨家紅隊最終裁決：`1A`【高優先級觀察】、`3A-2 開盤版`【不予採用】、`3A-2 收盤版`與去庫藏股雙事件合體【降級為觀察】，暫不建排程追蹤器）之具體進出場規則、例外防呆與證偽門檻。
+- 2026-12-12 優分析自動代填登入與模組擱置註記：
+  - **優分析自動代填登入（KAI 2026-12-12 拍板）**：確認無兩步驟驗證，同意改程式代填登入邊界。帳密僅存本機 Windows Credential Manager（DPAPI 加密，`service=uanalyze`，不寫入檔案、不印出密碼）；`holdings/ua_sync.py` 新增 `--set-credential`（互動 `getpass` 寫入）與 `--relogin-auto`（遇 session 過期自動代填，每日上限 1 次，遇 captcha／密碼錯誤／非預期頁面立停不重試並輸出 `[ALERT][UA_RELOGIN_AUTO]` 與非零 exit code），`holdings/run_ua_sync.ps1` 已掛載 `--relogin-auto` 以銜接 12/15 02:30 排程。
+  - **待 KAI 最終確認（擱置／勿實作）**：**大黑 IBKR 四帳本模組**建議裁撤／擱置，待 KAI 最終確認，不要實作。
 
 ## 離線測試
 

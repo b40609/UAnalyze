@@ -72,6 +72,12 @@ def ua_notice(*, now: dt.datetime | None = None, state_path: Path | None = None)
         except (ValueError, TypeError):
             pass
     if st.get("login_ok") is False:
+        auto_rec = st.get("last_auto_relogin")
+        if isinstance(auto_rec, dict) and auto_rec.get("ok") is False and auto_rec.get("message"):
+            return (
+                f"優分析登入已過期（自動代填失敗：{auto_rec.get('reason', 'error')}；{auto_rec['message']}）："
+                "請檢查憑證或於 uanalyze-mcp 資料夾執行 python -X utf8 -m holdings.ua_sync --login"
+            )
         return "優分析登入已過期：在 uanalyze-mcp 資料夾執行 python -X utf8 -m holdings.ua_sync --login，跳出的視窗登入一次"
     ls = st.get("last_sync") or {}
     if ls.get("error"):

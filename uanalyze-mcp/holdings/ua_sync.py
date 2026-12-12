@@ -1,26 +1,30 @@
-"""優分析每日同步：用使用者自行登入的專用瀏覽器設定檔，收頁面本身載入的資料（不讀畫面、不另外打 API）。
+"""優分析每日同步：用專用瀏覽器設定檔收頁面本身載入的資料（不讀畫面、不另外打 API）。
 
 為什麼不用並發（asyncio.Semaphore）
 - 持股規模不大，瓶頸不是速度，而是人工介入成本以及「請求越多、越密集，越容易觸發風控」。
 - 所以反過來做：
   1. 少抓：只針對需要追蹤的清單依序讀取。
-  2. 像人：真的瀏覽器（Edge）、使用者自行登入、只開頁面，資料取自頁面自己發出的請求回應，
+  2. 像人：真的瀏覽器（Edge）、只開頁面，資料取自頁面自己發出的請求回應，
      與手動操作一致；不改 User-Agent、不隱藏自動化標記，被擋就停，不繞過。
   3. 無人值守：盤後排程跑，沒人在等，所以慢慢來（頁面之間隨機等 15～45 秒）。
-- agent 不碰帳密與 token：登入狀態只存在專用設定檔 private/ua_browser/（gitignore），程式不讀出 cookie。
+- 帳密邊界（KAI 2026-12-12 拍板）：同意程式代填登入（確認無兩步驟驗證）；帳密僅存 Windows Credential Manager（DPAPI，service=uanalyze），程式與任何 log／報告不得印出密碼、不讀出 cookie；遇 captcha、密碼錯誤或非預期頁面立即停止不重試，每日最多自動代填 1 次。
 
 用法（在 uanalyze-mcp 資料夾）
-  python -X utf8 -m holdings.ua_sync --login          跳出 Edge 視窗，手動登入一次
-  python -X utf8 -m holdings.ua_sync --check          無頭確認登入還有效
-  python -X utf8 -m holdings.ua_sync --explore URL    開一頁，記下頁面載入的 JSON（找資料來源用）
-  python -X utf8 -m holdings.ua_sync --sync [代號…]    每日同步法人共識（不給代號＝全部持股）
+  python -X utf8 -m holdings.ua_sync --login            跳出 Edge 視窗，手動登入一次
+  python -X utf8 -m holdings.ua_sync --set-credential   互動輸入帳密存入 Windows Credential Manager（不回顯）
+  python -X utf8 -m holdings.ua_sync --relogin-auto     偵測過期時自動代填登入（每日最多 1 次，可搭配 --phase1a / --sync / --tables-only）
+  python -X utf8 -m holdings.ua_sync --check            無頭確認登入還有效
+  python -X utf8 -m holdings.ua_sync --explore URL      開一頁，記下頁面載入的 JSON（找資料來源用）
+  python -X utf8 -m holdings.ua_sync --sync [代號…]      每日同步法人共識（不給代號＝全部持股）
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import datetime as dt
+import getpass
 import json
+import os
 import random
 import re
 import sys
@@ -31,6 +35,7 @@ from urllib.parse import urlparse
 
 from .portfolio import PRIVATE
 from .source_tier import TIER_UA_DATA
+from .win_security import is_windows, win_cred_read_pair, win_cred_write_pair
 from .ua_tables import (
     EXTRAS_DIR,
     MARKET_TABLES_DIR,
@@ -64,6 +69,69 @@ BLOCK_STATUS = {403, 429}
 CAPTCHA_WORDS = ("captcha", "recaptcha", "驗證碼", "cf-challenge", "are you a robot")
 # 這些網址的回應可能含帳號資訊，不存內容
 SKIP_BODY = re.compile(r"auth|token|login|logout|session|user|member|profile|account|payment", re.I)
+
+# 自動代填登入設定（KAI 2026-12-12 拍板）
+UA_CRED_SERVICE = "uanalyze"
+MAX_AUTO_RELOGIN_PER_DAY = 1
+RELOGIN_ALERT_TAG = "[ALERT][UA_RELOGIN_AUTO]"
+LOGIN_CAPTCHA_WORDS = CAPTCHA_WORDS + ("hcaptcha", "turnstile", "我不是機器人")
+LOGIN_CAPTCHA_SELECTORS = (
+    "iframe[src*='recaptcha' i]",
+    "iframe[src*='hcaptcha' i]",
+    "iframe[src*='turnstile' i]",
+    ".g-recaptcha",
+    ".h-captcha",
+    ".cf-turnstile",
+    "input[name*='captcha' i]",
+    "input[id*='captcha' i]",
+)
+LOGIN_PASSWORD_ERROR_WORDS = (
+    "密碼錯誤",
+    "帳號或密碼錯誤",
+    "帳號或密碼不正確",
+    "帳密錯誤",
+    "密碼不正確",
+    "查無此帳號",
+    "帳號不存在",
+    "登入失敗",
+    "invalid credentials",
+    "invalid email or password",
+    "wrong password",
+    "incorrect password",
+    "authentication failed",
+)
+LOGIN_TWO_FACTOR_ZH_WORDS = (
+    "兩步驟",
+    "二步驟",
+    "簡訊驗證",
+)
+_LOGIN_TWO_FACTOR_EN_RE = re.compile(r"\b(?:two-factor|2fa|one-time-code|authenticator|otp)\b", re.IGNORECASE)
+LOGIN_USER_SELECTORS = (
+    "input[type='email']",
+    "input[autocomplete='username']",
+    "input[name*='email' i]",
+    "input[name*='account' i]",
+    "input[name*='user' i]",
+    "input[id*='email' i]",
+    "input[id*='account' i]",
+    "input[id*='user' i]",
+    "input[placeholder*='信箱']",
+    "input[placeholder*='Email' i]",
+    "input[placeholder*='帳號']",
+    "input[placeholder*='手機']",
+    "form input[type='text']",
+)
+LOGIN_PASS_SELECTORS = (
+    "input[type='password']",
+    "input[autocomplete='current-password']",
+)
+LOGIN_SUBMIT_SELECTORS = (
+    "button[type='submit']",
+    "input[type='submit']",
+    "button:has-text('登入')",
+    "button:has-text('Login')",
+    "button:has-text('Sign in')",
+)
 
 
 class Blocked(Exception):
@@ -120,12 +188,146 @@ def block(st: dict, reason: str, now: dt.datetime | None = None):
 
 def is_login_url(url: str) -> bool:
     u = urlparse(url)
-    return u.netloc.startswith("store.") and "/login" in u.path
+    return u.netloc.startswith("store.") and "/login" in u.path.lower()
 
 
 def looks_captcha(html: str) -> bool:
     low = html.lower()
     return any(w in low for w in CAPTCHA_WORDS)
+
+
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_CAPTCHA_MARKUP_RE = re.compile(r"cf-challenge|g-recaptcha|h-captcha|cf-turnstile|data-sitekey", re.IGNORECASE)
+
+
+def _strip_scripts_styles(html: str) -> str:
+    return _HTML_COMMENT_RE.sub(" ", _SCRIPT_STYLE_RE.sub(" ", html or ""))
+
+
+def _visible_text(html: str) -> str:
+    return _HTML_TAG_RE.sub(" ", _strip_scripts_styles(html))
+
+
+def looks_login_captcha(html: str) -> bool:
+    cleaned = _strip_scripts_styles(html or "")
+    if _CAPTCHA_MARKUP_RE.search(cleaned):
+        return True
+    low = _HTML_TAG_RE.sub(" ", cleaned).lower()
+    return any(w in low for w in LOGIN_CAPTCHA_WORDS)
+
+
+def looks_password_error(html: str) -> bool:
+    low = _visible_text(html or "").lower()
+    return any(w in low for w in LOGIN_PASSWORD_ERROR_WORDS)
+
+
+def looks_two_factor(html: str) -> bool:
+    text = _visible_text(html or "")
+    if any(w in text for w in LOGIN_TWO_FACTOR_ZH_WORDS):
+        return True
+    return bool(_LOGIN_TWO_FACTOR_EN_RE.search(text))
+
+
+def _sanitize_secret_text(text: str, secrets: tuple[str, ...] = ()) -> str:
+    """確保錯誤與告警文字絕不夾帶密碼或完整帳號。"""
+    out = str(text or "")
+    for sec in secrets:
+        s = str(sec or "")
+        if len(s) >= 2 and s in out:
+            out = out.replace(s, "[REDACTED]")
+    return out
+
+
+def mask_username(username: str) -> str:
+    """遮罩帳號供互動確認顯示（不暴露完整帳號）。"""
+    u = str(username or "").strip()
+    if "@" in u:
+        local, dom = u.split("@", 1)
+        head = local[:2] if len(local) >= 2 else local[:1]
+        return f"{head}***@{dom}"
+    if len(u) <= 2:
+        return "*" * len(u)
+    return f"{u[:2]}***{u[-1]}"
+
+
+def load_ua_credentials(service: str = UA_CRED_SERVICE) -> tuple[str, str] | None:
+    """從 Windows Credential Manager 讀取優分析 (username, password)；測試隔離（UANALYZE_WINCRED=0）或無憑證時回傳 None。"""
+    if os.getenv("UANALYZE_WINCRED", "").strip() == "0":
+        return None
+    if not is_windows():
+        return None
+    return win_cred_read_pair(service)
+
+
+def save_ua_credentials(username: str, password: str, service: str = UA_CRED_SERVICE) -> bool:
+    """寫入優分析 (username, password) 至 Windows Credential Manager（DPAPI 加密，絕不印出密碼）。"""
+    if not is_windows():
+        return False
+    return win_cred_write_pair(service, username, password)
+
+
+def auto_relogin_guard(st: dict, now: dt.datetime | None = None) -> tuple[str, str] | None:
+    """檢查是否允許執行自動代填登入；禁止時回傳 (reason, message)，允許回傳 None。"""
+    now = now or dt.datetime.now()
+    bu = st.get("blocked_until")
+    if bu:
+        try:
+            if now < dt.datetime.fromisoformat(str(bu)):
+                return ("blocked", f"風控暫停中，直到 {bu}（原因：{st.get('blocked_reason', '')}），不執行自動代填")
+        except ValueError:
+            pass
+    today = now.date().isoformat()
+    if st.get("auto_relogin_date") == today and int(st.get("auto_relogin_count", 0) or 0) >= MAX_AUTO_RELOGIN_PER_DAY:
+        return (
+            "daily_limit",
+            f"今日（{today}）已達自動代填登入上限（{MAX_AUTO_RELOGIN_PER_DAY} 次），立即停止不重試",
+        )
+    return None
+
+
+def _record_auto_relogin_attempt(st: dict, now: dt.datetime | None = None) -> None:
+    """在開始填寫／送出登入表單前先落盤當日配額，防止崩潰或逾時導致同日重試。"""
+    today = (now or dt.datetime.now()).date().isoformat()
+    if st.get("auto_relogin_date") != today:
+        st["auto_relogin_date"] = today
+        st["auto_relogin_count"] = 0
+    st["auto_relogin_count"] = int(st.get("auto_relogin_count", 0) or 0) + 1
+    save_state(st)
+
+
+def _emit_relogin_alert(reason: str, message: str, *, log=None) -> str:
+    line = f"{RELOGIN_ALERT_TAG} reason={reason}: {message}"
+    print(line, file=sys.stderr)
+    if log is not None and log is not print:
+        log(line)
+    return line
+
+
+def _record_auto_relogin_result(
+    st: dict,
+    *,
+    ok: bool,
+    reason: str,
+    message: str,
+    now: dt.datetime | None = None,
+    emit_alert: bool = True,
+    log=None,
+) -> dict[str, Any]:
+    now_dt = now or dt.datetime.now()
+    rec = {
+        "date": now_dt.date().isoformat(),
+        "at": now_dt.isoformat(timespec="seconds"),
+        "ok": bool(ok),
+        "reason": reason,
+        "message": message,
+    }
+    st["last_auto_relogin"] = rec
+    save_state(st)
+    if not ok and emit_alert:
+        _emit_relogin_alert(reason, message, log=log)
+    return rec
 
 
 # ── 瀏覽器 ─────────────────────────────────────────────────────────────
@@ -141,6 +343,7 @@ class UABrowser:
         self.got: list[dict] = []
         self.bad: list[str] = []
         self.auth_failed = False
+        self.auto_relogin_tried = False
 
     def __enter__(self):
         from playwright.sync_api import sync_playwright
@@ -190,14 +393,14 @@ class UABrowser:
         if self.bad:
             block(self.st, self.bad[0])
             raise Blocked(f"遇到封鎖訊號，暫停 {BLOCK_HOURS} 小時：{self.bad[0]}")
-        if looks_captcha(self.page.content()):
-            block(self.st, f"驗證碼（{what}）")
-            raise Blocked(f"出現驗證碼，暫停 {BLOCK_HOURS} 小時（不繞過）")
         cur_url = self.page.url or ""
         if is_login_url(cur_url):
             self.auth_failed = True
             self.st["login_ok"] = False
             raise Blocked("登入已過期，請執行 --login 重新登入")
+        if looks_captcha(self.page.content()):
+            block(self.st, f"驗證碼（{what}）")
+            raise Blocked(f"出現驗證碼，暫停 {BLOCK_HOURS} 小時（不繞過）")
         # 同一輪若已判定過登入失效，或目前僅在 store. 公開頁，不覆寫 login_ok 為 True（防 SPA 跳轉時間差誤判）
         if not self.auth_failed and urlparse(cur_url).netloc.startswith("pro."):
             self.st["login_ok"] = True
@@ -383,6 +586,202 @@ class UABrowser:
         self._after(f"切換股票 {code}")
         return found
 
+    def _has_captcha_widget(self) -> bool:
+        for sel in LOGIN_CAPTCHA_SELECTORS:
+            try:
+                loc = self.page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    def _find_first_visible(self, selectors: tuple[str, ...]):
+        for sel in selectors:
+            try:
+                loc = self.page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    return loc
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def attempt_auto_relogin(
+        self,
+        username: str,
+        password: str,
+        *,
+        now: dt.datetime | None = None,
+        log=print,
+        timeout_s: float = 20.0,
+        poll_ms: int = 1000,
+        settle_ms: int = 3000,
+    ) -> tuple[bool, str, str]:
+        """在目前登入頁自動代填帳密登入（KAI 2026-12-12 拍板）。
+
+        - 每日最多嘗試 1 次（開始填表前先落盤當日計數，防崩潰重試）。
+        - 遇 captcha、密碼錯誤、非預期頁面（含疑似兩步驟驗證或找不到表單）立即停止不重試。
+        - 絕不在 log／狀態檔／例外訊息中印出密碼或完整帳號。
+        """
+        now_dt = now or dt.datetime.now()
+        secrets = (password, username)
+        blocked_why = auto_relogin_guard(self.st, now=now_dt)
+        if blocked_why is not None:
+            reason, msg = blocked_why
+            _record_auto_relogin_result(self.st, ok=False, reason=reason, message=msg, now=now_dt, log=log)
+            return False, reason, msg
+
+        if self.bad:
+            block(self.st, self.bad[0], now=now_dt)
+            msg = f"自動代填前已遇封鎖訊號（{self.bad[0]}），暫停 {BLOCK_HOURS} 小時"
+            _record_auto_relogin_result(self.st, ok=False, reason="blocked", message=msg, now=now_dt, log=log)
+            return False, "blocked", msg
+
+        cur_url = self.page.url or ""
+        if not is_login_url(cur_url):
+            msg = f"非預期頁面（未位於優分析登入頁：{urlparse(cur_url).netloc or cur_url[:80]}），立即停止不重試"
+            _record_auto_relogin_result(self.st, ok=False, reason="unexpected_page", message=msg, now=now_dt, log=log)
+            return False, "unexpected_page", msg
+
+        try:
+            pre_html = self.page.content() or ""
+        except Exception as e:  # noqa: BLE001
+            msg = f"無法讀取登入頁內容（{_sanitize_secret_text(type(e).__name__, secrets)}），立即停止不重試"
+            _record_auto_relogin_result(self.st, ok=False, reason="unexpected_page", message=msg, now=now_dt, log=log)
+            return False, "unexpected_page", msg
+
+        if looks_login_captcha(pre_html) or self._has_captcha_widget():
+            block(self.st, "自動代填登入前遇驗證碼", now=now_dt)
+            msg = f"登入頁出現驗證碼（captcha），暫停 {BLOCK_HOURS} 小時，立即停止不重試"
+            _record_auto_relogin_result(self.st, ok=False, reason="captcha", message=msg, now=now_dt, log=log)
+            return False, "captcha", msg
+
+        user_box = self._find_first_visible(LOGIN_USER_SELECTORS)
+        pass_box = self._find_first_visible(LOGIN_PASS_SELECTORS)
+        submit_btn = self._find_first_visible(LOGIN_SUBMIT_SELECTORS)
+        if user_box is None or pass_box is None or submit_btn is None:
+            missing_parts = [
+                lbl for lbl, el in (("帳號欄", user_box), ("密碼欄", pass_box), ("登入鈕", submit_btn)) if el is None
+            ]
+            msg = f"非預期登入頁面（找不到可見的{'、'.join(missing_parts)}），立即停止不重試"
+            _record_auto_relogin_result(self.st, ok=False, reason="unexpected_page", message=msg, now=now_dt, log=log)
+            return False, "unexpected_page", msg
+
+        # 在填表送出前先記下當日配額，確保任何異常或逾時都不會於同日重試第二次
+        _record_auto_relogin_attempt(self.st, now=now_dt)
+        try:
+            user_box.fill(username)
+            pass_box.fill(password)
+            submit_btn.click(timeout=10000)
+            count_page(self.st, now=now_dt)
+            log_access(cur_url, "自動代填登入（KAI 2026-12-12 拍板）")
+            self._last = time.time()
+            try:
+                self.page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.page.wait_for_load_state("networkidle", timeout=8000)
+            except Exception:  # noqa: BLE001
+                pass
+
+            deadline = time.time() + max(1.0, float(timeout_s))
+            verified_pro_once = False
+            while True:
+                if self.bad:
+                    block(self.st, self.bad[0], now=now_dt)
+                    msg = f"自動代填送出後遇封鎖訊號（{self.bad[0]}），暫停 {BLOCK_HOURS} 小時"
+                    _record_auto_relogin_result(self.st, ok=False, reason="blocked", message=msg, now=now_dt, log=log)
+                    return False, "blocked", msg
+
+                after_url = self.page.url or ""
+                after_html = self.page.content() or ""
+                if looks_two_factor(after_html):
+                    msg = "登入送出後偵測到非預期頁面（疑似兩步驟／驗證碼頁），立即停止不重試"
+                    _record_auto_relogin_result(
+                        self.st, ok=False, reason="unexpected_page", message=msg, now=now_dt, log=log
+                    )
+                    return False, "unexpected_page", msg
+
+                if looks_login_captcha(after_html) or self._has_captcha_widget():
+                    block(self.st, "自動代填登入送出後遇驗證碼", now=now_dt)
+                    msg = f"登入送出後出現驗證碼（captcha），暫停 {BLOCK_HOURS} 小時，立即停止不重試"
+                    _record_auto_relogin_result(self.st, ok=False, reason="captcha", message=msg, now=now_dt, log=log)
+                    return False, "captcha", msg
+
+                if looks_password_error(after_html):
+                    msg = "登入失敗（帳號或密碼錯誤），立即停止不重試；請確認後重跑 --set-credential"
+                    _record_auto_relogin_result(
+                        self.st, ok=False, reason="invalid_credentials", message=msg, now=now_dt, log=log
+                    )
+                    return False, "invalid_credentials", msg
+
+                netloc = urlparse(after_url).netloc
+                if netloc.startswith("pro.") and not is_login_url(after_url):
+                    self.page.wait_for_timeout(settle_ms)
+                    u2 = self.page.url or ""
+                    h2 = self.page.content() or ""
+                    if self.bad:
+                        block(self.st, self.bad[0], now=now_dt)
+                        msg = f"登入後確認時遇封鎖訊號（{self.bad[0]}），暫停 {BLOCK_HOURS} 小時"
+                        _record_auto_relogin_result(self.st, ok=False, reason="blocked", message=msg, now=now_dt, log=log)
+                        return False, "blocked", msg
+                    if looks_login_captcha(h2) or self._has_captcha_widget():
+                        block(self.st, "自動代填登入確認時遇驗證碼", now=now_dt)
+                        msg = f"登入確認時出現驗證碼（captcha），暫停 {BLOCK_HOURS} 小時，立即停止不重試"
+                        _record_auto_relogin_result(self.st, ok=False, reason="captcha", message=msg, now=now_dt, log=log)
+                        return False, "captcha", msg
+                    if urlparse(u2).netloc.startswith("pro.") and not is_login_url(u2):
+                        done_dt = now or dt.datetime.now()
+                        done_iso = done_dt.isoformat(timespec="seconds")
+                        self.auth_failed = False
+                        self.st["login_ok"] = True
+                        self.st["login_at"] = done_iso
+                        self.st["last_ok"] = done_iso
+                        msg = "自動代填登入成功，已更新專用設定檔登入狀態"
+                        _record_auto_relogin_result(
+                            self.st, ok=True, reason="ok", message=msg, now=done_dt, emit_alert=False, log=log
+                        )
+                        return True, "ok", msg
+                    # 二次確認被 SPA 踢回登入頁
+                    msg = "自動代填後未維持在會員頁（被導回登入頁），立即停止不重試"
+                    _record_auto_relogin_result(
+                        self.st, ok=False, reason="unexpected_page", message=msg, now=now_dt, log=log
+                    )
+                    return False, "unexpected_page", msg
+
+                if netloc.startswith("store.") and not is_login_url(after_url) and not verified_pro_once:
+                    # 登入後停在商城首頁時，單次導向會員頁確認 SSO 是否生效（絕不重填表單）
+                    verified_pro_once = True
+                    self.page.goto(HOME, wait_until="domcontentloaded", timeout=60000)
+                    try:
+                        self.page.wait_for_load_state("networkidle", timeout=10000)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    count_page(self.st, now=now_dt)
+                    log_access(HOME, "自動代填登入：確認會員頁狀態")
+                    continue
+
+                if netloc and not netloc.endswith("uanalyze.com.tw"):
+                    msg = f"登入送出後被導向非預期網域（{netloc}），立即停止不重試"
+                    _record_auto_relogin_result(
+                        self.st, ok=False, reason="unexpected_page", message=msg, now=now_dt, log=log
+                    )
+                    return False, "unexpected_page", msg
+
+                if time.time() >= deadline:
+                    msg = "送出登入後仍停留在登入頁或逾時未跳轉，立即停止不重試"
+                    _record_auto_relogin_result(
+                        self.st, ok=False, reason="unexpected_page", message=msg, now=now_dt, log=log
+                    )
+                    return False, "unexpected_page", msg
+                self.page.wait_for_timeout(poll_ms)
+        except Exception as e:  # noqa: BLE001
+            err_s = _sanitize_secret_text(f"{type(e).__name__}: {str(e).splitlines()[0][:140]}", secrets)
+            msg = f"自動代填登入發生異常（{err_s}），立即停止不重試"
+            _record_auto_relogin_result(self.st, ok=False, reason="error", message=msg, now=now_dt, log=log)
+            return False, "error", msg
+
 
 # ── 法人共識與 Phase 1a 全市場整表（格式照 2026-11-21／11-27 實測） ────────
 
@@ -444,15 +843,52 @@ def _persist_captured_extras(code: str, extras_raw: dict[str, Any] | None, asof:
     return saved is not None
 
 
+def _try_auto_relogin_once(
+    b: UABrowser,
+    *,
+    log=print,
+    now: dt.datetime | None = None,
+) -> tuple[bool, str]:
+    """在同一瀏覽器工作內最多嘗試 1 次自動代填登入；失敗時輸出告警並回傳 (False, 原因)。"""
+    now_dt = now or dt.datetime.now()
+    if getattr(b, "auto_relogin_tried", False):
+        msg = "本輪同步已嘗試過自動代填登入，立即停止不重試"
+        _record_auto_relogin_result(b.st, ok=False, reason="daily_limit", message=msg, now=now_dt, log=log)
+        return False, msg
+    b.auto_relogin_tried = True
+
+    blocked_why = auto_relogin_guard(b.st, now=now_dt)
+    if blocked_why is not None:
+        reason, msg = blocked_why
+        _record_auto_relogin_result(b.st, ok=False, reason=reason, message=msg, now=now_dt, log=log)
+        return False, msg
+
+    creds = load_ua_credentials()
+    if creds is None:
+        msg = (
+            f"找不到優分析自動登入憑證（Windows Credential Manager service={UA_CRED_SERVICE}），"
+            "請先執行 python -X utf8 -m holdings.ua_sync --set-credential"
+        )
+        _record_auto_relogin_result(b.st, ok=False, reason="no_credential", message=msg, now=now_dt, log=log)
+        return False, msg
+
+    username, password = creds
+    ok, _reason, msg = b.attempt_auto_relogin(username, password, now=now_dt, log=log)
+    if ok:
+        log(f"  [自動代填登入] {msg}")
+    return ok, msg
+
+
 def sync_market_tables(
     browser: UABrowser | None = None,
     *,
     log=print,
     tables_dir: Path = MARKET_TABLES_DIR,
     touch_store: bool | None = None,
+    relogin_auto: bool = False,
 ) -> dict[str, Any]:
     """Phase 1a 全市場 2 張整表同步：
-    1. 開快速選股表（/42769）→ 收 EPSGrowthRankings ＋ 同頁 120/240 日新高名單（若已過期，首頁即跳 /login 結束，僅 1 動作）；
+    1. 開快速選股表（/42769）→ 收 EPSGrowthRankings ＋ 同頁 120/240 日新高名單（若已過期，未開 --relogin-auto 時首頁即跳 /login 結束，僅 1 動作）；
     2. 開訂單能見度（/41648）→ 收 OrderVisibilitySingleRankings；
     3. 單獨執行時（touch_store=True），確認登入有效後順手開一次 store. 首頁維持 SSO session（走法 3）。
     """
@@ -480,16 +916,26 @@ def sync_market_tables(
             if body is not None and "/OrderVisibilitySingleRankings" in u:
                 ov_body = body
 
+    def _run_with_relogin(b: UABrowser):
+        nonlocal eps_body, ov_body, hi120_body, hi240_body
+        try:
+            _run_with(b)
+        except Blocked:
+            if not (relogin_auto and b.auth_failed and not getattr(b, "auto_relogin_tried", False)):
+                raise
+            ok, msg = _try_auto_relogin_once(b, log=log)
+            if not ok:
+                raise Blocked(msg) from None
+            eps_body = ov_body = hi120_body = hi240_body = None
+            _run_with(b)
+
     store_warn = None
-    active_b: UABrowser | None = None
     try:
         if browser is not None:
-            active_b = browser
-            _run_with(browser)
+            _run_with_relogin(browser)
         else:
             with UABrowser() as b:
-                active_b = b
-                _run_with(b)
+                _run_with_relogin(b)
                 # 單獨 --tables-only 時，保活異常（含逾時或 403/429 Blocked）僅記 store_warn，絕不丟棄已取得的 2 張整表；
                 # 若觸發 403/429，touch_store_sso 內部已寫入 b.st["blocked_until"] 並由 __exit__ 持久化。
                 if do_touch and not b.auth_failed and (eps_body is not None or ov_body is not None):
@@ -608,9 +1054,11 @@ def sync(
     include_tables: bool = False,
     extras_dir: Path = EXTRAS_DIR,
     tables_dir: Path = MARKET_TABLES_DIR,
+    relogin_auto: bool = False,
 ) -> dict:
     """每日同步：開法人預估頁一次，搜尋框依序切換持股收年度與季度共識，並零額外動作順收免費隨頁 3 件套。
     include_tables=True 時為 Phase 1a 完整同步（同次瀏覽器工作加跑 2 張全市場整表，僅多 +2 動作）。
+    relogin_auto=True 時，遇登入過期最多觸發 1 次自動代填登入，失敗即告警並中止整輪不重試。
     """
     codes = codes or holding_codes()
     today = dt.date.today().isoformat()
@@ -624,12 +1072,22 @@ def sync(
     try:
         with UABrowser() as b:
             if include_tables:
-                tables_res = sync_market_tables(browser=b, log=log, tables_dir=tables_dir, touch_store=True)
+                tables_res = sync_market_tables(
+                    browser=b, log=log, tables_dir=tables_dir, touch_store=True, relogin_auto=relogin_auto
+                )
                 t_err = str((tables_res or {}).get("error") or "")
-                # 走法 1：整表步驟若已判定登入過期、封鎖或暫停，立即中止整輪，不再開法人預估頁（過期輪僅 1 個頁面動作）
-                if b.auth_failed or t_err.startswith(("登入已過期", "暫停中", "遇到封鎖", "出現驗證碼")):
+                # 走法 1：整表步驟若已判定登入過期、自動代填失敗、封鎖或暫停，立即中止整輪，不再開法人預估頁
+                if b.auth_failed or t_err.startswith(("登入已過期", "暫停中", "遇到封鎖", "出現驗證碼", "找不到優分析", "今日（", "風控暫停中", "登入失敗", "非預期", "自動代填")):
                     raise Blocked(t_err or "登入已過期，請執行 --login 重新登入")
-            b.open(CONSENSUS_PAGE, "每日同步：開法人預估頁")
+            try:
+                b.open(CONSENSUS_PAGE, "每日同步：開法人預估頁")
+            except Blocked:
+                if not (relogin_auto and b.auth_failed and not getattr(b, "auto_relogin_tried", False)):
+                    raise
+                ok, msg = _try_auto_relogin_once(b, log=log)
+                if not ok:
+                    raise Blocked(msg) from None
+                b.open(CONSENSUS_PAGE, "每日同步：開法人預估頁（自動代填後）")
             for c in codes:
                 found = b.pick_stock(
                     c,
@@ -757,31 +1215,136 @@ def explore(url: str, purpose: str = "探勘：記下頁面載入的 JSON") -> P
     return out
 
 
+def set_credential(
+    *,
+    service: str = UA_CRED_SERVICE,
+    input_fn=input,
+    getpass_fn=getpass.getpass,
+    log=print,
+) -> bool:
+    """互動輸入優分析帳密並存入 Windows Credential Manager（DPAPI 加密，密碼以 getpass 隱藏不回顯）。"""
+    if not is_windows():
+        print("錯誤：--set-credential 僅支援 Windows（使用 Windows Credential Manager／DPAPI）。", file=sys.stderr)
+        return False
+    log(f"即將把優分析登入帳密存入本機 Windows Credential Manager（service={service}，DPAPI 加密，不寫入任何文字檔）。")
+    try:
+        username = str(input_fn("請輸入優分析帳號（Email／手機）：") or "").strip()
+        if not username:
+            print("錯誤：帳號不可為空，已取消設定。", file=sys.stderr)
+            return False
+        password = str(getpass_fn("請輸入優分析密碼（輸入時不回顯）：") or "")
+        if not password:
+            print("錯誤：密碼不可為空，已取消設定。", file=sys.stderr)
+            return False
+        password_confirm = str(getpass_fn("請再次輸入優分析密碼以確認（輸入時不回顯）：") or "")
+        if password != password_confirm:
+            print("錯誤：兩次輸入的密碼不一致，已取消設定（未寫入憑證庫）。", file=sys.stderr)
+            return False
+    except (EOFError, KeyboardInterrupt):
+        print("\n已取消憑證設定。", file=sys.stderr)
+        return False
+
+    try:
+        ok = save_ua_credentials(username, password, service=service)
+    except ValueError as e:
+        print(f"錯誤：憑證格式不合法（{e}）。", file=sys.stderr)
+        return False
+    if not ok:
+        print(f"錯誤：寫入 Windows Credential Manager 失敗（service={service}）。", file=sys.stderr)
+        return False
+
+    # 寫入後立即讀回核對存在與一致（絕不印出密碼）
+    if os.getenv("UANALYZE_WINCRED", "").strip() != "0":
+        readback = load_ua_credentials(service=service)
+        if readback is None or readback[0] != username or readback[1] != password:
+            print(f"錯誤：憑證寫入後讀回驗證失敗（service={service}）。", file=sys.stderr)
+            return False
+    log(f"已安全存入 Windows Credential Manager（service={service}，帳號={mask_username(username)}，密碼已由 DPAPI 加密且不記錄）。")
+    return True
+
+
+def relogin_auto(*, log=print, now: dt.datetime | None = None) -> bool:
+    """獨立執行自動代填登入：先檢查封鎖／每日上限與憑證存在（無憑證不啟動瀏覽器），過期時自動代填。"""
+    now_dt = now or dt.datetime.now()
+    st = load_state()
+    blocked_why = auto_relogin_guard(st, now=now_dt)
+    if blocked_why is not None:
+        reason, msg = blocked_why
+        _record_auto_relogin_result(st, ok=False, reason=reason, message=msg, now=now_dt, log=log)
+        return False
+
+    creds = load_ua_credentials()
+    if creds is None:
+        msg = (
+            f"找不到優分析自動登入憑證（Windows Credential Manager service={UA_CRED_SERVICE}），"
+            "請先執行 python -X utf8 -m holdings.ua_sync --set-credential"
+        )
+        _record_auto_relogin_result(st, ok=False, reason="no_credential", message=msg, now=now_dt, log=log)
+        return False
+
+    username, password = creds
+    try:
+        with UABrowser(headless=True) as b:
+            try:
+                b.open(HOME, "自動代填登入：檢查登入狀態")
+                log("優分析登入仍有效，無需自動代填。")
+                return True
+            except Blocked as e:
+                if not (b.auth_failed and is_login_url(b.page.url or "")):
+                    msg = f"檢查登入狀態時受阻（{e}），立即停止不重試"
+                    _record_auto_relogin_result(b.st, ok=False, reason="blocked", message=msg, now=now_dt, log=log)
+                    return False
+                ok, _reason, msg = b.attempt_auto_relogin(username, password, now=now_dt, log=log)
+                if ok:
+                    log(msg)
+                return ok
+    except Exception as e:  # noqa: BLE001
+        err_s = _sanitize_secret_text(f"{type(e).__name__}: {str(e).splitlines()[0][:140]}", (password, username))
+        msg = f"自動代填登入啟動失敗（{err_s}），立即停止不重試"
+        _record_auto_relogin_result(load_state(), ok=False, reason="error", message=msg, now=now_dt, log=log)
+        return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    g = ap.add_mutually_exclusive_group(required=True)
+    g = ap.add_mutually_exclusive_group(required=False)
     g.add_argument("--login", action="store_true")
+    g.add_argument("--set-credential", action="store_true", help="互動輸入優分析帳密存入 Windows Credential Manager（密碼不回顯）")
     g.add_argument("--check", action="store_true")
     g.add_argument("--explore", metavar="URL")
     g.add_argument("--sync", nargs="*", metavar="CODE", help="每日同步持股共識（零額外動作順收免費3件套）；不給代號就跑全部持股")
     g.add_argument("--phase1a", nargs="*", metavar="CODE", help="Phase 1a 完整低頻同步：2 張全市場整表＋持股共識與免費3件套")
     g.add_argument("--tables-only", action="store_true", help="僅同步 Phase 1a 之 2 張全市場整表（2 個頁面動作）")
+    ap.add_argument(
+        "--relogin-auto",
+        action="store_true",
+        help="偵測 session 過期時自 Windows Credential Manager 自動代填登入（每日最多 1 次；可單獨執行或搭配 --phase1a / --sync / --tables-only）",
+    )
     ap.add_argument("--purpose", default="探勘：記下頁面載入的 JSON")
     a = ap.parse_args(argv)
+    has_primary = any((a.login, a.set_credential, a.check, a.explore is not None, a.tables_only, a.phase1a is not None, a.sync is not None))
+    if not has_primary and not a.relogin_auto:
+        ap.error("必須指定一個操作指令（--login / --set-credential / --relogin-auto / --check / --sync / --phase1a / --tables-only / --explore）")
+    if a.relogin_auto and (a.login or a.set_credential or a.check or a.explore is not None):
+        ap.error("--relogin-auto 僅可單獨執行，或搭配 --phase1a / --sync / --tables-only")
+    if a.set_credential:
+        return 0 if set_credential() else 1
     if a.login:
         return 0 if login() else 1
     if a.check:
         return 0 if check() else 1
     if a.tables_only:
-        r = sync_market_tables()
+        r = sync_market_tables(relogin_auto=a.relogin_auto)
         return 0 if not r.get("error") else 1
     if a.phase1a is not None:
-        r = sync(a.phase1a or None, include_tables=True)
+        r = sync(a.phase1a or None, include_tables=True, relogin_auto=a.relogin_auto)
         t_err = (r.get("tables") or {}).get("error")
         return 0 if (not r["error"] and not t_err) else 1
     if a.sync is not None:
-        r = sync(a.sync or None)
+        r = sync(a.sync or None, relogin_auto=a.relogin_auto)
         return 0 if not r["error"] else 1
+    if a.relogin_auto:
+        return 0 if relogin_auto() else 1
     explore(a.explore, a.purpose)
     return 0
 
