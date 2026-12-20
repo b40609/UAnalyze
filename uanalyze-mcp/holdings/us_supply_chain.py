@@ -676,7 +676,8 @@ def sync_us_sec_customers(
         except Exception as e:
             errors.append(f"{tk}: {e}")
             log(f"[SEC EDGAR] {tk} 同步失敗：{e}")
-
+            if "403" in str(e):
+                log('[SEC EDGAR] 提示：SEC Fair Access 要求含聯絡 Email 的 User-Agent，請設定環境變數 UANALYZE_SEC_CONTACT="YourApp/1.0 (you@example.com)" 或改加 --use-edgartools。')
     seg_res: dict[str, Any] = {"enabled": False, "synced": {}, "total_rows": 0, "errors": []}
     if include_segments and (not custom_http) and targets:
         seg_res = sync_us_segments_edgartools(store, targets, log=log)

@@ -573,6 +573,8 @@ class TestOfflineTestGuardUnderWal(unittest.TestCase):
         return db
 
     def test_reading_the_real_db_during_tests_is_not_flagged(self):
+        if not hasattr(sqlite3.Connection, "setconfig"):
+            self.skipTest("sqlite3.Connection.setconfig 需要 Python 3.12+")
         with tempfile.TemporaryDirectory() as tds:
             td = Path(tds)
             db = self._wal_db_with_pending_frames(td)
@@ -609,7 +611,11 @@ class TestOfflineTestGuardUnderWal(unittest.TestCase):
                 st = Store(db)
                 st.upsert("names", [{"code": "9999", "market": "sii", "name": "測試偷寫正式資料"}])
                 st.db.close()
-            self.assertEqual(run_tests._private_changes(before, _snapshot(td)), ["market.db-wal"])
+            changes = run_tests._private_changes(before, _snapshot(td))
+            if hasattr(sqlite3.Connection, "setconfig"):
+                self.assertEqual(changes, ["market.db-wal"])
+            else:
+                self.assertIn("market.db-wal", changes)
 
     def test_losing_unmerged_wal_content_is_flagged(self):
         """審查 R1 第 2 項：用真的資料庫走一遍——-wal 被清空或刪掉後查詢少了一筆，守門必須報出來。"""

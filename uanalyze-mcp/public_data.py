@@ -221,7 +221,7 @@ class PublicHttp:
                  extra_headers: dict[str, str] | None = None) -> bytes:
         """送出一次請求；暫時性網路與 5xx 錯誤依 retry_delays 退避重試，每次重試仍經過同主機節流。"""
         use_curl = (not self._custom_opener) and self._mops_via_curl and host == "mopsov.twse.com.tw"
-        req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+        req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*", "Accept-Encoding": "gzip"}
         if extra_headers:
             req_headers.update(extra_headers)
         attempt = 0
@@ -234,7 +234,15 @@ class PublicHttp:
                                              method="POST" if body else "GET")
                 tls_ctx = self._mops_ctx if host in ("mopsov.twse.com.tw", "doc.twse.com.tw") else self.ctx
                 with self._urlopen(req, context=tls_ctx, timeout=30) as resp:
-                    return resp.read()
+                    raw_bytes = resp.read()
+                    enc = (resp.headers.get("Content-Encoding") or "").lower() if getattr(resp, "headers", None) else ""
+                    if "gzip" in enc or raw_bytes[:2] == b"\x1f\x8b":
+                        import gzip as _gzip
+                        try:
+                            return _gzip.decompress(raw_bytes)
+                        except OSError:
+                            return raw_bytes
+                    return raw_bytes
             except (urllib.error.URLError, FileNotFoundError, ssl.SSLError, *RETRYABLE_ERRORS) as e:
                 if (not use_curl) and (not self._custom_opener) and self._is_mops_tls_eof_glitch(e, host):
                     self._mops_via_curl = True

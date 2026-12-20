@@ -31,6 +31,23 @@ def _parse_int(val, default: int, lo: int | None = None, hi: int | None = None) 
         n = min(hi, n)
     return n
 
+def _resolve_safe_report_pdf(raw_pdf_out: str, rep_root: Path) -> Path:
+    """嚴格驗證 pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔（跨平台攔截 Windows 磁碟機路徑與目錄跳脫）。"""
+    import re
+    s = str(raw_pdf_out or "").strip()
+    if re.match(r"^[A-Za-z]:", s) or s.startswith("\\\\") or ".." in Path(s.replace("\\", "/")).parts:
+        raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+    cand = Path(s)
+    if cand.is_absolute():
+        resolved = cand.resolve()
+    elif len(cand.parts) > 1:
+        resolved = (rep_root / cand).resolve()
+    else:
+        resolved = (rep_root / cand.name).resolve()
+    if resolved.suffix.lower() != ".pdf" or not resolved.is_relative_to(rep_root.resolve()):
+        raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+    return resolved
+
 
 def handle_request():
     try:
@@ -370,12 +387,7 @@ def handle_request():
             pdf_p = None
             raw_pdf_out = str(args.get("pdf_out") or "").strip()
             if raw_pdf_out:
-                rep_root = REPORTS_ROOT.resolve()
-                cand_pdf = Path(raw_pdf_out)
-                cand_pdf = (cand_pdf if cand_pdf.is_absolute() else (rep_root / cand_pdf.name)).resolve()
-                if cand_pdf.suffix.lower() != ".pdf" or not cand_pdf.is_relative_to(rep_root):
-                    raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
-                pdf_p = cand_pdf
+                pdf_p = _resolve_safe_report_pdf(raw_pdf_out, REPORTS_ROOT)
             if mode == "portfolio":
                 raw_csv_path = str(args.get("csv_path") or "").strip()
                 csv_p = None
@@ -907,11 +919,7 @@ def handle_request():
 
             pdf_p = None
             if args.get("pdf_out"):
-                rep_root = (PRIVATE / "reports").resolve()
-                raw_pdf = Path(str(args["pdf_out"]))
-                pdf_p = (raw_pdf if raw_pdf.is_absolute() else (rep_root / raw_pdf.name)).resolve()
-                if pdf_p.suffix.lower() != ".pdf" or not pdf_p.is_relative_to(rep_root):
-                    raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+                pdf_p = _resolve_safe_report_pdf(str(args["pdf_out"]), PRIVATE / "reports")
             pdf_mode = str(args.get("pdf_mode") or "telegram_2page").strip()
             if pdf_mode not in ("telegram_2page", "committee_full"):
                 pdf_mode = "telegram_2page"

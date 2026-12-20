@@ -234,7 +234,8 @@ class TestPublicDataMopsTlsFallback(unittest.TestCase):
                 self.assertTrue(bool(http.ctx.options & ssl.OP_IGNORE_UNEXPECTED_EOF))
 
             mops_url = "https://mopsov.twse.com.tw/mops/web/ajax_t164sb04"
-            self.assertTrue(public_data.PublicHttp._is_mops_tls_eof_glitch(FileNotFoundError(2, "No such file or directory"), "mopsov.twse.com.tw"))
+            with patch.object(public_data.os, "name", "nt"):
+                self.assertTrue(public_data.PublicHttp._is_mops_tls_eof_glitch(FileNotFoundError(2, "No such file or directory"), "mopsov.twse.com.tw"))
             self.assertFalse(public_data.PublicHttp._is_mops_tls_eof_glitch(FileNotFoundError(2, "No such file"), "www.twse.com.tw"))
             # P1-1：HANDSHAKE_FAILURE 視為可能限流或連線阻擋，不得觸發 curl 回退
             self.assertFalse(
@@ -250,7 +251,8 @@ class TestPublicDataMopsTlsFallback(unittest.TestCase):
                 patch.object(http, "_urlopen", side_effect=FileNotFoundError(2, "No such file or directory")) as mock_open,
                 patch.object(http, "_schannel_curl_read", return_value=b"<html>MOPS_OK</html>") as mock_curl,
             ):
-                raw, _meta = http.fetch(mops_url, store_cache=False)
+                with patch.object(public_data.os, "name", "nt"):
+                    raw, _meta = http.fetch(mops_url, store_cache=False)
                 self.assertEqual(raw, b"<html>MOPS_OK</html>")
                 raw2, _meta2 = http.fetch(mops_url + "?q=2", store_cache=False)
                 self.assertEqual(raw2, b"<html>MOPS_OK</html>")

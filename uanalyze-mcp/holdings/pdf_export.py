@@ -572,7 +572,19 @@ def render_html_to_pdf(
             from playwright.sync_api import sync_playwright
 
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                import shutil
+                try:
+                    browser = p.chromium.launch(headless=True)
+                except Exception as launch_exc:
+                    sys_bin = next(
+                        (shutil.which(c) for c in ("chromium", "chromium-browser", "google-chrome", "msedge") if shutil.which(c)),
+                        None,
+                    )
+                    if not sys_bin:
+                        raise RuntimeError(
+                            f"無法啟動 Playwright Chromium（請執行 playwright install chromium 或安裝系統 Chromium）：{launch_exc}"
+                        ) from launch_exc
+                    browser = p.chromium.launch(headless=True, executable_path=sys_bin)
                 try:
                     context = browser.new_context(offline=True)
                     page = context.new_page()

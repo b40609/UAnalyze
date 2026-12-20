@@ -519,27 +519,37 @@ const TOOLS = [
   }
 ];
 
+function resolvePythonBin() {
+  return process.env.UANALYZE_PYTHON || process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+}
+
 function runPythonTool(toolName, argsObj) {
   return new Promise((resolve) => {
     const bridgeScript = path.join(__dirname, 'bridge.py');
-    const py = spawn('python', [bridgeScript], {
+    const pythonBin = resolvePythonBin();
+    const py = spawn(pythonBin, [bridgeScript], {
       cwd: __dirname,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
     });
     let out = '';
     let err = '';
+    let settled = false;
+    const done = (val) => { if (!settled) { settled = true; resolve(val); } };
     py.stdout.setEncoding('utf8');
     py.stderr.setEncoding('utf8');
     py.stdout.on('data', d => out += d);
     py.stderr.on('data', d => err += d);
+    py.on('error', (spawnErr) => {
+      done({ error: `無法啟動 Python (${pythonBin}): ${spawnErr.message}（可透過環境變數 UANALYZE_PYTHON 指定執行檔路徑）` });
+    });
     py.on('close', code => {
       if (code !== 0 && !out) {
-        resolve({ error: err || `Process exited with code ${code}` });
+        done({ error: err || `Process exited with code ${code}` });
       } else {
         try {
-          resolve(JSON.parse(out));
+          done(JSON.parse(out));
         } catch (e) {
-          resolve({ text: out || err });
+          done({ text: out || err });
         }
       }
     });
@@ -598,6 +608,24 @@ rl.on('line', async (line) => {
         };
         process.stdout.write(JSON.stringify(resp) + '\n');
         return;
+      }
+
+      const requiredFields = matchedTool?.inputSchema?.required || [];
+      if (requiredFields.length > 0) {
+        const provided = (args && typeof args === 'object') ? args : {};
+        const missing = requiredFields.filter(f => provided[f] === undefined || provided[f] === null || String(provided[f]).trim() === '');
+        if (missing.length > 0) {
+          const resp = {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ error: `工具 ${name} 缺少必要參數：${missing.join(', ')}` }, null, 2) }],
+              isError: true
+            }
+          };
+          process.stdout.write(JSON.stringify(resp) + '\n');
+          return;
+        }
       }
 
       const result = await runPythonTool(name, args);

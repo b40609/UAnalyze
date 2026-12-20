@@ -425,7 +425,10 @@ class UAnalyzeTranscriptAnalyzer:
 
     def format_markdown_report(self, analysis_result: Dict[str, Any]) -> str:
         """產生機構級多空語意與管理層指引分析報告 (純文字/Markdown，無 LaTeX)"""
-        stock = analysis_result["stock_code"]
+        stock = analysis_result.get("stock_code", "")
+        if not analysis_result.get("success", True) or "sentiment" not in analysis_result:
+            err_msg = analysis_result.get("error") or "缺少法說會分析結果（無逐字稿或情緒欄位）"
+            return f"# 【優分析】法說會逐字稿剖析（{stock or '未知標的'}）\n\n> 無法產出報告：{err_msg}"
         title = analysis_result.get("title", "")
         date = analysis_result.get("date", "")
         sent = analysis_result["sentiment"]
@@ -848,9 +851,10 @@ class UAnalyzeTranscriptAnalyzer:
         return "\n".join(L)
 
 if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="UAnalyze 法說會逐字稿 NLP 與管理層指引分析器")
+    ap.add_argument("stock_code", nargs="?", default="2330", help="股票代號（預設 2330）")
+    args = ap.parse_args()
     analyzer = UAnalyzeTranscriptAnalyzer()
-    print("Testing 2330 (TSMC)...")
-    res_2330 = analyzer.analyze_full_transcript("2330")
-    print("2330 Sentiment:", res_2330["sentiment"]["sentiment_label"])
-    print("2330 CAPEX:", res_2330["guidance"]["capex_stance"])
-    print("\n" + analyzer.format_markdown_report(res_2330)[:1200])
+    res = analyzer.analyze_full_transcript(args.stock_code)
+    print(analyzer.format_markdown_report(res)[:2000])
