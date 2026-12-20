@@ -17,6 +17,9 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+[tool.setuptools]
+packages = []
+
 [tool.pytest.ini_options]
 testpaths = ["uanalyze-mcp"]
 # 這份清單必須與 uanalyze-mcp/run_tests.py 的 OFFLINE_TESTS 相同（test_doc_commands.py 會檢查）；正式入口是 run_tests.py
