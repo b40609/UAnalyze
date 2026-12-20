@@ -1962,4 +1962,14 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from .quality_gate import ShallowReportError as _ShallowReportError
+    try:
+        sys.exit(main())
+    except FileNotFoundError as exc:
+        print(f"[dossier] 缺少必要檔案：{exc}", file=sys.stderr)
+        print("[dossier] 提示：若要執行 portfolio 模式，請先將持股 CSV 存為 private/holdings-YYYYMMDD.csv（可參考 holdings.example.csv）。", file=sys.stderr)
+        sys.exit(1)
+    except _ShallowReportError as exc:
+        print(f"[dossier] {exc}", file=sys.stderr)
+        print("[dossier] 提示：請先執行 python -X utf8 -m holdings.update 補齊持股歷史價格後再重跑。", file=sys.stderr)
+        sys.exit(1)
