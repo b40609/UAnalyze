@@ -243,7 +243,7 @@ def route_playbooks(
         "rationale": (
             f"系統依五維體制「{syn['regime_label']}」自動路由至 **{auto_primary}（{PLAYBOOKS[auto_primary]['name']}）**"
             + (f"，並已依指定覆寫切換為 **{primary_id}（{primary['name']}）** 對照" if overridden else "")
-            + (f"；同步疊加日曆劇本：{' ＋ '.join(f'{x}({PLAYBOOKS[x]['name']})' for x in overlays)}。" if overlays else "。")
+            + (f"；同步疊加日曆劇本：{' ＋ '.join(x + '(' + PLAYBOOKS[x]['name'] + ')' for x in overlays)}。" if overlays else "。")
         ),
     }
 
