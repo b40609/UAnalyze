@@ -16,6 +16,7 @@ from holdings.dealer_microstructure_engine import (
     detect_mechanical_window,
     score_dealer_microstructure,
 )
+from holdings.fred_api import parse_observations
 from holdings.global_forecast import synthesize_global_forecast
 from holdings.global_stress_fx_matrix import (
     compute_shadow_fx_from_etf_premium,
@@ -38,7 +39,6 @@ from holdings.usd_plumbing_telemetry import (
     compute_collateral_quality_multiplier,
     compute_credit_impulse_second_derivative,
     compute_net_liquidity_metrics,
-    parse_fred_csv_series,
     parse_nyfed_cb_swaps_json,
     parse_nyfed_rates_json,
     parse_nyfed_repo_ops_json,
@@ -108,8 +108,16 @@ class TestV15UsdPlumbing(unittest.TestCase):
         self.assertTrue(cb["ok"])
         self.assertAlmostEqual(cb["cb_swap_usd_bn"], 25.0, places=3)
 
-        fred_csv = b"observation_date,WALCL\n2026-11-01,7000000\n2026-11-08,6980000\n2026-11-15,6950000\n2026-11-22,6900000\n2026-11-29,6860000\n2026-12-06,6810000\n2026-12-13,6750000\n"
-        pts = parse_fred_csv_series(fred_csv)
+        fred_raw = json.dumps({"observations": [{"date": d, "value": v} for d, v in (
+            ("2026-11-01", "7000000"),
+            ("2026-11-08", "6980000"),
+            ("2026-11-15", "6950000"),
+            ("2026-11-22", "6900000"),
+            ("2026-11-29", "6860000"),
+            ("2026-12-06", "6810000"),
+            ("2026-12-13", "6750000"),
+        )]}).encode("utf-8")
+        pts = parse_observations(fred_raw)
         self.assertEqual(len(pts), 7)
         nl = compute_net_liquidity_metrics(pts, [("2026-12-13", 750000.0)], [("2026-12-13", 150.0)])
         self.assertTrue(nl["ok"])
@@ -312,7 +320,7 @@ class TestV15MicrostructureAndFalsification(unittest.TestCase):
             lambda b: parse_nyfed_rates_json(b, "SOFR"),
             parse_nyfed_repo_ops_json,
             parse_nyfed_cb_swaps_json,
-            parse_fred_csv_series,
+            parse_observations,
             parse_ofr_fsi_csv,
             parse_treasury_tic_mfh_text,
             parse_bis_eer_csv,

@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import os
 import tempfile
 import unittest
 from unittest import mock
@@ -190,6 +191,10 @@ def _reference_charm(fn, legs, spot, rate) -> float:
 
 # ── 3. Fed 升息／降息機率 ─────────────────────────────────────────────────────
 
+def _fred(*pts: tuple[str, str]) -> bytes:
+    return _j({"observations": [{"date": d, "value": v} for d, v in pts]})
+
+
 def _pm_event(title: str, end: str, legs: list[tuple[str, str, float, float]]) -> dict:
     return {"title": title, "endDate": end, "markets": [
         {"question": q, "groupItemTitle": g, "outcomes": '["Yes", "No"]', "outcomePrices": json.dumps([str(p), str(round(1 - p, 4))]),
@@ -354,7 +359,7 @@ class TestStaleDataNotLive(unittest.TestCase):
         """備份版 FRED 失敗的欄位用內建值補，再把整包標成最新日期。"""
         def fetch(_url: str, sid: str) -> bytes:
             if sid == "DGS10":
-                return b"observation_date,DGS10\n2026-12-17,4.10\n2026-12-18,4.12\n"
+                return _fred(("2026-12-17", "4.10"), ("2026-12-18", "4.12"))
             raise TimeoutError("timeout")
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "m.json"
@@ -365,10 +370,49 @@ class TestStaleDataNotLive(unittest.TestCase):
         self.assertEqual(reg["regime_id"], "insufficient_data")
         self.assertIsNone(reg["signals"]["vix"])
 
+    def test_fred_without_key_makes_no_request_and_scores_nothing(self):
+        from holdings import fred_api
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ"), \
+                mock.patch("urllib.request.urlopen", side_effect=OSError("offline")) as net:
+            os.environ.pop(fred_api.API_KEY_ENV, None)
+            macro = GF.sync_global_macro_fred(out_path=Path(td) / "m.json")
+            self.assertEqual(net.call_count, 0)
+            usd = USD.sync_usd_plumbing_telemetry(out_path=Path(td) / "u.json")
+            self.assertFalse([c for c in net.call_args_list if "stlouisfed" in c.args[0].full_url])
+        self.assertTrue(all("未設定" in e for e in macro["errors"]))
+        self.assertIn("未設定", usd["sync_errors"]["fred_WALCL"])
+        self.assertEqual(GF.classify_global_macro_regime(macro, today=TODAY)["regime_id"], "insufficient_data")
+        self.assertEqual(USD.score_usd_plumbing(usd, today=TODAY)["log_odds_delta"], 0.0)
+
+    def test_fred_key_goes_to_official_api_only_and_never_into_output(self):
+        import http.client
+        import urllib.error
+        from holdings import fred_api
+        fake = "0123456789abcdef" * 2  # 測試假值
+        ok = mock.MagicMock()
+        ok.__enter__.return_value = ok
+        ok.read.return_value = _fred(("2026-12-18", "4.12"))
+        with mock.patch.dict("os.environ", {fred_api.API_KEY_ENV: fake}):
+            with mock.patch("urllib.request.urlopen", return_value=ok) as net, tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "m.json"
+                snap = GF.sync_global_macro_fred(out_path=p)
+                self.assertNotIn(fake, p.read_text(encoding="utf-8"))
+            self.assertEqual((snap["us10y"], snap["source"]), (4.12, "fred_live_api"))
+            for c in net.call_args_list:
+                self.assertTrue(c.args[0].full_url.startswith("https://api.stlouisfed.org/fred/series/observations?"))
+                self.assertIn(fake, c.args[0].full_url)
+            leaky = f"https://api.stlouisfed.org/?api_key={fake}"
+            for exc in (urllib.error.HTTPError(leaky, 400, leaky, {}, None), http.client.InvalidURL(leaky), TimeoutError(leaky)):
+                with mock.patch("urllib.request.urlopen", side_effect=exc), self.assertRaises(fred_api.FredApiError) as cm:
+                    fred_api.fetch_observations("DGS10")
+                self.assertNotIn(fake, str(cm.exception))
+                self.assertIsNone(cm.exception.__context__)
+        self.assertNotIn(fake, fred_api.observations_url("DGS10"))
+
     def test_each_macro_field_keeps_its_own_date(self):
         def fetch(_url: str, sid: str) -> bytes:
             day = "2026-10-01" if sid == "VIXCLS" else "2026-12-18"
-            return f"observation_date,{sid}\n{day},20.0\n".encode()
+            return _fred((day, "20.0"))
         with tempfile.TemporaryDirectory() as td:
             snap = GF.sync_global_macro_fred(out_path=Path(td) / "m.json", fetcher=fetch)
         self.assertEqual(snap["as_of_date"], "2026-10-01")

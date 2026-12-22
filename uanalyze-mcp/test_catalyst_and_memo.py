@@ -249,18 +249,19 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
             self.assertIn("2330", r_sk["taiwan_beneficiaries"])
             self.assertTrue(cp.exists())
 
-    def test_v8_fred_csv_parser_and_offline_fallback(self):
-        """v8：驗證免金鑰 FRED CSV 解析（含 '.' 缺值過濾）與部分斷網容錯退回。"""
+    def test_v8_fred_parser_and_offline_fallback(self):
+        """v8：驗證 FRED 官方 API JSON 解析（含 '.' 缺值過濾）與部分斷網容錯退回。"""
         import tempfile
-        from holdings.global_forecast import parse_fred_csv, sync_global_macro_fred
+        from holdings.fred_api import parse_observations
+        from holdings.global_forecast import sync_global_macro_fred
 
-        sample = b"DATE,DGS10\n2026-12-17,4.91\n2026-12-18,.\n2026-12-19,4.98\n"
-        pts = parse_fred_csv(sample)
+        sample = b'{"observations":[{"date":"2026-12-17","value":"4.91"},{"date":"2026-12-18","value":"."},{"date":"2026-12-19","value":"4.98"}]}'
+        pts = parse_observations(sample)
         self.assertEqual(pts, [("2026-12-17", 4.91), ("2026-12-19", 4.98)])
 
         def mock_fetch(url, sid):
             if sid == "DGS10":
-                return b"observation_date,DGS10\n2026-12-20,5.05\n"
+                return b'{"observations":[{"date":"2026-12-20","value":"5.05"}]}'
             raise OSError("offline")
 
         with tempfile.TemporaryDirectory() as td:

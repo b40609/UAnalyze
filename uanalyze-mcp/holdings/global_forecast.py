@@ -1,6 +1,6 @@
 """UAnalyze 6.0 全球總經體制 × 多柱情境評分 × Brier Score 對帳引擎。
 
-1. 全球總經體制：以 FRED 免金鑰 CSV 的跨資產指標做規則式分類。每個欄位各自記觀測日與來源；
+1. 全球總經體制：以 FRED 官方 API 的跨資產指標做規則式分類。每個欄位各自記觀測日與來源；
    內建範例值、日期不明或過期的欄位不參與判定，關鍵欄位不足時回 insufficient_data。
 2. 多柱對數勝算加總：各柱為人工設定、有上下限的先驗權重，未經回測驗證；輸出三情境權重、逐柱歸因與證偽條件，
    不輸出單一目標價、不輸出買賣推介禁語。
@@ -9,19 +9,17 @@
 """
 from __future__ import annotations
 
-import csv
 import datetime as dt
-import io
 import itertools
 import json
 import math
 import re
 import statistics
-import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
+from . import fred_api
 from . import snapshot_provenance as prov
 from .catalyst_engine import (
     CATALYST_FILE,
@@ -52,7 +50,7 @@ DISCLAIMER = (
     "不構成任何個別有價證券之買賣推介或價格保證。"
 )
 
-# 免費免金鑰官方 FRED CSV 跨資產指標（St. Louis Fed）
+# FRED 官方 API 跨資產指標（St. Louis Fed）
 FRED_SERIES: dict[str, dict[str, str]] = {
     "us10y": {"series_id": "DGS10", "label": "美國 10 年期公債殖利率 (%)", "unit": "%"},
     "curve_10y2y": {"series_id": "T10Y2Y", "label": "美債 10Y-2Y 殖利率曲線利差 (%)", "unit": "%"},
@@ -149,31 +147,7 @@ TECH_SUPPLY_DRIVER_IDS = frozenset({
 LIVE_PILLAR_SCOPE = "live_9_pillars_v15"
 
 
-# ── 一、FRED CSV 解析與全球總經體制時鐘（Global Macro Regime Clock）──────────
-
-def parse_fred_csv(raw_bytes: bytes) -> list[tuple[str, float]]:
-    """解析 FRED fredgraph.csv（免金鑰官方 CSV），自動過濾 '.' 缺值並回傳 (YYYY-MM-DD, float)。"""
-    text = raw_bytes.decode("utf-8", errors="replace")
-    reader = csv.reader(io.StringIO(text))
-    rows: list[tuple[str, float]] = []
-    header_seen = False
-    for row in reader:
-        if len(row) < 2:
-            continue
-        if not header_seen:
-            header_seen = True
-            if row[0].upper() in ("DATE", "OBSERVATION_DATE"):
-                continue
-        d_str = row[0].strip()
-        v_str = row[1].strip()
-        if not d_str or not v_str or v_str == ".":
-            continue
-        try:
-            rows.append((d_str[:10], float(v_str)))
-        except ValueError:
-            continue
-    return rows
-
+# ── 一、FRED 同步與全球總經體制時鐘（Global Macro Regime Clock）──────────
 
 def _read_json_dict(path: Path) -> dict[str, Any]:
     try:
@@ -189,25 +163,16 @@ def sync_global_macro_fred(
     timeout: float = 10.0,
     fetcher: Any | None = None,
 ) -> dict[str, Any]:
-    """逐一同步 FRED CSV。每個欄位記自己的觀測日；抓取失敗的欄位沿用上次的值並標 cached，不拿內建值補。"""
+    """逐一同步 FRED 官方 API（需環境變數 FRED_API_KEY；沒有就缺資料、不計分）。每個欄位記自己的觀測日；抓取失敗的欄位沿用上次的值並標 cached，不拿內建值補。"""
     snap = prov.begin_fields(_read_json_dict(out_path) if out_path is not None else {})
     updated: list[str] = []
     errors: list[str] = []
 
     for key, meta in FRED_SERIES.items():
         sid = meta["series_id"]
-        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
         try:
-            if fetcher is not None:
-                raw = fetcher(url, sid)
-            else:
-                req = urllib.request.Request(
-                    url,
-                    headers={"User-Agent": "UAnalyze/6.0 (+local-research)"},
-                )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    raw = resp.read()
-            pts = [(d, v) for d, v in parse_fred_csv(raw) if math.isfinite(v)]
+            raw = fetcher(fred_api.observations_url(sid), sid) if fetcher is not None else fred_api.fetch_observations(sid, timeout)
+            pts = fred_api.parse_observations(raw)
             if not pts:
                 errors.append(f"{key}({sid}): 沒有可解析的觀測值")
                 continue
@@ -222,7 +187,7 @@ def sync_global_macro_fred(
 
     snap = prov.finish_fields(snap, FRED_SERIES, DEFAULT_GLOBAL_MACRO)
     snap["source"] = {
-        prov.LIVE: "fred_live_csv", prov.PARTIAL: "fred_partial_live", prov.CACHED: "fred_cached",
+        prov.LIVE: "fred_live_api", prov.PARTIAL: "fred_partial_live", prov.CACHED: "fred_cached",
     }.get(str(snap.get("status")), "fallback_baseline")
     if isinstance(snap.get("field_dates"), dict):
         snap["as_of_date"] = min(snap["field_dates"].values())

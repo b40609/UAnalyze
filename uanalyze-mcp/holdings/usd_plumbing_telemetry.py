@@ -5,7 +5,7 @@
    - SOFR / TGCR 隔夜基準利率與分位數（SOFR-IORB、SOFR-TGCR 市場割裂利差）
    - Standing Repo Facility（SRF）隔夜回購操作承作量
    - Central Bank Liquidity Swaps（央行美元流動性互換餘額）
-2. FRED Keyless CSV：
+2. FRED 官方 API（需環境變數 FRED_API_KEY）：
    - 美國淨流動性（WALCL - WTREGEN - RRPONTSYD）與 6 週流動性動量（CrossBorder Capital 最佳信噪比週期）
    - SOFR99 右尾離散（SOFR99 - SOFR）、貼現窗口主信貸（WLCFLPCL）
    - 商業本票利差（DCPF3M - DTB3）、美國高收益債 OAS（BAMLH0A0HYM2 20日變動）、投資級債 OAS（BAMLC0A0CM）
@@ -15,15 +15,14 @@
 """
 from __future__ import annotations
 
-import csv
 import datetime as dt
-import io
 import json
 import math
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import fred_api
 from . import snapshot_provenance as prov
 
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
@@ -37,7 +36,6 @@ NYFED_TGCR_URL = "https://markets.newyorkfed.org/api/rates/secured/tgcr/last/30.
 NYFED_REPO_SRF_URL = "https://markets.newyorkfed.org/api/rp/repo/all/results/last/10.json"
 # 原網址 /api/cbls/... 實測回 HTTP 400；現行端點為 /api/fxs/usdollar/last/N.json（2026-12-22 實測可用）
 NYFED_CB_SWAPS_URL = "https://markets.newyorkfed.org/api/fxs/usdollar/last/60.json"
-FRED_CSV_TMPL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
 
 # 各區塊可接受的最大資料年齡（天）。日頻留連假緩衝；WALCL／貼現窗口為週頻。
 MAX_AGE_DAYS: dict[str, int] = {"net_liquidity": 16, "repo_plumbing": 10, "credit_collateral": 10}
@@ -231,29 +229,6 @@ def parse_nyfed_cb_swaps_json(raw_bytes: bytes) -> dict[str, Any]:
         "cb_swap_usd_bn": round(total, 4),
         "status": "live",
     }
-
-
-def parse_fred_csv_series(raw_bytes: bytes) -> list[tuple[str, float]]:
-    """解析 FRED 免金鑰 CSV（DATE/observation_date, VALUE），回傳依日期遞增之有效數列。"""
-    if not raw_bytes:
-        return []
-    text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
-    if not text or text.lstrip().startswith("<"):
-        return []
-    reader = csv.reader(io.StringIO(text))
-    rows = list(reader)
-    if len(rows) < 2:
-        return []
-    pts: list[tuple[str, float]] = []
-    for r in rows[1:]:
-        if len(r) < 2:
-            continue
-        d = str(r[0]).strip()[:10]
-        v = _to_float(r[1])
-        if len(d) == 10 and d[4] == "-" and v is not None:
-            pts.append((d, v))
-    pts.sort(key=lambda x: x[0])
-    return pts
 
 
 # ── 二、機構級定量計算核心（淨流動性 6 週動量 / 信用脈衝二階導數 / 抵押品品質）──
@@ -610,7 +585,8 @@ def sync_usd_plumbing_telemetry(
     fred_series: dict[str, list[tuple[str, float]]] = {}
     for sid in ("WALCL", "WTREGEN", "RRPONTSYD", "IORB", "WLCFLPCL", "DCPF3M", "DTB3", "BAMLH0A0HYM2", "BAMLC0A0CM"):
         try:
-            pts = parse_fred_csv_series(fetch(FRED_CSV_TMPL.format(series_id=sid), timeout=timeout))
+            raw = fetcher(fred_api.observations_url(sid), timeout=timeout) if fetcher else fred_api.fetch_observations(sid, timeout)
+            pts = fred_api.parse_observations(raw)
         except Exception as e:
             errors[f"fred_{sid}"] = str(e)
             continue
