@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 import statistics
 
 from public_data import PublicData, PublicDataError, TWSE_OPENAPI, TPEX_OPENAPI, _normalize_row, to_number
@@ -27,8 +28,15 @@ def make_client():
     return UAnalyzeClient() if uanalyze_remote_enabled() else PublicClient()
 
 
+def _is_finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def _pct(a, b, nd=2):
-    return round(a / b * 100, nd) if a is not None and b not in (None, 0) else None
+    if not (_is_finite_num(a) and _is_finite_num(b)) or b == 0:
+        return None
+    res = a / b * 100
+    return round(res, nd) if math.isfinite(res) else None
 
 
 class PublicClient:
@@ -62,7 +70,10 @@ class PublicClient:
 
     def _safe(self, code, fn):
         try:
-            return fn(self._quarters(code))
+            qs = self._quarters(code)
+            if not qs:
+                raise PublicDataError(f"{code} 查無季報資料")
+            return fn(qs)
         except PublicDataError as e:
             return {"stock_code": code, "error": str(e)}
 
@@ -72,7 +83,9 @@ class PublicClient:
         for q in qs:
             try:
                 v = fn(q)
-            except (TypeError, ZeroDivisionError):
+            except (TypeError, ZeroDivisionError, ValueError):
+                v = None
+            if isinstance(v, bool) or (isinstance(v, float) and not math.isfinite(v)):
                 v = None
             out.append((q["label"], round(v, nd) if isinstance(v, float) else v))
         return out
@@ -80,10 +93,12 @@ class PublicClient:
     # ── 與 UAnalyzeClient 相容的方法 ──
     def get_per_share_valuation(self, stock_code: str):
         def build(qs):
+            if not qs:
+                raise PublicDataError(f"{stock_code} 查無季報資料")
             last4 = qs[-4:]
-            eps_ttm = sum(q["eps"] for q in last4) if all(q["eps"] is not None for q in last4) else None
-            eps_ttm_ly = sum(q["eps_ly"] for q in last4) if all(q["eps_ly"] is not None for q in last4) else None
-            ni_ttm = sum(q["net_parent"] for q in last4) if all(q["net_parent"] is not None for q in last4) else None
+            eps_ttm = sum(q["eps"] for q in last4) if all(_is_finite_num(q["eps"]) for q in last4) else None
+            eps_ttm_ly = sum(q["eps_ly"] for q in last4) if all(_is_finite_num(q["eps_ly"]) for q in last4) else None
+            ni_ttm = sum(q["net_parent"] for q in last4) if all(_is_finite_num(q["net_parent"]) for q in last4) else None
             roe = _pct(ni_ttm, qs[-1]["equity_parent"])
             metrics = {
                 "每股EPS（近四季）": {"TTM": eps_ttm, "TTM_LY": eps_ttm_ly, "row_title_left": "每股EPS（近四季）"},
@@ -170,7 +185,13 @@ class PublicClient:
         url = f"{TWSE_OPENAPI.replace('/opendata', '')}/exchangeReport/BWIBBU_ALL" if mkt == "sii" \
             else f"{TPEX_OPENAPI}/tpex_mainboard_peratio_analysis"
         raw, meta = self.pd.http.fetch(url)
-        rows = [_normalize_row(r) for r in json.loads(raw.decode("utf-8"))]
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as e:
+            raise PublicDataError(f"本益比快照 JSON 解析失敗：{e}") from e
+        if not isinstance(payload, list):
+            raise PublicDataError("本益比快照回傳格式非清單")
+        rows = [_normalize_row(r) for r in payload if isinstance(r, dict)]
         code_keys = ("Code", "公司代號", "SecuritiesCompanyCode")
         r = next((x for x in rows if any(x.get(k) == stock_code for k in code_keys)), None)
         if not r:
@@ -220,6 +241,9 @@ class PublicClient:
                 qs = self._quarters(code)
             except PublicDataError as e:
                 peers_data[code] = {"stock_code": code, "error": str(e), "is_target": code == stock_code}
+                continue
+            if len(qs) < 2:
+                peers_data[code] = {"stock_code": code, "error": "季報期數不足 2 季", "is_target": code == stock_code}
                 continue
             q, prev = qs[-1], qs[-2]
             val = self.get_per_share_valuation(code)

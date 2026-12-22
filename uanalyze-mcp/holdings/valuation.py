@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import math
 import json
 import statistics
 import sys
@@ -116,6 +117,18 @@ def what_if_dcf(
     rv = prof.get("revenue_metrics") or {}
     val = prof.get("valuation") or {}
     bm = prof.get("business_model") or classify_business_model(code, prof.get("industry"))
+    if fm.get("sector_type") in ("fh", "bank", "ins", "sec") or bm.get("id") == "financial_capital":
+        return {
+            "ok": False,
+            "code": code,
+            "name": prof["name"],
+            "industry": prof.get("industry"),
+            "business_model": bm.get("label"),
+            "error": (
+                f"{code} {prof['name']} 屬於金融／保險／證券業（sector_type={fm.get('sector_type') or bm.get('id')}），"
+                "不適用製造業 EPS／ROIC 現金流折現（DCF）沙盒，請改用股價淨值比－ROE（P/B-ROE）或股利折現模型（DDM）。"
+            ),
+        }
 
     # 1. 取得最新收盤價
     px_rows = store.series("market_quotes", code, 1) or store.series("prices", code, 1) or store.series("crash_prices", code, 1)
@@ -151,9 +164,16 @@ def what_if_dcf(
     margin_shift_pp = round(delta_gm_pp - delta_opex_pp, 2)
     adjusted_eps = base_eps
     margin_note = "維持現行毛利率與營業費用率結構"
+    margin_collapse_warning: str | None = None
     if margin_shift_pp != 0.0:
         if op_margin_base is not None and op_margin_base > 0:
-            new_om = max(0.5, op_margin_base + margin_shift_pp)
+            raw_new_om = op_margin_base + margin_shift_pp
+            if raw_new_om <= 0:
+                margin_collapse_warning = (
+                    f"營益率壓力警訊：毛利與費用率調整後推估營益率為 {raw_new_om:.1f}%（<= 0%），"
+                    "模型暫以 0.5% 下限試算，實務上恐面臨本業虧損。"
+                )
+            new_om = max(0.5, raw_new_om)
             ratio = new_om / op_margin_base
             purity_pct = fm.get("core_purity_pct")
             # 業外佔比偏高時，僅針對本業佔比部分套用營益率縮放，業外不跟毛利倍增
@@ -213,13 +233,18 @@ def what_if_dcf(
         "roic_used_pct": fcf_bd["roic_used_pct"],
         "roic_source": fcf_bd["roic_source"],
         "reinv_rate_1_5_pct": fcf_bd["reinv_rate_1_5_pct"],
+        "reinv_capped": fcf_bd.get("reinv_capped", False),
+        "roic_feasibility_warning": fcf_bd.get("roic_feasibility_warning"),
     }
 
-    # 6. 5×5 敏感度矩陣（WACC × 前 5 年成長率）
+    # 6. 5×5 敏感度矩陣（WACC × 前 5 年成長率；確保永遠產生 5 個嚴格大於 gt_pct 的相異 WACC 軸點）
     center_g = int(round(max(-5.0, min(35.0, g1_pct)) / 5.0) * 5)
     g_axis = [center_g - 10, center_g - 5, center_g, center_g + 5, center_g + 10]
-    w_axis = [max(gt_pct + 1.0, wacc_pct - 2.0), max(gt_pct + 1.0, wacc_pct - 1.0), wacc_pct, wacc_pct + 1.0, wacc_pct + 2.0]
-    w_axis = sorted({round(w, 1) for w in w_axis})
+    step_w = 1.0 if (wacc_pct - 2.0 >= gt_pct + 0.5) else round(max(0.2, (wacc_pct - gt_pct) / 3.0), 2)
+    w_axis = [round(wacc_pct + k * step_w, 2) for k in (-2, -1, 0, 1, 2)]
+    if w_axis[0] <= gt_pct:
+        base_w = round(gt_pct + step_w, 2)
+        w_axis = [round(base_w + k * step_w, 2) for k in range(5)]
     matrix = []
     for w in w_axis:
         row_cells = []
@@ -229,12 +254,17 @@ def what_if_dcf(
             row_cells.append({"val": v, "vs_price_pct": diff})
         matrix.append({"wacc_pct": w, "cells": row_cells})
 
-    # 7. 同產業 Base-Rate 現實檢驗
-    br_implied = _industry_base_rate(store, prof.get("industry"), implied_base)
+    # 7. 同產業 Base-Rate 現實檢驗（若有調動毛利／費用率滑桿，以調整後隱含成長率做現實檢驗）
+    implied_for_br = implied_after_margin if (margin_shift_pp != 0.0 and implied_after_margin is not None) else implied_base
+    br_implied = _industry_base_rate(store, prof.get("industry"), implied_for_br)
     br_sim = _industry_base_rate(store, prof.get("industry"), g1_pct)
 
     # 8. 警示與本體論反詰
     warnings: list[str] = []
+    if margin_collapse_warning:
+        warnings.append(margin_collapse_warning)
+    if fcf_bd.get("roic_feasibility_warning"):
+        warnings.append(fcf_bd["roic_feasibility_warning"])
     if bm["id"] == "commodity_cyclical":
         warnings.append("景氣循環股警訊：單年或近四季高點 EPS 代入 DCF 易嚴重高估，請手動改傳近 5 年平均 EPS（custom_base_eps）再測。")
     if fm.get("non_op_trap"):
@@ -307,12 +337,26 @@ def two_segment_valuation(
     - 新成長／規格升級業務：若給 new_biz_pe 用倍數法，否則用兩階段 DCF 折現估值。
     - 飽和度檢驗：比對目前滲透率／市占 vs 天花板，判斷是否逼近成長撞牆區（>= 75% 高度飽和）。
     """
+    for _v in (
+        legacy_eps, legacy_pe, new_biz_eps, new_biz_growth_5y_pct, wacc_pct, g2_pct, gt_pct,
+        current_price, new_biz_pe, historical_blended_pe, current_market_share_pct, tam_ceiling_share_pct,
+    ):
+        if _v is not None and (isinstance(_v, bool) or not math.isfinite(float(_v))):
+            return {"ok": False, "error": "估值輸入參數必須為有限數值（不可為 NaN 或無窮大）。"}
     if legacy_eps < 0 or new_biz_eps < 0:
         return {"ok": False, "error": "成熟業務與新業務每股盈餘不可為負數。"}
+    if (legacy_eps + new_biz_eps) <= 0:
+        return {"ok": False, "error": "成熟業務與新業務合計每股盈餘必須大於 0。"}
     if legacy_pe < 0 or (new_biz_pe is not None and new_biz_pe < 0):
         return {"ok": False, "error": "本益比倍數不可為負數。"}
+    if historical_blended_pe is not None and historical_blended_pe <= 0:
+        return {"ok": False, "error": "歷史綜合本益比必須大於 0。"}
     if wacc_pct <= gt_pct:
         return {"ok": False, "error": "WACC 必須大於永續成長率 gt。"}
+    if current_market_share_pct is not None and current_market_share_pct < 0:
+        return {"ok": False, "error": "目前市占率／滲透率不可為負數。"}
+    if tam_ceiling_share_pct is not None and tam_ceiling_share_pct <= 0:
+        return {"ok": False, "error": "TAM 天花板市占率／滲透率必須大於 0。"}
 
     legacy_val = round(legacy_eps * legacy_pe, 2)
     if new_biz_pe is not None:
@@ -339,7 +383,10 @@ def two_segment_valuation(
         sat_ratio = round(current_market_share_pct / tam_ceiling_share_pct * 100.0, 1)
         headroom_x = round(tam_ceiling_share_pct / current_market_share_pct, 2) if current_market_share_pct > 0 else None
         hr_txt = f"{headroom_x}x" if headroom_x is not None else "從零起跳"
-        if sat_ratio >= 75.0:
+        if sat_ratio > 100.0:
+            stage = "超飽和異常警訊（高於預設天花板）"
+            note = f"目前市占／滲透率達天花板 {sat_ratio}%（超過 100%），請重新檢核 TAM 天花板假設與成長天花板風險。"
+        elif sat_ratio >= 75.0:
             stage = "高度飽和警訊（逼近天花板）"
             note = f"目前已佔天花板 {sat_ratio}%（剩餘擴張倍數僅 {hr_txt}），高成長倍數易面臨降速重評風險。"
         elif sat_ratio >= 45.0:

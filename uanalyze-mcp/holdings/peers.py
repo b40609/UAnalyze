@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import statistics
 import sys
 from typing import Any
@@ -404,7 +405,9 @@ def resolve_supply_chain(query: str) -> dict[str, Any] | None:
     """依題材關鍵字、鏈別 ID 或股票代號查詢所屬細分供應鏈。"""
     if not query:
         return None
-    q = query.strip()
+    q = str(query).strip()
+    if not q:
+        return None
     ql = q.lower()
     chains = load_supply_chains()
     # 1. 精準 ID 匹配
@@ -416,12 +419,26 @@ def resolve_supply_chain(query: str) -> dict[str, Any] | None:
             if any(m["code"] == q for m in ch.get("members", [])):
                 return ch
         return None
-    # 3. 別名或名稱模糊匹配
+    # 3a. 先做名稱與別名精準匹配（避免短別名子字串搶走更精準的產業鏈）
     for ch in chains.values():
-        if ql in ch["name"].lower():
+        if ql == ch["name"].lower():
             return ch
         for al in ch.get("aliases", []):
-            if ql == al.lower() or ql in al.lower() or al.lower() in ql:
+            if ql == al.lower():
+                return ch
+    # 3b. 模糊匹配：短 ASCII 別名（<=3 字元如 "ip"、"ai"）改用詞邊界比對，避免誤殺 "shipping"/"chip"/"equip"
+    allow_substr = (len(ql) >= 3) if ql.isascii() else (len(ql) >= 2)
+    for ch in chains.values():
+        if allow_substr and ql in ch["name"].lower():
+            return ch
+        for al in ch.get("aliases", []):
+            all_l = al.lower()
+            if allow_substr and ql in all_l:
+                return ch
+            if len(all_l) <= 3 and all_l.isascii():
+                if re.search(rf"(?<![a-z0-9]){re.escape(all_l)}(?![a-z0-9])", ql):
+                    return ch
+            elif all_l in ql:
                 return ch
     return None
 
@@ -460,10 +477,14 @@ def _compute_share_shifts(store: Store, codes: list[str]) -> dict[str, dict[str,
 
     cur_map = by_q[latest_q]
     yago_map = by_q.get(yago_q, {})
-    # 嚴格統一分母口徑：若有去年同季則僅以兩期皆在場之共同成員當 100% 分母；非共同成員不混算份額
-    common_codes = sorted(set(cur_map) & set(yago_map)) if yago_map else sorted(cur_map)
-    cur_total = sum(cur_map[c] for c in common_codes) if common_codes else 0.0
-    yago_total = sum(yago_map[c] for c in common_codes) if (yago_map and common_codes) else 0.0
+    # 嚴格統一分母口徑：若有去年同季且共同成員 >= 2 才算跨期市占消長；否則退回當季全員（>= 2）僅算當季份額，避免單家成員產出假 100% 市占
+    inter_codes = sorted(set(cur_map) & set(yago_map)) if yago_map else []
+    use_yago = len(inter_codes) >= 2
+    common_codes = inter_codes if use_yago else sorted(cur_map)
+    if len(common_codes) < 2:
+        return {}
+    cur_total = sum(cur_map[c] for c in common_codes)
+    yago_total = sum(yago_map[c] for c in common_codes) if use_yago else 0.0
     cov_str = f"{len(common_codes)}/{len(codes)}"
 
     out: dict[str, dict[str, Any]] = {}

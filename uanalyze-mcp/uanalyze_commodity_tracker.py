@@ -4,6 +4,9 @@ UAnalyze Commodity Tracker & Margin Sensitivity Engine (工作包 C)
 專注於關鍵原物料行情監控（銅、金、銀、鋁、原油、天然氣、鈀金）與個股/產業毛利率成本敏感度連動模型
 """
 
+import urllib.parse
+import tempfile
+import re
 import os
 import sys
 import json
@@ -185,13 +188,49 @@ class CommodityTracker:
             "User-Agent": USER_AGENT  # 照實標示，不冒充瀏覽器
         }
 
+    _ALLOWED_RANGES = {"1mo", "3mo", "6mo", "1y", "2y", "5y"}
+    _SYMBOL_RE = re.compile(r"^[A-Za-z0-9=^._-]{1,32}$")
+    _CACHE_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+    _MAX_CHART_BYTES = 5 * 1024 * 1024
+
+    @staticmethod
+    def _is_finite_num(v) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+    @staticmethod
+    def _atomic_write_json(path: Path, payload: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
     def _fetch_yahoo_chart(self, symbol: str, range_param: str = "1y") -> Dict[str, Any]:
         """抓取 Yahoo Finance v8 chart API 歷史日線資料"""
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range={range_param}&interval=1d"
+        if not isinstance(symbol, str) or not self._SYMBOL_RE.fullmatch(symbol.strip()):
+            raise ValueError(f"無效的原物料代碼: {symbol!r}")
+        symbol = symbol.strip()
+        if range_param not in self._ALLOWED_RANGES:
+            raise ValueError(f"不支援的查詢區間: {range_param!r}")
+        q_sym = urllib.parse.quote(symbol, safe="")
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{q_sym}?range={range_param}&interval=1d"
         req = urllib.request.Request(url, headers=self.headers)
         try:
             with urllib.request.urlopen(req, context=self.ctx, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                raw_bytes = resp.read(self._MAX_CHART_BYTES + 1)
+                if len(raw_bytes) > self._MAX_CHART_BYTES:
+                    raise ValueError("回應內容過大（超過 5MB 上限）")
+                data = json.loads(raw_bytes.decode("utf-8"))
         except urllib.error.HTTPError as e:
             raise ValueError(f"Yahoo Finance API 回傳 HTTP {e.code}: {e.reason} (symbol: {symbol})") from e
         except urllib.error.URLError as e:
@@ -199,31 +238,38 @@ class CommodityTracker:
         except Exception as e:
             raise ValueError(f"抓取 Yahoo Finance 資料異常: {str(e)} (symbol: {symbol})") from e
         
-        result = data.get("chart", {}).get("result", [])
-        if not result:
+        chart_obj = data.get("chart") if isinstance(data, dict) else None
+        result = chart_obj.get("result") if isinstance(chart_obj, dict) else None
+        if not isinstance(result, list) or not result or not isinstance(result[0], dict):
             raise ValueError(f"No chart data returned for {symbol}")
         
         target = result[0]
-        meta = target.get("meta", {})
-        timestamps = target.get("timestamp", [])
-        quote = target.get("indicators", {}).get("quote", [{}])[0]
-        closes = quote.get("close", [])
-        highs = quote.get("high", [])
-        lows = quote.get("low", [])
-        opens = quote.get("open", [])
-        volumes = quote.get("volume", [])
+        meta = target.get("meta") if isinstance(target.get("meta"), dict) else {}
+        timestamps = target.get("timestamp") if isinstance(target.get("timestamp"), list) else []
+        indicators = target.get("indicators") if isinstance(target.get("indicators"), dict) else {}
+        quote_list = indicators.get("quote") if isinstance(indicators.get("quote"), list) else []
+        quote = quote_list[0] if (quote_list and isinstance(quote_list[0], dict)) else {}
+        closes = quote.get("close") if isinstance(quote.get("close"), list) else []
+        highs = quote.get("high") if isinstance(quote.get("high"), list) else []
+        lows = quote.get("low") if isinstance(quote.get("low"), list) else []
+        opens = quote.get("open") if isinstance(quote.get("open"), list) else []
+        volumes = quote.get("volume") if isinstance(quote.get("volume"), list) else []
 
         records = []
         for i in range(len(timestamps)):
             c = closes[i] if i < len(closes) else None
-            if c is not None and not math.isnan(c):
+            if self._is_finite_num(c):
+                o = opens[i] if i < len(opens) else None
+                h = highs[i] if i < len(highs) else None
+                lo = lows[i] if i < len(lows) else None
+                v = volumes[i] if i < len(volumes) else None
                 records.append({
                     "timestamp": timestamps[i],
-                    "open": round(opens[i], 4) if opens and opens[i] is not None else round(c, 4),
-                    "high": round(highs[i], 4) if highs and highs[i] is not None else round(c, 4),
-                    "low": round(lows[i], 4) if lows and lows[i] is not None else round(c, 4),
+                    "open": round(o, 4) if self._is_finite_num(o) else round(c, 4),
+                    "high": round(h, 4) if self._is_finite_num(h) else round(c, 4),
+                    "low": round(lo, 4) if self._is_finite_num(lo) else round(c, 4),
                     "close": round(c, 4),
-                    "volume": volumes[i] if volumes and volumes[i] is not None else 0
+                    "volume": v if self._is_finite_num(v) else 0
                 })
         
         return {
@@ -236,12 +282,18 @@ class CommodityTracker:
 
     def get_commodity_data(self, key_or_symbol: str, force_refresh: bool = False) -> Dict[str, Any]:
         """取得單一原物料數據（帶本機磁碟快取）"""
-        # 正規化 key
-        key = key_or_symbol.upper()
+        # 正規化 key 與快取路徑防禦
+        if not isinstance(key_or_symbol, str) or not key_or_symbol.strip():
+            raise ValueError("無效的原物料代碼")
+        key = key_or_symbol.strip().upper()
         cfg = COMMODITY_CONFIG.get(key)
-        symbol = cfg["symbol"] if cfg else key_or_symbol
-
-        cache_file = CACHE_DIR / f"{key.lower()}_cache.json"
+        symbol = cfg["symbol"] if cfg else key_or_symbol.strip()
+        safe_key = re.sub(r"[^A-Za-z0-9._-]", "_", key.lower())
+        if not safe_key or ".." in safe_key or not self._CACHE_KEY_RE.fullmatch(safe_key):
+            raise ValueError(f"不安全的快取鍵值: {key!r}")
+        cache_file = (CACHE_DIR / f"{safe_key}_cache.json").resolve()
+        if not cache_file.is_relative_to(CACHE_DIR.resolve()):
+            raise ValueError(f"快取路徑超出允許目錄: {key!r}")
         now_ts = time.time()
 
         if not force_refresh and cache_file.exists():
@@ -259,18 +311,22 @@ class CommodityTracker:
         if not records:
             raise ValueError(f"無法取得 {symbol} 之歷史交易紀錄")
 
-        closes = [r["close"] for r in records]
-        latest_price = raw.get("regularMarketPrice") or closes[-1]
+        closes = [r["close"] for r in records if self._is_finite_num(r.get("close"))]
+        if not closes:
+            raise ValueError(f"無法取得 {symbol} 之有效收盤價紀錄")
+        rmp = raw.get("regularMarketPrice")
+        latest_price = float(rmp) if self._is_finite_num(rmp) else closes[-1]
         
         # 1. 單日漲跌
-        prev_close = raw.get("chartPreviousClose") or (closes[-2] if len(closes) >= 2 else latest_price)
-        change_1d_pct = round(((latest_price / prev_close) - 1.0) * 100, 2)
+        cpc = raw.get("chartPreviousClose")
+        prev_close = float(cpc) if (self._is_finite_num(cpc) and cpc != 0) else (closes[-2] if len(closes) >= 2 else latest_price)
+        change_1d_pct = round(((latest_price / prev_close) - 1.0) * 100, 2) if prev_close != 0 else 0.0
 
         # 2. 近 30 天 (約 22 交易日) 與 90 天 (約 65 交易日) 斜率計算
         p30 = closes[-22] if len(closes) >= 22 else closes[0]
         p90 = closes[-65] if len(closes) >= 65 else closes[0]
-        slope_30d_pct = round(((latest_price / p30) - 1.0) * 100, 2)
-        slope_90d_pct = round(((latest_price / p90) - 1.0) * 100, 2)
+        slope_30d_pct = round(((latest_price / p30) - 1.0) * 100, 2) if p30 != 0 else 0.0
+        slope_90d_pct = round(((latest_price / p90) - 1.0) * 100, 2) if p90 != 0 else 0.0
 
         # 3. 近 1 年極值與歷史分位點
         min_1y = min(closes)
@@ -305,10 +361,12 @@ class CommodityTracker:
         volatility_30d = 0.0
         if len(closes) >= 22:
             sub = closes[-22:]
-            daily_returns = [(sub[i] / sub[i-1]) - 1.0 for i in range(1, len(sub))]
-            mean_ret = sum(daily_returns) / len(daily_returns)
-            variance = sum((r - mean_ret) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
-            volatility_30d = round(math.sqrt(variance) * math.sqrt(252) * 100, 2)
+            daily_returns = [(sub[i] / sub[i-1]) - 1.0 for i in range(1, len(sub)) if sub[i-1] != 0]
+            if len(daily_returns) >= 2:
+                mean_ret = sum(daily_returns) / len(daily_returns)
+                variance = sum((r - mean_ret) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
+                if variance >= 0 and math.isfinite(variance):
+                    volatility_30d = round(math.sqrt(variance) * math.sqrt(252) * 100, 2)
 
         result_data = {
             "key": key,
@@ -335,10 +393,9 @@ class CommodityTracker:
             "last_updated_ts": int(now_ts)
         }
 
-        # 寫入磁碟快取
+        # 寫入磁碟快取（原子寫入）
         try:
-            with open(cache_file, "w", encoding="utf-8") as f:
-                json.dump({"_cache_timestamp": now_ts, "data": result_data}, f, ensure_ascii=False, indent=2)
+            self._atomic_write_json(cache_file, {"_cache_timestamp": now_ts, "data": result_data})
         except Exception:
             pass
 
@@ -421,7 +478,9 @@ class MarginSensitivityModel:
 
     def resolve_stock_parameters(self, stock_code: str) -> Dict[str, Any]:
         """嘗試從快取自動解析個股之真實毛利率與對應產業（杜絕硬編碼假數據）"""
-        code = str(stock_code).strip()
+        code = str(stock_code or "").strip()
+        if not code or ".." in code or not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", code):
+            raise ValueError(f"無效的股票代碼（拒絕路徑穿越）: {stock_code!r}")
         
         # 檢查 factor cache
         factor_file = Path(__file__).parent / "cache" / "factors" / f"{code}.json"
@@ -562,10 +621,15 @@ class MarginSensitivityModel:
             delta_rev = delta_cost * pt_rate
             rev_1 = rev_0 + delta_rev
 
-            margin_1 = (rev_1 - cogs_1) / rev_1 if rev_1 > 0 else 0.0
+            margin_1 = (rev_1 - cogs_1) / rev_1 if (CommodityTracker._is_finite_num(rev_1) and rev_1 > 0) else 0.0
+            if not math.isfinite(margin_1):
+                margin_1 = 0.0
+            diff_m = margin_1 - margin_0
+            if not math.isfinite(diff_m):
+                diff_m = 0.0
             margin_1_pct = round(margin_1 * 100.0, 2)
-            impact_pct = round((margin_1 - margin_0) * 100.0, 2)
-            impact_bps = int(round((margin_1 - margin_0) * 10000.0))
+            impact_pct = round(diff_m * 100.0, 2)
+            impact_bps = int(round(diff_m * 10000.0))
 
             return {
                 "price_change_pct": p_chg_pct,
@@ -685,10 +749,10 @@ class MarginSensitivityModel:
                 row_vals.append(cell_text)
             lines.append("| " + " | ".join(row_vals) + " |")
 
-        lines.append("\n## 四、 機構級投資決策與產業防禦策略\n")
-        lines.append(f"1. **轉嫁能力差異為致勝關鍵**：當原料價格暴漲 20% 時，若完全無法轉嫁 (0%)，毛利率將受到嚴峻擠壓；但若公司為一線龍頭、具備超過 50%~75% 之價格轉嫁合約，毛利率衝擊可縮小至原本的 30% 以下。")
+        lines.append("\n## 四、 機構級研究觀察與產業防禦結構\n")
+        lines.append(f"1. **轉嫁能力差異為核心變數**：當原料價格暴漲 20% 時，若完全無法轉嫁 (0%)，毛利率將受到嚴峻擠壓；但若公司為一線龍頭、具備超過 50%~75% 之價格轉嫁合約，毛利率衝擊可縮小至原本的 30% 以下。")
         lines.append(f"2. **存貨庫存週期的時間差效應**：製造業通常保有 1 到 2 季之低價原物料庫存，原物料上漲往往在 2 到 3 個月後才會真正體現於財報銷貨成本，為公司爭取調價談判期。")
-        lines.append(f"3. **操作建議**：密切監控 `{result['commodity_name']}` 是否突破年線或近 90 天斜率持續擴大，若進入加速噴出期，應優先挑選轉嫁能力強、議價護城河高的龍頭標的。")
+        lines.append(f"3. **追蹤重點**：密切監控 `{result['commodity_name']}` 是否突破年線或近 90 天斜率持續擴大，若進入加速上行期，可優先觀察轉嫁能力強、議價護城河高的龍頭標的。")
 
         return "\n".join(lines)
 

@@ -942,7 +942,14 @@ def compute_consensus_revision_radar(
         cagrs = [float(x["cagr_3y_pct"]) for x in items if x.get("cagr_3y_pct") is not None]
         g_nxts = [float(x["g_next_pct"]) for x in items if x.get("g_next_pct") is not None]
         cl_ups = [x for x in items if (x.get("cl_qoq_pct") or 0) > 10.0]
-        high_g = [x for x in items if (x.get("cagr_3y_pct") or x.get("g_next_pct") or 0) >= 20.0]
+        def _g_metric(rec: dict[str, Any], default: float) -> float:
+            c = rec.get("cagr_3y_pct")
+            if c is not None:
+                return float(c)
+            gn = rec.get("g_next_pct")
+            return float(gn) if gn is not None else default
+
+        high_g = [x for x in items if _g_metric(x, 0.0) >= 20.0]
         avg_cagr = round(sum(cagrs) / len(cagrs), 1) if cagrs else None
         avg_gn = round(sum(g_nxts) / len(g_nxts), 1) if g_nxts else None
         ind_rows.append(tag_record({
@@ -953,7 +960,7 @@ def compute_consensus_revision_radar(
             "avg_cagr_3y_pct": avg_cagr,
             "avg_g_next_pct": avg_gn,
             "cl_expanding_count": len(cl_ups),
-            "leaders": [f"{x['code']}{x.get('name') or ''}" for x in sorted(items, key=lambda z: -(z.get("cagr_3y_pct") or z.get("g_next_pct") or -999))[:4]],
+            "leaders": [f"{x['code']}{x.get('name') or ''}" for x in sorted(items, key=lambda z: -_g_metric(z, -999.0))[:4]],
         }, TIER_UA_DATA))
 
     ind_rows.sort(key=lambda x: (-(x["avg_cagr_3y_pct"] if x["avg_cagr_3y_pct"] is not None else -999), -x["high_growth_share_pct"]))

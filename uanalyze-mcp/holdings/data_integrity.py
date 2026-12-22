@@ -70,6 +70,10 @@ def _worst(*statuses: str) -> str:
     return max(statuses, key=lambda s: STATUS_ORDER.get(s, 0)) if statuses else "pass"
 
 
+def _is_finite_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def adjusted_daily_returns(
     rows: list[dict[str, Any]],
     ev_factor: dict[str, float] | None = None,
@@ -80,22 +84,28 @@ def adjusted_daily_returns(
     若事件日當日因停牌或零成交未出現於價格列中，會自動將區間 `(prev_d, d]` 內之所有還原係數連乘，
     避免恢復成交次日誤報未還原跳空（例如 3085 於 2026-10-12 減資恢復首日零成交、10-13 才成交）。
     """
-    ev_items = sorted((k, float(v)) for k, v in (ev_factor or {}).items() if v is not None)
+    ev_items = sorted(
+        (k, float(v))
+        for k, v in (ev_factor or {}).items()
+        if _is_finite_num(v) and float(v) > 0.0
+    )
     out: list[tuple[str, float | None]] = []
     prev_c: float | None = None
     prev_d: str | None = None
     for r in rows:
         d = r["date"]
         c = r.get("close")
-        if c is None or c <= 0 or prev_c is None or prev_c <= 0 or prev_d is None:
+        c_ok = _is_finite_num(c) and c > 0
+        if not c_ok or prev_c is None or prev_c <= 0 or prev_d is None:
             out.append((d, None))
         else:
             f = 1.0
             for ed, fv in ev_items:
                 if prev_d < ed <= d:
                     f *= fv
-            out.append((d, c * f / prev_c - 1.0))
-        if c is not None and c > 0:
+            ret_v = c * f / prev_c - 1.0
+            out.append((d, ret_v if math.isfinite(ret_v) else None))
+        if c_ok:
             prev_c = c
             prev_d = d
     return out
@@ -127,7 +137,7 @@ def scan_price_series(
 
     for r in rows:
         c = r.get("close")
-        if c is not None and c <= 0:
+        if c is not None and (not _is_finite_num(c) or c <= 0):
             issues.append({"type": "nonpositive_price", "date": r["date"], "detail": f"收盤 {c}"})
             status = _worst(status, "block")
 
@@ -135,7 +145,7 @@ def scan_price_series(
         if ret is None or limit_free:
             continue
         lim = daily_limit_pct(d) * limit_multiplier + tolerance_pp
-        if abs(ret) * 100.0 > lim:
+        if not math.isfinite(ret) or abs(ret) * 100.0 > lim:
             issues.append({
                 "type": "limit_breach",
                 "date": d,
@@ -230,7 +240,8 @@ def leveraged_pair_check(
     resid = [(d, (rl[d] - leverage * rb[d]) * 100.0) for d in common]
     flagged = [{"date": d, "resid_pp": round(v, 2)} for d, v in resid if abs(v) > resid_daily_pp]
     corr = _pearson(xs, ys)
-    resid_std = statistics.pstdev([v for _, v in resid]) if len(resid) >= 2 else None
+    resid_vals = [v for _, v in resid if math.isfinite(v)]
+    resid_std = statistics.pstdev(resid_vals) if len(resid_vals) >= 2 else None
 
     reasons: list[str] = []
     if len(common) < min_overlap:
@@ -275,7 +286,7 @@ def cross_source_conflicts(
     for name, rows in sources:
         for r in rows:
             c = r.get("close")
-            if c is None or c <= 0:
+            if c is None or not _is_finite_num(c) or c <= 0:
                 continue
             key = (r["code"], r["date"])
             if key in seen:

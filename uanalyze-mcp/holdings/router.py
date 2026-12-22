@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import math
 import json
 import sys
 from typing import Any
@@ -243,7 +244,7 @@ def route_playbooks(
         "rationale": (
             f"系統依五維體制「{syn['regime_label']}」自動路由至 **{auto_primary}（{PLAYBOOKS[auto_primary]['name']}）**"
             + (f"，並已依指定覆寫切換為 **{primary_id}（{primary['name']}）** 對照" if overridden else "")
-            + (f"；同步疊加日曆劇本：{' ＋ '.join(f'{x}({PLAYBOOKS[x]['name']})' for x in overlays)}。" if overlays else "。")
+            + (f"；同步疊加日曆劇本：{' ＋ '.join(x + '(' + PLAYBOOKS[x]['name'] + ')' for x in overlays)}。" if overlays else "。")
         ),
     }
 
@@ -452,7 +453,15 @@ def run_router(
         near_miss_count=len(pert["near_misses"]),
     )
     passed = list(pert["passed"])
-    passed.sort(key=lambda x: (x.get(sort_key) if x.get(sort_key) is not None else -999999, x.get("foreign_20d") or 0), reverse=True)
+    def _finite_key(val: Any) -> tuple[bool, float]:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return (True, float(val))
+        return (False, 0.0)
+
+    passed.sort(
+        key=lambda x: (*_finite_key(x.get(sort_key)), *_finite_key(x.get("foreign_20d"))),
+        reverse=True,
+    )
 
     # 2. 若主劇本是 P1（急殺去槓桿），同步執行 M3 崩盤漲跌統計全市場交集（含老牌與新世代分齡雙軌）！
     crash_module = None
@@ -478,7 +487,7 @@ def run_router(
         ov_pert = screen_with_perturbation(clean_pool, ov_rules, tighten_pct=0.20, relax_pct=0.20, max_near_misses=5)
         ov_passed = sorted(
             ov_pert["passed"],
-            key=lambda x: (x.get(ov_sort) if x.get(ov_sort) is not None else -999999),
+            key=lambda x: (*_finite_key(x.get(ov_sort)), *_finite_key(x.get("foreign_20d"))),
             reverse=True,
         )[:min(8, limit)]
         overlay_highlights.append({

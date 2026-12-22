@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import json
@@ -8,11 +9,16 @@ sys.path.insert(0, str(Path(__file__).parent))
 from uanalyze_client import UAnalyzeClient
 from public_client import make_client
 
+def _is_finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
 def _safe_pct(val, default="未揭露"):
-    if val is None or str(val).strip() in ("N/A", "無數據", "None", "-", "無顯著調整"):
+    if val is None or isinstance(val, bool) or str(val).strip() in ("N/A", "無數據", "None", "-", "無顯著調整"):
         return default
     try:
         n = float(val)
+        if not math.isfinite(n):
+            return default
         return f"{n:+.2f}%" if n > 0 else f"{n:.2f}%"
     except (ValueError, TypeError):
         return default
@@ -29,13 +35,17 @@ class UAnalyzeReporter:
         self.client = client or make_client()
 
     def _extract_metric(self, metrics: dict, key_substring: str, prefer_year: str = "D2025"):
+        if not isinstance(metrics, dict):
+            return None
         for k, v in metrics.items():
-            if key_substring in k:
+            if key_substring in k and isinstance(v, dict):
                 val = v.get("TTM") if v.get("TTM") is not None else (v.get(prefer_year) or v.get("D2024"))
-                if val is not None:
+                if val is not None and not isinstance(val, bool):
                     try:
-                        return float(val)
-                    except ValueError:
+                        n = float(val)
+                        if math.isfinite(n):
+                            return n
+                    except (ValueError, TypeError):
                         pass
         return None
 
@@ -62,25 +72,31 @@ class UAnalyzeReporter:
     def _has_consensus(self, consensus: dict) -> bool:
         avg_2026 = (consensus or {}).get("consensus_avg_eps_2026")
         avg_2027 = (consensus or {}).get("consensus_avg_eps_2027")
-        return bool(avg_2026 and avg_2027 and avg_2026 > 0)
+        return _is_finite_num(avg_2026) and _is_finite_num(avg_2027) and avg_2026 > 0
 
     def _resolve_growth(self, custom, consensus, val_data, base_param):
         """回傳 (成長率%, 來源說明)；沒有依據時回 (None, 原因)。不再使用寫死的預設成長率。"""
-        if custom is not None:
-            return round(float(custom), 2), "使用者指定"
+        if custom is not None and not isinstance(custom, bool):
+            try:
+                c = float(custom)
+                if math.isfinite(c):
+                    return round(c, 2), "使用者指定"
+            except (ValueError, TypeError):
+                pass
         if self._has_consensus(consensus):
-            avg_2026 = consensus.get("consensus_avg_eps_2026")
-            avg_2027 = consensus.get("consensus_avg_eps_2027")
+            avg_2026 = float(consensus.get("consensus_avg_eps_2026"))
+            avg_2027 = float(consensus.get("consensus_avg_eps_2027"))
             raw = ((avg_2027 / avg_2026) - 1.0) * 100
-            return round(min(max(raw, -20.0), 32.0), 2), "法人預估共識 2026→2027（上限 32%、下限 -20%）"
-        hist = val_data.get("eps_ttm_growth_pct")
-        if hist is not None:
-            return round(min(max(hist, -20.0), 32.0), 2), "歷史近四季 EPS 年增率（非法人預估；上限 32%、下限 -20%）"
+            if math.isfinite(raw):
+                return round(min(max(raw, -20.0), 32.0), 2), "法人預估共識 2026→2027（上限 32%、下限 -20%）"
+        hist = (val_data or {}).get("eps_ttm_growth_pct")
+        if _is_finite_num(hist):
+            return round(min(max(float(hist), -20.0), 32.0), 2), "歷史近四季 EPS 年增率（非法人預估；上限 32%、下限 -20%）"
         return None, "沒有法人預估，也算不出歷史 EPS 成長率"
 
     def _resolve_rating(self, dcf: dict, custom_growth_1_5, consensus: dict) -> tuple[str, bool]:
         """沒有法人預估（且未自行指定成長率）時，不給買賣評級，避免跟體檢卡打架。"""
-        if custom_growth_1_5 is not None or self._has_consensus(consensus):
+        if _is_finite_num(custom_growth_1_5) or self._has_consensus(consensus):
             return dcf.get("rating", "評估中"), True
         return "無法人預估，看體檢卡", False
 
@@ -92,18 +108,20 @@ class UAnalyzeReporter:
                            custom_discount: float = 10.0, current_price: float = None) -> str:
         """產生量化決策評分卡 (Quantitative Scorecard) - 強制整合台股即時現貨雙源行情"""
         # 即時市價強制校驗防線 (Real-Time Price Guard)
-        rt_quote = get_realtime_quote(stock_code)
-        real_current_price = rt_quote["current_price"]
+        rt_quote = get_realtime_quote(stock_code) or {}
+        real_current_price = rt_quote.get("current_price")
+        if not _is_finite_num(real_current_price) or real_current_price <= 0:
+            raise RealtimePriceGuardError(f"[PRICE GUARD VIOLATION] 標的 {stock_code} 即時市價無效 ({real_current_price})")
         
         # 若外部指定之市價與真實即時市價偏離 > 10%，強制以即時真實市價為準並標記警報
-        price = real_current_price
+        price = float(real_current_price)
         price_warning_str = ""
-        if current_price is not None:
-            diff_pct = abs(current_price - real_current_price) / real_current_price * 100
+        if _is_finite_num(current_price) and current_price > 0:
+            diff_pct = abs(current_price - price) / price * 100
             if diff_pct > 10.0:
-                price_warning_str = f"【嚴重警報：外部傳入市價 {current_price} 元與即時現貨價 {real_current_price} 元偏離 {diff_pct:.1f}%，已自動校準為最新真實市價！】"
+                price_warning_str = f"【嚴重警報：外部傳入市價 {current_price} 元與即時現貨價 {price} 元偏離 {diff_pct:.1f}%，已自動校準為最新真實市價！】"
             else:
-                price = current_price
+                price = float(current_price)
 
         # 1. 抓取真實數據
         val_data = self.client.get_per_share_valuation(stock_code)
@@ -144,15 +162,16 @@ class UAnalyzeReporter:
         )
 
         # 4. 解析合約負債趨勢
-        contract_series = contracts.get("latest_4_quarters", {}).get("合約負債", [])
-        ratio_series = contracts.get("latest_4_quarters", {}).get("合約負債佔季營收比重%", [])
+        contract_q = (contracts or {}).get("latest_4_quarters") or {}
+        contract_series = contract_q.get("合約負債") or []
+        ratio_series = contract_q.get("合約負債佔季營收比重%") or []
         latest_contract = contract_series[-1] if contract_series else ("N/A", "無數據")
         latest_ratio = ratio_series[-1] if ratio_series else ("N/A", "無數據")
 
         # 5. 解析獲利三率趨勢
-        margin_dict = margins.get("latest_quarterly_margins", {})
-        gm_series = margin_dict.get("毛利率%") or margin_dict.get("毛利率", [])
-        om_series = margin_dict.get("營業利益率", [])
+        margin_dict = (margins or {}).get("latest_quarterly_margins") or {}
+        gm_series = margin_dict.get("毛利率%") or margin_dict.get("毛利率") or []
+        om_series = margin_dict.get("營業利益率") or []
         latest_gm = gm_series[-1] if gm_series else ("N/A", "無數據")
         latest_om = om_series[-1] if om_series else ("N/A", "無數據")
 
@@ -162,8 +181,9 @@ class UAnalyzeReporter:
         fair_val_str = _safe_val(dcf.get('fair_value'), '元')
         upside_str = _safe_pct(dcf.get('upside_potential_pct'))
         limit_down_str = "【跌停鎖死】" if rt_quote.get("is_limit_down") else ""
+        chg_str = _safe_pct(rt_quote.get("change_pct"), default="0.00%")
         card.append(f"# 【量化決策評分卡】{stock_code} {stock_name} ({rating_str})")
-        card.append(f"**即時現貨行情**：{price} 元 ({rt_quote.get('change_pct', 0.0):+}% {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
+        card.append(f"**即時現貨行情**：{price} 元 ({chg_str} {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
         if price_warning_str:
             card.append(f"> **[PRICE GUARD ALERT]** {price_warning_str}")
         if has_rating:
@@ -201,14 +221,18 @@ class UAnalyzeReporter:
         card.append("")
         card.append("---")
         card.append("### 四、 二維敏感度矩陣 (WACC vs 1~5年複合成長率)")
-        sens_matrix = dcf.get("sensitivity_matrix", {})
-        if sens_matrix:
-            card.append("| WACC \\ 成長率 | " + " | ".join([k.replace("g1_", "") for k in list(list(sens_matrix.values())[0].keys())]) + " |")
-            card.append("| :--- | " + " | ".join([":---:" for _ in range(len(list(sens_matrix.values())[0]))]) + " |")
+        sens_matrix = dcf.get("sensitivity_matrix") or {}
+        first_row = next(iter(sens_matrix.values()), None) if isinstance(sens_matrix, dict) else None
+        if isinstance(first_row, dict) and first_row:
+            card.append("| WACC \\ 成長率 | " + " | ".join([k.replace("g1_", "") for k in first_row.keys()]) + " |")
+            card.append("| :--- | " + " | ".join([":---:" for _ in range(len(first_row))]) + " |")
             for wacc_label, g_dict in sens_matrix.items():
+                if not isinstance(g_dict, dict):
+                    continue
                 row_str = f"| **{wacc_label.replace('WACC_', '')}** |"
                 for g_label, val in g_dict.items():
-                    row_str += f" {_safe_val(val.get('fair_value'), '元')} ({_safe_pct(val.get('upside_pct'))}) |"
+                    v_dict = val if isinstance(val, dict) else {}
+                    row_str += f" {_safe_val(v_dict.get('fair_value'), '元')} ({_safe_pct(v_dict.get('upside_pct'))}) |"
                 card.append(row_str)
         else:
             card.append("> 提示：因缺乏核心評價基數，暫無法產出二維敏感度矩陣。")
@@ -246,18 +270,20 @@ class UAnalyzeReporter:
             return self._insufficient(stock_code, stock_name, "沒有可用的 EPS（或 EPS 小於等於 0），DCF 無法計算")
 
         # 即時市價強制校驗防線 (Real-Time Price Guard)
-        rt_quote = get_realtime_quote(stock_code)
-        real_current_price = rt_quote["current_price"]
+        rt_quote = get_realtime_quote(stock_code) or {}
+        real_current_price = rt_quote.get("current_price")
+        if not _is_finite_num(real_current_price) or real_current_price <= 0:
+            raise RealtimePriceGuardError(f"[PRICE GUARD VIOLATION] 標的 {stock_code} 即時市價無效 ({real_current_price})")
         
         # 若外部指定之市價與真實即時市價偏離 > 10%，強制以即時真實市價為準並標記警報
-        price = real_current_price
+        price = float(real_current_price)
         price_warning_str = ""
-        if current_price is not None:
-            diff_pct = abs(current_price - real_current_price) / real_current_price * 100
+        if _is_finite_num(current_price) and current_price > 0:
+            diff_pct = abs(current_price - price) / price * 100
             if diff_pct > 10.0:
-                price_warning_str = f"【警告：外部傳入市價 {current_price} 元與真實即時市價 {real_current_price} 元偏離 {diff_pct:.1f}%，系統強制鎖定真實市價！】"
+                price_warning_str = f"【警告：外部傳入市價 {current_price} 元與真實即時市價 {price} 元偏離 {diff_pct:.1f}%，系統強制鎖定真實市價！】"
             else:
-                price = current_price
+                price = float(current_price)
 
         growth_1_5, growth_source = self._resolve_growth(custom_growth_1_5, consensus, val_data, base_param)
         if growth_1_5 is None:
@@ -279,8 +305,9 @@ class UAnalyzeReporter:
         fair_val_str = _safe_val(dcf.get('fair_value'), '元')
         upside_str = _safe_pct(dcf.get('upside_potential_pct'))
         limit_down_str = "【跌停鎖死】" if rt_quote.get("is_limit_down") else ""
+        chg_str = _safe_pct(rt_quote.get("change_pct"), default="0.00%")
         memo.append(f"# 【買方投委會深度投資備忘錄 (IC Memo)】{stock_code} {stock_name}")
-        memo.append(f"**即時現貨行情**：{price} 元 ({rt_quote.get('change_pct', 0.0):+}% {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
+        memo.append(f"**即時現貨行情**：{price} 元 ({chg_str} {limit_down_str}，報價來源: {rt_quote.get('source')}, 時間: {rt_quote.get('trade_time')})")
         if price_warning_str:
             memo.append(f"> **[PRICE GUARD ALERT]** {price_warning_str}")
         if has_rating:
@@ -307,38 +334,53 @@ class UAnalyzeReporter:
         memo.append(f"- **資本使用效率**：ROE: {_safe_pct(roe)} | ROIC: {_safe_pct(roic)}")
         memo.append("")
         memo.append("### 近四季獲利能力 (Revenue & Margin Trend)")
-        for acc, series in margins.get("latest_quarterly_margins", {}).items():
-            memo.append(f"- **{acc}**：" + " -> ".join([f"{q}: {val}" for q, val in series]))
+        for acc, series in ((margins or {}).get("latest_quarterly_margins") or {}).items():
+            memo.append(f"- **{acc}**：" + " -> ".join([f"{q}: {val}" for q, val in (series or [])]))
         memo.append("")
         memo.append("### 杜邦分析四因子 (DuPont Analysis)")
-        for acc, series in dupont.get("latest_dupont_factors", {}).items():
-            memo.append(f"- **{acc}**：" + " -> ".join([f"{q}: {val}" for q, val in series]))
+        for acc, series in ((dupont or {}).get("latest_dupont_factors") or {}).items():
+            memo.append(f"- **{acc}**：" + " -> ".join([f"{q}: {val}" for q, val in (series or [])]))
         memo.append("")
         memo.append("---")
         memo.append("## 三、 訂單能見度與同業競爭態勢 (Contract Liabilities & Cross-Sectional Peers)")
         memo.append("### 合約負債（預收款）滾動四季趨勢")
-        for acc, series in contracts.get("latest_4_quarters", {}).items():
-            memo.append(f"- **{acc}**：" + " -> ".join([f"{q}: {val}" for q, val in series]))
+        for acc, series in ((contracts or {}).get("latest_4_quarters") or {}).items():
+            memo.append(f"- **{acc}**：" + " -> ".join([f"{q}: {val}" for q, val in (series or [])]))
         memo.append("")
-        memo.append(f"### 所屬產業族群與同儕群體 ({pool.get('main_industry', '同業')})")
-        peer_list = [p if isinstance(p, str) else f"{p.get('stock_code', '')} {p.get('stock_name', '')}" for p in pool.get("peers", [])[:8]]
+        memo.append(f"### 所屬產業族群與同儕群體 ({(pool or {}).get('main_industry', '同業')})")
+        peer_list = [p if isinstance(p, str) else f"{p.get('stock_code', '')} {p.get('stock_name', '')}" for p in ((pool or {}).get("peers") or [])[:8]]
         memo.append(f"- **核心同儕標的代碼**：" + ", ".join(peer_list))
         memo.append("")
         memo.append("---")
         memo.append("## 四、 二維敏感度矩陣與下檔情境壓力測試 (Stress Testing & Sensitivity)")
         memo.append(f"- **加權平均資金成本 (WACC)**：{custom_discount}% | **永續終值成長率**：2.0%")
-        memo.append(f"- **前 5 年現金流現值**：{dcf['pv_1_5']} 元 ({round((dcf['pv_1_5']/dcf['fair_value'])*100, 1)}%)")
-        memo.append(f"- **6~10 年過渡現值**：{dcf['pv_6_10']} 元 ({round((dcf['pv_6_10']/dcf['fair_value'])*100, 1)}%)")
-        memo.append(f"- **永續終值現值**：{dcf['pv_terminal']} 元 ({dcf['terminal_share_pct']}%)")
+        fv = dcf.get("fair_value")
+        pv15 = dcf.get("pv_1_5")
+        pv610 = dcf.get("pv_6_10")
+        pv15_pct = f"{round((pv15 / fv) * 100, 1)}%" if (_is_finite_num(pv15) and _is_finite_num(fv) and fv > 0) else "未揭露"
+        pv610_pct = f"{round((pv610 / fv) * 100, 1)}%" if (_is_finite_num(pv610) and _is_finite_num(fv) and fv > 0) else "未揭露"
+        memo.append(f"- **前 5 年現金流現值**：{_safe_val(pv15, '元')} ({pv15_pct})")
+        memo.append(f"- **6~10 年過渡現值**：{_safe_val(pv610, '元')} ({pv610_pct})")
+        memo.append(f"- **永續終值現值**：{_safe_val(dcf.get('pv_terminal'), '元')} ({_safe_pct(dcf.get('terminal_share_pct'))})")
         memo.append("")
         memo.append("### 估值敏感度二維分佈表 (WACC vs 1~5年 CAGR)")
-        memo.append("| WACC \\ 成長率 | " + " | ".join([k.replace("g1_", "") for k in list(list(dcf["sensitivity_matrix"].values())[0].keys())]) + " |")
-        memo.append("| :--- | " + " | ".join([":---:" for _ in range(len(list(dcf["sensitivity_matrix"].values())[0]))]) + " |")
-        for wacc_label, g_dict in dcf["sensitivity_matrix"].items():
-            row_str = f"| **{wacc_label.replace('WACC_', '')}** |"
-            for g_label, val in g_dict.items():
-                row_str += f" {val['fair_value']} 元 ({val['upside_pct']}%) |"
-            memo.append(row_str)
+        sens_matrix = dcf.get("sensitivity_matrix") or {}
+        first_row = next(iter(sens_matrix.values()), None) if isinstance(sens_matrix, dict) else None
+        if isinstance(first_row, dict) and first_row:
+            memo.append("| WACC \\ 成長率 | " + " | ".join([k.replace("g1_", "") for k in first_row.keys()]) + " |")
+            memo.append("| :--- | " + " | ".join([":---:" for _ in range(len(first_row))]) + " |")
+            for wacc_label, g_dict in sens_matrix.items():
+                if not isinstance(g_dict, dict):
+                    continue
+                row_str = f"| **{wacc_label.replace('WACC_', '')}** |"
+                for g_label, val in g_dict.items():
+                    v_dict = val if isinstance(val, dict) else {}
+                    up_raw = v_dict.get('upside_pct')
+                    up_cell = f"{up_raw}%" if _is_finite_num(up_raw) else "未揭露"
+                    row_str += f" {_safe_val(v_dict.get('fair_value'), '元')} ({up_cell}) |"
+                memo.append(row_str)
+        else:
+            memo.append("> 提示：因缺乏核心評價基數，暫無法產出二維敏感度矩陣。")
         memo.append("")
         memo.append("---")
         memo.extend(self._source_section(val_data, contracts, margins))

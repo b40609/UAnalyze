@@ -1,6 +1,9 @@
+import os
+import re
 import sys
 import json
 import math
+import tempfile
 import traceback
 from pathlib import Path
 
@@ -32,40 +35,144 @@ def _parse_int(val, default: int, lo: int | None = None, hi: int | None = None) 
     return n
 
 
+def _sanitize_portfolio_slug(val) -> str:
+    s = str(val or "").strip()
+    if not s or ".." in s or "/" in s or "\\" in s or ":" in s:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9_\u4e00-\u9fff-]+", s):
+        return ""
+    return s
+
+
+def _safe_str(val) -> str:
+    if val is None or isinstance(val, (bool, list, dict, tuple, set, bytes)):
+        return ""
+    return str(val).strip()
+
+
+def _sanitize_json_obj(obj, _seen=None):
+    from decimal import Decimal
+    if _seen is None:
+        _seen = set()
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, Decimal):
+        f = float(obj)
+        return f if math.isfinite(f) else None
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", errors="replace")
+    if isinstance(obj, dict):
+        oid = id(obj)
+        if oid in _seen:
+            return "<circular>"
+        _seen.add(oid)
+        try:
+            out = {}
+            for k, v in obj.items():
+                sk = k if isinstance(k, (str, int, float, bool)) or k is None else str(k)
+                out[sk] = _sanitize_json_obj(v, _seen)
+            return out
+        finally:
+            _seen.discard(oid)
+    if isinstance(obj, (list, tuple, set)):
+        oid = id(obj)
+        if oid in _seen:
+            return "<circular>"
+        _seen.add(oid)
+        try:
+            return [_sanitize_json_obj(v, _seen) for v in obj]
+        finally:
+            _seen.discard(oid)
+    return obj
+
+
+def _safe_json_dumps(obj, **kwargs) -> str:
+    kwargs.setdefault("ensure_ascii", False)
+    try:
+        return json.dumps(obj, allow_nan=False, **kwargs)
+    except ValueError:
+        return json.dumps(_sanitize_json_obj(obj), allow_nan=False, **kwargs)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False) as tf:
+            tmp_name = tf.name
+            tf.write(text.encode("utf-8"))
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _resolve_safe_report_pdf(raw_pdf_out: str, rep_root: Path) -> Path:
+    """嚴格驗證 pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔（跨平台攔截 Windows 磁碟機路徑與目錄跳脫）。""" 
+    s = str(raw_pdf_out or "").strip()
+    if re.match(r"^[A-Za-z]:", s) or s.startswith("\\\\") or ".." in Path(s.replace("\\", "/")).parts:
+        raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+    cand = Path(s)
+    if cand.is_absolute():
+        resolved = cand.resolve()
+    elif len(cand.parts) > 1:
+        resolved = (rep_root / cand).resolve()
+    else:
+        resolved = (rep_root / cand.name).resolve()
+    if resolved.suffix.lower() != ".pdf" or not resolved.is_relative_to(rep_root.resolve()):
+        raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+    return resolved
+
+
 def handle_request():
     try:
         raw_input = sys.stdin.read().strip()
         if not raw_input:
-            print(json.dumps({"error": "Empty input payload"}))
+            print(_safe_json_dumps({"error": "Empty input payload"}))
             return
 
         payload = json.loads(raw_input)
+        if not isinstance(payload, dict):
+            print(_safe_json_dumps({"error": "Input payload must be a JSON object"}))
+            return
         tool_name = payload.get("tool")
-        args = payload.get("args") or {}
+        raw_args = payload.get("args")
+        if raw_args is None:
+            args = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            print(_safe_json_dumps({"error": "Input args must be a JSON object"}))
+            return
 
         if tool_name == "uanalyze_get_valuation_metrics":
             from public_client import make_client
             c = make_client()
             res = c.get_per_share_valuation(str(args.get("stock_code", "")).strip())
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_get_consensus_revisions":
             from public_client import make_client
             c = make_client()
             res = c.get_consensus_revisions(str(args.get("stock_code", "")).strip())
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_get_contract_liabilities":
             from public_client import make_client
             c = make_client()
             res = c.get_contract_liabilities(str(args.get("stock_code", "")).strip())
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_get_peer_pool":
             from public_client import make_client
             c = make_client()
             res = c.get_comparison_pool(str(args.get("stock_code", "")).strip())
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_calculate_dcf":
             from public_client import make_client
@@ -76,7 +183,7 @@ def handle_request():
             discount_rate = float(args.get("discount_rate", 10.0))
             terminal_growth = float(args.get("terminal_growth", 2.0))
             current_price = float(args["current_price"]) if args.get("current_price") is not None else None
-            is_fcf = bool(args.get("is_fcf", False))
+            is_fcf = _parse_bool(args.get("is_fcf"), False)
             net_debt_per_share = float(args.get("net_debt_per_share", 0.0))
             stock_code = str(args.get("stock_code", "")).strip() or None
             res = c.calculate_advanced_dcf(
@@ -90,13 +197,13 @@ def handle_request():
                 net_debt_per_share=net_debt_per_share,
                 stock_code=stock_code
             )
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_get_realtime_quote":
             from realtime_quote_provider import get_realtime_quote
             stock_code = str(args.get("stock_code", "")).strip()
             res = get_realtime_quote(stock_code)
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_generate_decision_report":
             from uanalyze_reporter import UAnalyzeReporter
@@ -139,26 +246,33 @@ def handle_request():
                 mode = "standard"
             fmt = str(args.get("format", "markdown")).strip()
             store = Store()
-            if bool(args.get("fetch", False)):
+            if _parse_bool(args.get("fetch"), False):
                 fetch_for([code], store, ua=False)
             card = build_card(code, store, m=market_metrics(store, code))
             if fmt == "json":
-                print(json.dumps(card, ensure_ascii=False))
+                print(_safe_json_dumps(card, ensure_ascii=False))
             else:
                 print(to_markdown(card, mode=mode))
 
         elif tool_name == "uanalyze_portfolio_review":
             from holdings.build import OUT
-            portfolio_name = str(args.get("portfolio", "default")).strip() or "default"
-            fmt = str(args.get("format", "markdown")).strip()
-            fp = (OUT / "data.json") if portfolio_name.lower() in ("default", "main", "主組合", "ryan") else (OUT / portfolio_name / "data.json")
-            if not fp.exists():
-                print(json.dumps({"error": f"找不到組合資料 {fp}，請先執行 python -X utf8 -m holdings.build"}, ensure_ascii=False))
+            portfolio_name = _safe_str(args.get("portfolio")) or "default"
+            fmt = _safe_str(args.get("format")) or "markdown"
+            if portfolio_name.lower() in ("default", "main", "主組合", "ryan"):
+                fp = OUT / "data.json"
+            else:
+                slug = _sanitize_portfolio_slug(portfolio_name)
+                if not slug:
+                    print(_safe_json_dumps({"error": "無效的組合名稱"}))
+                    return
+                fp = OUT / slug / "data.json"
+            if fp.is_symlink() or not fp.resolve().is_relative_to(OUT.resolve()) or not fp.is_file():
+                print(_safe_json_dumps({"error": f"找不到組合資料（{portfolio_name}），請先執行 python -X utf8 -m holdings.build"}))
                 return
             data = json.loads(fp.read_text(encoding="utf-8"))
             rv = data.get("review") or {}
             if fmt == "json":
-                print(json.dumps({"title": data.get("title"), "last_trading_day": data.get("last_trading_day"),
+                print(_safe_json_dumps({"title": data.get("title"), "last_trading_day": data.get("last_trading_day"),
                                   "review": rv, "changes": data.get("changes", [])}, ensure_ascii=False))
             else:
                 L = [f"# {data.get('title', portfolio_name)} 組合診斷（行情 {data.get('last_trading_day', '—')}）", "",
@@ -200,7 +314,7 @@ def handle_request():
                 ki = dict(ki, asof=keyall.get("asof"))
             bm = branch_metrics(code, store, ki, px)
             if fmt == "json":
-                print(json.dumps({"code": code, **bm}, ensure_ascii=False))
+                print(_safe_json_dumps({"code": code, **bm}, ensure_ascii=False))
             else:
                 nm = (store.names().get(code) or {}).get("name", code)
                 c1 = (bm.get("conc_1d") or {}).get("v")
@@ -240,8 +354,8 @@ def handle_request():
             res = screen_market_fundamentals(
                 store,
                 strategy=str(args.get("strategy") or "custom").strip(),
-                industry=(args.get("industry") or "").strip() or None,
-                theme=(args.get("theme") or "").strip() or None,
+                industry=_safe_str(args.get("industry")) or None,
+                theme=_safe_str(args.get("theme")) or None,
                 min_cum_yoy=float(args["min_cum_yoy"]) if args.get("min_cum_yoy") is not None else None,
                 min_yoy=float(args["min_yoy"]) if args.get("min_yoy") is not None else None,
                 min_gross_margin=float(args["min_gross_margin"]) if args.get("min_gross_margin") is not None else None,
@@ -262,7 +376,7 @@ def handle_request():
                 limit=limit,
             )
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_fundamental_screen_markdown(res))
 
@@ -273,7 +387,7 @@ def handle_request():
             fmt = str(args.get("format", "markdown")).strip()
             prof = compute_stock_fundamental_profile(Store(), code)
             if fmt == "json":
-                print(json.dumps(prof, ensure_ascii=False))
+                print(_safe_json_dumps(prof, ensure_ascii=False))
             else:
                 print(format_stock_profile_markdown(prof))
 
@@ -281,26 +395,26 @@ def handle_request():
             from holdings.peers import compare_peers, format_peer_pk_markdown, list_supply_chains
             from holdings.store import Store
             fmt = str(args.get("format", "markdown")).strip()
-            if bool(args.get("list_chains", False)):
+            if _parse_bool(args.get("list_chains"), False):
                 chains = list_supply_chains()
                 if fmt == "json":
-                    print(json.dumps(chains, ensure_ascii=False))
+                    print(_safe_json_dumps(chains, ensure_ascii=False))
                 else:
                     lines = ["# UAnalyze 5.0 內建台股 16 條細分產業鏈圖譜", ""]
                     for ch in chains:
                         lines.append(f"- **{ch['name']}** (`{ch['id']}`，{ch['member_count']} 檔)：{', '.join(ch['codes'])} ｜ 週期風險：{ch['cyclical_risk']}")
                     print("\n".join(lines))
                 return
-            raw_codes = (args.get("stock_codes") or "").strip()
+            raw_codes = _safe_str(args.get("stock_codes"))
             codes_list = [c.strip() for c in raw_codes.replace("，", ",").split(",") if c.strip()] if raw_codes else None
             res = compare_peers(
                 Store(),
-                query=(args.get("query") or "").strip() or None,
+                query=_safe_str(args.get("query")) or None,
                 codes=codes_list,
                 max_peers=max(2, min(12, int(args.get("max_peers", 8)))),
             )
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_peer_pk_markdown(res))
 
@@ -310,7 +424,7 @@ def handle_request():
             fmt = str(args.get("format", "markdown")).strip()
             res = what_if_dcf(
                 Store(),
-                code=str(args.get("stock_code", "")).strip(),
+                code=str(args.get("stock_code") or args.get("code") or "").strip(),
                 rev_cagr_pct=float(args["rev_cagr_pct"]) if args.get("rev_cagr_pct") is not None else None,
                 delta_gm_pp=float(args.get("delta_gm_pp", 0.0)),
                 delta_opex_pp=float(args.get("delta_opex_pp", 0.0)),
@@ -321,7 +435,7 @@ def handle_request():
                 custom_base_eps=float(args["custom_base_eps"]) if args.get("custom_base_eps") is not None else None,
             )
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_sandbox_markdown(res))
 
@@ -344,7 +458,7 @@ def handle_request():
                 historical_blended_pe=float(args["historical_blended_pe"]) if args.get("historical_blended_pe") is not None else None,
             )
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_segment_markdown(res))
 
@@ -354,7 +468,7 @@ def handle_request():
             fmt = str(args.get("format", "markdown")).strip()
             res = stock_debate(Store(), str(args.get("stock_code", "")).strip())
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_debate_markdown(res))
 
@@ -370,12 +484,7 @@ def handle_request():
             pdf_p = None
             raw_pdf_out = str(args.get("pdf_out") or "").strip()
             if raw_pdf_out:
-                rep_root = REPORTS_ROOT.resolve()
-                cand_pdf = Path(raw_pdf_out)
-                cand_pdf = (cand_pdf if cand_pdf.is_absolute() else (rep_root / cand_pdf.name)).resolve()
-                if cand_pdf.suffix.lower() != ".pdf" or not cand_pdf.is_relative_to(rep_root):
-                    raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
-                pdf_p = cand_pdf
+                pdf_p = _resolve_safe_report_pdf(raw_pdf_out, REPORTS_ROOT)
             if mode == "portfolio":
                 raw_csv_path = str(args.get("csv_path") or "").strip()
                 csv_p = None
@@ -415,7 +524,7 @@ def handle_request():
                     store.db.close()
                 if fmt == "json":
                     slim = {k: v for k, v in res.items() if k not in ("rows", "top_dossiers", "markdown")}
-                    print(json.dumps(slim, ensure_ascii=False))
+                    print(_safe_json_dumps(slim, ensure_ascii=False))
                 else:
                     print(res["markdown"])
             else:
@@ -437,7 +546,7 @@ def handle_request():
                     store.db.close()
                 if fmt == "json":
                     slim = {k: v for k, v in res.items() if k != "markdown"}
-                    print(json.dumps(slim, ensure_ascii=False))
+                    print(_safe_json_dumps(slim, ensure_ascii=False))
                 else:
                     print(res["markdown"])
 
@@ -447,7 +556,7 @@ def handle_request():
             fmt = str(args.get("format", "markdown")).strip()
             res = head_to_head_debate(Store(), str(args.get("stock_a", "")).strip(), str(args.get("stock_b", "")).strip())
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_h2h_markdown(res))
 
@@ -462,7 +571,7 @@ def handle_request():
                 stance=str(args.get("stance", "bull")),
             )
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_devils_advocate_markdown(res))
 
@@ -483,7 +592,7 @@ def handle_request():
             fmt = str(args.get("format", "markdown")).strip()
             if action == "rules_audit":
                 res = audit_living_rules()
-                print(json.dumps(res, ensure_ascii=False) if fmt == "json" else format_living_rules_markdown(res))
+                print(_safe_json_dumps(res, ensure_ascii=False) if fmt == "json" else format_living_rules_markdown(res))
             elif action == "rule_add":
                 res = add_living_rule(
                     name=str(args.get("rule_name") or "").strip(),
@@ -494,7 +603,7 @@ def handle_request():
                     confidence=float(args["confidence"]) if args.get("confidence") is not None else 0.6,
                     rule_id=str(args.get("rule_id") or "").strip() or None,
                 )
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             elif action == "rule_evidence":
                 res = record_rule_evidence(
                     str(args.get("rule_id") or "").strip(),
@@ -506,13 +615,13 @@ def handle_request():
                     evidence_type=str(args.get("evidence_type") or "EXTRACTED").strip(),
                     source="mcp_thesis_ledger",
                 )
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             elif action == "rule_revive":
                 res = revive_living_rule(
                     str(args.get("rule_id") or "").strip(),
                     reason=str(args.get("reason") or "").strip(),
                 )
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             elif action == "add":
                 store = Store()
                 res = add_thesis_entry(
@@ -526,15 +635,15 @@ def handle_request():
                     confidence=float(args["confidence"]) if args.get("confidence") is not None else 0.6,
                     rule_ids=str(args.get("rule_ids") or "").strip() or None,
                 )
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             elif action == "delete":
                 res = delete_thesis_entry(str(args.get("entry_id", "")).strip())
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 store = Store()
                 res = audit_thesis_ledger(store)
                 if fmt == "json":
-                    print(json.dumps(res, ensure_ascii=False))
+                    print(_safe_json_dumps(res, ensure_ascii=False))
                 else:
                     print(format_ledger_markdown(res))
 
@@ -542,29 +651,29 @@ def handle_request():
             from holdings.crash import compute_crash_ranking, format_markdown, sync_crash_data
             from holdings.store import Store
             store = Store()
-            if bool(args.get("update", False)):
+            if _parse_bool(args.get("update"), False):
                 sync_crash_data(store, event_set="all6", log=lambda *_: None)
             ev_set = str(args.get("events", "classic4")).strip()
             if ev_set not in ("classic4", "all6"):
                 ev_set = "classic4"
-            raw_codes = (args.get("stock_codes") or "").strip()
+            raw_codes = _safe_str(args.get("stock_codes"))
             codes = [c.strip() for c in raw_codes.replace("，", ",").split(",") if c.strip()] if raw_codes else None
-            limit = None if codes else max(1, min(50, int(args.get("limit", 20))))
+            limit = None if codes else _parse_int(args.get("limit"), 20, 1, 50)
             min_price = float(args["min_price"]) if args.get("min_price") is not None else None
             rep = compute_crash_ranking(
                 store,
                 event_set=ev_set,
                 codes=codes,
-                tech_only=bool(args.get("tech_only", False)),
-                deep_only=bool(args.get("deep_only", False)),
-                strict=bool(args.get("strict", False)),
+                tech_only=_parse_bool(args.get("tech_only"), False),
+                deep_only=_parse_bool(args.get("deep_only"), False),
+                strict=_parse_bool(args.get("strict"), False),
                 min_price=min_price,
-                holdings_only=bool(args.get("holdings_only", False)),
+                holdings_only=_parse_bool(args.get("holdings_only"), False),
                 limit=limit,
             )
             fmt = str(args.get("format", "markdown")).strip()
             if fmt == "json":
-                print(json.dumps(rep, ensure_ascii=False))
+                print(_safe_json_dumps(rep, ensure_ascii=False))
             else:
                 print(format_markdown(rep, show_details=len(codes) if codes else 5))
 
@@ -572,15 +681,15 @@ def handle_request():
             from holdings.regime import build_regime_html, compute_regime_snapshot, format_regime_markdown, sync_regime_data
             from holdings.store import Store
             store = Store()
-            if bool(args.get("update", False)):
-                width_days = int(args.get("width_days", 25))
+            if _parse_bool(args.get("update"), False):
+                width_days = _parse_int(args.get("width_days"), 25, 1, 120)
                 sync_regime_data(store, width_days=width_days, log=lambda *_: None)
             snap = compute_regime_snapshot(store, save=True)
-            if bool(args.get("html", False)):
+            if _parse_bool(args.get("html"), False):
                 build_regime_html(store)
             fmt = str(args.get("format", "markdown")).strip()
             if fmt == "json":
-                print(json.dumps(snap, ensure_ascii=False))
+                print(_safe_json_dumps(snap, ensure_ascii=False))
             else:
                 print(format_regime_markdown(snap))
 
@@ -588,12 +697,12 @@ def handle_request():
             from holdings.router import format_router_markdown, run_router
             from holdings.store import Store
             store = Store()
-            ov = (args.get("override_playbook") or "").strip() or None
+            ov = _safe_str(args.get("override_playbook")) or None
             limit = max(1, min(50, int(args.get("limit", 15))))
             res = run_router(store, override_playbook=ov, limit=limit)
             fmt = str(args.get("format", "markdown")).strip()
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_router_markdown(res))
 
@@ -605,7 +714,7 @@ def handle_request():
             c = build_card(code, store, m=market_metrics(store, code))
             fmt = str(args.get("format", "markdown")).strip()
             if fmt == "json":
-                print(json.dumps({
+                print(_safe_json_dumps({
                     "code": c.get("code"), "name": c.get("name"), "industry": c.get("industry"),
                     "close": c.get("close"), "lynch": c.get("lynch"),
                     "business_model": c.get("business_model"), "dcf": c.get("dcf"),
@@ -620,7 +729,7 @@ def handle_request():
             rep = run_crash_parameter_backtest(Store())
             fmt = str(args.get("format", "markdown")).strip()
             if fmt == "json":
-                print(json.dumps(rep, ensure_ascii=False))
+                print(_safe_json_dumps(rep, ensure_ascii=False))
             else:
                 print(format_backtest_markdown(rep))
 
@@ -637,7 +746,7 @@ def handle_request():
             rep = run_factor_lab(store)
             fmt = str(args.get("format") or "markdown").strip()
             if fmt == "json":
-                print(json.dumps(rep, ensure_ascii=False))
+                print(_safe_json_dumps(rep, ensure_ascii=False))
             else:
                 print(format_factor_lab_markdown(rep, horizon=horizon if horizon == "all" else horizon.upper()))
 
@@ -649,7 +758,7 @@ def handle_request():
                 sync_us_sec_customers,
             )
             do_sync = _parse_bool(args.get("sync"), False)
-            tickers_raw = (args.get("tickers") or "").strip()
+            tickers_raw = _safe_str(args.get("tickers"))
             tks = [x.strip().upper() for x in tickers_raw.split(",") if x.strip()] if tickers_raw else None
             fmt = str(args.get("format", "markdown")).strip()
             st = Store()
@@ -660,7 +769,7 @@ def handle_request():
             finally:
                 st.db.close()
             if fmt == "json":
-                print(json.dumps(snap, ensure_ascii=False))
+                print(_safe_json_dumps(snap, ensure_ascii=False))
             else:
                 print(format_us_supply_chain_markdown(snap))
 
@@ -670,14 +779,14 @@ def handle_request():
             action = str(args.get("action") or "verify").strip().lower()
             code = str(args.get("stock_code") or "").strip()
             if not _re.fullmatch(r"\d{4,6}", code):
-                print(json.dumps({"ok": False, "error": f"stock_code 格式錯誤，須為 4～6 碼台股代號：{code}"}, ensure_ascii=False))
+                print(_safe_json_dumps({"ok": False, "error": f"stock_code 格式錯誤，須為 4～6 碼台股代號：{code}"}, ensure_ascii=False))
                 return
             fmt = str(args.get("format", "markdown")).strip()
             analyzer = UAnalyzeTranscriptAnalyzer()
             if action in ("record", "extract_from_text"):
                 bq = str(args.get("base_quarter") or "").strip().upper()
                 if not _re.fullmatch(r"\d{4}Q[1-4]", bq):
-                    print(json.dumps({"ok": False, "error": f"base_quarter 格式須為 YYYYQ[1-4]：{bq}"}, ensure_ascii=False))
+                    print(_safe_json_dumps({"ok": False, "error": f"base_quarter 格式須為 YYYYQ[1-4]：{bq}"}, ensure_ascii=False))
                     return
                 if action == "record":
                     entry = analyzer.record_guidance_claim(
@@ -687,18 +796,18 @@ def handle_request():
                         inventory_stance=str(args.get("inventory_stance") or "normal").strip(),
                         summary=str(args.get("summary") or "").strip(),
                     )
-                    print(json.dumps({"ok": True, "recorded": entry}, ensure_ascii=False))
+                    print(_safe_json_dumps({"ok": True, "recorded": entry}, ensure_ascii=False))
                 else:
                     rec = analyzer.extract_claim_from_text(
                         code, bq,
                         str(args.get("custom_text") or ""),
                         save=_parse_bool(args.get("save"), False),
                     )
-                    print(json.dumps({"ok": True, "extracted": rec}, ensure_ascii=False))
+                    print(_safe_json_dumps({"ok": True, "extracted": rec}, ensure_ascii=False))
             else:
                 res = analyzer.verify_management_credibility(code)
                 if fmt == "json":
-                    print(json.dumps(res, ensure_ascii=False))
+                    print(_safe_json_dumps(res, ensure_ascii=False))
                 else:
                     print(analyzer.format_credibility_markdown(res))
 
@@ -713,7 +822,7 @@ def handle_request():
             from holdings.store import Store
             code = str(args.get("stock_code") or "").strip()
             if not _re.fullmatch(r"\d{4,6}", code):
-                print(json.dumps({"ok": False, "error": f"stock_code 格式錯誤，須為 4～6 碼台股代號：{code}"}, ensure_ascii=False))
+                print(_safe_json_dumps({"ok": False, "error": f"stock_code 格式錯誤，須為 4～6 碼台股代號：{code}"}, ensure_ascii=False))
                 return
             do_fetch = _parse_bool(args.get("fetch"), False)
             fmt = str(args.get("format", "markdown")).strip()
@@ -728,7 +837,7 @@ def handle_request():
                 if args.get("quarter") and any(args.get(k) is not None for k in ("inv_raw", "inv_wip", "inv_fg")):
                     q_lbl = str(args["quarter"]).strip().upper()
                     if not _re.fullmatch(r"\d{4}Q[1-4]", q_lbl):
-                        print(json.dumps({"ok": False, "error": f"quarter 格式須為 YYYYQ[1-4]：{q_lbl}"}, ensure_ascii=False))
+                        print(_safe_json_dumps({"ok": False, "error": f"quarter 格式須為 YYYYQ[1-4]：{q_lbl}"}, ensure_ascii=False))
                         return
                     save_inventory_breakdown(
                         st, code, q_lbl,
@@ -741,7 +850,7 @@ def handle_request():
             finally:
                 st.db.close()
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_deep_structure_markdown(res))
 
@@ -757,7 +866,7 @@ def handle_request():
             finally:
                 st.db.close()
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_radar_markdown(res))
 
@@ -768,7 +877,7 @@ def handle_request():
                 sync_governance_and_events,
             )
             from holdings.store import Store
-            code = (args.get("stock_code") or "").strip() or None
+            code = _safe_str(args.get("stock_code")) or None
             do_sync = _parse_bool(args.get("sync"), False)
             days_ahead = max(1, min(90, _parse_int(args.get("days_ahead"), 30)))
             min_pledge = float(args["min_pledge_pct"]) if args.get("min_pledge_pct") is not None else 40.0
@@ -784,7 +893,7 @@ def handle_request():
             finally:
                 st.db.close()
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(format_governance_markdown(res))
 
@@ -803,7 +912,7 @@ def handle_request():
             if v5_res.get("ok"):
                 v5_res["engine"] = "5.0_supply_chain_peers"
                 if fmt == "json":
-                    print(json.dumps(v5_res, ensure_ascii=False))
+                    print(_safe_json_dumps(v5_res, ensure_ascii=False))
                 else:
                     print(format_peer_pk_markdown(v5_res))
             else:
@@ -811,7 +920,7 @@ def handle_request():
                 analyzer = UAnalyzePeerAnalyzer()
                 res = analyzer.generate_peer_matrix(stock_code, max_peers=max_peers)
                 if fmt == "json":
-                    print(json.dumps(res, ensure_ascii=False))
+                    print(_safe_json_dumps(res, ensure_ascii=False))
                 else:
                     print(analyzer.format_markdown_report(res))
 
@@ -824,7 +933,7 @@ def handle_request():
             fmt = args.get("format", "markdown")
             res = analyzer.analyze_full_transcript(stock_code, transcript_id=tid, custom_text=txt)
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(analyzer.format_markdown_report(res))
 
@@ -832,12 +941,16 @@ def handle_request():
             from uanalyze_commodity_tracker import CommodityTracker
             tracker = CommodityTracker()
             comms_raw = args.get("commodities")
-            comm_list = [c.strip().upper() for c in comms_raw.split(",")] if comms_raw else None
-            refresh = bool(args.get("force_refresh", False))
+            if isinstance(comms_raw, list):
+                comm_list = [str(c).strip().upper() for c in comms_raw if str(c).strip()] or None
+            else:
+                comms_s = _safe_str(comms_raw)
+                comm_list = [c.strip().upper() for c in comms_s.split(",") if c.strip()] if comms_s else None
+            refresh = _parse_bool(args.get("force_refresh"), False)
             fmt = args.get("format", "markdown")
             res = tracker.get_all_commodity_trends(keys=comm_list, force_refresh=refresh)
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(tracker.format_trends_markdown(res))
 
@@ -862,7 +975,7 @@ def handle_request():
                 pass_through_rate=pass_rate
             )
             if fmt == "json":
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 print(model.format_sensitivity_markdown(res))
 
@@ -876,7 +989,7 @@ def handle_request():
             st = Store()
             if make_html:
                 out_p = render_standalone_chart_html(st, code, include_ua=include_ua)
-                print(json.dumps({"ok": True, "code": code, "html_path": str(out_p), "size_kb": round(out_p.stat().st_size / 1024, 1)}, ensure_ascii=False))
+                print(_safe_json_dumps({"ok": True, "code": code, "html_path": str(out_p), "size_kb": round(out_p.stat().st_size / 1024, 1)}, ensure_ascii=False))
             else:
                 pack = build_stock_chart_pack(st, code, include_ua=include_ua)
                 if fmt == "markdown":
@@ -890,7 +1003,7 @@ def handle_request():
                         f"- 年度 EPS：{list(pack['eps_bridge']['actual_years'].items())[-3:]}"
                     )
                 else:
-                    print(json.dumps(pack, ensure_ascii=False))
+                    print(_safe_json_dumps(pack, ensure_ascii=False))
 
         elif tool_name == "uanalyze_sim_backtest":
             from holdings.portfolio import PRIVATE
@@ -900,18 +1013,17 @@ def handle_request():
             out_p = None
             if args.get("html_out"):
                 dash_root = (PRIVATE / "dashboard").resolve()
-                raw_out = Path(str(args["html_out"]))
-                out_p = (raw_out if raw_out.is_absolute() else (dash_root / raw_out.name)).resolve()
+                s_out = str(args["html_out"]).strip()
+                if re.match(r"^[A-Za-z]:", s_out) or s_out.startswith("\\\\") or ".." in Path(s_out.replace("\\", "/")).parts:
+                    raise ValueError("html_out 僅允許輸出至 private/dashboard/ 目錄下之 .html 檔案")
+                raw_out = Path(s_out)
+                out_p = (raw_out if raw_out.is_absolute() else (dash_root / raw_out)).resolve()
                 if out_p.suffix.lower() != ".html" or not out_p.is_relative_to(dash_root):
                     raise ValueError("html_out 僅允許輸出至 private/dashboard/ 目錄下之 .html 檔案")
 
             pdf_p = None
             if args.get("pdf_out"):
-                rep_root = (PRIVATE / "reports").resolve()
-                raw_pdf = Path(str(args["pdf_out"]))
-                pdf_p = (raw_pdf if raw_pdf.is_absolute() else (rep_root / raw_pdf.name)).resolve()
-                if pdf_p.suffix.lower() != ".pdf" or not pdf_p.is_relative_to(rep_root):
-                    raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+                pdf_p = _resolve_safe_report_pdf(str(args["pdf_out"]), PRIVATE / "reports")
             pdf_mode = str(args.get("pdf_mode") or "telegram_2page").strip()
             if pdf_mode not in ("telegram_2page", "committee_full"):
                 pdf_mode = "telegram_2page"
@@ -938,8 +1050,7 @@ def handle_request():
                     from holdings.trial_ledger import default_ledger_path
                     res = run_backtest(st, args, trial_ledger=default_ledger_path())
                     if out_p is not None:
-                        out_p.parent.mkdir(parents=True, exist_ok=True)
-                        out_p.write_text(render_backtest_html(res), encoding="utf-8")
+                        _atomic_write_text(out_p, render_backtest_html(res))
                         res["html_saved_to"] = str(out_p)
                     if pdf_p is not None:
                         from holdings.pdf_export import render_backtest_report_pdf
@@ -947,7 +1058,7 @@ def handle_request():
                         res["pdf_saved_to"] = str(pdf_p)
             finally:
                 st.db.close()
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_event_study":
             from holdings.sim_engine import run_stock_event_study
@@ -958,7 +1069,7 @@ def handle_request():
                 res = run_stock_event_study(st, code)
             finally:
                 st.db.close()
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_consensus_radar":
             from holdings.history_backfill import compute_consensus_revision_radar
@@ -969,7 +1080,7 @@ def handle_request():
                 res = compute_consensus_revision_radar(st, top_n=top_n)
             finally:
                 st.db.close()
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_trade_review":
             from holdings.store import Store
@@ -992,15 +1103,19 @@ def handle_request():
                     n_candidates_pool=claim_arg.get("n_candidates_pool", 1000),
                     null_win_prob=claim_arg.get("null_win_prob", 0.5),
                 )
-                print(json.dumps(res, ensure_ascii=False))
+                print(_safe_json_dumps(res, ensure_ascii=False))
                 return
             csv_path = str(args.get("csv_path") or "").strip()
             csv_text = str(args.get("csv_text") or "").strip()
             p_csv = None
             if csv_path:
                 p_csv = Path(csv_path)
-                if p_csv.suffix.lower() != ".csv" or ".env" in p_csv.name.lower() or not p_csv.is_file():
+                if p_csv.is_symlink():
+                    raise ValueError("csv_path 不允許符號連結檔案")
+                p_res = p_csv.resolve()
+                if p_res.suffix.lower() != ".csv" or ".env" in p_res.name.lower() or not p_res.is_file():
                     raise ValueError("csv_path 僅允許讀取既有之 .csv 對帳單檔案")
+                p_csv = p_res
             st = Store(readonly=True)
             try:
                 if p_csv is not None:
@@ -1023,17 +1138,17 @@ def handle_request():
                     )
             finally:
                 st.db.close()
-            print(json.dumps(res, ensure_ascii=False))
+            print(_safe_json_dumps(res, ensure_ascii=False))
 
         else:
-            print(json.dumps({"error": f"Tool not implemented in bridge: {tool_name}"}))
+            print(_safe_json_dumps({"error": f"Tool not implemented in bridge: {tool_name}"}))
 
     except Exception as e:
         err_msg = {
             "error": str(e),
-            "traceback": traceback.format_exc()
+            "error_type": type(e).__name__,
         }
-        print(json.dumps(err_msg, ensure_ascii=False))
+        print(_safe_json_dumps(err_msg, ensure_ascii=False))
 
 if __name__ == "__main__":
     handle_request()

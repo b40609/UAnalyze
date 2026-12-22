@@ -18,6 +18,8 @@
 """
 from __future__ import annotations
 
+import math
+
 import argparse
 import datetime as dt
 import html as html_lib
@@ -539,7 +541,13 @@ def _build_kline_chip_chart(
     for p in raw:
         d = str(p.get("date") or "")[:10]
         c = p.get("adj_close")
-        if not d or d in seen_dates or c is None or float(c) <= 0:
+        if not d or d in seen_dates or c is None or isinstance(c, bool):
+            continue
+        try:
+            _cf = float(c)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(_cf) or _cf <= 0:
             continue
         seen_dates.add(d)
         if public_only:
@@ -554,9 +562,21 @@ def _build_kline_chip_chart(
                 "src": "market_quotes",
             })
             continue
-        o = p.get("adj_open") if (p.get("adj_open") is not None and float(p.get("adj_open")) > 0) else c
-        h = p.get("adj_high") if (p.get("adj_high") is not None and float(p.get("adj_high")) > 0) else c
-        lo = p.get("adj_low") if (p.get("adj_low") is not None and float(p.get("adj_low")) > 0) else c
+        def _pos_fin(val: Any) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                return None
+            return fv if (math.isfinite(fv) and fv > 0) else None
+
+        o = _pos_fin(p.get("adj_open"))
+        o = o if o is not None else _cf
+        h = _pos_fin(p.get("adj_high"))
+        h = h if h is not None else _cf
+        lo = _pos_fin(p.get("adj_low"))
+        lo = lo if lo is not None else _cf
         cf, of, hf, lf = float(c), float(o), float(h), float(lo)
         # 防呆確保 high >= max(o, c) 且 low <= min(o, c)
         hf = max(hf, of, cf)
@@ -1254,9 +1274,28 @@ drawAll();
         .replace("/*__KLINECHARTS_VENDOR__*/", klc_js)
         .replace("/*__CHART_PACK__*/null", pack_json)
     )
-    out_path.write_text(html, encoding="utf-8")
+    _atomic_write_text_v32(out_path, html)
     return out_path
 
+
+def _atomic_write_text_v32(path: Path, text: str) -> None:
+    import os as _os
+    import tempfile as _tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with _tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False) as tf:
+            tmp_name = tf.name
+            tf.write(text.encode("utf-8"))
+            tf.flush()
+            _os.fsync(tf.fileno())
+        _os.replace(tmp_name, path)
+    finally:
+        if tmp_name and _os.path.exists(tmp_name):
+            try:
+                _os.unlink(tmp_name)
+            except OSError:
+                pass
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="優分析同款 7 大離線互動圖表引擎（100% 公開資料＋選配法人共識虛線）")

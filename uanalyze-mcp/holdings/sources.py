@@ -13,6 +13,7 @@ import csv
 import datetime as dt
 import io
 import json
+import math
 import sys
 import zipfile
 from pathlib import Path
@@ -41,7 +42,8 @@ def num(s):
     if s in ("", "--", "---", "-", "X", "除權息", "除息", "除權"):
         return None
     try:
-        return float(s)
+        v = float(s)
+        return v if math.isfinite(v) else None
     except ValueError:
         return None
 
@@ -165,6 +167,8 @@ def parse_twse_per(raw: bytes, date: str, src: str) -> list[dict]:
 def _tpex_table(raw: bytes) -> dict | None:
     """回傳 TPEx 回應中第一個含資料列之 table（相容 2015～2017 三大法人將資料放於 tables[1] 之歷史結構）。"""
     j = _json(raw)
+    if not isinstance(j, dict):
+        return None
     for tab in j.get("tables") or []:
         if isinstance(tab, dict) and tab.get("data"):
             return tab
@@ -635,23 +639,46 @@ class MarketSource:
         if not meta.get("from_cache"):
             return None  # 這次就是剛從網路抓的，內容即現況
         fetched_at = str(meta.get("fetched_at") or "")
-        settled_after = (d + dt.timedelta(days=self.EMPTY_SETTLE_DAYS)).isoformat() + "T08:00:00"
-        if fetched_at and fetched_at >= settled_after:
-            return None  # 定案期之後確認過仍是空的：真的沒資料（假日、該檔當天沒交易）
+        settled_dt = dt.datetime.combine(d + dt.timedelta(days=self.EMPTY_SETTLE_DAYS), dt.time(8, 0, 0))
         if fetched_at:
             try:
-                age = (dt.datetime.now() - dt.datetime.fromisoformat(fetched_at)).total_seconds()
-            except ValueError:
-                age = None
-            if age is not None and 0 <= age < self.EMPTY_RECHECK_MIN_SECONDS:
-                return None
+                f_dt = dt.datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+                if f_dt.tzinfo is not None:
+                    f_dt = f_dt.astimezone().replace(tzinfo=None)
+            except (ValueError, TypeError):
+                f_dt = None
+            if f_dt is not None:
+                if f_dt >= settled_dt:
+                    return None  # 定案期之後確認過仍是空的：真的沒資料（假日、該檔當天沒交易）
+                age = (dt.datetime.now() - f_dt).total_seconds()
+                if 0 <= age < self.EMPTY_RECHECK_MIN_SECONDS:
+                    return None
         return self._get(url, d, force_refresh=True)
 
     @staticmethod
     def _tpex_date_matches(raw: bytes, iso: str) -> bool:
         """TPEx 對還沒出爐或非交易日的查詢會回「最近一個交易日」的整張表；用回應裡的日期核對。"""
-        t = _tpex_table(raw)
-        return not (t and t.get("date") and roc_to_iso(t["date"]) != iso)
+        try:
+            j = _json(raw)
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return False
+        if isinstance(j, list):
+            for r in j:
+                if isinstance(r, dict) and r.get("Date"):
+                    try:
+                        return _date_any(str(r["Date"])) == iso
+                    except ValueError:
+                        return True
+            return True
+        if not isinstance(j, dict):
+            return True
+        t = next((tab for tab in (j.get("tables") or []) if isinstance(tab, dict) and tab.get("data")), None)
+        if not (t and t.get("date")):
+            return True
+        try:
+            return _date_any(str(t["date"])) == iso
+        except ValueError:
+            return True
 
     def stock_month(self, code: str, market: str, month_first: dt.date) -> list[dict]:
         done = (month_first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) <= self.today

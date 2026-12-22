@@ -117,9 +117,9 @@ if sys.platform == "win32":
 
 def win_cred_write(key: str, secret: str) -> bool:
     """寫入專屬前綴 UAnalyze/secret/<key> 至 Windows Credential Manager（不印出值）。"""
+    target = _normalize_target(key)
     if not is_windows():
         return False
-    target = _normalize_target(key)
     raw = str(secret).encode("utf-16-le")
     buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
     cred = _CREDENTIALW()
@@ -182,9 +182,9 @@ def win_cred_delete(key: str) -> bool:
 
 def win_cred_write_pair(service: str, username: str, password: str) -> bool:
     """寫入 (username, password) 至 Windows Credential Manager（UAnalyze/secret/<service>），由系統 DPAPI 加密保護。"""
+    target = _normalize_target(service)
     if not is_windows():
         return False
-    target = _normalize_target(service)
     uname = str(username or "").strip()
     pwd = str(password or "")
     if not uname or any(ch in uname for ch in ("\r", "\n", "\x00")):

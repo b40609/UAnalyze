@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import json
@@ -16,17 +17,24 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
+def _is_finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
 def _safe_pct(val, default="-"):
-    if val is None or str(val).strip() in ("N/A", "無數據", "None", "-"):
+    if val is None or isinstance(val, bool) or str(val).strip() in ("N/A", "無數據", "None", "-"):
         return default
     try:
         n = float(val)
+        if not math.isfinite(n):
+            return default
         return f"{n:+.2f}%" if n > 0 else f"{n:.2f}%"
     except (ValueError, TypeError):
         return default
 
 def _safe_val(val, unit="", default="-"):
-    if val is None or str(val).strip() in ("N/A", "無數據", "None", "-"):
+    if val is None or isinstance(val, bool) or str(val).strip() in ("N/A", "無數據", "None", "-"):
+        return default
+    if isinstance(val, float) and not math.isfinite(val):
         return default
     return f"{val} {unit}".strip()
 
@@ -40,14 +48,16 @@ class UAnalyzePeerAnalyzer:
         提取輸入標的與所屬產業同儕池之橫斷面數據，產出全套比價矩陣、四象限分類與杜邦拆解
         """
         # 1. 取得同儕群體指標
-        peer_metrics = self.client.get_peer_group_metrics(stock_code, max_peers=max_peers, use_cache=use_cache)
-        peers_data = peer_metrics.get("peers_data", {})
-        medians = peer_metrics.get("peer_medians", {})
+        peer_metrics = self.client.get_peer_group_metrics(stock_code, max_peers=max_peers, use_cache=use_cache) or {}
+        peers_data = peer_metrics.get("peers_data") or {}
+        medians = peer_metrics.get("peer_medians") or {}
 
         # 2. 四象限分類分析 (毛利率 vs 存貨週轉率)
         # 門檻基準：優先以族群中位數為基準，若無中位數則採用行業基準 (毛利 35%, 週轉率 2.0 次)
-        gm_cutoff = medians.get("gross_margin_median") or 35.0
-        inv_turn_cutoff = medians.get("inv_turnover_median") or 2.0
+        raw_gm_med = medians.get("gross_margin_median")
+        raw_turn_med = medians.get("inv_turnover_median")
+        gm_cutoff = float(raw_gm_med) if _is_finite_num(raw_gm_med) else 35.0
+        inv_turn_cutoff = float(raw_turn_med) if _is_finite_num(raw_turn_med) else 2.0
 
         quadrant_analysis = {}
         quadrant_summary = {
@@ -61,19 +71,21 @@ class UAnalyzePeerAnalyzer:
             gm = info.get("latest_gross_margin")
             # 週轉率若無，則以 (365 / DOIH) 近似換算
             turnover = info.get("inventory_turnover_rate")
-            if turnover is None and info.get("inventory_turnover_days_doih"):
+            if not _is_finite_num(turnover):
+                turnover = None
                 doih = info.get("inventory_turnover_days_doih")
-                if doih and doih > 0:
+                if _is_finite_num(doih) and doih > 0:
                     turnover = round(365.0 / doih, 2)
 
             q_label = "資料不足"
             q_desc = ""
             q_code = "Q0"
 
-            if gm is not None and turnover is not None:
-                # 綜合相對中位數與絕對產業標準 (2.0 次) 評估
+            if _is_finite_num(gm) and _is_finite_num(turnover):
+                # 統一以 turn_thresh 劃分 Q1/Q2 與 Q3/Q4
+                turn_thresh = min(inv_turn_cutoff, 2.5)
                 is_high_gm = gm >= gm_cutoff
-                is_high_turn = turnover >= min(inv_turn_cutoff, 2.5)
+                is_high_turn = turnover >= turn_thresh
 
                 if is_high_gm and is_high_turn:
                     q_code = "Q1"
@@ -85,7 +97,7 @@ class UAnalyzePeerAnalyzer:
                     q_label = "第二象限：利基型資本財 (Niche Specialist)"
                     q_desc = "高毛利但低週轉！屬於客製化高階設備、材料或治具廠，因認列與組裝驗收期長導致庫存偏高，需緊盯合約負債保護傘。"
                     quadrant_summary["Q2_Niche_Specialists"].append(f"{code} {info.get('stock_name')}")
-                elif not is_high_gm and turnover >= 2.0:
+                elif not is_high_gm and is_high_turn:
                     q_code = "Q3"
                     q_label = "第三象限：薄利高效率 (Volume Runner)"
                     q_desc = "低毛利但高週轉！產品附加價值較零組件平淡，但依靠極速營運週轉、模組出貨量與組裝規模化佔據市場核心份額。"
@@ -118,16 +130,16 @@ class UAnalyzePeerAnalyzer:
 
             # 若無淨利率但有真實週轉率與乘數，推算淨利率
             implied_net_margin = None
-            if roe and asset_turnover and equity_multiplier and asset_turnover > 0 and equity_multiplier > 0:
+            if _is_finite_num(roe) and _is_finite_num(asset_turnover) and _is_finite_num(equity_multiplier) and asset_turnover > 0 and equity_multiplier > 0:
                 implied_net_margin = round(roe / (asset_turnover * equity_multiplier), 2)
 
             # 驅動力診斷
             drivers = []
-            if implied_net_margin and implied_net_margin >= 18:
+            if _is_finite_num(implied_net_margin) and implied_net_margin >= 18:
                 drivers.append("高附加價值型 (高淨利率驅動)")
-            if asset_turnover and asset_turnover >= 0.8:
+            if _is_finite_num(asset_turnover) and asset_turnover >= 0.8:
                 drivers.append("資產週轉高效型 (高營運週轉驅動)")
-            if equity_multiplier and equity_multiplier >= 2.5:
+            if _is_finite_num(equity_multiplier) and equity_multiplier >= 2.5:
                 drivers.append("高槓桿驅動型 (需留意負債風險)")
             
             if not drivers and (asset_turnover is None or equity_multiplier is None):
@@ -267,7 +279,7 @@ class UAnalyzePeerAnalyzer:
         cheat_tool_signal = "觀察中"
         if contract_qoq is not None and contract_qoq > 15:
             if latest_record.get("slope_1st_qoq_pct") is not None and latest_record["slope_1st_qoq_pct"] > 0:
-                cheat_tool_signal = "【作弊工具強烈觸發】合約負債季增大於15%且存貨備料加速，確認在手訂單爆滿，迎主升放量！"
+                cheat_tool_signal = "【多因子共振訊號】合約負債季增大於15%且存貨備料加速，在手訂單能見度高，營運放量觀察。"
             else:
                 cheat_tool_signal = "【預收款先行訊號】客戶訂金大幅到帳，但產線尚未全面啟動備料，為營收起跑前夕。"
         elif latest_record.get("slope_1st_qoq_pct") is not None and latest_record["slope_1st_qoq_pct"] < -5:
@@ -426,7 +438,7 @@ class UAnalyzePeerAnalyzer:
             md.append(f"| {q} | {tot} | {diff} | {s1} | {s2} | {st} |")
         
         md.append("\n---\n")
-        md.append("### 五、 投資決策結論與操作建議")
+        md.append("### 五、 研究結論與追蹤重點")
         t_data = peers.get(target, {})
         t_quad = q_matrix.get("details", {}).get(target, {})
         md.append(f"1. **象限戰略定調**：{target} {name} 坐落於 **{t_quad.get('quadrant_label', '未分類')}**。{t_quad.get('quadrant_desc', '')}")

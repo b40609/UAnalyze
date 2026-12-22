@@ -83,8 +83,20 @@ def price_metrics(prices: list[dict]) -> dict:
         p = px[i]
         m60 = round(sum(closes[i - 59:i + 1]) / 60, 2) if i >= 59 else None
         m240 = round(sum(closes[i - 239:i + 1]) / 240, 2) if i >= 239 else None
-        ohlc.append([p["date"], p.get("open") or p["close"], p.get("high") or p["close"], p.get("low") or p["close"],
-                     p["close"], m60, m240])
+        raw_c = p["close"]
+        adj_c = p.get("adj_close")
+        if adj_c is not None and raw_c and raw_c > 0:
+            ratio = adj_c / raw_c
+            o_v = p.get("adj_open") if p.get("adj_open") is not None else round((p.get("open") or raw_c) * ratio, 2)
+            h_v = p.get("adj_high") if p.get("adj_high") is not None else round((p.get("high") or raw_c) * ratio, 2)
+            l_v = p.get("adj_low") if p.get("adj_low") is not None else round((p.get("low") or raw_c) * ratio, 2)
+            c_v = round(adj_c, 2)
+        else:
+            o_v = p.get("open") or raw_c
+            h_v = p.get("high") or raw_c
+            l_v = p.get("low") or raw_c
+            c_v = raw_c
+        ohlc.append([p["date"], o_v, h_v, l_v, c_v, m60, m240])
     out["ohlc"] = ohlc
     return out
 
@@ -132,8 +144,16 @@ def chip_metrics(insti: list[dict], margin: list[dict], sbl: list[dict], per: li
         last = tdcc[-1]
         out["big400"] = _v(last["big400_pct"], last["date"], last["src"], "集保 400 張以上持股比例（%）")
         if len(tdcc) >= 2:
-            out["big400_wchg"] = _v(round(last["big400_pct"] - tdcc[-2]["big400_pct"], 2), last["date"], last["src"])
-            out["big1000_wchg"] = _v(round(last["big1000_pct"] - tdcc[-2]["big1000_pct"], 2), last["date"], last["src"])
+            b400_cur, b400_prev = last.get("big400_pct"), tdcc[-2].get("big400_pct")
+            b1000_cur, b1000_prev = last.get("big1000_pct"), tdcc[-2].get("big1000_pct")
+            out["big400_wchg"] = _v(
+                round(b400_cur - b400_prev, 2) if (b400_cur is not None and b400_prev is not None) else None,
+                last["date"], last["src"],
+            )
+            out["big1000_wchg"] = _v(
+                round(b1000_cur - b1000_prev, 2) if (b1000_cur is not None and b1000_prev is not None) else None,
+                last["date"], last["src"],
+            )
     return out
 
 
@@ -164,7 +184,7 @@ def ua_metrics(ua: dict | None, prev: dict | None, close: float | None, today: d
         changes = []
         for k in ("2026f", "2027f"):
             a, b = (prev.get("eps") or {}).get(k), eps.get(k)
-            if a and b and a != b:
+            if a is not None and b is not None and a != b:
                 changes.append({"year": k, "from": a, "to": b, "pct": round((b / a - 1) * 100, 1) if a > 0 else None})
         out["ua_revisions"] = changes
         out["ua_prev_read"] = prev.get("_asof")

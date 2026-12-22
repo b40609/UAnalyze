@@ -637,6 +637,8 @@ def _compute_revenue_series_metrics(rev_rows: list[dict[str, Any]]) -> dict[str,
 def _compute_single_fin_metrics(
     fm_rows: list[dict[str, Any]],
     fin_rows: list[dict[str, Any]],
+    *,
+    is_financial_model: bool = False,
 ) -> dict[str, Any]:
     """由單股之 fin_market（舊→新）與選用精細 fin（舊→新）計算全套基本面與會計品質指標。"""
     out: dict[str, Any] = {}
@@ -748,22 +750,34 @@ def _compute_single_fin_metrics(
 
         # 本業獲利純度與業外灌水排雷（嚴格覆蓋負稅前、本業虧損與高現金生息好公司區辨）
         core_purity = None
+        core_purity_raw = None
         non_op_share = None
         non_op_trap = False
+        op_loss_flag = False
+        non_op_loss_flag = False
+        non_op_inflated_flag = False
+        non_op_trap_reason = None
         non_op_benign_note = None
         if sector_type == "general":
             if ttm_op_inc is not None and ttm_op_inc <= 0:
-                core_purity = round(ttm_op_inc / abs(ttm_pretax) * 100.0, 1) if (ttm_pretax and ttm_pretax != 0) else 0.0
+                core_purity_raw = round(ttm_op_inc / abs(ttm_pretax) * 100.0, 1) if (ttm_pretax and ttm_pretax != 0) else 0.0
+                core_purity = core_purity_raw
                 if ttm_non_op is not None and ttm_pretax and ttm_pretax > 0:
                     non_op_share = round(ttm_non_op / ttm_pretax * 100.0, 1)
                 non_op_trap = True
+                op_loss_flag = True
+                non_op_trap_reason = "op_loss"
             elif ttm_pretax is not None and ttm_pretax <= 0:
+                core_purity_raw = 0.0
                 core_purity = 0.0
                 if ttm_non_op is not None and ttm_pretax != 0:
                     non_op_share = round(ttm_non_op / abs(ttm_pretax) * 100.0, 1)
                 non_op_trap = True
+                non_op_loss_flag = True
+                non_op_trap_reason = "non_op_loss"
             elif ttm_pretax is not None and ttm_pretax > 0 and ttm_op_inc is not None:
-                core_purity = round(ttm_op_inc / ttm_pretax * 100.0, 1)
+                core_purity_raw = round(ttm_op_inc / ttm_pretax * 100.0, 1)
+                core_purity = min(100.0, max(0.0, core_purity_raw))
                 if ttm_non_op is not None:
                     non_op_share = round(ttm_non_op / ttm_pretax * 100.0, 1)
                 q_nop_ok = True
@@ -780,64 +794,71 @@ def _compute_single_fin_metrics(
                     non_op_benign_note = "高營益低負債常態利息／匯兌收益"
                 else:
                     non_op_trap = bool(non_op_share is not None and non_op_share > 20.0)
+                    if non_op_trap:
+                        non_op_inflated_flag = True
+                        non_op_trap_reason = "non_op_inflated"
 
-        # Piotroski F-Score（公開彙總 7 項核心 ＋ 若 fin 表有 OCF 則升級 9 項）
+        # Piotroski F-Score（嚴格限縮於一般產業 sector_type == "general"，避免證券／金融／保險誤用製造業流動比率與毛利率評分）
         f_items: dict[str, bool | None] = {}
-        # 1. ROA > 0
-        f_items["roa_pos"] = (roa_ttm > 0) if roa_ttm is not None else None
-        # 2. ΔROA > 0（去年同期 4 季嚴格連續存在則比 TTM ROA；否則比單季 ROA）
-        prev4 = _consecutive_4_rows(by_q, last["date"], offset=-4)
-        if prev4:
-            prev_ni4 = _sum4(prev4, "net_parent_q")
-            prev_roa = _safe_pct(prev_ni4, ta_yago) if (prev_ni4 is not None and ta_yago and ta_yago > 0) else None
-            f_items["roa_up"] = (roa_ttm > prev_roa) if (roa_ttm is not None and prev_roa is not None) else None
-        elif yago and last.get("net_parent_q") is not None and yago.get("net_parent_q") is not None and ta_now and ta_yago:
-            r1 = last["net_parent_q"] / ta_now
-            r0 = yago["net_parent_q"] / ta_yago
-            f_items["roa_up"] = r1 > r0
-        else:
-            f_items["roa_up"] = None
-        # 3. 長期負債比未惡化
-        if lt_debt_ratio is not None and lt_debt_ratio_yago is not None:
-            f_items["leverage_down"] = lt_debt_ratio <= lt_debt_ratio_yago + 0.01
-        else:
-            f_items["leverage_down"] = None
-        # 4. 流動比率改善
-        if current_ratio is not None and current_ratio_yago is not None:
-            f_items["liquidity_up"] = current_ratio > current_ratio_yago
-        else:
-            f_items["liquidity_up"] = None
-        # 5. 無股本顯著稀釋（<= +1%）
-        sc_now, sc_yago = last.get("share_capital"), (yago.get("share_capital") if yago else None)
-        if sc_now is not None and sc_yago is not None and sc_yago > 0:
-            f_items["no_dilution"] = sc_now <= sc_yago * 1.01
-        else:
-            f_items["no_dilution"] = None
-        # 6. 毛利率 YoY 改善
-        f_items["gm_up"] = (gm_yoy_pp > 0) if gm_yoy_pp is not None else None
-        # 7. 總資產週轉率改善
-        if prev4:
-            prev_rev4 = _sum4(prev4, "revenue_q")
-            prev_at = _safe_ratio(prev_rev4, ta_yago, 4) if (prev_rev4 is not None and ta_yago) else None
-            cur_at = _safe_ratio(ttm_rev, ta_now, 4) if (ttm_rev is not None and ta_now) else None
-            f_items["turnover_up"] = (cur_at > prev_at) if (cur_at is not None and prev_at is not None) else None
-        elif yago and last.get("revenue_q") is not None and yago.get("revenue_q") is not None and ta_now and ta_yago:
-            f_items["turnover_up"] = (last["revenue_q"] / ta_now) > (yago["revenue_q"] / ta_yago)
-        else:
-            f_items["turnover_up"] = None
-
-        # 8 & 9. 若本機 fin 表已有該股最新 OCF，自動納入完整 9 項 Piotroski F-Score
         ocf_ttm = None
-        if fin_rows:
-            last_fin = fin_rows[-1]
-            if last_fin.get("ocf_ttm") is not None:
-                ocf_ttm = last_fin["ocf_ttm"]
-                f_items["ocf_pos"] = ocf_ttm > 0
-                f_items["accrual_ok"] = (ocf_ttm > ttm_net_parent) if ttm_net_parent is not None else None
+        f_score = None
+        f_score_max = None
+        if sector_type == "general" and not is_financial_model:
+            # 1. ROA > 0
+            f_items["roa_pos"] = (roa_ttm > 0) if roa_ttm is not None else None
+            # 2. ΔROA > 0（去年同期 4 季嚴格連續存在則比 TTM ROA；否則比單季 ROA）
+            prev4 = _consecutive_4_rows(by_q, last["date"], offset=-4)
+            if prev4:
+                prev_ni4 = _sum4(prev4, "net_parent_q")
+                prev_roa = _safe_pct(prev_ni4, ta_yago) if (prev_ni4 is not None and ta_yago and ta_yago > 0) else None
+                f_items["roa_up"] = (roa_ttm > prev_roa) if (roa_ttm is not None and prev_roa is not None) else None
+            elif yago and last.get("net_parent_q") is not None and yago.get("net_parent_q") is not None and ta_now and ta_yago:
+                r1 = last["net_parent_q"] / ta_now
+                r0 = yago["net_parent_q"] / ta_yago
+                f_items["roa_up"] = r1 > r0
+            else:
+                f_items["roa_up"] = None
+            # 3. 長期負債比未惡化
+            if lt_debt_ratio is not None and lt_debt_ratio_yago is not None:
+                f_items["leverage_down"] = lt_debt_ratio <= lt_debt_ratio_yago + 0.01
+            else:
+                f_items["leverage_down"] = None
+            # 4. 流動比率改善
+            if current_ratio is not None and current_ratio_yago is not None:
+                f_items["liquidity_up"] = current_ratio > current_ratio_yago
+            else:
+                f_items["liquidity_up"] = None
+            # 5. 無股本顯著稀釋（<= +1%）
+            sc_now, sc_yago = last.get("share_capital"), (yago.get("share_capital") if yago else None)
+            if sc_now is not None and sc_yago is not None and sc_yago > 0:
+                f_items["no_dilution"] = sc_now <= sc_yago * 1.01
+            else:
+                f_items["no_dilution"] = None
+            # 6. 毛利率 YoY 改善
+            f_items["gm_up"] = (gm_yoy_pp > 0) if gm_yoy_pp is not None else None
+            # 7. 總資產週轉率改善
+            if prev4:
+                prev_rev4 = _sum4(prev4, "revenue_q")
+                prev_at = _safe_ratio(prev_rev4, ta_yago, 4) if (prev_rev4 is not None and ta_yago) else None
+                cur_at = _safe_ratio(ttm_rev, ta_now, 4) if (ttm_rev is not None and ta_now) else None
+                f_items["turnover_up"] = (cur_at > prev_at) if (cur_at is not None and prev_at is not None) else None
+            elif yago and last.get("revenue_q") is not None and yago.get("revenue_q") is not None and ta_now and ta_yago:
+                f_items["turnover_up"] = (last["revenue_q"] / ta_now) > (yago["revenue_q"] / ta_yago)
+            else:
+                f_items["turnover_up"] = None
 
-        valid_f = [v for v in f_items.values() if v is not None]
-        f_score = sum(1 for v in valid_f if v) if len(valid_f) >= 5 else None
-        f_score_max = len(valid_f) if len(valid_f) >= 5 else None
+            # 8 & 9. 若本機 fin 表已有該股最新同季 OCF，自動納入完整 9 項 Piotroski F-Score
+            if fin_rows:
+                last_fin = fin_rows[-1]
+                fin_d = last_fin.get("date")
+                if last_fin.get("ocf_ttm") is not None and (not fin_d or fin_d == last["date"]):
+                    ocf_ttm = last_fin["ocf_ttm"]
+                    f_items["ocf_pos"] = ocf_ttm > 0
+                    f_items["accrual_ok"] = (ocf_ttm > ttm_net_parent) if ttm_net_parent is not None else None
+
+            valid_f = [v for v in f_items.values() if v is not None]
+            f_score = sum(1 for v in valid_f if v) if len(valid_f) >= 5 else None
+            f_score_max = len(valid_f) if len(valid_f) >= 5 else None
 
         out.update({
             "gross_margin_q": gm_q,
@@ -879,8 +900,13 @@ def _compute_single_fin_metrics(
             "equity_multiplier": equity_multiplier,
             "roic_approx_pct": roic_approx,
             "core_purity_pct": core_purity,
+            "core_purity_raw_pct": core_purity_raw,
             "non_op_share_pct": non_op_share,
             "non_op_trap": non_op_trap,
+            "op_loss_flag": op_loss_flag,
+            "non_op_loss_flag": non_op_loss_flag,
+            "non_op_inflated_flag": non_op_inflated_flag,
+            "non_op_trap_reason": non_op_trap_reason,
             "non_op_benign_note": non_op_benign_note,
             "current_ratio": current_ratio,
             "debt_ratio_pct": debt_ratio,
@@ -1245,7 +1271,7 @@ def _compute_public_market_fundamentals(store: Store) -> tuple[list[dict[str, An
         ind = ind_by_code.get(c) or "未分類"
         bm = classify_business_model(c, ind)
         rv_m = _compute_revenue_series_metrics(rev_by_code.get(c) or [])
-        fn_m = _compute_single_fin_metrics(fm_by_code.get(c) or [], fin_by_code.get(c) or [])
+        fn_m = _compute_single_fin_metrics(fm_by_code.get(c) or [], fin_by_code.get(c) or [], is_financial_model=(bm.get("id") == "financial_capital"))
 
         # 若無交易所 PE 但有收盤價與正 TTM EPS，註記推算 PE（僅做輔助，主欄位仍採交易所 pe）
         pe_val = round(pm["pe"], 1) if pm.get("pe") is not None else None
@@ -1257,7 +1283,8 @@ def _compute_public_market_fundamentals(store: Store) -> tuple[list[dict[str, An
         eps_for_dcf = fn_m.get("ttm_eps")
         if (eps_for_dcf is None or eps_for_dcf <= 0) and px_now.get(c) and pe_val and pe_val > 0:
             eps_for_dcf = round(px_now[c] / pe_val, 4)
-        if px_now.get(c) and eps_for_dcf and eps_for_dcf > 0:
+        is_financial = fn_m.get("sector_type") in ("fh", "bank", "ins", "sec") or bm.get("id") == "financial_capital"
+        if (not is_financial) and px_now.get(c) and eps_for_dcf and eps_for_dcf > 0:
             from .ontology import _implied_growth_for_r
             g2_def = 0.05 if bm["id"] in ("moat_heavy_capex", "spec_upgrade_mfg", "custom_equipment", "asset_light_design_retail") else 0.02
             implied_g_val = _implied_growth_for_r(px_now[c], eps_for_dcf, g2_def, 0.10, 0.02)
@@ -1323,9 +1350,9 @@ def compute_stock_fundamental_profile(store: Store, code: str) -> dict[str, Any]
     per_rows = store.series("per", code, 1)
 
     rv_m = _compute_revenue_series_metrics(rev_rows)
-    fn_m = _compute_single_fin_metrics(fm_rows, fin_rows)
     ind = next((r["industry"] for r in reversed(rev_rows) if r.get("industry")), "未分類")
     bm = classify_business_model(code, ind)
+    fn_m = _compute_single_fin_metrics(fm_rows, fin_rows, is_financial_model=(bm.get("id") == "financial_capital"))
 
     quarterly_trend = []
     for r in fm_rows[-8:]:
@@ -1800,10 +1827,12 @@ def format_stock_profile_markdown(prof: dict[str, Any]) -> str:
         f"- **最新季報**（{fm.get('fin_quarter', '尚未同步')}，庫內 {fm.get('fin_quarters_count', 0)} 季）：TTM EPS **{na(fm.get('ttm_eps'), ' 元')}** ｜ "
         f"TTM ROE **{na(fm.get('roe_ttm_pct'), '%')}** ｜ ROIC 近似 **{na(fm.get('roic_approx_pct'), '%')}** ｜ ROA {na(fm.get('roa_ttm_pct'), '%')}",
         f"- **杜邦三因子**：TTM 淨利率 {na(fm.get('net_margin_ttm'), '%')} × 總資產週轉率 {na(fm.get('asset_turnover'), ' 次')} × 權益乘數 {na(fm.get('equity_multiplier'), ' 倍')}",
-        f"- **會計品質與排雷**：本業獲利純度 **{na(fm.get('core_purity_pct'), '%')}**（業外佔稅前 {na(fm.get('non_op_share_pct'), '%')}{'｜【業外偏高警戒】' if fm.get('non_op_trap') else ''}） ｜ "
-        f"流動比率 {na(fm.get('current_ratio'), ' 倍')} ｜ 負債比率 {na(fm.get('debt_ratio_pct'), '%')} ｜ "
-        f"Piotroski F-Score **{fm.get('f_score')}/{fm.get('f_score_max')}**" if fm.get("f_score") is not None else
-        f"- **會計品質與排雷**：本業獲利純度 **{na(fm.get('core_purity_pct'), '%')}** ｜ 流動比率 {na(fm.get('current_ratio'), ' 倍')} ｜ 負債比率 {na(fm.get('debt_ratio_pct'), '%')}",
+        (
+            f"- **會計品質與排雷**：本業獲利純度 **{na(fm.get('core_purity_pct'), '%')}**"
+            f"（業外佔稅前 {na(fm.get('non_op_share_pct'), '%')}{'｜【業外偏高警戒】' if fm.get('non_op_trap') else ''}） ｜ "
+            f"流動比率 {na(fm.get('current_ratio'), ' 倍')} ｜ 負債比率 {na(fm.get('debt_ratio_pct'), '%')}"
+            + (f" ｜ Piotroski F-Score **{fm.get('f_score')}/{fm.get('f_score_max')}**" if fm.get("f_score") is not None else "")
+        ),
         f"- **營業費用飛輪**：單季營收年增 {na(fm.get('rev_q_yoy_pct'), '%')} ｜ 營業利益年增 {na(fm.get('op_inc_q_yoy_pct'), '%')} ｜ "
         f"費用率稀釋 {na(fm.get('opex_dilution_pp'), ' 點')} ｜ 營運槓桿 DOL {na(fm.get('dol'), ' 倍')}",
         f"- **月營收動能**（{rv.get('rev_month', '—')}，庫內 {rv.get('rev_months_count', 0)} 個月）：單月年增 {na(rv.get('yoy'), '%')} ｜ 累計年增 {na(rv.get('cum_yoy'), '%')} ｜ "

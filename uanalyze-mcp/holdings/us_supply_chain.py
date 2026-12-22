@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
@@ -241,6 +242,8 @@ def _derive_standalone_quarters(facts: list[dict[str, Any]]) -> dict[str, dict[s
         for cand in all_by_start:
             if cand["end"] >= ed or cand["days"] >= cur["days"]:
                 continue
+            if cand.get("tag") != cur.get("tag"):
+                continue
             p_st = _parse_iso(cand["start"])
             p_ed = _parse_iso(cand["end"])
             if not p_st or not p_ed:
@@ -373,7 +376,7 @@ def parse_sec_companyfacts(raw: bytes, ticker: str, src: str, *, keep_quarters: 
         inv_ratio = round(inv_m / rev_m, 3) if (inv_m is not None and rev_m and rev_m > 0) else None
         primary = r_rec or c_rec
         fiscal_lbl = _fiscal_quarter_from_end(ed, fy_end_m)
-        filed = max(x["filed"] for x in (r_rec, c_rec, g_rec, i_rec) if x and x.get("filed"))
+        filed = max((x["filed"] for x in (r_rec, c_rec, g_rec, i_rec) if x and x.get("filed")), default="")
 
         rows.append({
             "ticker": tk_u,
@@ -411,7 +414,7 @@ def _safe_float(v: Any) -> float | None:
         return None
     try:
         fv = float(v)
-        return fv if fv == fv else None  # NaN 守門
+        return fv if math.isfinite(fv) else None  # NaN / Inf 守門
     except (TypeError, ValueError):
         return None
 
@@ -676,6 +679,8 @@ def sync_us_sec_customers(
         except Exception as e:
             errors.append(f"{tk}: {e}")
             log(f"[SEC EDGAR] {tk} 同步失敗：{e}")
+            if "403" in str(e):
+                log('[SEC EDGAR] 提示：SEC Fair Access 要求含聯絡 Email 的 User-Agent，請設定環境變數 UANALYZE_SEC_CONTACT="YourApp/1.0 (you@example.com)" 或改加 --use-edgartools。')
 
     seg_res: dict[str, Any] = {"enabled": False, "synced": {}, "total_rows": 0, "errors": []}
     if include_segments and (not custom_http) and targets:

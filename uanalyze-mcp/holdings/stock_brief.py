@@ -70,6 +70,10 @@ def normalize_bars(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     for r in rows or []:
         d = str(r.get("date") or "")[:10]
+        try:
+            dt.date.fromisoformat(d)
+        except ValueError:
+            continue
         c = _f(r.get("adj_close", r.get("close")))
         if not d or d in seen or c is None or c <= 0:
             continue
