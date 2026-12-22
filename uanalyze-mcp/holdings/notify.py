@@ -653,5 +653,108 @@ def main(argv=None) -> int:
     return 1 if (compliance_blocked or not ok) else 0
 
 
+def compute_monthly_revenue_run_rate(
+    store: Any,
+    codes: list[str],
+    *,
+    beat_threshold_pct: float = 20.0,
+    miss_threshold_pct: float = -15.0,
+    gm_drop_warn_pp: float = -1.5,
+) -> list[dict[str, Any]]:
+    """以最新單季已公布月營收對比去年同期，並強制交叉檢核最近兩季毛利率變化，防止「量增毛利崩」假利多。"""
+    results: list[dict[str, Any]] = []
+    names = store.names() if hasattr(store, "names") else {}
+    for raw_c in codes:
+        c = str(raw_c).strip()
+        if not c:
+            continue
+        rows = store.db.execute(
+            "SELECT date, revenue, yoy FROM revenue WHERE code=? AND revenue IS NOT NULL ORDER BY date DESC LIMIT 24",
+            (c,),
+        ).fetchall()
+        if not rows:
+            continue
+        rev_map = {str(d): float(r) for d, r, _ in rows}
+        yoy_map = {str(d): (float(y) if y is not None else None) for d, _, y in rows}
+        latest_ym = str(rows[0][0])
+        m_ym = re.fullmatch(r"(\d{4})-(\d{2})", latest_ym)
+        if not m_ym:
+            continue
+        yr, mo = int(m_ym.group(1)), int(m_ym.group(2))
+        q_idx = (mo - 1) // 3 + 1
+        q_start_mo = (q_idx - 1) * 3 + 1
+        cur_months = [f"{yr:04d}-{m:02d}" for m in range(q_start_mo, mo + 1)]
+        prv_months = [f"{yr - 1:04d}-{m:02d}" for m in range(q_start_mo, mo + 1)]
+        if not all(k in rev_map for k in cur_months):
+            continue
+        qtd_cur = sum(rev_map[k] for k in cur_months)
+        qtd_prv = 0.0
+        ok_prv = True
+        for ck, pk in zip(cur_months, prv_months):
+            if pk in rev_map:
+                qtd_prv += rev_map[pk]
+            else:
+                yv = yoy_map.get(ck)
+                if yv is not None and (1.0 + yv / 100.0) > 0:
+                    qtd_prv += rev_map[ck] / (1.0 + yv / 100.0)
+                else:
+                    ok_prv = False
+                    break
+        if not ok_prv or qtd_prv <= 0:
+            continue
+        rr_yoy = round((qtd_cur - qtd_prv) / qtd_prv * 100.0, 2)
+
+        # 交叉檢核最近兩季毛利率變化（防「營收暴衝、毛利崩跌」陷阱）
+        gm_rows = store.db.execute(
+            "SELECT date, revenue_q, gross_q FROM fin_market WHERE code=? AND revenue_q > 0 AND gross_q IS NOT NULL ORDER BY date DESC LIMIT 2",
+            (c,),
+        ).fetchall()
+        gm_now: float | None = None
+        gm_qoq_pp: float | None = None
+        gm_quarter: str | None = None
+        if gm_rows:
+            gm_quarter = str(gm_rows[0][0])
+            gm_now = round(float(gm_rows[0][2]) / float(gm_rows[0][1]) * 100.0, 2)
+            if len(gm_rows) >= 2:
+                gm_prev = float(gm_rows[1][2]) / float(gm_rows[1][1]) * 100.0
+                gm_qoq_pp = round(gm_now - gm_prev, 2)
+
+        margin_warning = bool(gm_qoq_pp is not None and gm_qoq_pp <= gm_drop_warn_pp)
+        if rr_yoy >= beat_threshold_pct and margin_warning:
+            sig = "rev_up_margin_warn"
+            tag = f"營收高增但毛利承壓警示（{gm_quarter} 毛利季減 {gm_qoq_pp:+.1f}pp，防量增價跌）"
+        elif rr_yoy >= beat_threshold_pct:
+            sig = "rev_momentum_strong"
+            tag = "營收高增速動能（仍須對照市場既有共識與毛利兌現）"
+        elif rr_yoy <= miss_threshold_pct:
+            sig = "rev_momentum_weak"
+            tag = "營收動能落後警戒"
+        else:
+            sig = "in_line"
+            tag = "符合常態"
+
+        nm = (names.get(c) or {}).get("name") or c
+        q_label = f"{yr}Q{q_idx}（前 {len(cur_months)} 月累計，截至 {latest_ym}）"
+        gm_note = f"｜{gm_quarter} 毛利 {gm_now:.1f}%（QoQ {gm_qoq_pp:+.1f}pp）" if (gm_now is not None and gm_qoq_pp is not None) else ""
+        results.append({
+            "code": c,
+            "name": nm,
+            "quarter": f"{yr}Q{q_idx}",
+            "months_covered": len(cur_months),
+            "latest_month": latest_ym,
+            "qtd_revenue": round(qtd_cur, 1),
+            "prev_qtd_revenue": round(qtd_prv, 1),
+            "run_rate_yoy_pct": rr_yoy,
+            "gm_latest_pct": gm_now,
+            "gm_qoq_pp": gm_qoq_pp,
+            "margin_warning": margin_warning,
+            "signal": sig,
+            "label": tag,
+            "summary": f"{nm}({c}) {q_label} 營收年增 {rr_yoy:+.1f}%{gm_note} → {tag}",
+        })
+    results.sort(key=lambda x: -abs(float(x["run_rate_yoy_pct"])))
+    return results
+
+
 if __name__ == "__main__":
     sys.exit(main())
