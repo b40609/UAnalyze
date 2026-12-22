@@ -112,20 +112,18 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 pass
 
 
-def _resolve_safe_report_pdf(raw_pdf_out: str, rep_root: Path) -> Path:
-    """嚴格驗證 pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔（跨平台攔截 Windows 磁碟機路徑與目錄跳脫）。""" 
-    s = str(raw_pdf_out or "").strip()
-    if re.match(r"^[A-Za-z]:", s) or s.startswith("\\\\") or ".." in Path(s.replace("\\", "/")).parts:
-        raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+def _resolve_safe_output(raw: str, root: Path, arg_name: str, suffix: str) -> Path:
+    """pdf_out／html_out 只能寫進 root。相對路徑只取檔名（避免 private/... 前綴疊兩層），絕對路徑須落在 root 內。"""
+    msg = f"{arg_name} 僅允許輸出至 private/{root.name}/ 目錄下之 {suffix} 檔案"
+    s = str(raw or "").strip().replace("\\", "/")
     cand = Path(s)
-    if cand.is_absolute():
-        resolved = cand.resolve()
-    elif len(cand.parts) > 1:
-        resolved = (rep_root / cand).resolve()
-    else:
-        resolved = (rep_root / cand.name).resolve()
-    if resolved.suffix.lower() != ".pdf" or not resolved.is_relative_to(rep_root.resolve()):
-        raise ValueError("pdf_out 僅允許輸出至 private/reports/ 目錄下之 .pdf 檔案")
+    # UNC 在 resolve() 前就擋（避免碰網路）；非 Windows 上的磁碟機路徑不是絕對路徑，也要擋
+    if s.startswith("//") or ".." in cand.parts or (re.match(r"^[A-Za-z]:", s) and not cand.is_absolute()):
+        raise ValueError(msg)
+    root = root.resolve()
+    resolved = (cand if cand.is_absolute() else root / cand.name).resolve()
+    if resolved.suffix.lower() != suffix or not resolved.is_relative_to(root):
+        raise ValueError(msg)
     return resolved
 
 
@@ -484,7 +482,7 @@ def handle_request():
             pdf_p = None
             raw_pdf_out = str(args.get("pdf_out") or "").strip()
             if raw_pdf_out:
-                pdf_p = _resolve_safe_report_pdf(raw_pdf_out, REPORTS_ROOT)
+                pdf_p = _resolve_safe_output(raw_pdf_out, REPORTS_ROOT, "pdf_out", ".pdf")
             if mode == "portfolio":
                 raw_csv_path = str(args.get("csv_path") or "").strip()
                 csv_p = None
@@ -1012,18 +1010,11 @@ def handle_request():
 
             out_p = None
             if args.get("html_out"):
-                dash_root = (PRIVATE / "dashboard").resolve()
-                s_out = str(args["html_out"]).strip()
-                if re.match(r"^[A-Za-z]:", s_out) or s_out.startswith("\\\\") or ".." in Path(s_out.replace("\\", "/")).parts:
-                    raise ValueError("html_out 僅允許輸出至 private/dashboard/ 目錄下之 .html 檔案")
-                raw_out = Path(s_out)
-                out_p = (raw_out if raw_out.is_absolute() else (dash_root / raw_out)).resolve()
-                if out_p.suffix.lower() != ".html" or not out_p.is_relative_to(dash_root):
-                    raise ValueError("html_out 僅允許輸出至 private/dashboard/ 目錄下之 .html 檔案")
+                out_p = _resolve_safe_output(args["html_out"], PRIVATE / "dashboard", "html_out", ".html")
 
             pdf_p = None
             if args.get("pdf_out"):
-                pdf_p = _resolve_safe_report_pdf(str(args["pdf_out"]), PRIVATE / "reports")
+                pdf_p = _resolve_safe_output(args["pdf_out"], PRIVATE / "reports", "pdf_out", ".pdf")
             pdf_mode = str(args.get("pdf_mode") or "telegram_2page").strip()
             if pdf_mode not in ("telegram_2page", "committee_full"):
                 pdf_mode = "telegram_2page"
