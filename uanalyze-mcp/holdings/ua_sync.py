@@ -19,6 +19,8 @@
 """
 from __future__ import annotations
 
+import tempfile
+
 import argparse
 import csv
 import datetime as dt
@@ -147,9 +149,26 @@ def load_state() -> dict:
         return {}
 
 
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
+        ) as tf:
+            tmp_path = Path(tf.name)
+            json.dump(data, tf, ensure_ascii=False, indent=1)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def save_state(st: dict):
-    STATE_F.parent.mkdir(parents=True, exist_ok=True)
-    STATE_F.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+    _atomic_write_json(STATE_F, st)
 
 
 def log_access(url: str, purpose: str):
@@ -1020,8 +1039,7 @@ def merge_snapshot(path: Path, asof: str, stocks: dict[str, dict]) -> dict:
         if old.get("note") and not v.get("note"):
             keep["note"] = old["note"]
         j["stocks"][code] = {**v, **keep}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(j, ensure_ascii=False, indent=1), encoding="utf-8")
+    _atomic_write_json(path, j)
     # 僅在真正寫入正式 _REAL_UA_DIR（非測試 mock 暫存路徑）且正式 market.db 已存在時，自動追加單股共識快照至 ua_consensus_history
     try:
         if Path(path).resolve().parent == _REAL_UA_DIR and stocks:
@@ -1193,12 +1211,31 @@ def check() -> bool:
         return False
 
 
+def _atomic_write_text_v32(path: Path, text: str) -> None:
+    import os as _os
+    import tempfile as _tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with _tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False) as tf:
+            tmp_name = tf.name
+            tf.write(text.encode("utf-8"))
+            tf.flush()
+            _os.fsync(tf.fileno())
+        _os.replace(tmp_name, path)
+    finally:
+        if tmp_name and _os.path.exists(tmp_name):
+            try:
+                _os.unlink(tmp_name)
+            except OSError:
+                pass
+
 def explore(url: str, purpose: str = "探勘：記下頁面載入的 JSON") -> Path:
     out = RAW / ("explore-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
     out.mkdir(parents=True, exist_ok=True)
     with UABrowser() as b:
         got = b.open(url, purpose)
-        (out / "page.html").write_text(b.page.content(), encoding="utf-8")
+        _atomic_write_text_v32(out / "page.html", b.page.content())
     index = []
     for i, g in enumerate(got):
         body = g.get("body")
@@ -1209,8 +1246,8 @@ def explore(url: str, purpose: str = "探勘：記下頁面載入的 JSON") -> P
             shape = [f"list[{len(body)}]"] + (list(body[0].keys())[:20] if body and isinstance(body[0], dict) else [])
         index.append({"i": i, "url": g["url"], "status": g["status"], "saved": "body" in g, "shape": shape})
         if "body" in g:
-            (out / f"{i:02d}.json").write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
-    (out / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+            _atomic_write_text_v32(out / f"{i:02d}.json", json.dumps(body, ensure_ascii=False))
+    _atomic_write_text_v32(out / "index.json", json.dumps(index, ensure_ascii=False, indent=1))
     print(f"{len(got)} 個 JSON 回應，存在 {out}")
     return out
 

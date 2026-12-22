@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -105,7 +106,10 @@ def latest_holdings_csv(private: Path = PRIVATE) -> Path:
 
 def _f(s):
     s = (s or "").replace(",", "").strip()
-    return float(s) if s else None
+    if not s:
+        return None
+    v = float(s)
+    return v if math.isfinite(v) else None
 
 
 def load(path: Path | None = None) -> tuple[list[Holding], str]:
@@ -176,10 +180,11 @@ def load_weights(path: Path) -> tuple[list[Holding], str]:
                 rows.append((name, _f(r.get("比重"))))
     if not rows:
         return [], path.stem
-    given = sum(w for _, w in rows if w)
-    blank = [n for n, w in rows if not w]
-    rest = max(0.0, 100 - given) / len(blank) if blank else 0
-    return [Holding(name=n, weight=round(w or rest, 4)) for n, w in rows], path.stem
+    rows = [(n, (w if (w is not None and w >= 0.0) else None)) for n, w in rows]
+    given = sum(w for _, w in rows if w is not None)
+    blank = [n for n, w in rows if w is None]
+    rest = max(0.0, 100 - given) / len(blank) if blank else 0.0
+    return [Holding(name=n, weight=round(rest if w is None else w, 4)) for n, w in rows], path.stem
 
 
 def other_portfolios(d: Path = PORTFOLIO_DIR) -> list[tuple[str, list[Holding]]]:

@@ -247,6 +247,49 @@ footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--line);font-si
 .p2-corr-tbl thead th:first-child{background:var(--raised);z-index:3}
 .p2-corr-diag{background:var(--raised);color:var(--muted)}
 .p2-corr-na{color:var(--muted);opacity:.65}
+
+/* === UAnalyze 6.0 v21 Executive Brief Breathable Dashboard Layout === */
+.u6-eb-root { display: flex; flex-direction: column; gap: 16px; margin-top: 8px; font-family: inherit; }
+.u6-eb-topbar { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+.u6-eb-strip { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.10); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+.u6-eb-strip.warn { border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.06); }
+.u6-eb-strip.danger { border-color: rgba(239,68,68,0.50); background: rgba(239,68,68,0.08); }
+.u6-eb-strip-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.u6-eb-strip-sub { font-size: 12px; opacity: 0.82; line-height: 1.55; }
+.u6-eb-prog-track { width: 100%; height: 7px; border-radius: 99px; background: rgba(255,255,255,0.10); overflow: hidden; }
+.u6-eb-prog-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #38bdf8, #34d399); transition: width .25s ease; }
+.u6-eb-tabs { display: inline-flex; gap: 6px; padding: 4px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10); border-radius: 10px; align-self: flex-start; }
+.u6-eb-tab { border: 0; background: transparent; color: inherit; padding: 7px 14px; border-radius: 7px; font-size: 13px; cursor: pointer; opacity: 0.72; }
+.u6-eb-tab.active { background: rgba(56,189,248,0.18); color: #7dd3fc; font-weight: 700; opacity: 1; }
+.u6-eb-hero { background: rgba(255,255,255,0.045); border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 18px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
+.u6-eb-hero-main { flex: 1 1 360px; display: flex; flex-direction: column; gap: 8px; }
+.u6-eb-hero-title { font-size: 18px; font-weight: 800; letter-spacing: 0.01em; }
+.u6-eb-hero-text { font-size: 14px; line-height: 1.65; opacity: 0.92; }
+.u6-eb-score-badge { min-width: 120px; text-align: center; padding: 12px 16px; border-radius: 12px; background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.32); }
+.u6-eb-score-num { font-size: 26px; font-weight: 800; line-height: 1.1; }
+.u6-eb-score-sub { font-size: 11px; opacity: 0.8; margin-top: 4px; }
+.u6-eb-grid4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.u6-eb-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+.u6-eb-kpi { background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.09); border-top: 3px solid #64748b; border-radius: 11px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
+.u6-eb-kpi.green { border-top-color: #22c55e; }
+.u6-eb-kpi.yellow { border-top-color: #f59e0b; }
+.u6-eb-kpi.red { border-top-color: #ef4444; }
+.u6-eb-kpi-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; opacity: 0.8; }
+.u6-eb-kpi-val { font-size: 15px; font-weight: 700; }
+.u6-eb-kpi-desc { font-size: 12px; line-height: 1.55; opacity: 0.82; }
+.u6-eb-payoff { background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.10); border-radius: 12px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+.u6-eb-payoff-bar { position: relative; height: 12px; border-radius: 99px; background: linear-gradient(90deg, rgba(239,68,68,0.45) 0%, rgba(148,163,184,0.35) 35%, rgba(34,197,94,0.50) 75%, rgba(56,189,248,0.65) 100%); margin: 8px 0 4px; }
+.u6-eb-payoff-dot { position: absolute; top: -4px; width: 20px; height: 20px; border-radius: 50%; background: #ffffff; border: 3px solid #0ea5e9; transform: translateX(-50%); box-shadow: 0 0 0 4px rgba(14,165,233,0.25); }
+.u6-eb-payoff-labels { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.u6-eb-panel { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09); border-radius: 12px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+.u6-eb-panel-title { font-size: 14px; font-weight: 700; }
+.u6-eb-item { font-size: 13px; line-height: 1.6; opacity: 0.88; padding: 8px 10px; border-radius: 8px; background: rgba(255,255,255,0.025); }
+.u6-eb-details { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09); border-radius: 12px; padding: 12px 16px; }
+.u6-eb-details summary { cursor: pointer; font-size: 13px; font-weight: 700; list-style: none; }
+.u6-eb-table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 12px; }
+.u6-eb-table th, .u6-eb-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.u6-eb-sync-btn { border: 1px solid rgba(56,189,248,0.45); background: rgba(56,189,248,0.14); color: #7dd3fc; border-radius: 8px; padding: 5px 10px; font-size: 12px; cursor: pointer; font-weight: 600; }
+.u6-eb-sync-btn:hover { background: rgba(56,189,248,0.24); }
 </style>
 <script>/*__ECHARTS_VENDOR__*/</script>
 <script>/*__LWC_VENDOR__*/</script>
@@ -399,13 +442,22 @@ function initMaps() {
   } catch {}
 }
 
+const safeHref = u => {
+  const s = String(u ?? '').trim();
+  if (!s || s.startsWith('//') || s.startsWith('\\')) return '#';
+  if (/^(\/(?!\/)|\.\/|\.\.\/|#|[a-zA-Z0-9_.-]+(?:\/|$|\?|#))/.test(s) && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return s;
+  try {
+    const p = new URL(s, location.href);
+    return (p.protocol === 'http:' || p.protocol === 'https:') ? s : '#';
+  } catch (e) { return '#'; }
+};
 function esc(v) {
   return String(v ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function fmt(v, suf = '', sign = false) {
   if (v === null || v === undefined || Number.isNaN(v)) return '—';
   const s = sign && v > 0 ? `+${v}` : `${v}`;
-  return `${s}${suf}`;
+  return `${esc(s)}${esc(suf)}`;
 }
 // 漲跌方向（報酬、年增、漲跌幅的正負）：跟著漲跌色慣例切換
 function clsNum(v) {
@@ -835,7 +887,7 @@ function renderScreenTab() {
         <div class="field"><label>細分供應鏈題材</label>
           <select onchange="setFilter('theme',this.value)">
             <option value="">全部題材</option>
-            ${(D.chains || []).map(c => `<option value="${c.id}" ${state.theme === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+            ${(D.chains || []).map(c => `<option value="${esc(c.id)}" ${state.theme === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
           </select></div>
         <div class="field"><label>官方產業</label>
           <select onchange="setFilter('industry',this.value)">
@@ -941,7 +993,7 @@ function renderPkDcfTab() {
         <td class="num">${fmt(s.roe, '%')} / ${fmt(s.roic, '%')}</td>
         <td class="num">${fmt(s.at, 'x')} / ${fmt(s.em, 'x')}</td>
         <td class="num">${fmt(s.pe)} / ${fmt(imp, '%')}</td>
-        <td class="left"><span class="badge ${quad.startsWith('Q1') ? 'good' : (quad.startsWith('Q4') ? 'bad' : '')}">${quad}</span></td>
+        <td class="left"><span class="badge ${quad.startsWith('Q1') ? 'good' : (quad.startsWith('Q4') ? 'bad' : '')}">${esc(quad)}</span></td>
         <td class="num">${stressTxt}</td>
         <td class="left"><button class="btn sm" data-act="selectDcf" data-arg="${esc(s.c)}">帶入滑桿</button></td>
       </tr>`;
@@ -3108,9 +3160,9 @@ function render() {
   if (!D) { document.getElementById('root').innerHTML = '無資料'; return; }
   const ol = D.optional_links || {};
   const navLinks = [
-    ol.has_regime ? `<a class="link-pill" href="${ol.regime_href}">獨立體制頁</a>` : '',
-    ol.has_crash ? `<a class="link-pill" href="${ol.crash_href}">崩盤選股頁</a>` : '',
-    ol.has_holdings ? `<a class="link-pill" href="${ol.holdings_href}">我的持股組合</a>` : '',
+    ol.has_regime ? `<a class="link-pill" href="${esc(safeHref(ol.regime_href))}">獨立體制頁</a>` : '',
+    ol.has_crash ? `<a class="link-pill" href="${esc(safeHref(ol.crash_href))}">崩盤選股頁</a>` : '',
+    ol.has_holdings ? `<a class="link-pill" href="${esc(safeHref(ol.holdings_href))}">我的持股組合</a>` : '',
     // 分享版：同一把連結金鑰開同目錄下的 guide/ 使用說明（# 後面只允許 base64url 字元）
     D.shared ? `<a class="link-pill" href="guide/${/^#[A-Za-z0-9_-]+$/.test(location.hash) ? location.hash : ''}">使用說明</a>` : '',
   ].filter(Boolean).join('');
@@ -3849,6 +3901,1194 @@ initCmdPalette();
 initMaps();
 render();
 probeLocalLiveServer();
+
+// === UAnalyze 6.0 買方情報與因果 X-Ray 抽屜面板（純 DOM 安全建立、零行內事件、遵循嚴格 CSP） ===
+(function initU6IntelDrawer() {
+  const style = document.createElement('style');
+  style.textContent = `
+    #u6Fab { position: fixed; right: 20px; bottom: 20px; z-index: 9990; background: #141820; color: #e8edf5;
+      border: 1px solid #2d3748; border-radius: 999px; padding: 10px 16px; font-size: 13px; font-weight: 600;
+      cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,.45); display: none; }
+    #u6Fab:hover { border-color: #60a5fa; color: #93c5fd; }
+    #u6Drawer { position: fixed; top: 0; right: 0; width: min(520px, 94vw); height: 100dvh; z-index: 9995;
+      background: #0d1117; color: #e2e8f0; border-left: 1px solid #263042; box-shadow: -12px 0 36px rgba(0,0,0,.6);
+      display: none; flex-direction: column; font-family: system-ui, -apple-system, sans-serif; }
+    #u6Drawer.open { display: flex; }
+    .u6-hdr { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px;
+      border-bottom: 1px solid #1e293b; background: #111827; }
+    .u6-tabs { display: flex; gap: 6px; padding: 10px 18px; border-bottom: 1px solid #1e293b; flex-wrap: wrap; }
+    .u6-tab { background: #161d2a; color: #94a3b8; border: 1px solid #263042; border-radius: 6px;
+      padding: 6px 10px; font-size: 12px; cursor: pointer; }
+    .u6-tab.active { background: #1e3a5f; color: #eff6ff; border-color: #3b82f6; }
+    .u6-body { flex: 1; overflow-y: auto; padding: 16px 18px; font-size: 13px; line-height: 1.55; }
+    .u6-row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+    .u6-in { background: #161d2a; color: #f8fafc; border: 1px solid #334155; border-radius: 6px;
+      padding: 6px 10px; font-size: 13px; flex: 1; min-width: 120px; }
+    .u6-btn { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 7px 14px;
+      font-size: 12px; font-weight: 600; cursor: pointer; }
+    .u6-btn:hover { background: #1d4ed8; }
+    .u6-card { background: #131924; border: 1px solid #233044; border-radius: 8px; padding: 12px; margin-bottom: 10px; }
+    .u6-warn { background: #2a1618; border: 1px solid #7f1d1d; color: #fecaca; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+    .u6-muted { color: #94a3b8; font-size: 12px; }
+  `;
+  document.head.appendChild(style);
+
+  const fab = document.createElement('button');
+  fab.id = 'u6Fab';
+  fab.type = 'button';
+  fab.textContent = '⚡ U6 買方情報';
+  document.body.appendChild(fab);
+
+  const drawer = document.createElement('aside');
+  drawer.id = 'u6Drawer';
+  const hdr = document.createElement('div');
+  hdr.className = 'u6-hdr';
+  const title = document.createElement('strong');
+  title.textContent = 'UAnalyze 6.0 買方情報・因果 X-Ray';
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'u6-tab';
+  closeBtn.type = 'button';
+  closeBtn.textContent = '關閉';
+  hdr.append(title, closeBtn);
+
+  const tabsBar = document.createElement('div');
+  tabsBar.className = 'u6-tabs';
+  const body = document.createElement('div');
+  body.className = 'u6-body';
+  drawer.append(hdr, tabsBar, body);
+  document.body.appendChild(drawer);
+
+  const u6Tabs = [
+    { id: 'audit', label: '當日紅燈' },
+    { id: 'forecast', label: '全球預測' },
+    { id: 'memo', label: '單股買方速查' },
+    { id: 'xray', label: '組合因果 X-Ray' },
+    { id: 'shock', label: '全球驅動衝擊' },
+    { id: 'cat', label: '催化劑行事曆' },
+  ];
+  let curTab = 'memo';
+  let pendingMemoCode = '';
+
+  function clearEl(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+  function mkCard(heading, lines, isWarn) {
+    const c = document.createElement('div');
+    c.className = isWarn ? 'u6-warn' : 'u6-card';
+    if (heading) {
+      const h = document.createElement('div');
+      h.style.fontWeight = '700';
+      h.style.marginBottom = '4px';
+      h.textContent = heading;
+      c.appendChild(h);
+    }
+    for (const ln of lines) {
+      const p = document.createElement('div');
+      p.textContent = ln;
+      c.appendChild(p);
+    }
+    return c;
+  }
+
+  function renderTabs() {
+    clearEl(tabsBar);
+    for (const t of u6Tabs) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'u6-tab' + (t.id === curTab ? ' active' : '');
+      b.textContent = t.label;
+      b.addEventListener('click', () => { curTab = t.id; renderTabs(); renderBody(); });
+      tabsBar.appendChild(b);
+    }
+  }
+
+  async function renderBody() {
+    clearEl(body);
+    if (curTab === 'audit') {
+      const row = document.createElement('div');
+      row.className = 'u6-row';
+      const inp = document.createElement('input');
+      inp.className = 'u6-in';
+      inp.placeholder = '留空讀持股快照，或填代號如 3625,2535,3661';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'u6-btn';
+      btn.textContent = '即時重掃';
+      const out = document.createElement('div');
+      row.append(inp, btn);
+      body.append(row, out);
+
+      const loadAudit = async (forceRefresh) => {
+        clearEl(out);
+        out.appendChild(mkCard('掃描中…', ['正在檢查前置稀釋、籌碼與營收毛利背離…'], false));
+        try {
+          const qs = new URLSearchParams();
+          if (forceRefresh) qs.set('refresh', '1');
+          if (inp.value.trim()) qs.set('codes', inp.value.trim());
+          const qstr = qs.toString() ? `?${qs.toString()}` : '';
+          const r = await fetch(`/api/u6_daily_audit${qstr}`);
+          const j = await r.json();
+          clearEl(out);
+          const snap = (j && j.snapshot) || {};
+          const ov = snap.overhang_alerts || [];
+          const rr = snap.revenue_run_rate_alerts || [];
+          const cats = snap.upcoming_catalyst_alerts || [];
+          const creds = snap.credibility_backtests || [];
+          out.appendChild(mkCard(`盤後四合一紅燈總覽（${snap.as_of_date || '—'}｜來源：${j.source || '—'}）`, [
+            `掃描檔數：${snap.scanned_codes_count || 0} 檔｜前置稀釋/籌碼：${ov.length}｜營收毛利背離：${rr.length}｜7日催化劑：${cats.length}｜誠信回測：${creds.length}`,
+          ], false));
+          const jumpToStock = (c) => {
+            pendingMemoCode = c;
+            curTab = 'memo';
+            renderTabs();
+            renderBody();
+          };
+          for (const item of ov) {
+            const card = mkCard(`🧨 ${item.code} ${item.name || ''} [${item.severity}]`, [item.summary || ''], true);
+            card.style.cursor = 'pointer';
+            card.addEventListener('click', () => jumpToStock(item.code));
+            out.appendChild(card);
+          }
+          for (const item of rr) {
+            const card = mkCard(`📈 營收／毛利異動：${item.code || ''}`, [item.summary || ''], item.signal === 'rev_up_margin_warn');
+            if (item.code) {
+              card.style.cursor = 'pointer';
+              card.addEventListener('click', () => jumpToStock(item.code));
+            }
+            out.appendChild(card);
+          }
+          for (const ca of cats) {
+            out.appendChild(mkCard(`📅 ${ca.date || ''}｜${ca.title || ''}`, [ca.line || ca.verify_metric || ''], false));
+          }
+          for (const cr of creds) {
+            out.appendChild(mkCard(`🎯 誠信回測：${cr.code} ${cr.name || ''}`, [
+              `${cr.tier || '—'}｜季報/數值 ${cr.verified_count || 0} 筆｜月營收 QTD ${cr.qtd_provisional_count || 0} 筆`,
+            ], cr.composite_score !== null && cr.composite_score < 45));
+          }
+          if (!ov.length && !rr.length && !cats.length && !creds.length) {
+            out.appendChild(mkCard('目前無觸發紅燈', ['可在上方輸入自選股代號（逗號分隔）即時掃描全套 U6 風險雷達。'], false));
+          }
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('無法載入紅燈總覽', [String(e)], true));
+        }
+      };
+      btn.addEventListener('click', () => loadAudit(true));
+      loadAudit(false);
+    } else if (curTab === 'forecast') {
+      const row = document.createElement('div');
+      row.className = 'u6-row';
+      const inp = document.createElement('input');
+      inp.className = 'u6-in';
+      inp.placeholder = '輸入台股代號執行六柱全球貝氏預測（如 2330、3625）';
+      inp.value = pendingMemoCode || ((typeof state !== 'undefined' && state.selectedCode) ? state.selectedCode : '2330');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'u6-btn';
+      btn.textContent = '執行全球預測';
+      const btnBt = document.createElement('button');
+      btnBt.type = 'button';
+      btnBt.className = 'u6-btn';
+      btnBt.textContent = '歷史校準回測';
+      const calLbl = document.createElement('label');
+      calLbl.style.display = 'inline-flex';
+      calLbl.style.alignItems = 'center';
+      calLbl.style.gap = '4px';
+      calLbl.style.fontSize = '12px';
+      calLbl.style.color = '#cbd5e1';
+      const calChk = document.createElement('input');
+      calChk.type = 'checkbox';
+      calChk.checked = true;
+      calLbl.append(calChk, document.createTextNode('樣本外 Platt 校準'));
+      const btnStress = document.createElement('button');
+      btnStress.type = 'button';
+      btnStress.className = 'u6-btn';
+      btnStress.textContent = '五態壓力測試';
+      const btnScan = document.createElement('button');
+      btnScan.type = 'button';
+      btnScan.className = 'u6-btn';
+      btnScan.textContent = '全市場掃描';
+      const out = document.createElement('div');
+      const btnCpcv = document.createElement('button');
+      btnCpcv.type = 'button';
+      btnCpcv.className = 'u6-btn';
+      btnCpcv.textContent = 'CPCV / PBO 審計';
+      const btnSig = document.createElement('button');
+      btnSig.type = 'button';
+      btnSig.className = 'u6-btn';
+      btnSig.textContent = 'v12 高頻訊號';
+      const btnHard = document.createElement('button');
+      btnHard.type = 'button';
+      btnHard.className = 'u6-btn';
+      btnHard.textContent = 'v13 亞太硬數據';
+      const btnV14 = document.createElement('button');
+      btnV14.type = 'button';
+      btnV14.className = 'u6-btn';
+      btnV14.textContent = 'v14 流動性/波動';
+      const btnV15 = document.createElement('button');
+      btnV15.type = 'button';
+      btnV15.className = 'u6-btn';
+      btnV15.textContent = 'v15 貨幣管道/微結構';
+      const btnRadar = document.createElement('button');
+      btnRadar.type = 'button';
+      btnRadar.className = 'u6-btn';
+      btnRadar.textContent = '🎯 v22 全市場白話快篩榜';
+      row.append(inp, btn, btnBt, btnStress, btnScan, btnCpcv, btnSig, btnHard, btnV14, btnV15, btnRadar, calLbl);
+      body.append(row, out);
+
+      const runFc = async () => {
+        clearEl(out);
+        const code = inp.value.trim();
+        if (!code) return;
+        const calQ = calChk.checked ? '?calibrated=1' : '';
+        out.appendChild(mkCard('運算中…', [`正在融合全球總經體制與六柱證據計算 ${code} 校準情境機率…`], false));
+        try {
+          const [rFc, rBr] = await Promise.all([
+            fetch(`/api/global_forecast/${encodeURIComponent(code)}${calQ}`),
+            fetch('/api/brier_scorecard').catch(() => null),
+          ]);
+          const j = await rFc.json();
+          const jBr = rBr && rBr.ok ? await rBr.json().catch(() => null) : null;
+          clearEl(out);
+          if (!j || !j.ok) {
+            out.appendChild(mkCard('預測失敗', [j && j.error ? j.error : '無法取得預測'], true));
+            return;
+          }
+          const sp = j.scenario_probabilities || {};
+          const reg = j.global_macro_regime || {};
+          const ci = j.conformal_interval || {};
+          const ciLine = ci.p_low_pct !== undefined
+            ? `ACI 線上共形區間（${ci.target_coverage_pct}% 覆蓋保證）：${ci.p_low_pct}% ~ ${ci.p_high_pct}%（±${ci.radius_pct}%）`
+            : '';
+          const p9m = j.monetary_plumbing_v15 || {};
+          const rvAdj = ((j.tsfm_volatility_seasonality || {}).realized_volatility) || {};
+          const rvAdjTxt = rvAdj.regime_adjusted_vol_p50_pct !== undefined
+            ? `｜體制調整20日波動 ${rvAdj.regime_adjusted_vol_p50_pct}%（P90 ${rvAdj.regime_adjusted_vol_p90_pct}%）`
+            : '';
+          const p9Line = p9m.systemic_state
+            ? `v15 全球貨幣管道與微結構：${p9m.systemic_state_zh || p9m.systemic_state}（觸發 ${p9m.triggered_stress_count ?? 0}/${p9m.total_falsification_checks ?? 8} 項｜波動乘數 ${p9m.volatility_band_multiplier ?? 1.0}×${rvAdjTxt}）`
+            : '';
+          const eb = j.executive_brief || null;
+          const root = document.createElement('div');
+          root.className = 'u6-eb-root';
+          const plainWrap = document.createElement('div');
+          plainWrap.className = 'u6-eb-root';
+          const acadWrap = document.createElement('div');
+          acadWrap.className = 'u6-eb-root';
+
+          const mkEl = (tag, cls, txt) => {
+            const e = document.createElement(tag);
+            if (cls) e.className = cls;
+            if (txt !== undefined && txt !== null) e.textContent = String(txt);
+            return e;
+          };
+
+          if (eb) {
+            const wbBar = eb.market_weather_bar || {};
+            const dcBar = eb.data_completeness || {};
+
+            // 頂部雙條列：3.A 今日資金天氣 ＋ 4.A 資料完整度進度條（附一鍵補齊按鈕）
+            const topBar = mkEl('div', 'u6-eb-topbar');
+            const wStrip = mkEl('div', 'u6-eb-strip' + (wbBar.state === 'STORM' ? ' danger' : wbBar.state === 'CAUTION' ? ' warn' : ''));
+            wStrip.append(
+              mkEl('div', 'u6-eb-strip-title', wbBar.headline || '今日資金天氣'),
+              mkEl('div', 'u6-eb-strip-sub', wbBar.subline || '')
+            );
+
+            const dStrip = mkEl('div', 'u6-eb-strip' + ((dcBar.score_pct || 0) < 85 ? ' warn' : ''));
+            const dHead = mkEl('div', 'u6-eb-strip-title');
+            dHead.appendChild(mkEl('span', '', `📊 資料完整度 ${dcBar.score_pct ?? 0}%（${dcBar.covered_count ?? 0}/${dcBar.total_sources ?? 7}）`));
+            if (dcBar.missing && dcBar.missing.length) {
+              const btnSyncAll = mkEl('button', 'u6-eb-sync-btn', '⚡ 一鍵補齊即時總經');
+              btnSyncAll.type = 'button';
+              btnSyncAll.addEventListener('click', async () => {
+                btnSyncAll.disabled = true;
+                btnSyncAll.textContent = '同步官方數據中…';
+                try {
+                  await fetch('/api/sync_all_free_macro', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                  runFc();
+                } catch (_err) {
+                  btnSyncAll.disabled = false;
+                  btnSyncAll.textContent = '重試同步';
+                }
+              });
+              dHead.appendChild(btnSyncAll);
+            }
+            const pTrack = mkEl('div', 'u6-eb-prog-track');
+            const pFill = mkEl('div', 'u6-eb-prog-fill');
+            pFill.style.width = `${Math.max(5, Math.min(100, dcBar.score_pct || 0))}%`;
+            pTrack.appendChild(pFill);
+            const missTxt = (dcBar.missing && dcBar.missing.length) ? `缺：${dcBar.missing.join('、')}` : '全部資料源齊備';
+            dStrip.append(dHead, pTrack, mkEl('div', 'u6-eb-strip-sub', `${missTxt}｜${dcBar.impact_note || ''}`));
+            topBar.append(wStrip, dStrip);
+            root.appendChild(topBar);
+
+            // 1.C 模式切換膠囊
+            const tabs = mkEl('div', 'u6-eb-tabs');
+            const btnPlain = mkEl('button', 'u6-eb-tab active', '📋 白話決策版');
+            btnPlain.type = 'button';
+            const btnAcad = mkEl('button', 'u6-eb-tab', '🔬 學術論文版（附黑話註解）');
+            btnAcad.type = 'button';
+            const setMode = (m) => {
+              plainWrap.style.display = m === 'plain' ? 'flex' : 'none';
+              acadWrap.style.display = m === 'acad' ? 'flex' : 'none';
+              btnPlain.classList.toggle('active', m === 'plain');
+              btnAcad.classList.toggle('active', m === 'acad');
+            };
+            btnPlain.addEventListener('click', () => setMode('plain'));
+            btnAcad.addEventListener('click', () => setMode('acad'));
+            tabs.append(btnPlain, btnAcad);
+            root.appendChild(tabs);
+
+            // Hero：一句話結論 ＋ 綜合評分徽章 ＋ 免登入前瞻 EPS
+            const sc = eb.composite_score || {};
+            const fp = eb.forward_eps_proxy || {};
+            const hero = mkEl('div', 'u6-eb-hero');
+            const heroMain = mkEl('div', 'u6-eb-hero-main');
+            heroMain.append(
+              mkEl('div', 'u6-eb-hero-title', `${eb.name}（${eb.code}）白話決策總覽`),
+              mkEl('div', 'u6-eb-hero-text', eb.one_liner || '')
+            );
+            if (fp.available) {
+              const fpTxt = `📈 量化前瞻推估（免登入）：下季預估 EPS ${fp.est_next_q_eps ?? '—'} 元 ｜ 未來 12M 預估 EPS ${fp.forward_12m_eps ?? '—'} 元${fp.forward_pe != null ? `（前瞻本益比約 ${fp.forward_pe} 倍）` : ''}`;
+              heroMain.appendChild(mkEl('div', 'u6-eb-strip-sub', fpTxt));
+            }
+            const badge = mkEl('div', 'u6-eb-score-badge');
+            badge.append(
+              mkEl('div', 'u6-eb-score-num', `${sc.total_0_100 ?? '—'}`),
+              mkEl('div', 'u6-eb-score-sub', `綜合評分 / 100`),
+              mkEl('div', 'u6-eb-score-sub', sc.grade || '')
+            );
+            hero.append(heroMain, badge);
+            plainWrap.appendChild(hero);
+
+            // 2.A 四維紅黃綠燈 KPI 網格
+            const kpiGrid = mkEl('div', 'u6-eb-grid4');
+            (eb.four_lights || []).forEach((x) => {
+              const card = mkEl('div', `u6-eb-kpi ${x.status || ''}`);
+              const hd = mkEl('div', 'u6-eb-kpi-head');
+              hd.append(mkEl('span', '', x.dimension), mkEl('span', '', x.emoji));
+              card.append(hd, mkEl('div', 'u6-eb-kpi-val', x.label), mkEl('div', 'u6-eb-kpi-desc', x.plain_reason));
+              kpiGrid.appendChild(card);
+            });
+            plainWrap.appendChild(kpiGrid);
+
+            // 2.A 視覺化情境價位對稱條
+            const pb = eb.payoff_band || {};
+            if (pb.available) {
+              const pfBox = mkEl('div', 'u6-eb-payoff');
+              const asymTxt = pb.asymmetry_ratio ? `基準上檔／悲觀下檔賠率比 ${pb.asymmetry_ratio}×` : '';
+              const pfHead = mkEl('div', 'u6-eb-strip-title');
+              pfHead.append(mkEl('span', '', '📏 情境價位對稱帶（非保證價位）'), mkEl('span', '', asymTxt));
+              const bar = mkEl('div', 'u6-eb-payoff-bar');
+              const hasBounds = Number.isFinite(pb.bear_price) && Number.isFinite(pb.current_price) && Number.isFinite(pb.bull_price);
+              const minP = hasBounds ? Math.min(pb.bear_price, pb.current_price) * 0.96 : 0;
+              const maxP = hasBounds ? Math.max(pb.bull_price, pb.current_price) * 1.04 : 100;
+              const posPct = hasBounds ? Math.max(4, Math.min(96, ((pb.current_price - minP) / Math.max(1, maxP - minP)) * 100)) : 50;
+              const dot = mkEl('div', 'u6-eb-payoff-dot');
+              dot.style.left = `${posPct.toFixed(1)}%`;
+              dot.title = `現價 ${pb.current_price} 元`;
+              bar.appendChild(dot);
+              const lbls = mkEl('div', 'u6-eb-payoff-labels');
+              lbls.append(
+                mkEl('span', '', `悲觀下檔 ${pb.bear_price} 元 (${pb.downside_to_bear_pct}%)`),
+                mkEl('span', '', `● 現價 ${pb.current_price} 元`),
+                mkEl('span', '', `正常修復 ${pb.base_low}–${pb.base_high} 元 (+${pb.upside_to_base_mid_pct}%)`),
+                mkEl('span', '', `樂觀 ${pb.bull_price} 元`)
+              );
+              pfBox.append(pfHead, bar, lbls, mkEl('div', 'u6-eb-strip-sub', pb.basis_note || ''));
+              plainWrap.appendChild(pfBox);
+            }
+
+            // 2.B 風格適配 2×2 網格
+            const styleGrid = mkEl('div', 'u6-eb-grid4');
+            (eb.style_fit_cards || []).forEach((c) => {
+              const stCls = c.fit === '符合' ? 'green' : c.fit === '不符合' ? 'red' : 'yellow';
+              const card = mkEl('div', `u6-eb-kpi ${stCls}`);
+              const hd = mkEl('div', 'u6-eb-kpi-head');
+              hd.append(mkEl('span', '', c.style), mkEl('span', '', `${c.emoji} ${c.fit}`));
+              card.append(hd, mkEl('div', 'u6-eb-kpi-desc', c.reason));
+              styleGrid.appendChild(card);
+            });
+            plainWrap.appendChild(styleGrid);
+
+            // 3.B 個股總經傳導 與 市場疑慮／看錯紅線（兩欄清爽並排）
+            const dualCol = mkEl('div', 'u6-eb-grid2');
+            const pTrans = mkEl('div', 'u6-eb-panel');
+            pTrans.appendChild(mkEl('div', 'u6-eb-panel-title', '🌍 總經怎麼打到這支股票？'));
+            (eb.stock_macro_transmission || []).forEach((t) => {
+              pTrans.appendChild(mkEl('div', 'u6-eb-item', `【${t.channel}｜${t.impact}】${t.plain_text}`));
+            });
+            const pRisk = mkEl('div', 'u6-eb-panel');
+            pRisk.appendChild(mkEl('div', 'u6-eb-panel-title', '🚨 市場在怕什麼 & 看錯的三條紅線'));
+            (eb.market_fears || []).forEach((f, idx) => pRisk.appendChild(mkEl('div', 'u6-eb-item', `疑慮 ${idx + 1}：${f}`)));
+            (eb.three_red_lines || []).forEach((r, idx) => pRisk.appendChild(mkEl('div', 'u6-eb-item', `紅線 ${idx + 1}：${r}`)));
+            dualCol.append(pTrans, pRisk);
+            plainWrap.appendChild(dualCol);
+
+            // v22 現金流品質與資本支出週期 ＋ 同產業橫向比價表（Top 5）
+            const cfq = eb.cashflow_capex_quality || {};
+            const pcmp = eb.peer_comparison || {};
+            if (cfq.available) {
+              const cfBox = mkEl('div', 'u6-eb-panel');
+              cfBox.append(
+                mkEl('div', 'u6-eb-panel-title', `💧 現金流與擴產週期：${cfq.capex_phase || '—'}（${cfq.as_of_quarter || ''}）`),
+                mkEl('div', 'u6-eb-item', cfq.plain_summary || ''),
+                mkEl('div', 'u6-eb-strip-sub', `非流動資產年增 ${cfq.non_current_assets_yoy_pct ?? '—'}%（季增 ${cfq.non_current_assets_qoq_pct ?? '—'}%）｜推估現金轉換率 ${cfq.implied_cash_conversion_pct ?? '—'}%｜推估年度淨自由現金流 ${cfq.implied_fcf_bn ?? '—'} 億元`)
+              );
+              plainWrap.appendChild(cfBox);
+            }
+            if (pcmp.available && (pcmp.top_peers || []).length) {
+              const pBox = mkEl('div', 'u6-eb-panel');
+              pBox.append(
+                mkEl('div', 'u6-eb-panel-title', `⚖️ 同產業橫向比價（${pcmp.industry}，共 ${pcmp.peer_count} 家）`),
+                mkEl('div', 'u6-eb-strip-sub', pcmp.relative_valuation_label || '')
+              );
+              const ptbl = mkEl('table', 'u6-eb-table');
+              const pth = document.createElement('thead');
+              const phr = document.createElement('tr');
+              ['代號／名稱', '本益比', '殖利率', '年化ROE', '月營收YoY', '負債比', '快評分'].forEach((h) => phr.appendChild(mkEl('th', '', h)));
+              pth.appendChild(phr);
+              const ptb = document.createElement('tbody');
+              pcmp.top_peers.forEach((p) => {
+                const tr = document.createElement('tr');
+                if (p.is_target) tr.style.background = 'rgba(56,189,248,0.12)';
+                const roeVal = p.roe_ann_pct ?? p.roe_ytd_pct;
+                [
+                  `${p.code} ${p.name}${p.is_target ? ' ★' : ''}`,
+                  p.pe != null ? `${p.pe}x` : '—',
+                  p.yield_pct != null ? `${p.yield_pct}%` : '—',
+                  roeVal != null ? `${roeVal}%` : '—',
+                  p.rev_yoy_pct != null ? `${p.rev_yoy_pct}%` : '—',
+                  p.debt_ratio_pct != null ? `${p.debt_ratio_pct}%` : '—',
+                  p.quick_score ?? '—',
+                ].forEach((v) => tr.appendChild(mkEl('td', '', v)));
+                ptb.appendChild(tr);
+              });
+              ptbl.append(pth, ptb);
+              pBox.appendChild(ptbl);
+              plainWrap.appendChild(pBox);
+            }
+
+            // 2.C 可折疊零黑箱綜合評分拆解表
+            if ((sc.breakdown || []).length) {
+              const det = mkEl('details', 'u6-eb-details');
+              det.appendChild(mkEl('summary', '', `🧮 展開綜合評分拆解公式（${sc.total_0_100 != null ? `${sc.total_0_100}/100` : 'N/A'}｜零黑箱明細）`));
+              const tbl = mkEl('table', 'u6-eb-table');
+              const thead = document.createElement('thead');
+              const hr = document.createElement('tr');
+              ['維度', '權重', '單項分', '貢獻分', '公式說明'].forEach((h) => hr.appendChild(mkEl('th', '', h)));
+              thead.appendChild(hr);
+              const tbody = document.createElement('tbody');
+              sc.breakdown.forEach((b) => {
+                const tr = document.createElement('tr');
+                [b.dimension, `${b.weight_pct}%`, b.score_0_100, b.contribution, b.formula_note].forEach((v) => tr.appendChild(mkEl('td', '', v)));
+                tbody.appendChild(tr);
+              });
+              tbl.append(thead, tbody);
+              det.appendChild(tbl);
+              plainWrap.appendChild(det);
+            }
+
+            setMode('plain');
+            root.appendChild(plainWrap);
+          }
+
+          // 學術論文版（完整九柱＋附黑話註解詞典）
+          acadWrap.appendChild(mkCard(`🌐 ${j.code} ${j.name}｜三情境校準機率`, [
+            `多頭情境 ${sp.bull_pct}% ｜ 基準情境 ${sp.base_pct}% ｜ 空頭情境 ${sp.bear_pct}%`,
+            `不對稱分數：${j.asymmetry_score > 0 ? '+' : ''}${j.asymmetry_score}｜${j.outlook_label}`,
+            ...(ciLine ? [ciLine] : []),
+            ...(p9Line ? [p9Line] : []),
+            `確信度：${j.confidence_band}`,
+          ], (j.asymmetry_score || 0) <= -15));
+          acadWrap.appendChild(mkCard(`全球總經體制時鐘：${reg.regime_label || '—'}`, [
+            `10Y=${reg.signals ? reg.signals.us10y : '—'}%｜HY OAS=${reg.signals ? reg.signals.hy_oas : '—'}%｜VIX=${reg.signals ? reg.signals.vix : '—'}｜DXY=${reg.signals ? reg.signals.dxy_broad : '—'}`,
+            reg.action_posture || '',
+          ], (reg.stress_flags || []).length >= 3));
+          const attrLines = (j.factor_attribution || []).map(
+            (p) => `${p.pillar} (${p.delta >= 0 ? '+' : ''}${p.delta})：${p.detail}`
+          );
+          if (attrLines.length) acadWrap.appendChild(mkCard('九柱正交貝氏歸因明細（含 v12 尾端＋v13 亞太硬數據＋v15 貨幣管道）', attrLines, false));
+          if ((j.key_falsifiers || []).length) acadWrap.appendChild(mkCard('強制證偽紅線（觸發即重算）', j.key_falsifiers, true));
+          if (eb && eb.jargon_glossary) {
+            const gDet = mkEl('details', 'u6-eb-details');
+            gDet.open = true;
+            gDet.appendChild(mkEl('summary', '', '📖 論文級黑話白話註解對照表（點選展開／收合）'));
+            const gGrid = mkEl('div', 'u6-eb-grid2');
+            gGrid.style.marginTop = '10px';
+            Object.values(eb.jargon_glossary).forEach((g) => {
+              gGrid.appendChild(mkEl('div', 'u6-eb-item', `💡 ${g.term}：${g.plain}`));
+            });
+            gDet.appendChild(gGrid);
+            acadWrap.appendChild(gDet);
+          }
+          if (jBr && jBr.brier) {
+            const b = jBr.brier;
+            acadWrap.appendChild(mkCard('Brier Score 系統校準成績單', [
+              `已結算：${b.resolved_count || 0} 筆｜待結算：${b.pending_count || 0} 筆｜Mean Brier：${b.mean_brier_score !== null ? b.mean_brier_score : '—'}｜BSS：${b.brier_skill_score !== null ? b.brier_skill_score : '—'}`,
+              b.verdict || '',
+            ], false));
+          }
+          root.appendChild(acadWrap);
+          out.appendChild(root);
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      const runBt = async () => {
+        clearEl(out);
+        out.appendChild(mkCard('回測運算中…', ['正在執行嚴格 Point-in-Time 歷史季度 Walk-Forward Brier 校準回測與逐柱消融…'], false));
+        try {
+          const r = await fetch('/api/forecast_backtest?limit=180&mode=auto&target=op_inc');
+          const j = await r.json();
+          clearEl(out);
+          if (!j || !j.ok) {
+            out.appendChild(mkCard('回測失敗', [j && j.error ? j.error : '無法取得回測結果'], true));
+            return;
+          }
+          out.appendChild(mkCard(`📊 Walk-Forward 校準回測（${j.sample_count} 樣本｜${(j.quarters_evaluated || []).length} 季）`, [
+            `Mean Brier：${j.mean_brier_score} ｜ 基準 Brier：${j.baseline_brier_score} ｜ BSS：${j.brier_skill_score !== null ? j.brier_skill_score : '—'} ｜ 勝率：${j.hit_rate_pct}%`,
+            `基準正成長率：${((j.base_rate || 0) * 100).toFixed(1)}%｜${j.verdict || ''}`,
+          ], (j.brier_skill_score || 0) < 0));
+          const oos = j.oos_temperature_calibration || {};
+          if (oos.available) {
+            out.appendChild(mkCard(`樣本外 Platt 校準（留出季 ${oos.holdout_pair}，${oos.holdout_samples} 樣本）`, [
+              `原始 Brier：${oos.holdout_raw_brier} → 校準後 Brier：${oos.holdout_calibrated_brier}（基準 ${oos.holdout_baseline_brier}，BSS ${oos.holdout_calibrated_bss}）`,
+              `早期季度擬合參數：溫度 T=${oos.fitted_temperature}、截距 b=${oos.fitted_intercept}｜留出季命中率 ${oos.holdout_hit_rate_pct}%`,
+            ], false));
+          }
+          const abLines = (j.pillar_ablation || []).map(
+            (a) => `${a.pillar}：移除後 Brier 變化 ${a.brier_improvement >= 0 ? '+' : ''}${a.brier_improvement} → ${a.verdict}`
+          );
+          if (abLines.length) out.appendChild(mkCard('逐柱消融診斷（正值代表提升準確度）', abLines, false));
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      const runStress = async () => {
+        clearEl(out);
+        const code = inp.value.trim();
+        if (!code) return;
+        out.appendChild(mkCard('壓力測試中…', [`正在執行 ${code} 五大歷史總經衝擊情境模擬…`], false));
+        try {
+          const r = await fetch(`/api/macro_stress/${encodeURIComponent(code)}`);
+          const j = await r.json();
+          clearEl(out);
+          if (!j || !j.ok) {
+            out.appendChild(mkCard('壓力測試失敗', [j && j.error ? j.error : '無法執行'], true));
+            return;
+          }
+          const lines = (j.scenarios || []).map(
+            (sc) => `${sc.shock_label}：多 ${sc.bull_pct}% / 基 ${sc.base_pct}% / 空 ${sc.bear_pct}%（不對稱 ${sc.asymmetry_score >= 0 ? '+' : ''}${sc.asymmetry_score}）`
+          );
+          out.appendChild(mkCard(`🛡️ ${j.code} ${j.name}｜五態總經壓力矩陣（擺幅 ${j.max_regime_swing}｜${j.fragility_tier}）`, lines, j.max_regime_swing >= 18));
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      const runScan = async () => {
+        clearEl(out);
+        out.appendChild(mkCard('掃描中…', ['正在掃描全球驅動鏈台股池並依 Platt 校準不對稱排序…'], false));
+        try {
+          const r = await fetch('/api/global_scanner?limit=35&calibrated=1');
+          const j = await r.json();
+          clearEl(out);
+          if (!j || !j.ok) {
+            out.appendChild(mkCard('掃描失敗', [j && j.error ? j.error : '無法掃描'], true));
+            return;
+          }
+          const posLines = (j.top_positive_asymmetry || []).map(
+            (x) => `${x.code} ${x.name} [${x.evidence_grade || '—'}]：多 ${x.bull_pct}% / 空 ${x.bear_pct}%（不對稱 +${x.asymmetry_score}）`
+          );
+          const riskLines = (j.top_risk_warnings || []).map(
+            (x) => `${x.code} ${x.name}：稀釋籌碼扣分 ${x.overhang_penalty}｜不對稱 ${x.asymmetry_score}`
+          );
+          out.appendChild(mkCard(`🚀 正向不對稱與高證據標的（掃描 ${j.scanned_count} 檔）`, posLines.length ? posLines : ['目前無符合條件標的'], false));
+          out.appendChild(mkCard('⚠️ 稀釋／籌碼／負向不對稱警戒名單', riskLines.length ? riskLines : ['目前無高風險警示'], true));
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      btn.addEventListener('click', runFc);
+      btnBt.addEventListener('click', runBt);
+      btnStress.addEventListener('click', runStress);
+      const runCpcv = async () => {
+        clearEl(out);
+        out.appendChild(mkCard('CPCV / PBO 過擬合審計中…', ['正在執行組合淨化交叉驗證（CPCV）與 ACI 線上共形覆蓋率檢定…'], false));
+        try {
+          const r = await fetch('/api/forecast_cpcv?limit=180&n_groups=6&k_test=2&mode=auto&target=op_inc');
+          const j = await r.json();
+          clearEl(out);
+          if (!j || !j.ok) {
+            out.appendChild(mkCard('CPCV 審計失敗', [j && j.error ? j.error : '無法執行'], true));
+            return;
+          }
+          const aci = j.aci_oos_calibration || {};
+          out.appendChild(mkCard(`🔬 CPCV 組合淨化審計（${j.combinatorial_paths} 條路徑｜${j.sample_count} 樣本）`, [
+            `回測過擬合機率 PBO：${j.pbo_pct}% ｜ OOS Mean Brier：${j.oos_brier_mean} (±${j.oos_brier_std}) ｜ OOS BSS：${j.oos_bss_mean !== null ? j.oos_bss_mean : '—'}`,
+            `ACI 實證覆蓋率：${aci.empirical_coverage !== null && aci.empirical_coverage !== undefined ? (aci.empirical_coverage * 100).toFixed(1) + '%' : '—'}（目標 ${((aci.target_coverage || 0.85) * 100).toFixed(0)}%，半徑 ±${((aci.current_radius_q || 0.22) * 100).toFixed(1)}%）`,
+            j.audit_verdict || '',
+          ], (j.pbo || 0) > 0.5));
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      const runSig = async () => {
+        clearEl(out);
+        out.appendChild(mkCard('載入 v12 全球高頻訊號…', ['正在讀取 CBOE SKEW、TAIFEX P/C、CFTC COT、Polymarket/Kalshi 與 GDELT 65語系圖譜…'], false));
+        try {
+          const r = await fetch('/api/global_signals');
+          const j = await r.json();
+          clearEl(out);
+          if (!j || !j.ok) {
+            out.appendChild(mkCard('讀取失敗', [j && j.error ? j.error : '無法讀取'], true));
+            return;
+          }
+          const s = j.signals || {};
+          const p7 = j.pillar_7 || {};
+          const pm = s.prediction_markets || {};
+          const gd = s.gdelt_geo_supply || {};
+          out.appendChild(mkCard(`📡 v12 全球高頻市場訊號（第七柱 Δ=${p7.delta >= 0 ? '+' : ''}${p7.delta}）`, [
+            `VIX/VIX3M 期限比：${j.macro_vix_term_ratio !== null ? j.macro_vix_term_ratio : '—'} ｜ CBOE SKEW：${(s.cboe_skew || {}).latest || '—'} ｜ TAIFEX P/C OI：${(s.taifex_put_call || {}).oi_ratio_pct || '—'}%`,
+            `CFTC COT Z-Score：${(s.cftc_cot || {}).net_zscore ?? '—'} ｜ 預測市場衰退機率：${pm.us_recession_prob !== undefined ? (pm.us_recession_prob * 100).toFixed(1) + '%' : '—'} ｜ 降息機率：${pm.fed_cut_prob !== undefined ? (pm.fed_cut_prob * 100).toFixed(1) + '%' : '—'}`,
+            `GDELT 65語系地緣聲量 Z=${gd.vol_zscore ?? '—'} / 情緒 ${gd.tone_latest ?? '—'} ｜ ${p7.detail || ''}`,
+          ], (p7.tail_risk_flags || []).length > 0));
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      btnScan.addEventListener('click', runScan);
+      btnCpcv.addEventListener('click', runCpcv);
+      const runHard = async () => {
+        clearEl(out);
+        out.appendChild(mkCard('載入 v13 亞太歐盟硬數據…', ['正在讀取韓關稅廳 10/20日半導體出口、日 SEAJ 設備、台外銷訂單與歐盟 ESEF XBRL…'], false));
+        try {
+          const r = await fetch('/api/supply_chain_hard_data');
+          const j = await r.json();
+          clearEl(out);
+          if (!j || !j.ok) {
+            out.appendChild(mkCard('讀取失敗', [j && j.error ? j.error : '無法讀取'], true));
+            return;
+          }
+          const hd = j.hard_data || {};
+          const kr = hd.kr_customs_semi || {};
+          const jp = hd.jp_seaj_equipment || {};
+          const tw = hd.tw_moea_orders || {};
+          const eu = hd.eu_esef_filings || {};
+          const p8 = j.pillar_8_tech_benchmark || {};
+          out.appendChild(mkCard(`🏭 v13 亞太半導體硬數據週期（${p8.cycle_label || '—'}）`, [
+            `韓關稅廳半導體出口（${kr.period || '—'}）：$${kr.semi_export_usd_bn ?? '—'}B（YoY ${kr.semi_yoy_pct !== undefined ? (kr.semi_yoy_pct >= 0 ? '+' : '') + kr.semi_yoy_pct + '%' : '—'}）`,
+            `日本 SEAJ 設備 3MA（${jp.month || '—'}）：${jp.billings_3ma_jpy_bn ?? '—'}B JPY（YoY ${jp.yoy_pct !== undefined ? (jp.yoy_pct >= 0 ? '+' : '') + jp.yoy_pct + '%' : '—'}）`,
+            `台灣經濟部外銷訂單（${tw.month || '—'}）：$${tw.total_usd_bn ?? '—'}B（總額 YoY ${tw.total_yoy_pct ?? '—'}%｜電子 YoY ${tw.electronics_yoy_pct ?? '—'}%）`,
+            `歐盟 ESEF XBRL 涵蓋國家：${(eu.countries_covered || []).join(', ') || '—'}（已載入 ${eu.total_fetched || 0} 份最新年報）`,
+          ], p8.cycle_id === 'downcycle_contraction'));
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      btnSig.addEventListener('click', runSig);
+      const runV14 = async () => {
+        clearEl(out);
+        const code = inp.value.trim() || '2330';
+        out.appendChild(mkCard('載入 v14 全球流動性與波動率基準…', [`正在讀取 BIS/ECB/OECD/美國財政部/EIA 與 ${code} 波動率／營收季節性基準…`], false));
+        try {
+          const [rLe, rTs] = await Promise.all([
+            fetch('/api/global_liquidity_energy'),
+            fetch(`/api/tsfm_baseline/${encodeURIComponent(code)}`),
+          ]);
+          const jLe = await rLe.json();
+          const jTs = await rTs.json();
+          clearEl(out);
+          if (jLe && jLe.ok) {
+            const p = jLe.panel || {};
+            const a = jLe.assessment || {};
+            out.appendChild(mkCard(`💧 v14 全球流動性與能源衝擊（${a.liquidity_label || '—'}）`, [
+              `美國 TGA 餘額：$${(p.us_treasury_tga || {}).tga_balance_usd_bn ?? '—'}B（30日變動 ${(p.us_treasury_tga || {}).tga_change_30d_usd_bn ?? '—'}B）`,
+              `ECB 存款利率：${(p.ecb_policy || {}).dfr_pct ?? '—'}% ｜ BIS G3 均利率：${(p.bis_global_rates || {}).avg_g3_policy_rate_pct ?? '—'}% ｜ OECD G20 CLI：${(p.oecd_g20_cli || {}).cli_latest ?? '—'}`,
+              `EIA 原油庫存：${(p.eia_energy || {}).crude_stocks_mbbl ?? '—'}M bbl（週變動 ${(p.eia_energy || {}).weekly_change_mbbl ?? '—'}M）`,
+            ], (a.stress_flags || []).length > 0));
+          }
+          if (jTs) {
+            const rv = jTs.realized_volatility || {};
+            const rs = jTs.revenue_seasonality || {};
+            const lines = [];
+            if (rv.ok) {
+              lines.push(`已實現波動率 20日基準：${rv.forecast_vol_p50_pct}%（區間 ${rv.forecast_vol_p10_pct}% ~ ${rv.forecast_vol_p90_pct}%｜${rv.vol_label}）`);
+            }
+            if (rs.ok) {
+              const f0 = (rs.forecasts || [])[0] || {};
+              lines.push(`月營收去季節性意外 Z=${rs.latest_deseasonalized_surprise_z}｜下月(${f0.ym || '—'}) 基線中位數 ${f0.p50 ?? '—'}（季節因子 ${f0.seasonal_factor ?? '—'}）`);
+            }
+            lines.push('架構護欄：本模組嚴格限定波動率與季節性基準，絕不用於零樣本預測股價方向。');
+            out.appendChild(mkCard(`📐 ${code} 時間序列波動率與季節性基準`, lines, rv.vol_regime === 'crisis_vol_spike'));
+          }
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      const renderV15Bundle = (j) => {
+        clearEl(out);
+        if (!j || !j.ok || !j.pillar_9) {
+          out.appendChild(mkCard('v15 載入失敗', [j && j.error ? j.error : '無法取得 v15 貨幣管道與微結構資料'], true));
+          return;
+        }
+        const p9 = j.pillar_9;
+        const comps = p9.components || {};
+        const pl = comps.usd_plumbing || {};
+        const fx = comps.global_stress_fx || {};
+        const oc = comps.onchain_stablecoin || {};
+        const ms = comps.dealer_microstructure || {};
+        const snaps = j.snapshots || {};
+        const plSnap = snaps.usd_plumbing || {};
+        const nl = plSnap.net_liquidity || {};
+        const rp = plSnap.repo_plumbing || {};
+        const cc = plSnap.credit_collateral || {};
+
+        // 同步按鈕列
+        const actRow = document.createElement('div');
+        actRow.className = 'u6-row';
+        const btnSyncV15 = document.createElement('button');
+        btnSyncV15.type = 'button';
+        btnSyncV15.className = 'u6-btn';
+        btnSyncV15.textContent = '同步 v15 官方免金鑰數據（NY Fed / FRED / OFR / TIC / BIS / DefiLlama）';
+        btnSyncV15.addEventListener('click', async () => {
+          btnSyncV15.disabled = true;
+          btnSyncV15.textContent = '同步官方數據中…';
+          try {
+            const rs = await fetch('/api/monetary_plumbing_v15_sync', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{}',
+            });
+            const js = await rs.json();
+            renderV15Bundle(js);
+          } catch (err) {
+            btnSyncV15.disabled = false;
+            btnSyncV15.textContent = '同步 v15 官方免金鑰數據（NY Fed / FRED / OFR / TIC / BIS / DefiLlama）';
+            out.appendChild(mkCard('v15 同步失敗', [String(err)], true));
+          }
+        });
+        actRow.appendChild(btnSyncV15);
+        out.appendChild(actRow);
+
+        // Card 1: Pillar 9 可證偽狀態機 + 8 項客觀燈號
+        const fr = p9.freshness || {};
+        const freshLine = fr.stale_warning
+          ? `⚠️ 資料新鮮度提醒：目前含驗證基準或超過 ${fr.stale_threshold_days || 7} 天快照（最大帳齡 ${fr.max_age_days ?? '—'} 天），建議點擊上方同步鈕更新即時官方數據。`
+          : `✅ 資料新鮮度正常（全數為即時官方數據，最大帳齡 ${fr.max_age_days ?? 0} 天）`;
+        const trigLines = [
+          `系統狀態：${p9.systemic_state_zh || p9.systemic_state}（觸發 ${p9.triggered_stress_count}/${p9.total_falsification_checks} 項｜波動率區間乘數 ${p9.volatility_band_multiplier}×｜log-odds ${p9.delta}）`,
+          freshLine,
+        ];
+        (p9.falsification_triggers || []).forEach((t) => {
+          const icon = t.stress_triggered ? '🔴 已觸發' : '🟢 正常';
+          trigLines.push(`${icon}｜${t.metric}：目前 ${t.current_value} ${t.unit === 'state' ? '' : t.unit}（警戒閾值 ${t.stress_threshold}）`);
+        });
+        out.appendChild(mkCard(`🧭 v15 Pillar 9 可證偽狀態機（${p9.systemic_state}）`, trigLines, p9.triggered_stress_count >= 3));
+
+        // Card 2: 美元分層清算與全球流動性脈衝
+        out.appendChild(mkCard(`🏦 美元分層清算與流動性脈衝（${pl.plumbing_regime_zh || '—'}｜壓力 ${pl.stress_score_0_100 ?? '—'}/100）`, [
+          `美國淨流動性（WALCL-TGA-RRP）：$${nl.net_liquidity_usd_bn ?? '—'}B｜6週動量：${nl.change_6w_pct ?? '—'}%（$${nl.change_6w_usd_bn ?? '—'}B）｜信用脈衝二階導數：${nl.credit_impulse_2nd_deriv_pct ?? '—'}%`,
+          `隔夜回購管道：SOFR-IORB ${rp.sofr_iorb_bps ?? '—'} bps｜SOFR99-SOFR 右尾 ${rp.sofr_tail_bps ?? '—'} bps｜SRF 承作 $${rp.srf_takeup_usd_bn ?? '—'}B｜貼現窗口 $${rp.discount_window_usd_bn ?? '—'}B`,
+          `抵押品與信用：MOVE ${cc.move_index ?? '—'}（抵押品品質乘數 ${pl.collateral_multiplier ?? '—'}×）｜商票利差 ${cc.cp_tbill_spread_bps ?? '—'} bps｜HY OAS ${cc.hy_oas_bps ?? '—'} bps（20日變動 ${cc.hy_oas_20d_chg_bps ?? '—'} bps）`,
+        ], pl.plumbing_regime === 'PLUMBING_STRESS' || pl.plumbing_regime === 'SYSTEMIC_DRY_UP'));
+
+        // Card 3: OFR FSI 壓力分解 × TIC 美債流向 × BIS EER × 日圓套利
+        const regs = fx.ofr_regions || {};
+        const uip = fx.uip_cny_5y || {};
+        const sh = fx.shadow_cny_qdii || {};
+        const yc = fx.yen_carry_pressure || {};
+        const cnEer = (fx.bis_eer_areas || {}).CN || {};
+        const jpEer = (fx.bis_eer_areas || {}).JP || {};
+        out.appendChild(mkCard(`🌐 OFR 金融壓力分解與多極匯率矩陣（OFR FSI ${fx.ofr_fsi_total ?? '—'}｜${fx.ofr_fsi_regime || '—'}）`, [
+          `OFR 區域貢獻：美國 ${regs.us ?? '—'} ｜ 其他已開發 ${regs.other_advanced ?? '—'} ｜ 新興市場 ${regs.emerging_markets ?? '—'}（主壓力源：${fx.ofr_top_stress_category || '—'}）`,
+          `日圓套利平倉壓力：${yc.state || '—'}（分數 ${yc.unwind_pressure_score ?? '—'}/100｜美日10Y利差 ${yc.us_jp_10y_spread_pct ?? '—'}%｜USD/JPY 20日變動 ${yc.usdjpy_20d_chg_pct ?? '—'}%）`,
+          `匯率與影子資本管制：CN 5Y UIP 理論值 ${uip.fair_fx ?? '—'}（遠期折價 ${uip.implied_depreciation_pct ?? '—'}%）｜QDII 影子匯率 ${sh.shadow_fx ?? '—'}（溢價 ${sh.capital_control_wedge_pct ?? '—'}%）`,
+          `BIS 實質有效匯率背離：CN REER/NEER 差 ${cnEer.reer_neer_gap_pct ?? '—'}% ｜ JP 差 ${jpEer.reer_neer_gap_pct ?? '—'}% ｜ TIC 美債託管地偏移警示：${fx.tic_custody_shift_alert ? '是' : '否'}`,
+        ], (fx.ofr_fsi_total || 0) >= 2.5 || yc.state === 'HIGH_UNWIND_RISK'));
+
+        // Card 4: 鏈上美元穩定幣與商行活存抽水
+        const dr = oc.deposit_drain || {};
+        out.appendChild(mkCard(`🪙 鏈上美元穩定幣與雙重 Beta 追蹤（${oc.onchain_regime_zh || '—'}）`, [
+          `美元穩定幣總供給：$${oc.total_usd_stablecoin_bn ?? '—'}B｜7日變動：${oc.change_7d_pct ?? '—'}%｜30日淨鑄造速度：${oc.change_30d_pct ?? '—'}%`,
+          `前五大主流穩定幣最大脫錨：${oc.max_top5_depeg_bps ?? '—'} bps｜雙重 Beta 清算放大警報：${oc.dual_beta_amplification_flag ? '開啟' : '關閉'}`,
+          `美國商行活存抽水估算：佔比 ${dr.deposit_share_pct ?? '—'}%（對應商行核心資本率壓力 ${dr.est_tier1_pressure_bps_low ?? '—'} ~ ${dr.est_tier1_pressure_bps_high ?? '—'} bps）`,
+        ], Boolean(oc.dual_beta_amplification_flag)));
+
+        // Card 5: 造市商微結構（TXO GEX / Vanna / 3x ETF / 寬度背離 / 機械視窗）
+        const gx = ms.txo_gex || {};
+        const vc = ms.vix_context || {};
+        const bd = ms.breadth_divergence || {};
+        const lf = ms.leveraged_etf_flows || {};
+        const mw = ms.mechanical_window || {};
+        out.appendChild(mkCard(`⚡ 造市商微結構與機械資金流（${ms.microstructure_regime_zh || '—'}）`, [
+          `TXO 造市商曝險（${ms.txo_gex_source || 'baseline'}）：Net GEX ${gx.net_gex_twd_bn ?? '—'} 億｜Zero-Gamma ${gx.zero_gamma_level ?? '—'}（現貨距離 ${gx.distance_to_zero_gamma_pct ?? '—'}%）｜Charm ${gx.charm_txf_contracts ?? '—'} 口`,
+          `波動與 Vanna：VIX ${vc.vix_level ?? '—'}（2日變動 ${vc.vix_2d_change ?? '—'}）｜負Gamma：${ms.negative_gamma_active ? '是' : '否'}｜Vanna 順風買盤：${ms.vanna_tailwind_active ? '是' : '否'}`,
+          `市場寬度與機械流：50MA 佔比 ${bd.pct_above_50ma ?? '—'}%｜上漲比例 ${bd.advance_ratio_pct ?? '—'}%（${bd.state || '—'}）｜3x ETF 尾盤機械流 $${lf.total_eod_rebalance_usd_bn ?? '—'}B（最大年化波動損耗 ${lf.max_annual_vol_drag_pct ?? '—'}%）`,
+          `行事曆機械視窗（四巫日/結算/回購靜默期）：${mw.mechanical_window_active ? (mw.active_flags || []).join('、') : '無特殊機械交割視窗'}`,
+        ], Boolean(ms.negative_gamma_active)));
+      };
+
+      const runV15 = async () => {
+        clearEl(out);
+        out.appendChild(mkCard('載入 v15 全球貨幣管道與造市商微結構…', ['正在彙整 NY Fed / FRED / OFR FSI / TIC / BIS / DefiLlama 與 TXO GEX 狀態機…'], false));
+        try {
+          const r = await fetch('/api/monetary_plumbing_v15');
+          const j = await r.json();
+          renderV15Bundle(j);
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      btnHard.addEventListener('click', runHard);
+      btnV14.addEventListener('click', runV14);
+      btnV15.addEventListener('click', runV15);
+      const runRadar = async () => {
+        clearEl(out);
+        out.appendChild(mkCard('掃描全市場白話快篩榜…', ['正在掃描全市場 1,900+ 檔台股（綜合分 ≥ 70、PE ≤ 18、殖利率 ≥ 3%、排除高設質）…'], false));
+        try {
+          const r = await fetch('/api/executive_radar?min_score=70&max_pe=18&min_yield=3&exclude_high_pledge=1&limit=25');
+          const j = await r.json();
+          clearEl(out);
+          if (!j || !j.ok) {
+            out.appendChild(mkCard('快篩失敗', [j && j.error ? j.error : '無法取得全市場快篩'], true));
+            return;
+          }
+          const box = document.createElement('div');
+          box.className = 'u6-eb-panel';
+          const title = document.createElement('div');
+          title.className = 'u6-eb-panel-title';
+          title.textContent = `🎯 v22 全市場白話快篩榜（命中 ${j.total_matched} 檔，顯示前 ${(j.items || []).length} 檔｜點選代號直接開啟白話簡報）`;
+          box.appendChild(title);
+          const tbl = document.createElement('table');
+          tbl.className = 'u6-eb-table';
+          const th = document.createElement('thead');
+          const hr = document.createElement('tr');
+          ['代號／名稱', '產業', '綜合分', '估值/風險', 'PE', '殖利率', '營收YoY', '負債比'].forEach((h) => {
+            const c = document.createElement('th'); c.textContent = h; hr.appendChild(c);
+          });
+          th.appendChild(hr);
+          const tb = document.createElement('tbody');
+          (j.items || []).forEach((it) => {
+            const tr = document.createElement('tr');
+            tr.style.cursor = 'pointer';
+            tr.addEventListener('click', () => { inp.value = it.code; runFc(); });
+            [`${it.code} ${it.name}`, it.industry || '—', it.score_0_100 ?? '—', `${it.valuation_light || '—'} / ${it.risk_light || '—'}`, it.pe != null ? `${it.pe}x` : '—', it.yield_pct != null ? `${it.yield_pct}%` : '—', it.rev_yoy_pct != null ? `${it.rev_yoy_pct}%` : '—', it.debt_ratio_pct != null ? `${it.debt_ratio_pct}%` : '—'].forEach((v) => {
+              const td = document.createElement('td'); td.textContent = String(v); tr.appendChild(td);
+            });
+            tb.appendChild(tr);
+          });
+          tbl.append(th, tb);
+          box.appendChild(tbl);
+          out.appendChild(box);
+        } catch (err) {
+          clearEl(out);
+          out.appendChild(mkCard('快篩連線失敗', [String(err)], true));
+        }
+      };
+      btnRadar.addEventListener('click', runRadar);
+      runFc();
+    } else if (curTab === 'memo') {
+      const row = document.createElement('div');
+      row.className = 'u6-row';
+      const inp = document.createElement('input');
+      inp.className = 'u6-in';
+      inp.placeholder = '輸入台股代號（例如 2330、2408、3481）';
+      inp.value = (typeof state !== 'undefined' && state.chartCode) || '2330';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'u6-btn';
+      btn.textContent = '即時診斷';
+      const out = document.createElement('div');
+      row.append(inp, btn);
+      body.append(row, out);
+
+      const run = async () => {
+        clearEl(out);
+        const code = inp.value.trim();
+        if (!code) return;
+        out.appendChild(mkCard('載入中…', [`正在向本機引擎查詢 ${code}…`], false));
+        try {
+          const [r, rCred] = await Promise.all([
+            fetch(`/api/stock/${encodeURIComponent(code)}`),
+            fetch(`/api/credibility/${encodeURIComponent(code)}`).catch(() => null),
+          ]);
+          const j = await r.json();
+          const jCred = rCred && rCred.ok ? await rCred.json().catch(() => null) : null;
+          clearEl(out);
+          if (!j || !j.ok || !j.buy_side_memo) {
+            out.appendChild(mkCard('查詢失敗', [j && j.error ? j.error : '無法取得買方備忘錄'], true));
+            return;
+          }
+          const m = j.buy_side_memo;
+          const eg = m.expectation_gap || {};
+          const dil = (j.card && j.card.dilution_risk) || (jCred && jCred.dilution_risk) || {};
+          out.appendChild(mkCard(`${m.code} ${m.name}｜證據等級：${m.evidence_grade || '—'}`, [
+            `定價位階：${eg.stance || '—'}`,
+            `市場盲點：${eg.market_blindspot || '—'}`,
+            `唯一勝負手：${eg.the_crux || '—'}`,
+          ], false));
+          const cb = jCred && jCred.credibility_backtest;
+          if (cb) {
+            const credLines = [
+              `綜合評等：${cb.tier || '樣本不足'}`,
+              `已核對季報／數值：${cb.verified_count || 0} 筆｜月營收 QTD 暫評：${cb.qtd_provisional_count || 0} 筆`,
+            ];
+            if (cb.optimism_bias_pct !== null && cb.optimism_bias_pct !== undefined) {
+              credLines.push(`管理層過度樂觀偏誤率：${cb.optimism_bias_pct}%`);
+            }
+            out.appendChild(mkCard('管理層誠信跨季回測', credLines, cb.composite_score !== null && cb.composite_score < 45));
+          }
+          if (dil.dilution_warning) {
+            const ovList = (dil.overhang_warnings && dil.overhang_warnings.length) ? dil.overhang_warnings : [dil.summary];
+            out.appendChild(mkCard(`前置稀釋與籌碼風險 [${dil.severity || 'moderate'}]`, ovList, true));
+          }
+          if ((m.evidence_warnings || []).length) {
+            out.appendChild(mkCard('邏輯護欄與資料缺口警示', m.evidence_warnings, true));
+          }
+        } catch (e) {
+          clearEl(out);
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      btn.addEventListener('click', run);
+      run();
+    } else if (curTab === 'xray') {
+      const row = document.createElement('div');
+      row.className = 'u6-row';
+      const inp = document.createElement('input');
+      inp.className = 'u6-in';
+      inp.placeholder = '格式：2330:35,2404:25,3711:20,2383:20';
+      inp.value = '2330:35,2404:25,3711:20,2383:20';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'u6-btn';
+      btn.textContent = '掃描暴露';
+      const out = document.createElement('div');
+      row.append(inp, btn);
+      body.append(row, out);
+
+      const run = async () => {
+        clearEl(out);
+        const weights = {};
+        for (const seg of inp.value.split(',')) {
+          const parts = seg.split(':');
+          if (parts.length === 2 && parts[0].trim() && Number(parts[1]) > 0) {
+            weights[parts[0].trim()] = Number(parts[1]);
+          }
+        }
+        try {
+          const r = await fetch('/api/portfolio_xray', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ holdings_weights: weights }),
+          });
+          const j = await r.json();
+          if (!j || !j.ok) {
+            out.appendChild(mkCard('分析失敗', [j && j.error ? j.error : '請求錯誤'], true));
+            return;
+          }
+          const x = j.xray;
+          out.appendChild(mkCard('組合因果暴露總覽', [
+            x.summary,
+            `有效覆蓋權重：${x.mapped_weight_pct}%｜未映射盲區：${x.unmapped_weight_pct}%`,
+          ], false));
+          if ((x.concentration_warnings || []).length) {
+            out.appendChild(mkCard('隱性集中度警戒', x.concentration_warnings, true));
+          }
+          if ((x.blindspot_warnings || []).length) {
+            out.appendChild(mkCard('盲區與時效警示', x.blindspot_warnings, true));
+          }
+          for (const ex of (x.exposures || []).slice(0, 6)) {
+            out.appendChild(mkCard(`${ex.label}（總暴露 ${ex.gross_exposure_pct}%）`, [
+              `受惠：${(ex.tailwind_codes || []).join('、') || '無'}（${ex.tailwind_weight_pct}%）｜承壓：${(ex.headwind_codes || []).join('、') || '無'}（${ex.headwind_weight_pct}%）`,
+              `證偽紅線：${ex.falsification_trigger}`,
+            ], false));
+          }
+        } catch (e) {
+          out.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      };
+      btn.addEventListener('click', run);
+      run();
+    } else if (curTab === 'shock') {
+      const spBox = document.createElement('div');
+      spBox.className = 'u6-card';
+      const spTitle = document.createElement('div');
+      spTitle.style.fontWeight = '700';
+      spTitle.style.marginBottom = '6px';
+      spTitle.textContent = '🌐 全球（美／歐／日／韓）龍頭法說外溢解析器';
+      const selRow = document.createElement('div');
+      selRow.className = 'u6-row';
+      const sel = document.createElement('select');
+      sel.className = 'u6-in';
+      const defaultOpts = [
+        ['NVDA', 'US｜NVDA (NVIDIA)'], ['AVGO', 'US｜AVGO (Broadcom)'],
+        ['MSFT', 'US｜MSFT (Microsoft)'], ['AMZN', 'US｜AMZN (Amazon)'],
+        ['GOOGL', 'US｜GOOGL (Alphabet)'], ['AAPL', 'US｜AAPL (Apple)'],
+        ['VRT', 'US｜VRT (Vertiv)'], ['GEV', 'US｜GEV (GE Vernova)'],
+        ['TSLA', 'US｜TSLA (Tesla)'], ['MU', 'US｜MU (Micron)'],
+        ['ASML', 'EU｜ASML (荷蘭曝光機)'], ['ENR.DE', 'EU｜ENR.DE (Siemens Energy)'],
+        ['MAERSK-B.CO', 'EU｜MAERSK (丹麥航運)'], ['8035.T', 'JP｜8035.T (東京威力科創)'],
+        ['6981.T', 'JP｜6981.T (村田製作所)'], ['6857.T', 'JP｜6857.T (愛德萬測試)'],
+        ['000660.KS', 'KR｜000660.KS (SK 海力士)'], ['005930.KS', 'KR｜005930.KS (三星電子)'],
+      ];
+      for (const [val, lbl] of defaultOpts) {
+        const op = document.createElement('option');
+        op.value = val;
+        op.textContent = lbl;
+        sel.appendChild(op);
+      }
+      const spBtn = document.createElement('button');
+      spBtn.type = 'button';
+      spBtn.className = 'u6-btn';
+      spBtn.textContent = '解析台股外溢';
+      selRow.append(sel, spBtn);
+      const ta = document.createElement('textarea');
+      ta.className = 'u6-in';
+      ta.rows = 3;
+      ta.style.width = '100%';
+      ta.style.boxSizing = 'border-box';
+      ta.placeholder = '貼上任一美歐日韓龍頭法說會或財報摘錄（例如 ASML EUV capacity +30% / Murata BB ratio 1.31 / Maersk Red Sea return）…';
+      const spOut = document.createElement('div');
+      spOut.style.marginTop = '8px';
+      spBox.append(spTitle, selRow, ta, spOut);
+      body.appendChild(spBox);
+
+      spBtn.addEventListener('click', async () => {
+        clearEl(spOut);
+        if (!ta.value.trim()) {
+          spOut.appendChild(mkCard('請貼上法說或財報文字', ['系統將帶否定詞防護自動對應台股受惠／承壓鏈。'], true));
+          return;
+        }
+        try {
+          const r = await fetch('/api/bellwether_spillover', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ticker: sel.value, text: ta.value.trim() }),
+          });
+          const j = await r.json();
+          if (!j || !j.ok) {
+            spOut.appendChild(mkCard('解析失敗', [j && j.error ? j.error : '未知錯誤'], true));
+            return;
+          }
+          const lines = [
+            `判定：${j.direction_label}`,
+            `傳導路徑：${j.transmission_mechanism}`,
+          ];
+          if ((j.taiwan_beneficiaries || []).length) {
+            lines.push(`台股受惠鏈：${j.taiwan_beneficiaries.join('、')}`);
+          }
+          if ((j.taiwan_pressured || []).length) {
+            lines.push(`台股逆風承壓鏈：${j.taiwan_pressured.join('、')}`);
+          }
+          spOut.appendChild(mkCard(`${j.region}｜${j.ticker} ${j.name}`, lines, j.direction === 'headwind_shock'));
+        } catch (e) {
+          spOut.appendChild(mkCard('連線失敗', [String(e)], true));
+        }
+      });
+
+      const out = document.createElement('div');
+      body.appendChild(out);
+      try {
+        const r = await fetch('/api/macro_shock');
+        const j = await r.json();
+        const drvs = (j && j.drivers) || {};
+        for (const [did, d] of Object.entries(drvs)) {
+          out.appendChild(mkCard(`${d.label}（效期至 ${d.expires_at || '—'}）`, [
+            `現況：${d.current_state}`,
+            `先行訊號：${d.leading_signal}`,
+            `證偽觸發：${d.falsification_trigger}`,
+          ], false));
+        }
+      } catch (e) {
+        out.appendChild(mkCard('無法載入全球驅動', [String(e)], true));
+      }
+    } else if (curTab === 'cat') {
+      const out = document.createElement('div');
+      body.appendChild(out);
+      try {
+        const r = await fetch('/api/catalysts?horizon_days=150');
+        const j = await r.json();
+        const items = (j && j.catalysts) || [];
+        if (!items.length) {
+          out.appendChild(mkCard('未來 150 天無已登錄催化劑', ['可透過 POST /api/catalysts 新增自訂法說與事件。'], false));
+        }
+        for (const it of items) {
+          out.appendChild(mkCard(`[D-${it.days_away}] ${it.date}｜${it.title}`, [
+            `連動標的：${(it.codes || []).join('、') || '全市場'}`,
+            `驗證指標：${it.verify_metric || '—'}`,
+          ], false));
+        }
+      } catch (e) {
+        out.appendChild(mkCard('無法載入催化劑', [String(e)], true));
+      }
+    }
+  }
+
+  fab.addEventListener('click', () => {
+    drawer.classList.add('open');
+    renderTabs();
+    renderBody();
+  });
+  closeBtn.addEventListener('click', () => drawer.classList.remove('open'));
+
+  // 僅於本機即時伺服器（state.localLive === true）啟用抽屜按鈕
+  async function initU6AlertBanner() {
+    try {
+      const r = await fetch('/api/u6_daily_audit');
+      if (!r.ok) return;
+      const j = await r.json();
+      const snap = (j && j.snapshot) || {};
+      const ovN = (snap.overhang_alerts || []).length;
+      const rrN = (snap.revenue_run_rate_alerts || []).length;
+      const catN = (snap.upcoming_catalyst_alerts || []).length;
+      const total = ovN + rrN + catN;
+      if (total <= 0) return;
+      const bar = document.createElement('div');
+      bar.id = 'u6-alert-banner';
+      bar.style.cssText = 'position:sticky;top:0;z-index:8800;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 14px;background:#14161b;border-bottom:1px solid #2b2f3a;color:#e5e7eb;font-size:14px;';
+      const lbl = document.createElement('span');
+      lbl.style.fontWeight = '700';
+      lbl.textContent = `U6 盤後紅燈（${snap.as_of_date || '今日'}）：`;
+      bar.appendChild(lbl);
+      const mkPill = (txt, warn) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.style.cssText = `padding:3px 10px;border-radius:999px;border:1px solid ${warn ? '#b91c1c' : '#374151'};background:${warn ? '#3f1515' : '#1f2937'};color:#f3f4f6;cursor:pointer;font-size:13px;`;
+        b.textContent = txt;
+        b.addEventListener('click', () => {
+          curTab = 'audit';
+          drawer.classList.add('open');
+          renderTabs();
+          renderBody();
+        });
+        return b;
+      };
+      if (ovN) bar.appendChild(mkPill(`🧨 前置稀釋/籌碼 ${ovN}`, true));
+      if (rrN) bar.appendChild(mkPill(`📈 營收毛利背離 ${rrN}`, true));
+      if (catN) bar.appendChild(mkPill(`📅 7日內催化劑 ${catN}`, false));
+      document.body.insertBefore(bar, document.body.firstChild);
+    } catch (_) {}
+  }
+
+  const timer = setInterval(() => {
+    if (typeof state !== 'undefined' && state.localLive) {
+      fab.style.display = 'block';
+      initU6AlertBanner();
+      clearInterval(timer);
+    }
+  }, 600);
+  setTimeout(() => clearInterval(timer), 12000);
+})();
 </script>
 </body>
 </html>

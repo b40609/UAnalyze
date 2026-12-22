@@ -836,7 +836,13 @@ class CsvPriceProvider:
     @staticmethod
     def _num(s: str | None) -> float | None:
         s = (s or "").strip()
-        return float(s) if s else None
+        if not s:
+            return None
+        try:
+            v = float(s)
+        except ValueError:
+            return None
+        return v if math.isfinite(v) else None
 
     def get_prices(self, symbols: Iterable[str] | None, start: str, end: str) -> PricePanel:
         want = None if symbols is None else set(symbols)

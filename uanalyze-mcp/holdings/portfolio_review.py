@@ -69,7 +69,14 @@ def _avg_turnover_million(store: Store | None, code: str | None) -> float | None
     if not store or not code:
         return None
     px = store.unified_prices(code, 20)
-    vals = [r["close"] * r["volume"] / 1e3 for r in px if r.get("close") and r.get("volume")]
+    def _ok_num(x: Any) -> bool:
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+    vals = [
+        r["close"] * r["volume"] / 1e3
+        for r in px
+        if _ok_num(r.get("close")) and r["close"] > 0 and _ok_num(r.get("volume")) and r["volume"] >= 0
+    ]
     # volume 單位為張（1000 股），close * volume * 1000 / 1e6 = close * volume / 1e3 百萬元
     return round(sum(vals) / len(vals), 1) if len(vals) >= 5 else None
 
@@ -893,7 +900,7 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
             "name": r["name"],
             "market": r.get("market"),
             "industry": rev.get("industry") or ("興櫃" if r.get("market") == "esb" else "未分類"),
-            "weight": r.get("weight", 0.0),
+            "weight": 0.0 if r.get("weight") is None else r["weight"],
             "bucket": bucket,
             "sub_tag": sub_tag,
             "reason": reason,
@@ -959,7 +966,7 @@ def build_portfolio_review(rows: list[dict], store: Store | None = None, *,
     blind_pct = bucket_weights["blind"]
     high_risk_pct = round(bucket_weights["review"] + bucket_weights["blind"], 1)
     ks_hit_pct = round(sum(
-        r.get("weight", 0.0) for r in rows
+        (0.0 if r.get("weight") is None else r["weight"]) for r in rows
         if any(k.get("hit") for k in ((r.get("card") or {}).get("kill_switches") or []))
     ), 1)
 

@@ -391,14 +391,23 @@ details.pl-fold[open] summary::after{content:'收合 ▾'}
 
 <aside class="detail" id="detail" aria-hidden="true"></aside>
 
-<script async src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js" integrity="sha384-OK7vELvjHdhUFi31JYioPIcRHTROLdcDa6ZsNWgvgLaKj+9JqhU0Ad8g4wz3CXjA" crossorigin="anonymous"></script>
+<script>/*__VENDOR_LWC__*/</script>
 <!--__OPS_STATUS_JS__-->
 <script>
 const DATA = /*__DATA__*/null;
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const safeHref = u => {
+  const s = String(u ?? '').trim();
+  if (!s || s.startsWith('//') || s.startsWith('\\')) return '#';
+  if (/^(\/(?!\/)|\.\/|\.\.\/|#|[a-zA-Z0-9_.-]+(?:\/|$|\?|#))/.test(s) && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return s;
+  try {
+    const p = new URL(s, location.href);
+    return (p.protocol === 'http:' || p.protocol === 'https:') ? s : '#';
+  } catch (e) { return '#'; }
+};
 const v = (m, k) => (m && m[k] && typeof m[k] === 'object' && 'v' in m[k]) ? m[k].v : null;
-const fmt = (x, d = 0) => x == null ? '–' : Number(x).toLocaleString('zh-TW', {minimumFractionDigits: d, maximumFractionDigits: d});
+const fmt = (x, d = 0) => (x == null || typeof x === 'boolean' || Array.isArray(x) || String(x).trim() === '' || !Number.isFinite(Number(x))) ? '–' : Number(x).toLocaleString('zh-TW', {minimumFractionDigits: d, maximumFractionDigits: d});
 const sgn = (x, d = 1, unit = '') => x == null ? '<span class="mut">–</span>' :
   `<span class="${x > 0 ? 'up' : x < 0 ? 'down' : ''}">${x > 0 ? '+' : ''}${fmt(x, d)}${unit}</span>`;
 const srcAttr = (m, k) => { const o = m && m[k]; if (!o || typeof o !== 'object') return '';
@@ -438,7 +447,7 @@ const tempBadge = pl => {
 };
 
 const COLS = [
-  {k: 'name', t: '持股', l: true, views: ['plain', 'standard', 'pro'], get: r => r.name, html: r => `${esc(r.name)}<span class="code">${esc(r.code || '')}</span>${r.underlying_of ? `<span class="tag">持有${esc(r.underlying_of)}</span>` : ''}${r.kinds.includes('融資') ? '<span class="tag">融資</span>' : ''}`},
+  {k: 'name', t: '持股', l: true, views: ['plain', 'standard', 'pro'], get: r => r.name, html: r => `${esc(r.name)}<span class="code">${esc(r.code || '')}</span>${r.underlying_of ? `<span class="tag">持有${esc(r.underlying_of)}</span>` : ''}${(r.kinds || []).includes('融資') ? '<span class="tag">融資</span>' : ''}`},
   {k: 'weight', t: '比重', views: ['plain', 'standard', 'pro'], get: r => r.weight, html: r => fmt(r.weight, 1) + '%'},
   {k: 'pnl_pct', t: '損益', holdingsOnly: true, views: ['plain', 'standard', 'pro'], get: r => r.pnl_pct, html: r => sgn(r.pnl_pct, 1, '%')},
   {k: 'plain_hl', t: '一句白話狀態', l: true, views: ['plain'], get: r => (r.card && r.card.plain) ? r.card.plain.headline : '', html: r => { const pl = r.card && r.card.plain;
@@ -447,7 +456,7 @@ const COLS = [
   {k: 'lynch', t: '林區分類', l: true, views: ['standard', 'pro'], get: r => (r.card && r.card.lynch) ? r.card.lynch.class : null, html: r => (r.card && r.card.lynch) ? `<span class="src" data-src="${esc((r.card.lynch.why || []).join('；'))}">${esc(r.card.lynch.class)}</span>` : '<span class="mut">–</span>'},
   {k: 'unc', t: '不確定性', l: true, views: ['plain', 'standard', 'pro'], get: r => (r.card && r.card.uncertainty) ? r.card.uncertainty.score : null, html: r => uncBadge(r.card && r.card.uncertainty)},
   {k: 'implied', t: '隱含成長', views: ['pro'], get: r => (r.card && r.card.dcf) ? r.card.dcf.implied ?? null : null, html: r => { const d = r.card && r.card.dcf;
-      return d && d.implied != null ? `<span class="src" data-src="反推 DCF：每股參數 ${d.base_eps}（${d.base_how}），折現率 10%、永續 2%、第 6～10 年 ${d.g6_10}%｜法人預估年化 ${d.consensus_cagr ?? '–'}%">${fmt(d.implied, 1)}%</span>` : '<span class="mut">–</span>'; }},
+      return d && d.implied != null ? `<span class="src" data-src="反推 DCF：每股參數 ${esc(d.base_eps)}（${esc(d.base_how)}），折現率 10%、永續 2%、第 6～10 年 ${esc(d.g6_10)}%｜法人預估年化 ${esc(d.consensus_cagr ?? '–')}%">${fmt(d.implied, 1)}%</span>` : '<span class="mut">–</span>'; }},
   {k: 'close', t: '收盤', views: ['standard', 'pro'], get: r => v(r.m, 'close'), html: r => `<span class="src"${srcAttr(r.m, 'close')}>${fmt(v(r.m, 'close'), 2)}</span>`},
   {k: 'chg1d', t: '日漲跌', views: ['standard', 'pro'], get: r => v(r.m, 'chg1d'), html: r => sgn(v(r.m, 'chg1d'), 2, '%')},
   {k: 'vs_ma240', t: '距年線', views: ['standard', 'pro'], get: r => v(r.m, 'vs_ma240'), html: r => `<span class="src"${srcAttr(r.m, 'vs_ma240')}>${sgn(v(r.m, 'vs_ma240'), 1, '%')}</span>`},
@@ -460,18 +469,18 @@ const COLS = [
   {k: 'sbl_bal', t: '借券餘額', views: ['pro'], get: r => v(r.m, 'sbl_bal'), html: r => `<span class="src"${srcAttr(r.m, 'sbl_bal')}>${fmt(v(r.m, 'sbl_bal'))}</span>`},
   {k: 'big400', t: '大戶 400 張', views: ['pro'], get: r => v(r.m, 'big400'), html: r => `<span class="src"${srcAttr(r.m, 'big400')}>${v(r.m, 'big400') == null ? '–' : fmt(v(r.m, 'big400'), 1) + '%'}</span>`},
   {k: 'est_age', t: '預估距今', views: ['pro'], get: r => v(r.m, 'est_age'), html: r => { const a = v(r.m, 'est_age'); const e = r.m.est_date;
-      return a == null ? `<span class="mut">${e && e.note ? (e.note.length > 8 ? '沒有' : e.note) : '未讀'}</span>` : `<span class="src ${a > 183 ? 'tag' : ''}"${srcAttr(r.m, 'est_date')}>${a} 天</span>`; }},
+      return a == null ? `<span class="mut">${e && e.note ? (e.note.length > 8 ? '沒有' : esc(e.note)) : '未讀'}</span>` : `<span class="src ${a > 183 ? 'tag' : ''}"${srcAttr(r.m, 'est_date')}>${esc(a)} 天</span>`; }},
   {k: 'g27', t: '27f 成長', views: ['standard', 'pro'], get: r => v(r.m, 'g27'), html: r => `<span class="src"${srcAttr(r.m, 'g27')}>${sgn(v(r.m, 'g27'), 0, '%')}</span>`},
   {k: 'fpe', t: '預估本益比', views: ['standard', 'pro'], get: r => v(r.m, 'fpe27') ?? v(r.m, 'fpe26'), html: r => { const a = v(r.m, 'fpe27'), b = v(r.m, 'fpe26');
       return a != null ? `<span class="src"${srcAttr(r.m, 'fpe27')}>${fmt(a, 1)}</span>` : b != null ? `<span class="src"${srcAttr(r.m, 'fpe26')}>${fmt(b, 1)}<span class="mut"> 26f</span></span>` : '<span class="mut">–</span>'; }},
   {k: 'pe', t: '本益比', views: ['pro'], get: r => v(r.m, 'pe'), html: r => `<span class="src"${srcAttr(r.m, 'pe')}>${v(r.m, 'pe') ? fmt(v(r.m, 'pe'), 1) : '–'}</span>`},
-  {k: 'rev', t: '月營收年增', views: ['standard', 'pro'], get: r => r.m.revenue ? r.m.revenue.yoy : null, html: r => r.m.revenue ? `<span class="src" data-src="${r.m.revenue.date}\n${r.m.revenue.src}">${sgn(r.m.revenue.yoy, 1, '%')}</span>` : '<span class="mut">–</span>'},
+  {k: 'rev', t: '月營收年增', views: ['standard', 'pro'], get: r => r.m.revenue ? r.m.revenue.yoy : null, html: r => r.m.revenue ? `<span class="src" data-src="${esc(r.m.revenue.date)}\n${esc(r.m.revenue.src)}">${sgn(r.m.revenue.yoy, 1, '%')}</span>` : '<span class="mut">–</span>'},
   {k: 'inv_s', t: '存銷比', views: ['pro'], get: r => { const s = r.card && r.card.fin && r.card.fin.inv_sales; return s && s.length ? s[s.length - 1][1] : null; }, html: r => { const fn = r.card && r.card.fin; const s = fn && fn.inv_sales;
-      const val = s && s.length ? s[s.length - 1][1] : null; return val != null ? `<span class="src" data-src="${fn.cycle ? fn.cycle.stage + '｜' + fn.cycle.basis : ''}">${fmt(val, 2)}</span>` : '<span class="mut">–</span>'; }},
+      const val = s && s.length ? s[s.length - 1][1] : null; return val != null ? `<span class="src" data-src="${esc(fn.cycle ? fn.cycle.stage + '｜' + fn.cycle.basis : '')}">${fmt(val, 2)}</span>` : '<span class="mut">–</span>'; }},
   {k: 'fcf_c', t: 'FCF 轉換', views: ['pro'], get: r => (r.card && r.card.fin && r.card.fin.fcf) ? r.card.fin.fcf.conversion : null, html: r => { const f = r.card && r.card.fin && r.card.fin.fcf;
       return f && f.conversion != null ? fmt(f.conversion, 0) + '%' : '<span class="mut">–</span>'; }},
-  {k: 'alerts', t: '提醒', views: ['plain', 'standard', 'pro'], get: r => r.alerts.filter(a => a.level === 'change').length * 10 + r.alerts.length, html: r => { const c = r.alerts.filter(a => a.level === 'change').length;
-      return r.alerts.length ? `<span class="cnt">${c ? c + ' 新' : ''}</span><span class="mut"> ${r.alerts.length}</span>` : ''; }},
+  {k: 'alerts', t: '提醒', views: ['plain', 'standard', 'pro'], get: r => (r.alerts || []).filter(a => a.level === 'change').length * 10 + (r.alerts || []).length, html: r => { const as = r.alerts || []; const c = as.filter(a => a.level === 'change').length;
+      return as.length ? `<span class="cnt">${c ? c + ' 新' : ''}</span><span class="mut"> ${as.length}</span>` : ''; }},
 ];
 
 let sortK = 'weight', sortDir = -1, filt = 'all', q = '', chart = null, viewMode = 'standard', openCode = null;
@@ -1094,8 +1103,8 @@ function renderReview() {
 
   const p6Html = `<div class="rv-p6">${(rv.six_pillars || []).map(p => `
     <div class="rv-p6i">
-      <div class="rv-p6h"><span>${p.label}</span><span class="num">強 ${fmt(p.good_pct, 0)}% · 弱 ${fmt(p.warn_pct, 0)}%</span></div>
-      <div class="rv-pbar" title="${p.label}：強 ${p.good_pct}%／中 ${p.neutral_pct}%／弱 ${p.warn_pct}%／無資料 ${p.na_pct}%">
+      <div class="rv-p6h"><span>${esc(p.label)}</span><span class="num">強 ${fmt(p.good_pct, 0)}% · 弱 ${fmt(p.warn_pct, 0)}%</span></div>
+      <div class="rv-pbar" title="${esc(p.label)}：強 ${esc(p.good_pct)}%／中 ${esc(p.neutral_pct)}%／弱 ${esc(p.warn_pct)}%／無資料 ${esc(p.na_pct)}%">
         <span class="bg" style="width:${p.good_pct}%"></span>
         <span class="bn" style="width:${p.neutral_pct}%"></span>
         <span class="bw" style="width:${p.warn_pct}%"></span>
@@ -1105,15 +1114,15 @@ function renderReview() {
 
   const vitalsHtml = viewMode === 'plain' ? '' : `<div class="rv-vitals">${(rv.vital_signs || []).map(x => `
     <div class="rv-v">
-      <div class="vn">${x.name}</div>
-      <div class="vv ${x.status}">${x.value}</div>
-      <div class="vd">${x.note}</div>
+      <div class="vn">${esc(x.name)}</div>
+      <div class="vv ${esc(x.status)}">${esc(x.value)}</div>
+      <div class="vd">${esc(x.note)}</div>
     </div>`).join('')}</div>`;
 
   const heroHtml = `<div class="rv-hero">
     <h2>組合診斷與行動總覽（看完這份報告能先做什麼）</h2>
-    <p class="rv-hl">${rv.headline}</p>
-    <ol class="rv-steps">${(rv.next_steps || []).map(s => `<li>${s}</li>`).join('')}</ol>
+    <p class="rv-hl">${esc(rv.headline)}</p>
+    <ol class="rv-steps">${(rv.next_steps || []).map(s => `<li>${esc(s)}</li>`).join('')}</ol>
     ${vitalsHtml}
     ${p6Html}
   </div>`;
@@ -1138,25 +1147,25 @@ function renderReview() {
   const peerBlock = (reb.peer_swaps || []).length ? (reb.peer_swaps || []).map(ps => `
     <div class="peer-box">
       <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:6px;font-size:13px">
-        <span><b>${ps.source_name}</b>（${ps.industry}）同業公開標竿對照</span>
+        <span><b>${esc(ps.source_name)}</b>（${esc(ps.industry)}）同業公開標竿對照</span>
         <span class="meta">原持股：累計營收 ${ps.source_metrics.cum_yoy == null ? '–' : sgn(ps.source_metrics.cum_yoy, 1, '%')} · PE ${ps.source_metrics.pe == null ? '–' : fmt(ps.source_metrics.pe, 1)} · 外資 20 日 ${ps.source_metrics.foreign_20d == null ? '–' : sgn(ps.source_metrics.foreign_20d, 0)} 張</span>
       </div>
-      ${ps.peers.length ? `<div class="rv-scroll"><table class="rtable"><thead><tr><th>同業公開標竿</th><th class="num">累計營收年增</th><th class="num">本益比</th><th class="num">殖利率</th><th class="num">外資 20 日</th><th>多維亮點（非買進推薦）</th></tr></thead><tbody>${ps.peers.map(x => `
-        <tr><td><b>${x.name}</b> <span class="mut num">${x.code}</span></td><td class="num">${sgn(x.cum_yoy, 1, '%')}</td><td class="num">${fmt(x.pe, 1)}</td><td class="num">${x.yield == null ? '–' : fmt(x.yield, 1) + '%'}</td><td class="num">${x.foreign_20d == null ? '–' : sgn(x.foreign_20d, 0)}</td><td class="mut">${(x.tags || []).join(' · ')}</td></tr>`).join('')}</tbody></table></div>`
+      ${(ps.peers || []).length ? `<div class="rv-scroll"><table class="rtable"><thead><tr><th>同業公開標竿</th><th class="num">累計營收年增</th><th class="num">本益比</th><th class="num">殖利率</th><th class="num">外資 20 日</th><th>多維亮點（非買進推薦）</th></tr></thead><tbody>${ps.peers.map(x => `
+        <tr><td><b>${esc(x.name)}</b> <span class="mut num">${esc(x.code)}</span></td><td class="num">${sgn(x.cum_yoy, 1, '%')}</td><td class="num">${fmt(x.pe, 1)}</td><td class="num">${x.yield == null ? '–' : fmt(x.yield, 1) + '%'}</td><td class="num">${x.foreign_20d == null ? '–' : sgn(x.foreign_20d, 0)}</td><td class="mut">${(x.tags || []).map(esc).join(' · ')}</td></tr>`).join('')}</tbody></table></div>`
       : '<div class="meta">此產業目前沒有同時通過成長、合理估值與法人籌碼門檻的公開標竿。</div>'}
     </div>`).join('') : '<p class="meta">目前優先檢視區沒有具同產業分類之上市櫃標的需要對照。</p>';
 
   const driftBlock = `<div class="rv-scroll"><table class="rtable"><thead><tr><th>行動分區</th><th class="num">目前佔比</th><th class="num">參考區間</th><th>說明</th></tr></thead><tbody>${(reb.drift || []).map(d => `
-    <tr><td>${d.group}</td><td class="num"><b>${fmt(d.now, 1)}%</b></td><td class="num">${d.ref}</td><td class="mut">${d.note}</td></tr>`).join('')}</tbody></table></div>
-    <p class="meta" style="margin-top:8px">${reb.what_if || ''}</p>`;
+    <tr><td>${esc(d.group)}</td><td class="num"><b>${fmt(d.now, 1)}%</b></td><td class="num">${esc(d.ref)}</td><td class="mut">${esc(d.note)}</td></tr>`).join('')}</tbody></table></div>
+    <p class="meta" style="margin-top:8px">${esc(reb.what_if || '')}</p>`;
 
-  const filterBlock = `<ul style="margin:6px 0 0;padding-left:18px;font-size:12px;line-height:1.6">${(reb.role_gaps || []).map(x => `<li><b>組合缺口</b>：${x}</li>`).join('')}${(reb.swap_filters || []).map(x => `<li>${x}</li>`).join('')}</ul>`;
+  const filterBlock = `<ul style="margin:6px 0 0;padding-left:18px;font-size:12px;line-height:1.6">${(reb.role_gaps || []).map(x => `<li><b>組合缺口</b>：${esc(x)}</li>`).join('')}${(reb.swap_filters || []).map(x => `<li>${esc(x)}</li>`).join('')}</ul>`;
 
   let rebHtml = '';
   if (viewMode === 'plain') {
     rebHtml = `<div class="rv-card">
       <h3>如果要換股或調倉，該看哪幾個方向？</h3>
-      <p class="rv-sub">${reb.what_if || ''}</p>
+      <p class="rv-sub">${esc(reb.what_if || '')}</p>
       ${filterBlock}
       <details class="rawfold" style="margin-top:10px"><summary>展開：紅燈股的同產業公開標竿對照（成長 × 估值 × 籌碼，非買進推薦）</summary><div style="margin-top:10px">${peerBlock}</div></details>
     </div>`;
@@ -1169,11 +1178,11 @@ function renderReview() {
   }
 
   const ifThenRows = (rv.matrix || []).map(it => `
-    <tr class="clk" data-code="${it.code || it.name}">
-      <td style="white-space:nowrap"><b>${it.name}</b> <span class="mut num">${fmt(it.weight, 1)}%</span></td>
+    <tr class="clk" data-code="${esc(it.code || it.name)}">
+      <td style="white-space:nowrap"><b>${esc(it.name)}</b> <span class="mut num">${fmt(it.weight, 1)}%</span></td>
       <td style="white-space:nowrap">${bBadge(it.bucket)}</td>
-      <td>${it.if_keep}</td>
-      <td>${it.if_warn}</td>
+      <td>${esc(it.if_keep)}</td>
+      <td>${esc(it.if_warn)}</td>
     </tr>`).join('');
   const ifThenTable = `<div class="rv-scroll"><table class="rtable"><thead><tr><th>持股</th><th>分流</th><th>看法仍成立的條件（If…）</th><th>看法轉弱的訊號（If…）</th></tr></thead><tbody>${ifThenRows}</tbody></table></div>`;
   const ifThenHtml = viewMode === 'plain'
@@ -1184,8 +1193,8 @@ function renderReview() {
   if (viewMode === 'pro') {
     const pCols = rv.pillar_labels || [];
     const mRows = (rv.matrix || []).map(it => `
-      <tr class="clk" data-code="${it.code || it.name}">
-        <td style="white-space:nowrap"><b>${it.name}</b> <span class="mut num">${it.code || ''}</span></td>
+      <tr class="clk" data-code="${esc(it.code || it.name)}">
+        <td style="white-space:nowrap"><b>${esc(it.name)}</b> <span class="mut num">${esc(it.code || '')}</span></td>
         <td style="white-space:nowrap">${bBadge(it.bucket)}</td>
         <td class="num">${fmt(it.weight, 1)}%</td>
         ${pCols.map(c => `<td style="text-align:center">${pDotHtml(it.pillars && it.pillars[c.key])}</td>`).join('')}
@@ -1193,7 +1202,7 @@ function renderReview() {
         <td class="num">${it.vol60 == null ? '–' : fmt(it.vol60, 0) + '%'}</td>
         <td class="num">${it.avg_val20_m == null ? '–' : fmt(it.avg_val20_m, 0) + 'M'}</td>
       </tr>`).join('');
-    const sList = xs => xs && xs.length ? `<ul>${xs.map(x => `<li><b>${x.name}</b>（${fmt(x.weight, 1)}%）：${x.why}</li>`).join('')}</ul>` : '<p class="meta">無</p>';
+    const sList = xs => xs && xs.length ? `<ul>${xs.map(x => `<li><b>${esc(x.name)}</b>（${fmt(x.weight, 1)}%）：${esc(x.why)}</li>`).join('')}</ul>` : '<p class="meta">無</p>';
     proHtml = `<div class="rv-card">
       <h3>全持股 6 構面橫向熱圖矩陣（移到燈號上看具體數據證據）</h3>
       <div class="rv-scroll"><table class="rtable"><thead><tr><th>持股</th><th>分流</th><th class="num">比重</th>${pCols.map(c => `<th style="text-align:center">${c.label}</th>`).join('')}<th class="num">單季毛利</th><th class="num">60日波動</th><th class="num">日均量額</th></tr></thead><tbody>${mRows}</tbody></table></div>
@@ -1234,10 +1243,10 @@ function rowsView() {
   const col = COLS.find(c => c.k === sortK);
   return DATA.rows.filter(r => {
     if (q && !(r.name + (r.code || '')).includes(q)) return false;
-    if (filt === 'alert') return r.alerts.length > 0;
+    if (filt === 'alert') return (r.alerts || []).length > 0;
     if (filt === 'below') return (v(r.m, 'vs_ma240') ?? 0) < 0;
-    if (filt === 'margin') return r.kinds.includes('融資');
-    if (filt === 'stale') return r.alerts.some(a => ['ua_stale', 'ua_none'].includes(a.rule));
+    if (filt === 'margin') return (r.kinds || []).includes('融資');
+    if (filt === 'stale') return (r.alerts || []).some(a => ['ua_stale', 'ua_none'].includes(a.rule));
     return true;
   }).sort((a, b) => { const x = col.get(a), y = col.get(b);
     if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1;
@@ -1245,7 +1254,7 @@ function rowsView() {
 }
 function body() {
   const rs = rowsView();
-  $('#tbody').innerHTML = rs.map(r => `<tr tabindex="0" data-code="${r.code || r.name}">${cols().map(c => `<td class="${c.l ? 'left' : 'num'}">${c.html(r)}</td>`).join('')}</tr>`).join('');
+  $('#tbody').innerHTML = rs.map(r => `<tr tabindex="0" data-code="${esc(r.code || r.name)}">${cols().map(c => `<td class="${c.l ? 'left' : 'num'}">${c.html(r)}</td>`).join('')}</tr>`).join('');
   $('#count').textContent = `${rs.length} / ${DATA.rows.length} 檔`;
   document.querySelectorAll('tbody tr').forEach(tr => { tr.onclick = () => open(tr.dataset.code);
     tr.onkeydown = e => { if (e.key === 'Enter') open(tr.dataset.code); }; });
@@ -1260,28 +1269,29 @@ function watchGroups(el, list) {
   const g = {};
   list.forEach(a => (g[a.rule] = g[a.rule] || []).push(a));
   const short = a => { const m = a.text.match(/(-?[\d,.]+)\s*(%|天)/); return m ? m[1] + m[2] : ''; };
-  el.innerHTML = Object.keys(g).length ? Object.entries(g).map(([rule, as]) => `<div class="grp"><div class="gh">${RULE_LABEL[rule] || rule}<span class="mut num"> ${as.length} 檔</span></div><div class="chips">${as.map(a => `<button class="chip" data-code="${a.code}" title="${a.text}｜${a.basis}">${a.name}<span class="mut num">${short(a)}</span></button>`).join('')}</div></div>`).join('')
+  el.innerHTML = Object.keys(g).length ? Object.entries(g).map(([rule, as]) => `<div class="grp"><div class="gh">${esc(RULE_LABEL[rule] || rule)}<span class="mut num"> ${as.length} 檔</span></div><div class="chips">${as.map(a => `<button class="chip" data-code="${esc(a.code || '')}" title="${esc(a.text)}｜${esc(a.basis)}">${esc(a.name)}<span class="mut num">${esc(short(a))}</span></button>`).join('')}</div></div>`).join('')
     : '<div class="empty">沒有</div>';
   el.querySelectorAll('.chip').forEach(x => x.onclick = () => open(x.dataset.code));
 }
 function stats() {
-  const p = DATA.portfolio;
-  const ind = p.industries.slice(0, 5);
-  const bars = `<div class="card"><div class="lbl">產業曝險（月營收產業別）</div><div class="bars">${ind.map(x => `<div class="bar"><span>${x.industry}</span><i><b style="width:${Math.min(100, x.weight)}%"></b></i><span class="num">${fmt(x.weight, 1)}%</span></div>`).join('')}</div></div>`;
+  const p = DATA.portfolio || {};
+  const ind = (p.industries || []).slice(0, 5);
+  const topList = p.top || [];
+  const bars = `<div class="card"><div class="lbl">產業曝險（月營收產業別）</div><div class="bars">${ind.map(x => `<div class="bar"><span>${esc(x.industry)}</span><i><b style="width:${Math.min(100, x.weight || 0)}%"></b></i><span class="num">${fmt(x.weight, 1)}%</span></div>`).join('')}</div></div>`;
   if (DATA.mode === 'weights') {
-    const cls = {}; DATA.rows.forEach(r => { const c = (r.card && r.card.lynch) ? r.card.lynch.class : '無法判斷'; cls[c] = (cls[c] || 0) + r.weight; });
+    const cls = {}; (DATA.rows || []).forEach(r => { const c = (r.card && r.card.lynch) ? r.card.lynch.class : '無法判斷'; cls[c] = (cls[c] || 0) + (r.weight || 0); });
     $('#stats').innerHTML = `
-    <div class="card"><div class="lbl">檔數</div><div class="big">${DATA.rows.length}</div><div class="sub">只有比重，沒有股數與成本；比重沒填的平均分配</div></div>
-    <div class="card"><div class="lbl">前三大</div><div class="big">${fmt(p.top.reduce((s, x) => s + x.weight, 0), 1)}%</div><div class="sub">${p.top.map(x => x.name).join('、')}</div></div>
-    <div class="card"><div class="lbl">林區分類比重</div><div class="bars">${Object.entries(cls).sort((a, b) => b[1] - a[1]).map(([k, w]) => `<div class="bar"><span>${k}</span><i><b style="width:${Math.min(100, w)}%"></b></i><span class="num">${fmt(w, 1)}%</span></div>`).join('')}</div></div>
+    <div class="card"><div class="lbl">檔數</div><div class="big">${(DATA.rows || []).length}</div><div class="sub">只有比重，沒有股數與成本；比重沒填的平均分配</div></div>
+    <div class="card"><div class="lbl">前三大</div><div class="big">${fmt(topList.reduce((s, x) => s + (x.weight || 0), 0), 1)}%</div><div class="sub">${topList.map(x => esc(x.name)).join('、')}</div></div>
+    <div class="card"><div class="lbl">林區分類比重</div><div class="bars">${Object.entries(cls).sort((a, b) => b[1] - a[1]).map(([k, w]) => `<div class="bar"><span>${esc(k)}</span><i><b style="width:${Math.min(100, w)}%"></b></i><span class="num">${fmt(w, 1)}%</span></div>`).join('')}</div></div>
     ${bars}`;
     return;
   }
   $('#stats').innerHTML = `
-    <div class="card"><div class="lbl">總市值</div><div class="big"><span class="priv-mask">${fmt(p.total_mv)}</span></div><div class="sub">元，以 ${DATA.last_trading_day} 收盤計</div></div>
-    <div class="card"><div class="lbl">未實現損益</div><div class="big ${p.total_pnl >= 0 ? 'up' : 'down'}"><span class="priv-mask">${p.total_pnl >= 0 ? '+' : ''}${fmt(p.total_pnl)}</span></div><div class="sub">清單 ${DATA.holdings_asof} 起算</div></div>
+    <div class="card"><div class="lbl">總市值</div><div class="big"><span class="priv-mask">${fmt(p.total_mv)}</span></div><div class="sub">元，以 ${esc(DATA.last_trading_day)} 收盤計</div></div>
+    <div class="card"><div class="lbl">未實現損益</div><div class="big ${p.total_pnl >= 0 ? 'up' : 'down'}"><span class="priv-mask">${p.total_pnl >= 0 ? '+' : ''}${fmt(p.total_pnl)}</span></div><div class="sub">清單 ${esc(DATA.holdings_asof)} 起算</div></div>
     <div class="card"><div class="lbl">融資部位</div><div class="big">${fmt(p.margin_pct, 1)}%</div><div class="sub">佔總市值</div></div>
-    <div class="card"><div class="lbl">前三大</div><div class="big">${fmt(p.top.reduce((s, x) => s + x.weight, 0), 1)}%</div><div class="sub">${p.top.map(x => x.name).join('、')}</div></div>
+    <div class="card"><div class="lbl">前三大</div><div class="big">${fmt(topList.reduce((s, x) => s + (x.weight || 0), 0), 1)}%</div><div class="sub">${topList.map(x => esc(x.name)).join('、')}</div></div>
     ${bars}`;
 }
 function kv(label, html) { return `<div><span>${label}</span><span class="num">${html}</span></div>`; }
@@ -1332,7 +1342,7 @@ function ksBlock(ks) {
   return `<h3>證偽條件（原假設失效檢查線，非買賣點）</h3>
     <ul class="ks-list">${ks.map(k => `<li class="${k.hit ? 'hit' : ''}">
       <span class="badge ${k.hit ? 'high' : 'good'}">${k.hit ? '已觸發' : '未觸發'}</span>
-      <b> ${k.name}</b>：${k.rule}<div class="meta" style="margin-top:3px">現況：${k.current}</div></li>`).join('')}</ul>`;
+      <b> ${esc(k.name)}</b>：${esc(k.rule)}<div class="meta" style="margin-top:3px">現況：${esc(k.current)}</div></li>`).join('')}</ul>`;
 }
 
 function plainCardSec(c, r, m) {
@@ -1402,7 +1412,7 @@ function open(code) {
   const branchBlock = `<div class="sec"><h2>分點${m.key_asof ? `（關鍵分點 ${m.key_asof} 以一年逐日進出算出）` : ''}</h2>
       <div class="kv">${kv('集中度 1 日', sgn(v(m, 'conc_1d'), 1, '%'))}${kv('集中度 20 日', sgn(v(m, 'conc_20d'), 1, '%'))}</div>
       ${(m.key_branches || []).length ? `<table class="mini"><thead><tr><th>分點</th><th>角色</th><th>型態</th><th>淨買賣（張）</th><th>買均價</th><th>賣均價</th><th>價差</th><th>估計損益</th><th>擇時</th><th>佔量</th><th>今天</th></tr></thead><tbody>${m.key_branches.map(k => { const t = (m.branch_today || []).find(a => a.branch_id === k.branch_id);
-        return `<tr><td>${k.name}${k.foreign ? ' <span class="mut" title="外資券商替多家法人下單，不是單一主力">外資</span>' : ''}</td><td>${k.role}</td><td>${k.type}</td><td class="num">${sgn(k.net, 0)}</td><td class="num">${fmt(k.buy_avg, 1)}</td><td class="num">${fmt(k.sell_avg, 1)}</td><td class="num">${sgn(k.spread_pct, 1, '%')}</td><td class="num">${sgn(k.pnl / 1e4, 0, ' 萬')}</td><td class="num">${sgn(k.timing_pct, 1, '%')}</td><td class="num">${fmt(k.share_pct, 1)}%</td><td class="num">${t ? sgn(t.net, 0) : '<span class="mut">–</span>'}</td></tr>`; }).join('')}</tbody></table>
+        return `<tr><td>${esc(k.name)}${k.foreign ? ' <span class="mut" title="外資券商替多家法人下單，不是單一主力">外資</span>' : ''}</td><td>${esc(k.role)}</td><td>${esc(k.type)}</td><td class="num">${sgn(k.net, 0)}</td><td class="num">${fmt(k.buy_avg, 1)}</td><td class="num">${fmt(k.sell_avg, 1)}</td><td class="num">${sgn(k.spread_pct, 1, '%')}</td><td class="num">${sgn(k.pnl / 1e4, 0, ' 萬')}</td><td class="num">${sgn(k.timing_pct, 1, '%')}</td><td class="num">${fmt(k.share_pct, 1)}%</td><td class="num">${t ? sgn(t.net, 0) : '<span class="mut">–</span>'}</td></tr>`; }).join('')}</tbody></table>
       <p class="meta">買賣均價用逐日買賣張數乘當日 (高+低+收)/3 估計；擇時是淨買超後 20 個交易日報酬的加權平均；隔日沖型是大買之後隔天淨賣掉七成以上的次數佔一半以上；標「外資」的是外資券商，代表多家法人，不是單一主力；「今天」只在該分點進入當日前 15 大時才有值。</p>` : '<p class="meta">還沒算關鍵分點</p>'}
     </div>`;
   const uaRawBlock = `<div class="sec"><h2>優分析（讀取 ${m.ua_read || '–'}）</h2><div class="kv">
@@ -1432,7 +1442,7 @@ function open(code) {
   }
 
   const brokerLink = (viewMode !== 'plain' && r.code && r.market !== 'esb')
-    ? `　<a href="https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_${r.code}.djhtm" target="_blank" rel="noopener" style="color:var(--accent)">富邦分點原頁</a>` : '';
+    ? `　<a href="https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_${encodeURIComponent(r.code)}.djhtm" target="_blank" rel="noopener" style="color:var(--accent)">富邦分點原頁</a>` : '';
   d.innerHTML = `
     <div class="dhead">
       <h3 style="margin:0">${esc(r.name)} <span class="code meta">${esc(r.code || '')} · ${({sii: '上市', otc: '上櫃', esb: '興櫃'})[r.market] || ''}</span></h3>
@@ -1458,29 +1468,29 @@ function open(code) {
   drawChart(m);
 }
 function cardSec(c, mode = 'standard', nested = false) {
-  if (!c || !c.lynch) return c && c.error ? `<div class="sec"><h2>體檢卡</h2><p class="meta">算不出來：${c.error}</p></div>` : '';
+  if (!c || !c.lynch) return c && c.error ? `<div class="sec"><h2>體檢卡</h2><p class="meta">算不出來：${esc(c.error)}</p></div>` : '';
   const ly = c.lynch, d = c.dcf || {}, f = c.forward || {}, p = c.pe_pos || {}, pb = c.pb_pos || {}, ib = c.industry_bench || {}, unc = c.uncertainty || {};
-  const li = xs => xs.map(x => `<li>${x}</li>`).join('');
+  const li = xs => xs.map(x => `<li>${esc(x)}</li>`).join('');
   return `<div class="${nested ? '' : 'sec'}">${nested ? '' : '<h2>體檢卡（依方法判定，買賣由你決定）</h2>'}
-    <p><b>${ly.class}</b>　不確定性 ${uncBadge(unc)}<span class="mut">　${(ly.why || []).join('；')}</span></p>
-    ${unc.note ? `<p class="meta">不確定性說明：${unc.note}（${(unc.reasons || []).join('；')}）</p>` : ''}
+    <p><b>${esc(ly.class)}</b>　不確定性 ${uncBadge(unc)}<span class="mut">　${(ly.why || []).map(esc).join('；')}</span></p>
+    ${unc.note ? `<p class="meta">不確定性說明：${esc(unc.note)}（${(unc.reasons || []).map(esc).join('；')}）</p>` : ''}
     ${(ly.tags || []).length ? `<ul class="meta">${li(ly.tags)}</ul>` : ''}
-    ${c.summary ? `<p><b>一句判讀</b>　${c.summary}</p>` : ''}
+    ${c.summary ? `<p><b>一句判讀</b>　${esc(c.summary)}</p>` : ''}
     ${(c.checks || []).length ? `<table class="mini chk"><thead><tr><th></th><th>檢查</th><th>數值</th><th>標準</th></tr></thead><tbody>${c.checks.map(x =>
-      `<tr><td class="${x.ok === false ? 'warn' : x.ok == null ? 'mut' : ''}">${x.ok === true ? '✓' : x.ok === false ? '✗' : '－'}</td><td>${x.name}</td><td>${x.value}</td><td class="mut">${x.rule}</td></tr>`).join('')}</tbody></table>` : ''}
+      `<tr><td class="${x.ok === false ? 'warn' : x.ok == null ? 'mut' : ''}">${x.ok === true ? '✓' : x.ok === false ? '✗' : '－'}</td><td>${esc(x.name)}</td><td>${esc(x.value)}</td><td class="mut">${esc(x.rule)}</td></tr>`).join('')}</tbody></table>` : ''}
     ${(c.pros || c.cons) ? `<div class="pc"><div><h3>正方論點</h3><ul>${li(c.pros && c.pros.length ? c.pros : ['（無）'])}</ul></div><div><h3>反方論點</h3><ul>${li(c.cons && c.cons.length ? c.cons : ['（無）'])}</ul></div></div>` : ''}
     ${footballSvg(c.football, false)}
     <h3>依方法判定</h3>
     <ul>${li(c.verdict && c.verdict.length ? c.verdict : ['資料不足'])}</ul>
     <div class="kv">
-      ${d.base_eps != null ? kv('每股參數', `${fmt(d.base_eps, 2)} <span class="mut">${d.base_how}</span>`) : ''}
+      ${d.base_eps != null ? kv('每股參數', `${fmt(d.base_eps, 2)} <span class="mut">${esc(d.base_how)}</span>`) : ''}
       ${d.implied != null ? kv('市場隱含成長（1～5 年）', fmt(d.implied, 1) + '%') : ''}
       ${d.consensus_cagr != null ? kv('基準 1：法人預估年化', fmt(d.consensus_cagr, 1) + '%') : kv('基準 1：法人預估年化', '<span class="mut">無或過舊</span>')}
       ${d.past_cagr != null ? kv('基準 2：過去 3 年實際', fmt(d.past_cagr, 1) + '%') : ''}
       ${c.revenue ? kv('基準 3：累計營收年增', sgn(c.revenue.cum_yoy, 1, '%')) : ''}
       ${ib.cum_yoy_median != null ? kv(`基準 4：${ib.industry}中位數`, `${sgn(ib.cum_yoy_median, 1, '%')} <span class="mut">(${ib.count}家)</span>`) : ''}
       ${f.fpe != null ? kv('預估本益比', fmt(f.fpe, 1) + (f.peg != null ? `　PEG ${fmt(f.peg, 2)}` : '')) : ''}
-      ${p.zone ? kv('本益比河流圖', `第 ${p.pct} 百分位（${p.zone}）`) : kv('本益比河流圖', `<span class="mut">${p.note || '–'}</span>`)}
+      ${p.zone ? kv('本益比河流圖', `第 ${esc(p.pct)} 百分位（${esc(p.zone)}）`) : kv('本益比河流圖', `<span class="mut">${esc(p.note || '–')}</span>`)}
       ${pb.zone ? kv('淨值比河流圖', `${fmt(pb.pb, 2)} 倍（第 ${pb.pct} 百分位）`) : ''}
       ${ib.pe_median != null ? kv('同業本益比中位數', `${fmt(ib.pe_median, 1)} 倍 <span class="mut">(${ib.pe_count}家)</span>`) : ''}
     </div>
@@ -1494,12 +1504,12 @@ function finBlock(fn) {
   if (!fn) return '';
   const qs = s => s.map(([q, v]) => `${q.slice(2)} ${v == null ? '–' : v}`).join('　');
   const ff = fn.fcf, cyc = fn.cycle;
-  return `<h3>季財報補充 <span class="mut" style="font-weight:400;font-size:12px">${fn.quarter}，${fn.src}；不進 10 項檢查</span></h3>
-    ${cyc ? `<p style="margin:6px 0"><b>存貨循環位置</b>：<span class="badge ${cyc.stage.includes('警戒') ? 'warn' : cyc.stage.includes('主動') || cyc.stage.includes('見底') ? 'good' : ''}">${cyc.stage}</span> <span class="meta">${cyc.basis}；${cyc.desc}</span></p>` : ''}
+  return `<h3>季財報補充 <span class="mut" style="font-weight:400;font-size:12px">${esc(fn.quarter)}，${esc(fn.src)}；不進 10 項檢查</span></h3>
+    ${cyc ? `<p style="margin:6px 0"><b>存貨循環位置</b>：<span class="badge ${(cyc.stage || '').includes('警戒') ? 'warn' : (cyc.stage || '').includes('主動') || (cyc.stage || '').includes('見底') ? 'good' : ''}">${esc(cyc.stage)}</span> <span class="meta">${esc(cyc.basis)}；${esc(cyc.desc)}</span></p>` : ''}
     <div class="kv">
       ${kv('存銷比（存貨 ÷ 單季營收）', qs(fn.inv_sales) + (fn.inv_sales_yoy != null ? `　<span class="mut">比去年同季 ${fn.inv_sales_yoy > 0 ? '+' : ''}${fn.inv_sales_yoy}</span>` : ''))}
       ${kv('合約負債佔單季營收（%）', qs(fn.cl_pct) + (fn.cl_qoq != null ? `　<span class="mut">季增 ${fn.cl_qoq > 0 ? '+' : ''}${fn.cl_qoq}%</span>` : ''))}
-      ${ff ? kv(`自由現金流（${ff.period}）`, `${fmt(ff.fcf / 1e5, 1)} 億　<span class="mut">營業現金流 ${fmt(ff.ocf / 1e5, 1)} 億、資本支出 ${fmt(ff.capex / 1e5, 1)} 億</span>`) : kv('自由現金流', `<span class="mut">${fn.fcf_note || '–'}</span>`)}
+      ${ff ? kv(`自由現金流（${esc(ff.period)}）`, `${fmt(ff.fcf / 1e5, 1)} 億　<span class="mut">營業現金流 ${fmt(ff.ocf / 1e5, 1)} 億、資本支出 ${fmt(ff.capex / 1e5, 1)} 億</span>`) : kv('自由現金流', `<span class="mut">${esc(fn.fcf_note || '–')}</span>`)}
       ${ff ? kv('自由現金流佔近四季淨利', ff.conversion == null ? '<span class="mut">不適用（近四季淨利 &lt;= 0）</span>' : ff.conversion + '%') : ''}
       ${ff ? kv('資本支出佔近四季營收', ff.capex_to_rev == null ? '–' : ff.capex_to_rev + '%') : ''}
     </div>`;
@@ -1549,14 +1559,16 @@ function drawChart(m) {
     grid: {vertLines: {color: css('--line')}, horzLines: {color: css('--line')}}, rightPriceScale: {borderColor: css('--line2')},
     timeScale: {borderColor: css('--line2')}, crosshair: {mode: 0}});
   const up = css('--up'), dn = css('--down');
-  const s = chart.addCandlestickSeries({upColor: up, downColor: dn, borderUpColor: up, borderDownColor: dn, wickUpColor: up, wickDownColor: dn});
+  const candleOpts = {upColor: up, downColor: dn, borderUpColor: up, borderDownColor: dn, wickUpColor: up, wickDownColor: dn};
+  const s = typeof chart.addCandlestickSeries === 'function' ? chart.addCandlestickSeries(candleOpts) : chart.addSeries(LightweightCharts.CandlestickSeries, candleOpts);
   const from = hasPreMa ? 0 : Math.max(0, all.length - 260), bars = all.slice(from);
   s.setData(bars);
   const ma = n => hasPreMa
     ? bars.filter(b => b['ma' + n] != null).map(b => ({time: b.time, value: b['ma' + n]}))
     : all.map((b, i) => i < n - 1 || i < from ? null : {time: b.time, value: all.slice(i - n + 1, i + 1).reduce((a, x) => a + x.close, 0) / n}).filter(Boolean);
-  chart.addLineSeries({color: css('--chart-ma60', css('--text2')), lineWidth: 1, priceLineVisible: false, lastValueVisible: false}).setData(ma(60));
-  chart.addLineSeries({color: css('--chart-ma240', css('--accent')), lineWidth: 2, priceLineVisible: false, lastValueVisible: false}).setData(ma(240));
+  const addLine = (opts) => typeof chart.addLineSeries === 'function' ? chart.addLineSeries(opts) : chart.addSeries(LightweightCharts.LineSeries, opts);
+  addLine({color: css('--chart-ma60', css('--text2')), lineWidth: 1, priceLineVisible: false, lastValueVisible: false}).setData(ma(60));
+  addLine({color: css('--chart-ma240', css('--accent')), lineWidth: 2, priceLineVisible: false, lastValueVisible: false}).setData(ma(240));
   chart.timeScale().fitContent();
 }
 
@@ -1634,14 +1646,14 @@ function init() {
   const navItems = (DATA.nav || []).slice();
   // 分享版：同一把連結金鑰開同目錄下的 guide/ 使用說明（# 後面只允許 base64url 字元）
   if (DATA.shared) navItems.push({name: '使用說明', href: 'guide/' + (/^#[A-Za-z0-9_-]+$/.test(location.hash) ? location.hash : '')});
-  $('#nav').innerHTML = navItems.map(n => `<a href="${esc(n.href)}" style="color:var(--accent);margin-right:10px;display:inline-flex;align-items:center;min-height:44px">${esc(n.name)}</a>`).join('');
+  $('#nav').innerHTML = navItems.map(n => `<a href="${esc(safeHref(n.href))}" style="color:var(--accent);margin-right:10px;display:inline-flex;align-items:center;min-height:44px">${esc(n.name)}</a>`).join('');
   $('#nav').hidden = !navItems.length;
   updateHeaderMeta();
   renderNotice();
   stats();
   alertList($('#changes'), DATA.changes);
   watchGroups($('#watch'), DATA.watch);
-  $('#pending').innerHTML = DATA.pending.map(x => `<li>${x}</li>`).join('') + (DATA.missing_codes.length ? `<li>對不到代號：${DATA.missing_codes.join('、')}</li>` : '');
+  $('#pending').innerHTML = (DATA.pending || []).map(x => `<li>${esc(x)}</li>`).join('') + ((DATA.missing_codes || []).length ? `<li>對不到代號：${(DATA.missing_codes || []).map(esc).join('、')}</li>` : '');
   let saved = null;
   try { saved = localStorage.getItem('ua_view_mode_' + (DATA.mode || 'holdings')); } catch (e) {}
   const initVm = ['plain', 'standard', 'pro'].includes(saved) ? saved : (DATA.mode === 'weights' ? 'plain' : 'standard');

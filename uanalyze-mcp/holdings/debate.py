@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import tempfile
+
 import argparse
 import datetime as dt
 import json
@@ -153,20 +155,44 @@ def assert_clean_debate(obj: Any) -> None:
         raise ValueError(f"內容觸及討好或假設性緩頰禁語（{', '.join(hit_syc)}），拒絕寫入")
 
 
-def load_debates(path: Path = DEBATES_PATH) -> dict[str, dict]:
+def load_debates(path: Path = DEBATES_PATH, *, strict: bool = False) -> dict[str, dict]:
     if not path.exists():
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw.get("stocks", raw) if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict):
+            if strict:
+                raise ValueError(f"辯論檔格式無效：{path}")
+            return {}
+        stocks = raw.get("stocks", raw)
+        if not isinstance(stocks, dict):
+            if strict:
+                raise ValueError(f"辯論檔 stocks 欄位格式無效：{path}")
+            return {}
+        return stocks
     except Exception:
+        if strict:
+            raise
         return {}
 
 
 def save_debates(stocks: dict[str, dict], path: Path = DEBATES_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"updated_at": dt.datetime.now().isoformat(timespec="seconds"), "stocks": stocks}
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
+        ) as tf:
+            tmp_path = Path(tf.name)
+            json.dump(payload, tf, ensure_ascii=False, indent=2)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _mv(m: dict | None, k: str):
@@ -868,7 +894,7 @@ def run_debate_for_code(
         out["number_audit_warning"] = f"⚠ {'；'.join(warnings)}，須回查原始財報與卷宗確認"
     assert_clean_debate(out)
     if save:
-        all_d = load_debates(debates_path)
+        all_d = load_debates(debates_path, strict=True)
         all_d[code] = out
         save_debates(all_d, debates_path)
     return out
@@ -885,7 +911,7 @@ def main(argv=None):
         inc = json.loads(Path(a.import_json).read_text(encoding="utf-8"))
         inc_stocks = inc.get("stocks", inc)
         assert_clean_debate(inc_stocks)
-        cur = load_debates()
+        cur = load_debates(strict=True)
         cur.update(inc_stocks)
         save_debates(cur)
         print(f"已匯入 {len(inc_stocks)} 檔投委會辯論至 {DEBATES_PATH}（累計 {len(cur)} 檔）")

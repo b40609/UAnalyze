@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -126,7 +127,9 @@ def _borrow_telegram_credentials(applied: list[str]) -> list[str]:
         return []
     try:
         src_path = Path(src)
-        if not src_path.is_file():
+        if src_path.is_symlink() or not src_path.is_file():
+            return []
+        if src_path.stat().st_size > 64 * 1024:
             return []
         pairs = parse_env_text(src_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -137,7 +140,7 @@ def _borrow_telegram_credentials(applied: list[str]) -> list[str]:
         os.environ["TELEGRAM_BOT_TOKEN"] = token
         borrowed.append("TELEGRAM_BOT_TOKEN")
     first_user = pairs.get(_SOURCE_USERS_KEY, "").split(",")[0].strip()
-    if need_chat and first_user.lstrip("-").isdigit():
+    if need_chat and re.fullmatch(r"-?[0-9]+", first_user):
         os.environ["TELEGRAM_CHAT_ID"] = first_user
         borrowed.append("TELEGRAM_CHAT_ID")
     return borrowed

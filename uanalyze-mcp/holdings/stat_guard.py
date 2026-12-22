@@ -1610,8 +1610,9 @@ def romano_wolf_stepm(
     t_stat = {k: means[k] / (sds[k] / math.sqrt(t_len - starts[k])) for k in usable}
     order = sorted(usable, key=lambda k: (-t_stat[k], names[k]))
     n_o = len(order)
-    o_x = [data[k] for k in order]
-    o_x2 = [sq[k] for k in order]
+    # 先以各策略樣本均值中心化，避免高均值低波動序列在單趟變異數發生災難性抵消
+    o_x = [[v - means[k] for v in data[k]] for k in order]
+    o_x2 = [[d * d for d in row] for row in o_x]
     o_start = [starts[k] for k in order]
     o_mean = [means[k] for k in order]
     o_t = [t_stat[k] for k in order]
@@ -1648,7 +1649,7 @@ def romano_wolf_stepm(
                 mb = s1 / n_av
                 var = (s2 - n_av * mb * mb) / (n_av - 1)
                 if var > 1e-18:
-                    tb = (mb - o_mean[pos]) / math.sqrt(var / n_av)
+                    tb = mb / math.sqrt(var / n_av)
             run = max(run, tb)
             if run >= o_t[pos]:
                 exceed[pos] += 1
@@ -1737,25 +1738,29 @@ def pbo_cscv(
         raise ValueError(f"每段至少要 2 期：T={t_len}、S={s_n} 不足。")
     drop = t_len - blk * s_n
     # 每段每個策略的（和、平方和）
-    sums = [[0.0] * k_n for _ in range(s_n)]
-    sqs = [[0.0] * k_n for _ in range(s_n)]
+    # 各策略先以全樣本均值中心化偏移，消除單趟變異數之災難性抵消
+    total_n = blk * s_n
+    shifts = [sum(cols[k][drop: drop + total_n]) / total_n for k in range(k_n)]
+    d_sums = [[0.0] * k_n for _ in range(s_n)]
+    d_sqs = [[0.0] * k_n for _ in range(s_n)]
     for k in range(k_n):
         xk = cols[k]
+        ck = shifts[k]
         for s in range(s_n):
             seg = xk[drop + s * blk: drop + (s + 1) * blk]
-            sums[s][k] = sum(seg)
-            sqs[s][k] = sum(v * v for v in seg)
+            d_sums[s][k] = sum(v - ck for v in seg)
+            d_sqs[s][k] = sum((v - ck) * (v - ck) for v in seg)
     half_n = blk * (s_n // 2)
 
     def _perf(blocks: tuple[int, ...]) -> list[float]:
         out: list[float] = []
         for k in range(k_n):
-            sm = sum(sums[s][k] for s in blocks)
-            mean = sm / half_n
+            d_mean = sum(d_sums[s][k] for s in blocks) / half_n
+            mean = shifts[k] + d_mean
             if metric == "mean":
                 out.append(mean)
                 continue
-            var = (sum(sqs[s][k] for s in blocks) - half_n * mean * mean) / (half_n - 1)
+            var = (sum(d_sqs[s][k] for s in blocks) - half_n * d_mean * d_mean) / (half_n - 1)
             sd = math.sqrt(var) if var > 1e-18 else 0.0
             out.append(mean / sd if sd > 0.0 else 0.0)
         return out

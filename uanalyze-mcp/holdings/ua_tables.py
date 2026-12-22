@@ -11,6 +11,12 @@
 """
 from __future__ import annotations
 
+import tempfile
+
+import os
+
+import math
+
 import datetime as dt
 import json
 import sys
@@ -65,12 +71,14 @@ class UASchemaError(ValueError):
 
 
 def _to_float(v: Any) -> float | None:
-    if v is None or v == "" or v == "--":
+    if v is None or isinstance(v, bool) or v == "" or v == "--":
         return None
     if isinstance(v, (int, float)):
-        return float(v)
+        fv = float(v)
+        return fv if math.isfinite(fv) else None
     try:
-        return float(str(v).replace(",", "").strip())
+        fv = float(str(v).replace(",", "").strip())
+        return fv if math.isfinite(fv) else None
     except ValueError:
         return None
 
@@ -651,8 +659,21 @@ def merge_and_save_market_tables(
 
     tables_dir.mkdir(parents=True, exist_ok=True)
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    (tables_dir / f"{asof}.json").write_text(blob, encoding="utf-8")
-    (tables_dir / "latest.json").write_text(blob, encoding="utf-8")
+    for _dst in (tables_dir / f"{asof}.json", tables_dir / "latest.json"):
+        _tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=tables_dir, suffix=".tmp", delete=False
+            ) as _tf:
+                _tmp_path = Path(_tf.name)
+                _tf.write(blob)
+                _tf.flush()
+                os.fsync(_tf.fileno())
+            os.replace(_tmp_path, _dst)
+            _tmp_path = None
+        finally:
+            if _tmp_path is not None:
+                _tmp_path.unlink(missing_ok=True)
     # 僅在正式 MARKET_TABLES_DIR 且正式 market.db 已存在時，自動追加至 ua_consensus_history（絕不汙染測試環境）
     try:
         if Path(tables_dir).resolve() == MARKET_TABLES_DIR.resolve():
@@ -727,14 +748,32 @@ def save_stock_extras(
     # 若任一區塊屬第三方 AI 摘要，頂層加註未核實警語方便消費端一眼辨識
     if cur.get("guides") or cur.get("questions"):
         cur["ai_summary_notice"] = UNVERIFIED_AI_NOTICE
-    p.write_text(json.dumps(cur, ensure_ascii=False, indent=1), encoding="utf-8")
+    _tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=extras_dir, suffix=".tmp", delete=False
+        ) as _tf:
+            _tmp_path = Path(_tf.name)
+            json.dump(cur, _tf, ensure_ascii=False, indent=1)
+            _tf.flush()
+            os.fsync(_tf.fileno())
+        os.replace(_tmp_path, p)
+        _tmp_path = None
+    finally:
+        if _tmp_path is not None:
+            _tmp_path.unlink(missing_ok=True)
     return cur
 
 
 def load_ua_extras(code: str, *, extras_dir: Path = EXTRAS_DIR) -> dict[str, Any] | None:
     """讀取單股免費隨頁附帶 3 件套快取。"""
-    p = Path(extras_dir) / f"{str(code).strip()}.json"
-    if not p.exists():
+    try:
+        safe_code = _validate_code(code)
+    except ValueError:
+        return None
+    base = Path(extras_dir).resolve()
+    p = (base / f"{safe_code}.json").resolve()
+    if p.parent != base or not p.exists():
         return None
     try:
         j = json.loads(p.read_text(encoding="utf-8"))

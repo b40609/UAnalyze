@@ -76,40 +76,69 @@
 <div class="wrap" id="app">載入中...</div>
 <script>
 const DATA = /*__DATA__*/null;
-function esc(s) { return String(s ?? '—').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-function fmt(v, suf='') { return (v === null || v === undefined) ? '—' : `${v}${suf}`; }
-function clsNum(v) { if (v === null || v === undefined) return ''; return v > 0 ? 'up' : (v < 0 ? 'down' : ''); }
+function esc(s) { return String(s ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function isNum(v) { return typeof v === 'number' && Number.isFinite(v); }
+function fmt(v, suf='') {
+  if (v === null || v === undefined) return '—';
+  if (typeof v === 'number' && !Number.isFinite(v)) return '—';
+  return `${esc(v)}${esc(suf)}`;
+}
+function clsNum(v) { if (!isNum(v)) return ''; return v > 0 ? 'up' : (v < 0 ? 'down' : ''); }
 
-let activePid = DATA ? DATA.auto_primary_id : 'P1';
+const VALID_PIDS = ['P1','P2','P3','P4','P5','P6','P0'];
+let activePid = (DATA && VALID_PIDS.includes(DATA.auto_primary_id)) ? DATA.auto_primary_id : 'P1';
 
 function render() {
-  if (!DATA) { document.getElementById('app').innerHTML = '無資料'; return; }
-  const snap = DATA.snapshot;
-  const syn = snap.synthesis;
-  const d1 = snap.dimensions['1_macro'];
-  const d2 = snap.dimensions['2_breadth_regime'];
-  const d3 = snap.dimensions['3_leverage_sentiment'];
-  const d4 = snap.dimensions['4_calendar'];
-  const d5 = snap.dimensions['5_sector_rotation'];
-  const curRoute = DATA.routes[activePid];
-  const rt = curRoute.routing;
-  const ps = curRoute.primary_screen;
+  const appEl = document.getElementById('app');
+  if (!appEl) return;
+  if (!DATA) { appEl.textContent = '無資料'; return; }
+  const snap = DATA.snapshot || {};
+  const syn = snap.synthesis || {};
+  const dims = snap.dimensions || {};
+  const d1 = dims['1_macro'] || {};
+  const d1Ndc = d1.ndc || {};
+  const d1Rates = d1.rates || {};
+  const d1Fx = d1.fx || {};
+  const d2 = dims['2_breadth_regime'] || {};
+  const d2Taiex = d2.taiex || {};
+  const d2Jm = d2.jump_model || {};
+  const d2Br = d2.breadth || {};
+  const d3 = dims['3_leverage_sentiment'] || {};
+  const d3Margin = d3.margin || {};
+  const d3Oi = d3.taifex_foreign_net_oi || {};
+  const d3Vix = d3.vix || {};
+  const d4 = dims['4_calendar'] || {};
+  const d4Mw = d4.monthly_window || {};
+  const d4Ew = d4.earnings_window || {};
+  const d4Se = d4.seasonality || {};
+  const d5 = dims['5_sector_rotation'] || {};
+  const routes = DATA.routes || {};
+  const curRoute = routes[activePid] || routes[DATA.auto_primary_id] || routes.P1 || {};
+  const rt = curRoute.routing || {};
+  const rtPrimary = rt.primary || {};
+  const ps = curRoute.primary_screen || {};
+  const psLadder = ps.ladder || {};
   const bt = DATA.backtest;
+  const playbooksMeta = DATA.playbooks_meta || {};
 
-  const stressCls = syn.stress_score >= 60 ? 'stress' : (syn.stress_score >= 40 ? 'warn' : '');
+  const stressVal = isNum(syn.stress_score) ? syn.stress_score : 0;
+  const stressCls = stressVal >= 60 ? 'stress' : (stressVal >= 40 ? 'warn' : '');
+  const waccAdj = isNum(syn.wacc_adj_pct) ? syn.wacc_adj_pct : null;
+  const waccTotalStr = waccAdj !== null ? `${(10 + waccAdj).toFixed(1)}%` : '—';
+  const waccAdjStr = waccAdj !== null ? `${waccAdj >= 0 ? '+' : ''}${waccAdj}%` : '—';
 
-  const tabsHtml = ['P1','P2','P3','P4','P5','P6','P0'].map(pid => {
-    const meta = DATA.playbooks_meta[pid];
+  const tabsHtml = VALID_PIDS.map(pid => {
+    const meta = playbooksMeta[pid] || {};
     const isAuto = pid === DATA.auto_primary_id;
     const isAct = pid === activePid;
-    return `<button class="tab ${isAct ? 'active' : ''}" onclick="setPid('${pid}')">${pid} ${esc(meta.name.replace('劇本',''))}${isAuto ? '<span class="badge">自動主推</span>' : ''}</button>`;
+    return `<button class="tab ${isAct ? 'active' : ''}" onclick="setPid('${pid}')">${pid} ${esc(String(meta.name || pid).replace('劇本',''))}${isAuto ? '<span class="badge">自動對應</span>' : ''}</button>`;
   }).join('');
 
-  const topRowsHtml = (ps.top_matches || []).map(x => `
+  const topRowsHtml = (Array.isArray(ps.top_matches) ? ps.top_matches : []).filter(Boolean).map(x => `
     <tr>
       <td><b>${esc(x.code)}</b> ${esc(x.name)}</td>
       <td>${esc(x.industry)}</td>
-      <td class="muted">${esc((x.business_model||'').slice(0,12))}</td>
+      <td class="muted">${esc(String(x.business_model ?? '').slice(0,12))}</td>
       <td class="num">${fmt(x.price)}</td>
       <td class="num ${clsNum(x.cum_yoy)}">${fmt(x.cum_yoy,'%')}</td>
       <td class="num ${clsNum(x.yoy)}">${fmt(x.yoy,'%')}</td>
@@ -119,16 +148,16 @@ function render() {
       <td class="num ${clsNum(x.foreign_20d)}">${fmt(x.foreign_20d)}</td>
     </tr>`).join('') || '<tr><td colspan="10" class="muted">標準門檻下目前 0 檔，請參考下方放寬梯度與遺珠診斷。</td></tr>';
 
-  const nmHtml = (ps.near_misses || []).map(nm => `
-    <li><b>${esc(nm.code)} ${esc(nm.name)}</b>（${esc(nm.industry)}｜${esc(nm.business_model)}）：已過 ${nm.passed_count}/${nm.total_rules} 項，僅差 <span class="warn">${esc(nm.failed_rule)}</span>${nm.ontology_note ? `<br><span class="muted">↳ 商業模式提醒：${esc(nm.ontology_note)}</span>` : ''}</li>
+  const nmHtml = (Array.isArray(ps.near_misses) ? ps.near_misses : []).filter(Boolean).map(nm => `
+    <li><b>${esc(nm.code)} ${esc(nm.name)}</b>（${esc(nm.industry)}｜${esc(nm.business_model)}）：已過 ${esc(nm.passed_count)}/${esc(nm.total_rules)} 項，僅差 <span class="warn">${esc(nm.failed_rule)}</span>${nm.ontology_note ? `<br><span class="muted">↳ 商業模式提醒：${esc(nm.ontology_note)}</span>` : ''}</li>
   `).join('') || '<li class="muted">無差一項遺珠</li>';
 
-  const secHtml = (d5.sectors || []).slice(0, 15).map(s => {
-    const q = s.rrg_quadrant || '';
+  const secHtml = (Array.isArray(d5.sectors) ? d5.sectors : []).filter(Boolean).slice(0, 15).map(s => {
+    const q = String(s.rrg_quadrant || '');
     const pcls = q.startsWith('領先') ? 'lead' : (q.startsWith('改善') ? 'imp' : (q.startsWith('轉弱') ? 'weak' : 'lag'));
     return `<tr>
       <td><b>${esc(s.industry)}</b></td>
-      <td class="num">${s.count}</td>
+      <td class="num">${esc(s.count)}</td>
       <td class="num ${clsNum(s.cum_yoy_median)}">${fmt(s.cum_yoy_median,'%')}</td>
       <td class="num ${clsNum(s.yoy_median)}">${fmt(s.yoy_median,'%')}</td>
       <td class="num">${fmt(s.positive_growth_pct,'%')}</td>
@@ -139,59 +168,63 @@ function render() {
 
   const btHtml = bt && bt.ready ? `
     <div class="scroll-x"><table>
-      <thead><tr><th>策略消融組（Walk-Forward：${esc((bt.walk_forward_events||[]).join('／'))}）</th><th class="num">樣本次數</th><th class="num">6M中位</th><th class="num">1Y中位</th><th class="num">1Y勝率</th><th class="num">勝大盤率</th><th class="num">踩雷率(&lt;=-20%)</th></tr></thead>
-      <tbody>${bt.strategies.map(s => `<tr>
-        <td>${esc(s.name)}</td><td class="num">${s.overall.count}</td>
-        <td class="num ${clsNum(s.overall.med_6m)}">${fmt(s.overall.med_6m,'%')}</td>
-        <td class="num ${clsNum(s.overall.med_1y)}"><b>${fmt(s.overall.med_1y,'%')}</b></td>
-        <td class="num">${fmt(s.overall.win_rate_1y,'%')}</td>
-        <td class="num">${fmt(s.overall.beat_taiex_rate_1y,'%')}</td>
-        <td class="num bad">${fmt(s.overall.blowup_rate_1y,'%')}</td>
-      </tr>`).join('')}</tbody>
+      <thead><tr><th>策略消融組（Walk-Forward：${esc((Array.isArray(bt.walk_forward_events) ? bt.walk_forward_events : []).join('／'))}）</th><th class="num">樣本次數</th><th class="num">6M中位</th><th class="num">1Y中位</th><th class="num">1Y勝率</th><th class="num">勝大盤率</th><th class="num">踩雷率(&lt;=-20%)</th></tr></thead>
+      <tbody>${(bt.strategies || []).map(s => {
+        const ov = (s && s.overall) || {};
+        return `<tr>
+        <td>${esc(s?.name)}</td><td class="num">${esc(ov.count)}</td>
+        <td class="num ${clsNum(ov.med_6m)}">${fmt(ov.med_6m,'%')}</td>
+        <td class="num ${clsNum(ov.med_1y)}"><b>${fmt(ov.med_1y,'%')}</b></td>
+        <td class="num">${fmt(ov.win_rate_1y,'%')}</td>
+        <td class="num">${fmt(ov.beat_taiex_rate_1y,'%')}</td>
+        <td class="num bad">${fmt(ov.blowup_rate_1y,'%')}</td>
+      </tr>`;
+      }).join('')}</tbody>
     </table></div>` : `<div class="muted">${esc(bt ? bt.error : '尚無回測資料')}</div>`;
 
-  document.getElementById('app').innerHTML = `
+  const bsAudit = curRoute.blind_spot_audit || {};
+  appEl.innerHTML = `
     <header>
       <h1>UAnalyze 4.0 全景體制雷達 × 動態策略路由工作台</h1>
-      <div class="meta">基準日 ${esc(snap.asof_date)} ｜ 生成 ${esc(snap.generated_at)} ｜ 全市場 ${curRoute.universe_meta.universe_size} 檔</div>
+      <div class="meta">基準日 ${esc(snap.asof_date)} ｜ 生成 ${esc(snap.generated_at)} ｜ 全市場 ${esc(curRoute.universe_meta?.universe_size)} 檔</div>
       ${window.UAOS && window.UAOS.gearHtml ? window.UAOS.gearHtml() : ''}
     </header>
 
     <div class="banner ${stressCls}">
       <h2>${esc(syn.headline)}</h2>
-      <div class="muted">建議動態 WACC：<b>${(10 + (syn.wacc_adj_pct||0)).toFixed(1)}%</b>（溢酬 ${syn.wacc_adj_pct >= 0 ? '+' : ''}${syn.wacc_adj_pct}%）｜依據：${esc((syn.reasons||[]).join('；'))}</div>
+      <div class="muted">參考動態 WACC：<b>${esc(waccTotalStr)}</b>（溢酬 ${esc(waccAdjStr)}）｜依據：${esc((Array.isArray(syn.reasons) ? syn.reasons : []).join('；'))}</div>
     </div>
 
     <div class="grid-5">
       <div class="card">
         <h3>1. 總經與利率匯率</h3>
-        <div class="kv"><span class="k">國發會燈號 (${esc(d1.ndc.ym)})</span><span class="v">${esc(d1.ndc.light)}燈 ${fmt(d1.ndc.score,'分')}</span></div>
-        <div class="kv"><span class="k">領先÷落後比</span><span class="v">${fmt(d1.ndc.lead_lag_ratio)}</span></div>
-        <div class="kv"><span class="k">外銷訂單動向</span><span class="v">${fmt(d1.ndc.export_order_idx)}</span></div>
-        <div class="kv"><span class="k">美債 10Y / 2Y</span><span class="v">${fmt(d1.rates.us10y_pct,'%')} / ${fmt(d1.rates.us2y_pct,'%')}</span></div>
-        <div class="kv"><span class="k">USD / TWD</span><span class="v">${fmt(d1.fx.usdtwd)}</span></div>
+        <div class="kv"><span class="k">國發會燈號 (${esc(d1Ndc.ym)})</span><span class="v">${esc(d1Ndc.light)}燈 ${fmt(d1Ndc.score,'分')}</span></div>
+        <div class="kv"><span class="k">領先÷落後比</span><span class="v">${fmt(d1Ndc.lead_lag_ratio)}</span></div>
+        <div class="kv"><span class="k">外銷訂單動向</span><span class="v">${fmt(d1Ndc.export_order_idx)}</span></div>
+        <div class="kv"><span class="k">美債 10Y / 2Y</span><span class="v">${fmt(d1Rates.us10y_pct,'%')} / ${fmt(d1Rates.us2y_pct,'%')}</span></div>
+        <div class="kv"><span class="k">USD / TWD</span><span class="v">${fmt(d1Fx.usdtwd)}</span></div>
       </div>
       <div class="card">
         <h3>2. 大盤體制與寬度</h3>
-        <div class="kv"><span class="k">加權回撤 (三分刻度)</span><span class="v ${clsNum(d2.taiex.drawdown_pct)}">${fmt(d2.taiex.drawdown_pct,'%')} (第${d2.taiex.tranches_hit||0}段)</span></div>
-        <div class="kv"><span class="k">Jump Model 體制</span><span class="v">${esc(d2.jump_model.state_label)} (${d2.jump_model.streak_days||0}日)</span></div>
-        <div class="kv"><span class="k">市場寬度健康分</span><span class="v">${fmt(d2.breadth.health_score,'/100')}</span></div>
-        <div class="kv"><span class="k">站上 20MA 比例</span><span class="v">${fmt(d2.breadth.above_ma20_pct,'%')}</span></div>
+        <div class="kv"><span class="k">加權回撤 (三分刻度)</span><span class="v ${clsNum(d2Taiex.drawdown_pct)}">${fmt(d2Taiex.drawdown_pct,'%')} (第${esc(d2Taiex.tranches_hit ?? 0)}段)</span></div>
+        <div class="kv"><span class="k">Jump Model 體制</span><span class="v">${esc(d2Jm.state_label)} (${esc(d2Jm.streak_days ?? 0)}日)</span></div>
+        <div class="kv"><span class="k">市場寬度健康分</span><span class="v">${fmt(d2Br.health_score,'/100')}</span></div>
+        <div class="kv"><span class="k">站上 20MA 比例</span><span class="v">${fmt(d2Br.above_ma20_pct,'%')}</span></div>
         <div class="kv"><span class="k">櫃買相對加權 1M</span><span class="v ${clsNum(d2.otc_vs_sii_1m_pct)}">${fmt(d2.otc_vs_sii_1m_pct,'%')}</span></div>
       </div>
       <div class="card">
         <h3>3. 槓桿與恐慌情緒</h3>
-        <div class="kv"><span class="k">全市場融資餘額</span><span class="v">${fmt(d3.margin.total_margin_bn,'億')}</span></div>
-        <div class="kv"><span class="k">融資 5D / 20D</span><span class="v">${fmt(d3.margin.chg_5d_pct,'%')} / ${fmt(d3.margin.chg_20d_pct,'%')}</span></div>
-        <div class="kv"><span class="k">推估維持率</span><span class="v">${fmt(d3.margin.est_maintenance_ratio_pct,'%')}</span></div>
-        <div class="kv"><span class="k">外資期貨淨未平倉</span><span class="v ${clsNum(d3.taifex_foreign_net_oi.contracts)}">${fmt(d3.taifex_foreign_net_oi.contracts,'口')}</span></div>
-        <div class="kv"><span class="k">CBOE VIX (5D高)</span><span class="v bad">${fmt(d3.vix.close)} (${fmt(d3.vix.peak_5d)})</span></div>
+        <div class="kv"><span class="k">全市場融資餘額</span><span class="v">${fmt(d3Margin.total_margin_bn,'億')}</span></div>
+        <div class="kv"><span class="k">融資 5D / 20D</span><span class="v">${fmt(d3Margin.chg_5d_pct,'%')} / ${fmt(d3Margin.chg_20d_pct,'%')}</span></div>
+        <div class="kv"><span class="k">推估維持率</span><span class="v">${fmt(d3Margin.est_maintenance_ratio_pct,'%')}</span></div>
+        <div class="kv"><span class="k">外資期貨淨未平倉</span><span class="v ${clsNum(d3Oi.contracts)}">${fmt(d3Oi.contracts,'口')}</span></div>
+        <div class="kv"><span class="k">CBOE VIX (5D高)</span><span class="v bad">${fmt(d3Vix.close)} (${fmt(d3Vix.peak_5d)})</span></div>
       </div>
       <div class="card">
         <h3>4. 台股財報日曆</h3>
-        <div class="kv"><span class="k">月內窗口</span><span class="v">${esc(d4.monthly_window.id)}</span></div>
-        <div class="kv"><span class="k">財報窗口</span><span class="v">${esc(d4.earnings_window.label.slice(0,14))}</span></div>
-        <div class="kv"><span class="k">季節性</span><span class="v">${esc(d4.seasonality.label.slice(0,12))}</span></div>
+        <div class="kv"><span class="k">月內窗口</span><span class="v">${esc(d4Mw.id)}</span></div>
+        <div class="kv"><span class="k">財報窗口</span><span class="v">${esc(String(d4Ew.label || '—').slice(0,14))}</span></div>
+        <div class="kv"><span class="k">季節性</span><span class="v">${esc(String(d4Se.label || '—').slice(0,12))}</span></div>
         <div class="kv"><span class="k">除權息失真提醒</span><span class="v">${d4.ex_dividend_distortion_warning ? '已啟動還原修正' : '非密集除息月'}</span></div>
       </div>
       <div class="card">
@@ -209,16 +242,16 @@ function render() {
       <div class="tabs">${tabsHtml}</div>
       <div class="split">
         <div class="ok-box">
-          <b>【啟用主力模組】${esc(rt.primary.id)} ${esc(rt.primary.name)}</b>
-          <ul class="list">${rt.primary.active_modules.map(m => `<li>${esc(m)}</li>`).join('')}</ul>
+          <b>【啟用主力模組】${esc(rtPrimary.id)} ${esc(rtPrimary.name)}</b>
+          <ul class="list">${(rtPrimary.active_modules || []).map(m => `<li>${esc(m)}</li>`).join('')}</ul>
         </div>
         <div class="trap-box">
           <b>【自動封鎖／警戒陷阱】</b>
-          <ul class="list">${rt.blocked_traps.map(t => `<li><b>${esc(t.module)}</b>：${esc(t.why)}</li>`).join('')}</ul>
+          <ul class="list">${(rt.blocked_traps || []).map(t => `<li><b>${esc(t?.module)}</b>：${esc(t?.why)}</li>`).join('')}</ul>
         </div>
       </div>
       <div class="muted" style="margin-bottom:8px">
-        <b>${esc(ps.title)}</b> ｜ 門檻梯度：收緊 20% <b>${ps.ladder.tight.count}</b> 檔 ｜ 標準 <b>${ps.ladder.standard.count}</b> 檔 ｜ 放寬 20% <b>${ps.ladder.relax.count}</b> 檔
+        <b>${esc(ps.title)}</b> ｜ 門檻梯度：收緊 20% <b>${esc(psLadder.tight?.count ?? 0)}</b> 檔 ｜ 標準 <b>${esc(psLadder.standard?.count ?? 0)}</b> 檔 ｜ 放寬 20% <b>${esc(psLadder.relax?.count ?? 0)}</b> 檔
       </div>
       <div class="scroll-x">
         <table>
@@ -246,15 +279,15 @@ function render() {
     <div class="section">
       <h2>盲點巡查（Blind Spot Audit）</h2>
       <div class="split">
-        <div><b>已知資料缺口</b><ul class="list">${curRoute.blind_spot_audit.known_gaps.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>
-        <div><b>未知與跨市場傳染風險</b><ul class="list">${curRoute.blind_spot_audit.unknown_risks.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>
+        <div><b>已知資料缺口</b><ul class="list">${(bsAudit.known_gaps || []).map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>
+        <div><b>未知與跨市場傳染風險</b><ul class="list">${(bsAudit.unknown_risks || []).map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>
       </div>
     </div>
 
     <footer>${esc(snap.disclaimer)}</footer>
   `;
 }
-function setPid(p) { activePid = p; render(); }
+function setPid(p) { if (VALID_PIDS.includes(p)) { activePid = p; render(); } }
 render();
 </script>
 </body>

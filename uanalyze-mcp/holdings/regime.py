@@ -66,8 +66,14 @@ def _merge_market_stats(store: Store, updates_by_date: dict[str, dict[str, Any]]
         base = existing.get(d_iso, {"date": d_iso})
         for k, v in patch.items():
             if v is not None:
-                if k == "src" and base.get("src") and v not in base["src"]:
-                    base["src"] = f"{base['src']} ; {v}"
+                if k == "src":
+                    cur_tokens = [t.strip() for t in str(base.get("src") or "").split(";") if t.strip()]
+                    new_tokens = [t.strip() for t in str(v).split(";") if t.strip()]
+                    for tok in new_tokens:
+                        if tok not in cur_tokens:
+                            cur_tokens.append(tok)
+                    if cur_tokens:
+                        base["src"] = " ; ".join(cur_tokens)
                 else:
                     base[k] = v
         merged_rows.append(base)
@@ -1170,27 +1176,43 @@ def compute_sector_rotation(store: Store, taiex_rows: list[dict[str, Any]]) -> d
     q_dates = [r[0] for r in store.db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date")]
     ret20_map: dict[str, float] = {}
     ret5_map: dict[str, float] = {}
-    taiex_r20, taiex_r5 = 0.0, 0.0
-
-    if len(taiex_rows) >= 21:
-        taiex_r20 = (taiex_rows[-1]["close"] / taiex_rows[-21]["close"] - 1.0) * 100.0
-    if len(taiex_rows) >= 6:
-        taiex_r5 = (taiex_rows[-1]["close"] / taiex_rows[-6]["close"] - 1.0) * 100.0
+    tx_by_date: dict[str, float] = {}
+    for r in taiex_rows:
+        c_val = r.get("close")
+        if c_val is None:
+            continue
+        try:
+            fv = float(c_val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv > 0:
+            tx_by_date[r["date"]] = fv
+    taiex_r20: float | None = None
+    taiex_r5: float | None = None
 
     if len(q_dates) >= 6:
         d_last = q_dates[-1]
         d_5 = q_dates[-6]
-        d_20 = q_dates[-20] if len(q_dates) >= 20 else q_dates[0]
+        d_20 = q_dates[-21] if len(q_dates) >= 21 else None
+
+        if d_last in tx_by_date and d_5 in tx_by_date:
+            taiex_r5 = (tx_by_date[d_last] / tx_by_date[d_5] - 1.0) * 100.0
+
+        if d_20 is not None and d_last in tx_by_date and d_20 in tx_by_date:
+            taiex_r20 = (tx_by_date[d_last] / tx_by_date[d_20] - 1.0) * 100.0
+
+        query_dates = (d_20, d_5, d_last) if d_20 is not None else (d_5, d_last)
+        ph_d = ",".join("?" * len(query_dates))
         px_d = {}
         for r in store.db.execute(
-            "SELECT code, date, close FROM market_quotes WHERE date IN (?,?,?) AND close>0",
-            (d_20, d_5, d_last),
+            f"SELECT code, date, close FROM market_quotes WHERE date IN ({ph_d}) AND close>0",
+            query_dates,
         ):
             px_d.setdefault(r["code"], {})[r["date"]] = float(r["close"])
         for c, pm in px_d.items():
             if d_last in pm and d_5 in pm and pm[d_5] > 0:
                 ret5_map[c] = (pm[d_last] / pm[d_5] - 1.0) * 100.0
-            if d_last in pm and d_20 in pm and pm[d_20] > 0:
+            if d_20 is not None and d_last in pm and d_20 in pm and pm[d_20] > 0:
                 ret20_map[c] = (pm[d_last] / pm[d_20] - 1.0) * 100.0
 
     sectors = []
@@ -1208,8 +1230,8 @@ def compute_sector_rotation(store: Store, taiex_rows: list[dict[str, Any]]) -> d
 
         r20s = [ret20_map[x["code"]] for x in items if x["code"] in ret20_map]
         r5s = [ret5_map[x["code"]] for x in items if x["code"] in ret5_map]
-        rs_ratio = round(statistics.median(r20s) - taiex_r20, 2) if len(r20s) >= 3 else None
-        rs_mom = round(statistics.median(r5s) - taiex_r5, 2) if len(r5s) >= 3 else None
+        rs_ratio = round(statistics.median(r20s) - taiex_r20, 2) if (len(r20s) >= 3 and taiex_r20 is not None) else None
+        rs_mom = round(statistics.median(r5s) - taiex_r5, 2) if (len(r5s) >= 3 and taiex_r5 is not None) else None
 
         if rs_ratio is not None and rs_mom is not None:
             if rs_ratio >= 0 and rs_mom >= 0:

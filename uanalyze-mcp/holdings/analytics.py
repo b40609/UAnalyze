@@ -76,7 +76,7 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
             if ind:
                 tags = [ind]
         for t in tags:
-            theme_map.setdefault(t, []).append({"code": code, "name": r["name"], "weight": r.get("weight", 0.0)})
+            theme_map.setdefault(t, []).append({"code": code, "name": r["name"], "weight": float(r.get("weight") or 0.0)})
     theme_clusters = []
     for t, members in theme_map.items():
         if len(members) >= 2:
@@ -96,7 +96,7 @@ def compute_portfolio_analytics(rows: list[dict], store: Store | None,
 
     codes = [r["code"] for r in stocks]
     names = [r["name"] for r in stocks]
-    raw_w = np.array([max(0.0, float(r.get("weight", 0.0))) for r in stocks], dtype=float)
+    raw_w = np.array([max(0.0, float(r.get("weight") or 0.0)) for r in stocks], dtype=float)
     w_sum = float(raw_w.sum()) or 1.0
     w_norm = raw_w / w_sum  # 歸一化權重（總和 1）
 
@@ -401,6 +401,8 @@ def _plain_strength_score(row: dict, bucket: str, rc: dict | None) -> tuple[floa
             sc += 10
         elif ttm > 0:
             sc -= 8
+        elif ttm == 0:
+            sc -= 14
         else:
             sc -= 30
     if fcf is not None:
@@ -527,18 +529,18 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
             else:
                 tag = "財務與波動偏高"
             action_first.append({
-                "code": r.get("code"), "name": r["name"], "weight": r.get("weight", 0.0),
+                "code": r.get("code"), "name": r["name"], "weight": float(r.get("weight") or 0.0),
                 "tag": tag, "why": why, "line": watch_next, "_sc": s_val,
             })
         elif is_low_vol_cushion:
             cushion.append({
-                "code": r.get("code"), "name": r["name"], "weight": r.get("weight", 0.0),
+                "code": r.get("code"), "name": r["name"], "weight": float(r.get("weight") or 0.0),
                 "tag": "近 60 日低波動緩衝", "why": why, "line": watch_next, "_sc": s_val,
             })
         elif bkt == "core":
             tag = "基本面較紮實・但波動大" if (rc and rc.get("vol60", 0) >= 50) else "基本面較紮實"
             solid_high_vol.append({
-                "code": r.get("code"), "name": r["name"], "weight": r.get("weight", 0.0),
+                "code": r.get("code"), "name": r["name"], "weight": float(r.get("weight") or 0.0),
                 "tag": tag, "why": why, "line": watch_next, "_sc": s_val,
             })
         else:
@@ -550,7 +552,7 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
             else:
                 tag = "本業已賺・有逆風"
             hold_watch.append({
-                "code": r.get("code"), "name": r["name"], "weight": r.get("weight", 0.0),
+                "code": r.get("code"), "name": r["name"], "weight": float(r.get("weight") or 0.0),
                 "tag": tag, "why": why, "line": watch_next, "_sc": s_val,
             })
 
@@ -647,7 +649,9 @@ def build_action_playbook(rows: list[dict], analytics: dict | None, review: dict
     peer_samples = []
     for ps in ((rv.get("rebalance") or {}).get("peer_swaps") or [])[:2]:
         for pp in (ps.get("peers") or [])[:2]:
-            peer_samples.append(f"{pp['name']}（{ps['industry']}，今年營收 {pp['cum_yoy']:+.0f}%）")
+            cy = pp.get("cum_yoy")
+            cy_s = f"今年營收 {cy:+.0f}%" if cy is not None else "今年營收未揭露"
+            peer_samples.append(f"{pp['name']}（{ps['industry']}，{cy_s}）")
     peer_note = f" 若想做功課比對同業體質，公開資料裡營收與獲利較強的對照樣本如：{'、'.join(peer_samples[:3])}（僅供研究對照，非推薦）。" if peer_samples else ""
     u_steps.append({
         "title": "結構缺口盤點",

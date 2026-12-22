@@ -526,6 +526,7 @@ def dcf_fcf_calibrated_breakdown(
             "pv_1_5": None, "pv_6_10": None, "pv_tv": None, "tv_share_pct": None,
             "roic_used_pct": None, "roic_source": None,
             "reinv_rate_1_5_pct": None, "reinv_rate_6_10_pct": None, "reinv_rate_tv_pct": None,
+            "reinv_capped": False, "roic_feasibility_warning": None,
         }
     if roic_pct is not None and roic_pct > 0:
         eff_roic_pct = max(gt * 100.0 + 3.0, min(65.0, float(roic_pct)))
@@ -535,7 +536,13 @@ def dcf_fcf_calibrated_breakdown(
         roic_src = f"無財報 ROIC，採商業模式基準常模 {eff_roic_pct:.1f}%"
     roic_dec = eff_roic_pct / 100.0
 
-    reinv_1_5 = max(0.0, min(0.85, g1 / roic_dec)) if g1 > 0 else 0.0
+    raw_reinv_1_5 = (g1 / roic_dec) if g1 > 0 else 0.0
+    reinv_capped = bool(raw_reinv_1_5 > 0.85)
+    reinv_1_5 = max(0.0, min(0.85, raw_reinv_1_5)) if g1 > 0 else 0.0
+    roic_feasibility_warning = (
+        f"成長率超出邊際 ROIC 理論支撐上限：前 5 年增速 {g1 * 100.0:.1f}% 高於 ROIC（{eff_roic_pct:.1f}%）之 85% 再投資上限（{eff_roic_pct * 0.85:.1f}%），超出部分需仰賴外部融資或面臨股本稀釋。"
+        if reinv_capped else None
+    )
     reinv_6_10 = max(0.0, min(0.80, g2 / roic_dec)) if g2 > 0 else 0.0
     reinv_tv = max(0.0, min(0.75, gt / roic_dec)) if gt > 0 else 0.0
 
@@ -569,6 +576,8 @@ def dcf_fcf_calibrated_breakdown(
         "reinv_rate_1_5_pct": round(reinv_1_5 * 100.0, 1),
         "reinv_rate_6_10_pct": round(reinv_6_10 * 100.0, 1),
         "reinv_rate_tv_pct": round(reinv_tv * 100.0, 1),
+        "reinv_capped": reinv_capped,
+        "roic_feasibility_warning": roic_feasibility_warning,
     }
 
 
@@ -586,23 +595,28 @@ def _implied_growth_fcf_calibrated(
     """反推在 ROIC 再投資率校準 FCF 口徑下，現價隱含的前 5 年成長率（%）。"""
     if not price or price <= 0 or not eps or eps <= 0 or r <= gt:
         return None
-    # 因高成長時再投資率同步上升，價值函數在 g1 < roic 區間單調遞增，上限夾在合理搜尋上界
-    eff_roic = max(gt * 100.0 + 3.0, min(65.0, float(roic_pct))) if (roic_pct and roic_pct > 0) else _default_roic_for_model(business_model_id)
-    lo = -0.50
-    hi = min(1.50, max(0.35, (eff_roic / 100.0) * 0.95))
-    v_lo = dcf_fcf_calibrated_breakdown(
-        eps, lo, g2, r, gt, roic_pct=roic_pct, net_cash_per_share=net_cash_per_share, business_model_id=business_model_id
-    )["total"]
-    v_hi = dcf_fcf_calibrated_breakdown(
-        eps, hi, g2, r, gt, roic_pct=roic_pct, net_cash_per_share=net_cash_per_share, business_model_id=business_model_id
-    )["total"]
-    if v_lo is None or v_hi is None or v_lo > price or v_hi < price:
-        return None
-    for _ in range(70):
-        mid = (lo + hi) / 2.0
-        vm = dcf_fcf_calibrated_breakdown(
-            eps, mid, g2, r, gt, roic_pct=roic_pct, net_cash_per_share=net_cash_per_share, business_model_id=business_model_id
+    # 低 ROIC 區間因再投資率線性攀升，V(g1) 在 [0, 0.85*ROIC] 可能出現非單調凹陷；先做粗網格掃描定位最高正向穿越區間再二分
+    def _eval(g: float) -> float | None:
+        return dcf_fcf_calibrated_breakdown(
+            eps, g, g2, r, gt, roic_pct=roic_pct, net_cash_per_share=net_cash_per_share, business_model_id=business_model_id
         )["total"]
+
+    grid = [round(-0.50 + i * 0.02, 4) for i in range(101)]  # -0.50 .. +1.50
+    vals = [_eval(g) for g in grid]
+    if any(v is None for v in vals):
+        return None
+    # 優先取最高的上穿根（經濟意義對應正常成長區間，避開低 ROIC 凹陷造成的負根）
+    bracket: tuple[float, float] | None = None
+    for i in range(len(grid) - 1):
+        va, vb = vals[i], vals[i + 1]
+        if va is not None and vb is not None and va <= price <= vb:
+            bracket = (grid[i], grid[i + 1])
+    if bracket is None:
+        return None
+    lo, hi = bracket
+    for _ in range(60):
+        mid = (lo + hi) / 2.0
+        vm = _eval(mid)
         if vm is None:
             return None
         if vm < price:

@@ -30,6 +30,8 @@ def update_code(store: Store, pd: PublicData, code: str, market: str, n: int = 5
     qs = pd.quarters(code, n, market)
     rows = [{"code": code, "date": q["label"], "revenue": q["revenue"], "cogs": q["cogs"], "net_parent": q["net_parent"],
              "inventory": q["inventory"], "contract_liab": q["contract_liabilities"], "src": MOPS_SRC} for q in qs]
+    if not rows:
+        return f"{label} 查無季報明細，略過"
     try:
         f = pd.fcf_ttm(code, market)
     except PublicDataError as e:

@@ -1043,6 +1043,8 @@ def run_benchmark_suite(conn: sqlite3.Connection) -> dict[str, Any]:
     sp = load_benchmark_bars(conn, "SP500TR")
     nd = load_benchmark_bars(conn, "XNDX")
     common_dates = sorted(set(sp.dates) & set(nd.dates))
+    if len(common_dates) <= 260:
+        raise ValueError(f"共同交易日不足 261 日（實得 {len(common_dates)} 日），無法執行基準回測組")
     sp_lk = dict(zip(sp.dates, sp.closes, strict=False))
     nd_lk = dict(zip(nd.dates, nd.closes, strict=False))
     aligned = {

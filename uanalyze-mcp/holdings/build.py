@@ -177,8 +177,8 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         if h.code and with_cards:
             try:
                 # 若呼叫方明確傳入空 ua_dir（例如 share.py --public-only），禁止 build_card 回頭讀本機 UA_DIR
-                allow_ua_card = (ua_dir == UA_DIR) or bool(ua_now)
                 ua_for_card = ua_now.get(h.code) if ua_now else None
+                allow_ua_card = (ua_dir == UA_DIR) or (ua_for_card is not None)
                 card = build_card(h.code, store, ua_for_card, m=m, ind_cache=ind_cache, allow_ua=allow_ua_card)
             except Exception as e:  # 體檢卡算不出來不擋總表
                 card = {"error": str(e)}
@@ -239,7 +239,7 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
         regime_snap, routing_info = None, None
     data = {
         "title": title, "mode": "weights" if weights_only else "holdings", "nav": nav or [],
-        "ua_notice": ua_notice(),
+        "ua_notice": ua_notice() if local_page else None,
         "ops_status": ops_status.load() if local_page else None,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "holdings_asof": asof, "ua_asof": next(iter(ua_now.values()), {}).get("_asof"),
@@ -260,7 +260,9 @@ def build(store: Store | None = None, today: dt.date | None = None, out: Path = 
     }
     out.mkdir(parents=True, exist_ok=True)
     (out / "data.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    from .charts import load_lwc_vendor_js
     tpl = inject_os_ui((HERE / "dashboard.html").read_text(encoding="utf-8"))
+    tpl = tpl.replace("/*__VENDOR_LWC__*/", load_lwc_vendor_js().replace("</script>", "<\\/script>"))
     tpl = tpl.replace(ops_status.SCRIPT_PLACEHOLDER, ops_status.script_tag(out, OUT) if local_page else "")
     if local_page:
         ops_status.write_js()

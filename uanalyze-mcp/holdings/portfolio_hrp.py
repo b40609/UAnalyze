@@ -47,6 +47,8 @@ def ledoit_wolf_shrinkage(returns: np.ndarray) -> tuple[np.ndarray, float, np.nd
     R = np.asarray(returns, dtype=float)
     if R.ndim != 2 or R.shape[0] < 3 or R.shape[1] < 2:
         raise ValueError("ledoit_wolf_shrinkage 需要形狀至少 (3, 2) 之二維報酬矩陣")
+    if not np.all(np.isfinite(R)):
+        raise ValueError("ledoit_wolf_shrinkage 不接受含 NaN 或 Inf 之報酬矩陣")
 
     T, N = R.shape
     X = R - np.mean(R, axis=0, keepdims=True)
@@ -116,7 +118,17 @@ def portfolio_cvar(
     """
     R = np.asarray(returns, dtype=float)
     w = np.asarray(weights, dtype=float)
-    if R.ndim != 2 or R.shape[0] < 5 or R.shape[1] != w.shape[0]:
+    if R.ndim != 2 or w.ndim != 1 or R.shape[1] != w.shape[0] or not np.all(np.isfinite(w)):
+        return {
+            "alpha": alpha,
+            "tail_days": 0,
+            "daily_var_pct": None,
+            "daily_cvar_pct": None,
+            "component_cvar_pct": [],
+        }
+    finite_rows = np.all(np.isfinite(R), axis=1)
+    R = R[finite_rows]
+    if R.shape[0] < 5:
         return {
             "alpha": alpha,
             "tail_days": 0,
@@ -288,6 +300,18 @@ def compute_hrp_weights(
     採用真實聚類樹父子分支遞迴二分（借鏡 skfolio HERC/HRP 現代階層平價精神），
     避免傳統機械對半切（len//2）將獨立分散標的與高共振族群錯切進同一半區。
     """
+    cov = np.asarray(cov, dtype=float)
+    corr = np.asarray(corr, dtype=float)
+    if corr.ndim != 2 or corr.shape[0] != corr.shape[1] or corr.shape[0] < 1:
+        raise ValueError("compute_hrp_weights 需要至少 1x1 之方陣相關矩陣")
+    if cov.shape != corr.shape:
+        raise ValueError("compute_hrp_weights 協方差與相關矩陣維度不一致")
+    if not np.all(np.isfinite(corr)) or not np.all(np.isfinite(cov)):
+        raise ValueError("compute_hrp_weights 不接受含 NaN 或 Inf 之矩陣")
+    if returns is not None:
+        r_arr = np.asarray(returns, dtype=float)
+        if not np.all(np.isfinite(r_arr)):
+            raise ValueError("compute_hrp_weights 不接受含 NaN 或 Inf 之報酬矩陣")
     N = corr.shape[0]
     if N == 1:
         return np.array([1.0]), [0], np.zeros((0, 4))

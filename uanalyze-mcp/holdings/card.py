@@ -22,6 +22,7 @@ import statistics
 import sys
 from pathlib import Path
 
+from .catalyst_engine import build_buy_side_memo, detect_equity_dilution, render_buy_side_memo_markdown
 from .ontology import (
     CYCLICAL_CODES_MAP as CYCLICAL_CODES,
     _implied_growth_fcf_calibrated,
@@ -78,8 +79,8 @@ def cagr(a: float | None, b: float | None, years: int) -> float | None:
 
 
 def split_years(d: dict) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
-    act = sorted((int(k), v) for k, v in d.items() if k.isdigit() and v is not None)
-    fc = sorted((int(k[:-1]), v) for k, v in d.items() if k.endswith("f") and v is not None)
+    act = sorted((int(k), v) for k, v in d.items() if isinstance(k, str) and k.isascii() and k.isdigit() and v is not None)
+    fc = sorted((int(k[:-1]), v) for k, v in d.items() if isinstance(k, str) and k.isascii() and k.endswith("f") and k[:-1].isdigit() and v is not None)
     return act, fc
 
 
@@ -521,7 +522,7 @@ def fin_section(store: Store, code: str) -> dict | None:
     if last["fcf_ttm"] is not None:
         out["fcf"] = {"period": last["fcf_period"], "fcf": last["fcf_ttm"], "ocf": last["ocf_ttm"], "capex": last["capex_ttm"],
                       "conversion": _r(last["fcf_ttm"], ni4) if ni4 and ni4 > 0 else None,
-                      "capex_to_rev": _r(-last["capex_ttm"], rev4) if rev4 else None}
+                      "capex_to_rev": _r(-last["capex_ttm"], rev4) if (rev4 and last["capex_ttm"] is not None) else None}
     else:
         out["fcf_note"] = last["fcf_period"]
     out["cycle"] = inventory_cycle(rows)
@@ -1201,6 +1202,8 @@ def build_card(
         regime_context=_load_regime_context(),
         roic_pct=(c.get("fin_market") or {}).get("roic_approx_pct"),
     )
+    c["dilution_risk"] = detect_equity_dilution(store, code)
+    c["buy_side_memo"] = build_buy_side_memo(c)
     return c
 
 
@@ -1351,7 +1354,8 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None, *, allo
         card["verdict"] = judge(cls, implied, None, lyn.get("past_cagr"), cum_yoy_v, False, card["pe_pos"], None)
         return card
     eps = ua.get("eps") or {}
-    has_cons = bool(ua.get("est_date")) and any(k.endswith("f") for k in eps)
+    _act_pre, _fy_pre = split_years(eps)
+    has_cons = bool(ua.get("est_date")) and bool(_fy_pre)
     stale = None
     if has_cons:
         age = (dt.date.today() - dt.date.fromisoformat(ua["est_date"])).days
@@ -1394,7 +1398,7 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None, *, allo
     card["pe_pos"] = pe_position(store, code)
     ce = ua.get("core_eps") or {}
     last = act[-1][0] if act else None
-    if last and str(last) in ce and act[-1][1]:
+    if last and str(last) in ce and ce[str(last)] is not None and act[-1][1]:
         diff = round((act[-1][1] - ce[str(last)]) / abs(act[-1][1]) * 100, 1)
         card["core_check"] = {"year": last, "eps": act[-1][1], "core": ce[str(last)], "non_op_pct": diff,
                               "flag": abs(diff) > 20}
@@ -1412,6 +1416,9 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
     """產出三種讀者版本體檢卡：plain（完全小白）、standard（一般散戶）、pro（專業操盤手）。皆不含買賣字眼。"""
     na = lambda x: "—" if x is None else x
     disclaimer = "※ 免責聲明：本卡片純屬公開歷史資料與量化公式之客觀呈現，不含任何個人化買賣推介或單一價位預估，投資決策請自行獨立判斷。"
+
+    if mode == "memo":
+        return render_buy_side_memo_markdown(c)
 
     if mode == "plain":
         pl = c.get("plain") or {}
@@ -1536,7 +1543,9 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
                  + (f"；合約負債季增 {fn['cl_qoq']:+}%" if fn.get("cl_qoq") is not None else ""))
         fc = fn.get("fcf")
         if fc:
-            L.append(f"- 自由現金流（{fc['period']}）：{fc['fcf']:,.0f} 仟元 = 營業現金流 {fc['ocf']:,.0f} + 資本支出 {fc['capex']:,.0f}；"
+            ocf_s = f"{fc['ocf']:,.0f}" if fc.get("ocf") is not None else "—"
+            capex_s = f"{fc['capex']:,.0f}" if fc.get("capex") is not None else "—"
+            L.append(f"- 自由現金流（{fc['period']}）：{fc['fcf']:,.0f} 仟元 = 營業現金流 {ocf_s} + 資本支出 {capex_s}；"
                      "佔近四季淨利 " + (f"{fc['conversion']}%" if fc['conversion'] is not None else "不適用（近四季淨利 <= 0）")
                      + "，資本支出佔營收 " + (f"{fc['capex_to_rev']}%" if fc['capex_to_rev'] is not None else "—"))
         else:
@@ -1656,10 +1665,12 @@ def fetch_for(codes: list[str], store: Store, log=print, ua: bool = True):
         store.upsert("tdcc", src.tdcc(None))
         names = store.names()
     hs = [SimpleNamespace(code=c, market=names.get(c, {}).get("market")) for c in codes]
-    for h in hs:
+    for idx, h in enumerate(hs, start=1):
         if h.market in ("sii", "otc"):
+            log(f"[{idx}/{len(hs)}] 正在補 {h.code} 近 24 個月日 K…")
             for m0 in month_starts(today_d, 25):  # 24 個月：圖上每天都有年線
                 store.upsert("prices", src.stock_month(h.code, h.market, m0))
+    log(f"正在補 {len(hs)} 檔 5 年本益比歷史…")
     per_history(store, src, hs, today_d, log=log)
     from . import fin_update
     fin_update.run(store, hs, log=log)

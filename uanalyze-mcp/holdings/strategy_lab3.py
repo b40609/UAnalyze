@@ -407,6 +407,8 @@ def neutralize_jumps(panel: sl2.DailyPanel, *, before_day: str = HOLDOUT_CUTOFF_
     down_step = 1.0 - JUMP_DAILY_LIMIT_PCT / 100.0
 
     def _hit(code_di: Any, adj: Any, t: int) -> bool:
+        if not (math.isfinite(adj[t - 1]) and math.isfinite(adj[t]) and adj[t - 1] > 0.0 and adj[t] > 0.0):
+            return False
         ratio = adj[t] / adj[t - 1]
         if ratio - 1.0 > lim:
             return True

@@ -28,6 +28,8 @@ const rl = readline.createInterface({
 // K1 瘦身收斂（Phase 3）：以下舊版 v1–v3 冗餘工具已自 tools/list 暴露清單下架以降低 LLM 選工具雜訊，
 // 但仍透過 LEGACY_BRIDGE_TOOLS 保留 tools/call 向下相容轉發至 bridge.py（不破壞既有呼叫端）。
 const LEGACY_BRIDGE_TOOLS = new Set([
+  "uanalyze_monetary_plumbing",
+  "uanalyze_global_forecast",
   "uanalyze_get_valuation_metrics",
   "uanalyze_get_consensus_revisions",
   "uanalyze_get_contract_liabilities",
@@ -86,7 +88,7 @@ const TOOLS = [
       type: "object",
       properties: {
         stock_code: { type: "string", description: "台股股票代號，例如 '2330'、'2308'、'6187'" },
-        mode: { type: "string", enum: ["plain", "standard", "pro"], description: "呈現版本：plain（白話重點）、standard（標準散戶）、pro（專業操盤），預設 standard" },
+        mode: { type: "string", enum: ["plain", "standard", "pro", "memo"], description: "呈現版本：memo（6.0 買方投資備忘錄：預期差＋產業專屬KPI＋全球驅動＋催化劑）、plain（白話重點）、standard（標準散戶）、pro（專業操盤），預設 standard" },
         fetch: { type: "boolean", description: "是否先從公開來源補抓該股日 K、5 年本益比與季財報，預設 false（直接讀本機 market.db）" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       },
@@ -338,7 +340,10 @@ const TOOLS = [
       properties: {
         update: { type: "boolean", description: "是否先從免費官方公開端點（TWSE/TPEx/TAIFEX/國發會/美財政部/CBOE）更新五維資料，預設 false" },
         width_days: { type: "number", description: "更新時回補全市場收盤寬度之交易日數，預設 25" },
+        include_v15_plumbing: { type: "boolean", description: "是否同步附上 v15 全球貨幣管道、OFR FSI、日圓套利與造市商微結構 8 項證偽狀態機（預設 true）" },
         html: { type: "boolean", description: "是否同步產出互動網頁 private/dashboard/regime.html，預設 false" },
+        driver_id: { type: "string", description: "選填（6.0 全球驅動傳導模擬）：如 tsmc_cowos_capex / hyperscaler_ai_capex / hbm4_memory_supercycle / cpo_silicon_photonics / megawatt_wall_power / starlink_v3_space / physical_ai_robotics / fed_rates_higher_for_longer" },
+        shock_direction: { type: "string", enum: ["positive", "negative"], description: "選填：搭配 driver_id 模擬正向強化（positive）或負向衝擊（negative），預設 positive" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
     }
@@ -519,34 +524,68 @@ const TOOLS = [
   }
 ];
 
+function resolvePythonBin() {
+  return process.env.UANALYZE_PYTHON || process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+}
+
+const PYTHON_TOOL_TIMEOUT_MS = Number(process.env.UANALYZE_TOOL_TIMEOUT_MS) > 0
+  ? Number(process.env.UANALYZE_TOOL_TIMEOUT_MS)
+  : 120000;
+
 function runPythonTool(toolName, argsObj) {
   return new Promise((resolve) => {
     const bridgeScript = path.join(__dirname, 'bridge.py');
-    const py = spawn('python', [bridgeScript], {
+    const pythonBin = resolvePythonBin();
+    const py = spawn(pythonBin, [bridgeScript], {
       cwd: __dirname,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
     });
     let out = '';
     let err = '';
+    let settled = false;
+    let timer = null;
+    const done = (val) => {
+      if (!settled) {
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(val);
+      }
+    };
+    timer = setTimeout(() => {
+      try { py.kill('SIGTERM'); } catch (_) {}
+      done({ error: `工具 ${toolName} 執行逾時（>${PYTHON_TOOL_TIMEOUT_MS}ms）` });
+    }, PYTHON_TOOL_TIMEOUT_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    py.on('error', (spawnErr) => {
+      done({ error: `無法啟動 Python (${pythonBin}): ${spawnErr.message}（可透過環境變數 UANALYZE_PYTHON 指定執行檔路徑）` });
+    });
+    if (py.stdin) {
+      py.stdin.on('error', () => {});
+    }
     py.stdout.setEncoding('utf8');
     py.stderr.setEncoding('utf8');
     py.stdout.on('data', d => out += d);
     py.stderr.on('data', d => err += d);
     py.on('close', code => {
-      if (code !== 0 && !out) {
-        resolve({ error: err || `Process exited with code ${code}` });
+      if (code !== 0) {
+        done({ error: err || out || `Process exited with code ${code}` });
       } else {
         try {
-          resolve(JSON.parse(out));
+          done(JSON.parse(out));
         } catch (e) {
-          resolve({ text: out || err });
+          done({ text: out || err });
         }
       }
     });
 
-    const payload = JSON.stringify({ tool: toolName, args: argsObj || {} });
-    py.stdin.write(payload);
-    py.stdin.end();
+    const payload = JSON.stringify({ tool: toolName, args: (argsObj && typeof argsObj === 'object' && !Array.isArray(argsObj)) ? argsObj : {} });
+    try {
+      py.stdin.write(payload);
+      py.stdin.end();
+    } catch (_) {}
   });
 }
 
@@ -555,7 +594,25 @@ rl.on('line', async (line) => {
   if (!line.trim()) return;
   let reqId = null;
   try {
-    const msg = JSON.parse(line);
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch (parseErr) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: `Parse error: ${parseErr.message}` }
+      }) + '\n');
+      return;
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request: message must be a JSON object" }
+      }) + '\n');
+      return;
+    }
     const { id, method, params } = msg;
     reqId = id !== undefined ? id : null;
 
@@ -587,22 +644,58 @@ rl.on('line', async (line) => {
       };
       process.stdout.write(JSON.stringify(resp) + '\n');
     } else if (method === 'tools/call') {
+      const isNotification = (id === undefined);
+      if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
+        if (!isNotification) {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "Invalid params: expected JSON object" }
+          }) + '\n');
+        }
+        return;
+      }
       const { name, arguments: args } = params || {};
 
       const matchedTool = TOOLS.find(t => t.name === name);
       if (!matchedTool && !LEGACY_BRIDGE_TOOLS.has(name)) {
-        const resp = {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Tool not found: ${name}` }
-        };
-        process.stdout.write(JSON.stringify(resp) + '\n');
+        if (!isNotification) {
+          const resp = {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32601, message: `Tool not found: ${name}` }
+          };
+          process.stdout.write(JSON.stringify(resp) + '\n');
+        }
         return;
       }
 
+      const requiredFields = matchedTool?.inputSchema?.required || [];
+      if (requiredFields.length > 0) {
+        const provided = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
+        const missing = requiredFields.filter(f => provided[f] === undefined || provided[f] === null || String(provided[f]).trim() === '');
+        if (missing.length > 0) {
+          if (!isNotification) {
+            const resp = {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ error: `工具 ${name} 缺少必要參數：${missing.join(', ')}` }, null, 2) }],
+                isError: true
+              }
+            };
+            process.stdout.write(JSON.stringify(resp) + '\n');
+          }
+          return;
+        }
+      }
+
       const result = await runPythonTool(name, args);
+      if (isNotification) return;
       const isErr = Boolean(result && typeof result === 'object' && result.error);
-      const textOutput = typeof result === 'string' ? result : (result.text ? result.text : JSON.stringify(result, null, 2));
+      const textOutput = typeof result === 'string'
+        ? result
+        : ((result && typeof result === 'object' && typeof result.text === 'string') ? result.text : JSON.stringify(result, null, 2));
       const resp = {
         jsonrpc: "2.0",
         id,

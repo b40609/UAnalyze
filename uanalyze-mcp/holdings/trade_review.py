@@ -113,6 +113,8 @@ def _parse_num(s: Any) -> float | None:
     txt = txt.strip("()")
     try:
         v = float(txt)
+        if not math.isfinite(v):
+            return None
         return -v if neg else v
     except ValueError:
         return None

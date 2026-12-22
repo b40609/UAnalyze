@@ -316,6 +316,7 @@ def _extract_stock_dossier_from_card(
         "debate": deb,
         "the_crux": deb.get("the_crux"),
         "kill_switches": card.get("kill_switches") or [],
+        "buy_side_memo": card.get("buy_side_memo"),
     }
 
 
@@ -569,6 +570,44 @@ def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None 
     ]
     if chart_path is not None:
         L.append(f"- **離線 7 大互動圖表 Studio**：[{chart_path.name}](file:///{chart_path.resolve().as_posix()})")
+    bsm = d.get("buy_side_memo") or {}
+    if isinstance(bsm, dict) and bsm:
+        gap_b = bsm.get("expectation_gap") or {}
+        ikpi_b = bsm.get("industry_kpis") or {}
+        drv_obj = bsm.get("global_drivers") or {}
+        tailwinds = drv_obj.get("tailwinds") or [] if isinstance(drv_obj, dict) else []
+        headwinds = drv_obj.get("headwinds") or [] if isinstance(drv_obj, dict) else []
+        cat_b = bsm.get("upcoming_catalysts") or []
+        cred_b = bsm.get("management_credibility") or {}
+        ev_grade = bsm.get("evidence_grade") or gap_b.get("evidence_grade") or "—"
+        ev_warns = bsm.get("evidence_warnings") or gap_b.get("evidence_warnings") or []
+        L += [
+            "",
+            "## 〇、買方核心速讀（預期差・產業專屬 KPI・全球驅動・90 天催化劑）",
+            f"- **證據完整度分級**：`{ev_grade}`" + (f"（警示：{'；'.join(ev_warns[:3])}）" if ev_warns else ""),
+            f"- **預期差診斷（{gap_b.get('stance') or '中性觀察'}）**：{gap_b.get('market_blindspot') or '—'}",
+        ]
+        k_items = [
+            f"{m.get('name')} `{m.get('value')}`"
+            for m in (ikpi_b.get("kpis") or [])[:4]
+            if m.get("value") not in (None, "", "—")
+        ]
+        if k_items:
+            L.append(f"- **產業專屬核心 KPI（{ikpi_b.get('business_model_label') or '一般製造'}）**：" + " ｜ ".join(k_items))
+        drv_parts = [f"順風：{dr.get('label')}" for dr in tailwinds[:2]] + [f"逆風：{dr.get('label')}" for dr in headwinds[:2]]
+        if drv_parts:
+            L.append("- **全球因果驅動映射**：" + "；".join(drv_parts))
+        if cat_b:
+            cat_s = "；".join(
+                f"{ct.get('date', '')} {ct.get('title', '')}（驗證：{ct.get('verify_metric', '—')}）"
+                for ct in cat_b[:3]
+            )
+            L.append(f"- **未來 90 天關鍵催化劑**：{cat_s}")
+        if cred_b.get("sample_count"):
+            L.append(
+                f"- **管理層歷史指引兌現度**：{cred_b.get('label', '—')}（累計核對 {cred_b.get('sample_count')} 筆）"
+            )
+
     L += [
         "",
         "## 一、預期差定錨（法人預估成長曲線 vs 雙軌反推 DCF）",
@@ -677,6 +716,17 @@ def render_stock_brief_markdown(d: dict[str, Any], *, chart_path: Path | None = 
         f"- **定位與定價**：`{d.get('bm_label') or '—'}`（{d.get('lynch_class') or '—'}）｜現價 `{fmt_num(d.get('close'),1)}`（PE `{fmt_num(d.get('pe'),1)}x` / P{d['pe_pct'] if d.get('pe_pct') is not None else '—'}）｜{_pricing_verdict(d)}",
         f"- **預期差 Gap**：法人複合 `{fmt_num(d.get('ua_cagr_27_29'),1,'%',True)}` vs 軌道 A `{fmt_num(d.get('implied_a'),1,'%',True)}` / 軌道 B `{fmt_num(d.get('implied_b'),1,'%',True)}` → **Gap `{fmt_num(d.get('gap_vs_b'),1,'pp',True)}`**",
         f"- **唯一勝負手（The Crux）**：{deb.get('the_crux') or '—'}",
+    ]
+    bsm_br = d.get("buy_side_memo") or {}
+    if isinstance(bsm_br, dict) and bsm_br:
+        drv_o = bsm_br.get("global_drivers") or {}
+        tw = [x.get("label") for x in (drv_o.get("tailwinds") or [])[:2] if x.get("label")] if isinstance(drv_o, dict) else []
+        hw = [f"逆風:{x.get('label')}" for x in (drv_o.get("headwinds") or [])[:1] if x.get("label")] if isinstance(drv_o, dict) else []
+        drvs = tw + hw
+        cats = (bsm_br.get("upcoming_catalysts") or [])[:2]
+        cat_txt = "；".join(f"{x.get('date','')} {x.get('title','')}" for x in cats) if cats else "90 天內無登錄事件"
+        L.append(f"- **全球驅動與催化劑**：驅動 `{('／'.join(drvs)) if drvs else '—'}`｜催化劑：{cat_txt}")
+    L += [
         "",
         "## 二、關鍵硬數據總覽",
         "",
@@ -733,7 +783,7 @@ def compile_stock_dossier(
             code,
             store,
             m=m,
-            allow_ua=include_ua,
+            allow_ua=(include_ua and not (is_isolated_db and ua_tables_dir is None)),
             ua_tables_dir=eff_ua_tables,
             ua_extras_dir=eff_ua_extras,
         )
@@ -1962,4 +2012,14 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from .quality_gate import ShallowReportError as _ShallowReportError
+    try:
+        sys.exit(main())
+    except FileNotFoundError as exc:
+        print(f"[dossier] 缺少必要檔案：{exc}", file=sys.stderr)
+        print("[dossier] 提示：若要執行 portfolio 模式，請先將持股 CSV 存為 private/holdings-YYYYMMDD.csv（可參考 holdings.example.csv）。", file=sys.stderr)
+        sys.exit(1)
+    except _ShallowReportError as exc:
+        print(f"[dossier] {exc}", file=sys.stderr)
+        print("[dossier] 提示：請先執行 python -X utf8 -m holdings.update 補齊持股歷史價格後再重跑。", file=sys.stderr)
+        sys.exit(1)

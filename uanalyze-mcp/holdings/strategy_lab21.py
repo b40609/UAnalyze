@@ -294,9 +294,9 @@ def register_round21(
         prereg_dir.mkdir(parents=True, exist_ok=True)
         f = prereg_dir / f"strategy_lab_{ROUND_ID}_prereg_{doc['prereg_hash'][:12]}.json"
         if not f.exists():  # 同一份內容只寫一次；內容變了雜湊就不同，會是另一個檔
-            f.write_text(json.dumps({**doc, "registered_at": (now or dt.datetime.now()).isoformat(timespec="seconds"),
-                                     "data_fingerprint": data_fingerprint, "disclaimer": DISCLAIMER},
-                                    ensure_ascii=False, indent=1), encoding="utf-8")
+            _atomic_write_text_v32(f, json.dumps({**doc, "registered_at": (now or dt.datetime.now()).isoformat(timespec="seconds"),
+                                                  "data_fingerprint": data_fingerprint, "disclaimer": DISCLAIMER},
+                                                 ensure_ascii=False, indent=1))
         out["prereg_file"] = str(f)
     return out
 
@@ -878,14 +878,33 @@ def format_markdown(res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _atomic_write_text_v32(path: Path, text: str) -> None:
+    import os as _os
+    import tempfile as _tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with _tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False) as tf:
+            tmp_name = tf.name
+            tf.write(text.encode("utf-8"))
+            tf.flush()
+            _os.fsync(tf.fileno())
+        _os.replace(tmp_name, path)
+    finally:
+        if tmp_name and _os.path.exists(tmp_name):
+            try:
+                _os.unlink(tmp_name)
+            except OSError:
+                pass
+
 def write_report(res: dict[str, Any], out_dir: Path = REPORT_DIR) -> dict[str, str]:
     """報告寫成新檔名（strategy_lab_r21_日期），不覆蓋第二輪的報告；同一天重跑才會覆蓋本輪自己的檔。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = dt.date.today().strftime("%Y%m%d")
     md = out_dir / f"strategy_lab_r21_{stamp}.md"
     js = out_dir / f"strategy_lab_r21_{stamp}.json"
-    md.write_text(format_markdown(res), encoding="utf-8")
-    js.write_text(json.dumps(res, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    _atomic_write_text_v32(md, format_markdown(res))
+    _atomic_write_text_v32(js, json.dumps(res, ensure_ascii=False, indent=1, default=str))
     return {"markdown": str(md), "json": str(js)}
 
 

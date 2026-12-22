@@ -25,7 +25,7 @@ description: UAnalyze 5.0 免持股全市場基本面選股 × 供應鏈同業 P
 ## 強制 5 步買方研究閉環（Top-Down Funnel）
 
 ### Step 0｜Macro & Breadth Pre-Check（必先看全局，再看個股）
-- 任何選股、個股或組合討論前，先呼叫 **`uanalyze_market_regime()`**（若數據過舊可帶 `update: true`）。
+- 任何選股、個股或組合討論前，先呼叫 **`uanalyze_market_regime()`**（若數據過舊可帶 `update: true`；分析特定全球變數如 `tsmc_cowos_capex`、`hbm4_memory_supercycle`、`megawatt_wall_power`、`fed_rates_higher_for_longer` 時可帶 `driver_id` 與 `shock_direction` 模擬供應鏈傳導）。
 - 鎖定五大維度：① 國發會景氣燈號與領先÷落後比、美債 10Y/2Y、USD/TWD；② 加權／櫃買回撤（`-9% / -18% / -27%` 三分刻度）、Jump Model 防假切換體制與除權息還原市場寬度健康分；③ 全市場融資餘額變化、近似維持率、外資期貨淨未平倉、PCR、CBOE VIX；④ 台股財報日曆狀態機（1～10 號月營收窗／四大季報窗／空窗作夢期／6～9 月除權息假破線提醒）；⑤ 30+ 產業 RRG 輪動象限。
 
 ### Step 1｜Regime-to-Playbook Routing（情境路由與陷阱封鎖）
@@ -40,7 +40,7 @@ description: UAnalyze 5.0 免持股全市場基本面選股 × 供應鏈同業 P
 - 深入規則請展開讀取：[02-industry-metric-validity.md](references/02-industry-metric-validity.md)。
 
 ### Step 3｜Causal Parameter Elasticity & Near-Misses（懂為何用這參數、懂調了會怎樣）
-- 個股估值與深度體檢：呼叫 **`uanalyze_causal_dcf(stock_code)`** 或 **`uanalyze_stock_card(stock_code, mode="pro")`**（白話讀者改用 `mode="plain"`）。
+- 個股估值與深度體檢（6.0 去計算器化預設）：優先呼叫 **`uanalyze_stock_card(stock_code, mode="memo")`** 取得買方投資備忘錄（核心預期差＋市場盲點＋商業模式專屬 3–4 大先行 KPI＋全球總經／美股供應鏈因果傳導＋未來 150 天催化劑與管理層誠信度），需要細部 DCF 參數彈性或傳統比率時再補呼 **`uanalyze_causal_dcf(stock_code)`** 或 `mode="pro"`（白話讀者改用 `mode="plain"`）。
   - 務必呈現並解釋：**參數定錨理由**（基期 EPS、動態 WACC、g2 2% vs 5%）、**雙軌 DCF 對照**（傳統 100% 會計 EPS 折現口徑 vs 扣除 `1 - g÷ROIC` 再投資率並加計淨現金之機構級 FCF 折現口徑）、**終值佔總價值比重**（>= 65% 提示長久期利率敏感度）、**單一參數邊際彈性（ΔWACC ±1%、Δg1 ±5%、Δg2 切換）**、**同業 Base-Rate 現實檢驗** 與 **Critic 反詰警訊**。
 - 策略選股與條件調整：不只貼通過名單！務必一併解讀工具回傳的**選股漏斗透明帳本（`funnel_summary`）、全池分位數分布、±20% 門檻梯度與「差一項遺珠（Near-Misses）」**；當 `cheat_tool` 或 `order_visibility` 回傳 `stage_a_pending_enrichment: true` 時，必須明確區隔「已驗證 Stage B 命中清單」與「Stage A 待補抓候選池」，避免將尚未補抓存貨／合約負債的候選誤稱已驗證反轉。
 - 需要歷史實證佐證參數取捨與排雷效果時：呼叫 **`uanalyze_factor_lab()`**（嚴格 Point-in-Time 無前視偏差全市場基本面策略 1Q／2Q／4Q 勝率與排雷消融實驗室）與 **`uanalyze_regime_backtest()`**（台股 2008～2022 崩盤 Walk-Forward 驗證），用真實歷史勝率、超額 Alpha 與踩雷率說明為何設這組門檻。

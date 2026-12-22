@@ -386,6 +386,11 @@ def format_message(
     freshness_state: dict[str, Any] | None = None,
     include_traffic_lights: bool = False,
     public_only: bool = True,
+    catalyst_alerts: list[dict[str, Any]] | None = None,
+    revenue_run_rate: list[dict[str, Any]] | None = None,
+    overhang_alerts: list[dict[str, Any]] | None = None,
+    macro_regime_alert: dict[str, Any] | None = None,
+    watchlist_red_lines: str | None = None,
 ) -> str | None:
     """從持股 data.json 與／或 5.0 research_data.json 組裝例外通知文字；沒有任何變化與異常時回傳 None。
     預設 `public_only=True`：濾除 `ua_` 開頭規則（如 `ua_revision` 優分析法人預估數值變動），避免群組推播外流私有資料。
@@ -407,7 +412,12 @@ def format_message(
     )
     lights = build_watchlist_traffic_lights(data, research) if (include_traffic_lights or changes or research_lines) else []
 
-    if not changes and not notice and not research_lines and not (include_traffic_lights and lights):
+    cat_items = list(catalyst_alerts or [])
+    rr_items = [x for x in (revenue_run_rate or []) if isinstance(x, dict) and x.get("signal") != "in_line"]
+    ov_items = [x for x in (overhang_alerts or []) if isinstance(x, dict) and x.get("dilution_warning")]
+    macro_item = macro_regime_alert if (isinstance(macro_regime_alert, dict) and macro_regime_alert.get("changed")) else None
+    red_line_block = (watchlist_red_lines or "").strip()
+    if not changes and not notice and not research_lines and not cat_items and not rr_items and not ov_items and not macro_item and not red_line_block and not (include_traffic_lights and lights):
         return None
 
     day = (
@@ -448,9 +458,28 @@ def format_message(
 
     if research_lines:
         lines.extend(research_lines)
+    if cat_items:
+        lines.append(f"\n📅 重大催化劑倒數預警（共 {len(cat_items)} 項）：")
+        for ca in cat_items[:MAX_ITEMS]:
+            lines.append(ca.get("line") or f"• {ca.get('date','')} {ca.get('title','')}")
+    if rr_items:
+        lines.append(f"\n📈 月營收季報動能與毛利交叉雷達（共 {len(rr_items)} 檔異動）：")
+        for rr in rr_items[:MAX_ITEMS]:
+            lines.append(f"• {rr.get('summary','')}")
+    if ov_items:
+        lines.append(f"\n🧨 前置稀釋與內部人籌碼風險雷達（共 {len(ov_items)} 檔）：")
+        for ov in ov_items[:MAX_ITEMS]:
+            nm_s = ov.get("name") or ov.get("code") or ""
+            lines.append(f"• {ov.get('code','')} {nm_s} [{ov.get('severity','moderate')}]：{ov.get('summary','')}")
 
+    if red_line_block:
+        lines.append("\n" + red_line_block)
+    if macro_item:
+        lines.append("\n🌐 全球總經體制切換／壓力紅線警示：")
+        lines.append(str(macro_item.get("line") or macro_item.get("summary") or ""))
     lines.append("\n※ 純屬公開數據客觀提醒，非投資推介。")
     msg = "\n".join(lines)
+
     assert_clean_debate(msg)
     return msg
 
@@ -528,6 +557,7 @@ def main(argv=None) -> int:
     ap.add_argument("--state", default=str(STATE_PATH), help="上次推播基準狀態檔路徑")
     ap.add_argument("--dry-run", action="store_true", help="只印出推播內容，不對外發送且不修改狀態檔")
     ap.add_argument("--with-summary", action="store_true", help="即使無例外變動，仍附上持股／論點名單一句話燈號摘要")
+    ap.add_argument("--with-u6-radars", action="store_true", help="自動附加 UAnalyze 6.0 催化劑 D-7/D-1 倒數與月營收毛利交叉雷達")
     ap.add_argument("--include-ua-changes", action="store_true", help="顯式包含 ua_* 私有預估變化（僅限確認為個人私訊時使用；預設濾除防群組外流）")
     ap.add_argument("--quiet-hours", default=None, help="靜音時段 HH:MM-HH:MM（如 23:00-07:30；緊急 --ops-alert 不受靜音限制）")
     ap.add_argument("--cooldown-hours", type=float, default=DEFAULT_COOLDOWN_HOURS, help="相同內容冷卻時數（預設 24 小時防洗版）")
@@ -563,6 +593,42 @@ def main(argv=None) -> int:
         research, prev_state, sync_state=sync_state, freshness_state=freshness_state
     )
     compliance_blocked = False
+    u6_cat_alerts: list[dict[str, Any]] | None = None
+    u6_rev_rr: list[dict[str, Any]] | None = None
+    u6_overhang: list[dict[str, Any]] | None = None
+    u6_macro_alert: dict[str, Any] | None = None
+    if getattr(a, "with_u6_radars", False) and not a.ops_only:
+        raw_items = (data or {}).get("holdings") or (data or {}).get("items") or []
+        watch_codes = sorted({
+            str(x.get("code")).strip()
+            for x in raw_items
+            if isinstance(x, dict) and str(x.get("code") or "").strip()
+        })
+        try:
+            u6_cat_alerts = build_pre_event_catalyst_alerts(watch_codes or None, window_days=7)
+        except Exception:
+            u6_cat_alerts = []
+        try:
+            prev_gid = (prev_state or {}).get("global_macro_regime_id") if isinstance(prev_state, dict) else None
+            u6_macro_alert = build_macro_regime_alert(prev_regime_id=prev_gid)
+            if u6_macro_alert and u6_macro_alert.get("cur_regime_id"):
+                cur_state["global_macro_regime_id"] = u6_macro_alert["cur_regime_id"]
+        except Exception:
+            u6_macro_alert = None
+        if watch_codes:
+            try:
+                from .store import DEFAULT_DB, Store
+                if DEFAULT_DB.exists():
+                    _st = Store(DEFAULT_DB, readonly=True)
+                    try:
+                        u6_rev_rr = compute_monthly_revenue_run_rate(_st, watch_codes)
+                        u6_overhang = build_overhang_alerts(_st, watch_codes)
+                        u6_red_lines = format_watchlist_red_line_digest(_st, watch_codes)
+                    finally:
+                        _st.db.close()
+            except Exception:
+                u6_rev_rr = []
+
     try:
         msg = format_message(
             data,
@@ -572,6 +638,11 @@ def main(argv=None) -> int:
             freshness_state=freshness_state,
             include_traffic_lights=a.with_summary,
             public_only=not a.include_ua_changes,
+            catalyst_alerts=u6_cat_alerts,
+            revenue_run_rate=u6_rev_rr,
+            overhang_alerts=u6_overhang,
+            macro_regime_alert=u6_macro_alert,
+            watchlist_red_lines=locals().get("u6_red_lines") or None,
         )
     except ValueError as e:
         # 合規斷言命中時不讓排程靜默崩潰，改發固定安全告警文字並回傳非 0（讓失敗看得見）
@@ -653,5 +724,247 @@ def main(argv=None) -> int:
     return 1 if (compliance_blocked or not ok) else 0
 
 
+
+def build_pre_event_catalyst_alerts(
+    codes: list[str] | None = None,
+    *,
+    today: _dt.date | None = None,
+    window_days: int = 7,
+    path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """建立 D-7 / D-1 重大催化劑事前倒數預警清單（純確定性離線比對）。"""
+    from .catalyst_engine import CATALYST_FILE, get_upcoming_catalysts
+
+    cat_path = path if path is not None else CATALYST_FILE
+    items = get_upcoming_catalysts(today=today, horizon_days=window_days, path=cat_path)
+    code_set = {str(c).strip() for c in (codes or []) if str(c).strip()}
+    alerts: list[dict[str, Any]] = []
+    for it in items:
+        ev_codes = [str(x).strip() for x in (it.get("codes") or []) if str(x).strip()]
+        if code_set and ev_codes and not (code_set & set(ev_codes)):
+            continue
+        days_away = int(it.get("days_away", 0))
+        if days_away < 0 or days_away > window_days:
+            continue
+        urgency = "D-1 臨界倒數" if days_away <= 1 else f"D-{days_away} 事前預警"
+        matched_codes = sorted(code_set & set(ev_codes)) if (code_set and ev_codes) else ev_codes[:4]
+        code_tag = f"（{'／'.join(matched_codes)}）" if matched_codes else ""
+        line = (
+            f"• [{urgency}] {it.get('date', '')} {it.get('title', '')}{code_tag}"
+            f"｜驗證指標：{it.get('verify_metric', '—')}"
+        )
+        alerts.append({
+            "id": it.get("id"),
+            "date": it.get("date"),
+            "days_away": days_away,
+            "urgency": urgency,
+            "title": it.get("title"),
+            "codes": matched_codes,
+            "verify_metric": it.get("verify_metric"),
+            "line": line,
+        })
+    alerts.sort(key=lambda x: (x["days_away"], str(x.get("date") or "")))
+    return alerts
+
+
+def compute_monthly_revenue_run_rate(
+    store: Any,
+    codes: list[str],
+    *,
+    beat_threshold_pct: float = 20.0,
+    miss_threshold_pct: float = -15.0,
+    gm_drop_warn_pp: float = -1.5,
+) -> list[dict[str, Any]]:
+    """以最新單季已公布月營收對比去年同期，並強制交叉檢核最近兩季毛利率變化，防止「量增毛利崩」假利多。"""
+    results: list[dict[str, Any]] = []
+    names = store.names() if hasattr(store, "names") else {}
+    for raw_c in codes:
+        c = str(raw_c).strip()
+        if not c:
+            continue
+        rows = store.db.execute(
+            "SELECT date, revenue, yoy FROM revenue WHERE code=? AND revenue IS NOT NULL ORDER BY date DESC LIMIT 24",
+            (c,),
+        ).fetchall()
+        if not rows:
+            continue
+        rev_map = {str(d): float(r) for d, r, _ in rows}
+        yoy_map = {str(d): (float(y) if y is not None else None) for d, _, y in rows}
+        latest_ym = str(rows[0][0])
+        m_ym = re.fullmatch(r"(\d{4})-(\d{2})", latest_ym)
+        if not m_ym:
+            continue
+        yr, mo = int(m_ym.group(1)), int(m_ym.group(2))
+        q_idx = (mo - 1) // 3 + 1
+        q_start_mo = (q_idx - 1) * 3 + 1
+        cur_months = [f"{yr:04d}-{m:02d}" for m in range(q_start_mo, mo + 1)]
+        prv_months = [f"{yr - 1:04d}-{m:02d}" for m in range(q_start_mo, mo + 1)]
+        if not all(k in rev_map for k in cur_months):
+            continue
+        qtd_cur = sum(rev_map[k] for k in cur_months)
+        qtd_prv = 0.0
+        ok_prv = True
+        for ck, pk in zip(cur_months, prv_months):
+            if pk in rev_map:
+                qtd_prv += rev_map[pk]
+            else:
+                yv = yoy_map.get(ck)
+                if yv is not None and (1.0 + yv / 100.0) > 0:
+                    qtd_prv += rev_map[ck] / (1.0 + yv / 100.0)
+                else:
+                    ok_prv = False
+                    break
+        if not ok_prv or qtd_prv <= 0:
+            continue
+        rr_yoy = round((qtd_cur - qtd_prv) / qtd_prv * 100.0, 2)
+
+        # 交叉檢核最近兩季毛利率變化（防「營收暴衝、毛利崩跌」陷阱）
+        gm_rows = store.db.execute(
+            "SELECT date, revenue_q, gross_q FROM fin_market WHERE code=? AND revenue_q > 0 AND gross_q IS NOT NULL ORDER BY date DESC LIMIT 2",
+            (c,),
+        ).fetchall()
+        gm_now: float | None = None
+        gm_qoq_pp: float | None = None
+        gm_quarter: str | None = None
+        if gm_rows:
+            gm_quarter = str(gm_rows[0][0])
+            gm_now = round(float(gm_rows[0][2]) / float(gm_rows[0][1]) * 100.0, 2)
+            if len(gm_rows) >= 2:
+                gm_prev = float(gm_rows[1][2]) / float(gm_rows[1][1]) * 100.0
+                gm_qoq_pp = round(gm_now - gm_prev, 2)
+
+        margin_warning = bool(gm_qoq_pp is not None and gm_qoq_pp <= gm_drop_warn_pp)
+        if rr_yoy >= beat_threshold_pct and margin_warning:
+            sig = "rev_up_margin_warn"
+            tag = f"營收高增但毛利承壓警示（{gm_quarter} 毛利季減 {gm_qoq_pp:+.1f}pp，防量增價跌）"
+        elif rr_yoy >= beat_threshold_pct:
+            sig = "rev_momentum_strong"
+            tag = "營收高增速動能（仍須對照市場既有共識與毛利兌現）"
+        elif rr_yoy <= miss_threshold_pct:
+            sig = "rev_momentum_weak"
+            tag = "營收動能落後警戒"
+        else:
+            sig = "in_line"
+            tag = "符合常態"
+
+        nm = (names.get(c) or {}).get("name") or c
+        q_label = f"{yr}Q{q_idx}（前 {len(cur_months)} 月累計，截至 {latest_ym}）"
+        gm_note = f"｜{gm_quarter} 毛利 {gm_now:.1f}%（QoQ {gm_qoq_pp:+.1f}pp）" if (gm_now is not None and gm_qoq_pp is not None) else ""
+        results.append({
+            "code": c,
+            "name": nm,
+            "quarter": f"{yr}Q{q_idx}",
+            "months_covered": len(cur_months),
+            "latest_month": latest_ym,
+            "qtd_revenue": round(qtd_cur, 1),
+            "prev_qtd_revenue": round(qtd_prv, 1),
+            "run_rate_yoy_pct": rr_yoy,
+            "gm_latest_pct": gm_now,
+            "gm_qoq_pp": gm_qoq_pp,
+            "margin_warning": margin_warning,
+            "signal": sig,
+            "label": tag,
+            "summary": f"{nm}({c}) {q_label} 營收年增 {rr_yoy:+.1f}%{gm_note} → {tag}",
+        })
+    results.sort(key=lambda x: -abs(float(x["run_rate_yoy_pct"])))
+    return results
+
+
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def build_overhang_alerts(
+    store: Any,
+    codes: list[str],
+    *,
+    today: _dt.date | None = None,
+    catalyst_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """掃描持股／觀察名單之四層前置稀釋與大股東籌碼警報（僅回傳有異常標的，高風險優先排序）。"""
+    from .catalyst_engine import CATALYST_FILE, detect_equity_dilution
+
+    names_map = store.names() if hasattr(store, "names") else {}
+    out: list[dict[str, Any]] = []
+    cpath = catalyst_path or CATALYST_FILE
+    for raw_c in codes:
+        c = str(raw_c or "").strip()
+        if not c:
+            continue
+        res = detect_equity_dilution(store, c, catalyst_path=cpath, today=today)
+        if res.get("dilution_warning"):
+            nm = (names_map.get(c) or {}).get("name", c)
+            out.append({**res, "name": nm})
+    sev_rank = {"high": 0, "moderate": 1, "none": 2}
+    out.sort(key=lambda x: (sev_rank.get(str(x.get("severity")), 9), x.get("code", "")))
+    return out
+
+
+def build_macro_regime_alert(
+    cur_macro: dict[str, Any] | None = None,
+    *,
+    prev_regime_id: str | None = None,
+    macro_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """比對目前全球總經體制與前次已通知體制；僅在體制切換時回傳合規警示物件（平時不洗版）。"""
+    from .global_forecast import (
+        GLOBAL_MACRO_FILE,
+        classify_global_macro_regime,
+        load_global_macro_snapshot,
+    )
+
+    m_path = macro_path if macro_path is not None else GLOBAL_MACRO_FILE
+    snap = cur_macro if isinstance(cur_macro, dict) else load_global_macro_snapshot(m_path)
+    reg = classify_global_macro_regime(snap)
+    cur_id = str(reg.get("regime_id") or "")
+    changed = bool(prev_regime_id and cur_id and prev_regime_id != cur_id)
+    sig = reg.get("signals") or {}
+    summary = (
+        f"全球總經體制切換：{prev_regime_id} → {reg.get('regime_label')}"
+        if changed
+        else f"全球總經體制：{reg.get('regime_label')}"
+    )
+    from .global_signals import load_global_signals_snapshot, score_global_signals_pillar
+    p7 = score_global_signals_pillar(load_global_signals_snapshot(), sig)
+    vtr = sig.get("vix_term_ratio")
+    tail_note = f"｜尾端警示：{p7['tail_risk_flags'][0]}" if p7.get("tail_risk_flags") else ""
+    vtr_note = f" (VIX/3M={vtr:.2f})" if isinstance(vtr, (int, float)) else ""
+    from .regime_falsification_engine import load_v15_monetary_microstructure_bundle
+    v15_p9 = load_v15_monetary_microstructure_bundle().get("pillar_9") or {}
+    v15_state = str(v15_p9.get("systemic_state") or "NORMAL")
+    v15_trig = int(v15_p9.get("triggered_stress_count") or 0)
+    v15_tot = int(v15_p9.get("total_falsification_checks") or 8)
+    v15_stale = bool((v15_p9.get("freshness") or {}).get("stale_warning", False))
+    v15_fresh_tag = "[待同步]" if v15_stale else ""
+    v15_note = f"｜v15管道{v15_fresh_tag}:{v15_state}({v15_trig}/{v15_tot},波動{v15_p9.get('volatility_band_multiplier', 1.0)}x)"
+    if v15_state in ("PLUMBING_STRESS", "SYSTEMIC_DRY_UP") or v15_trig >= 3:
+        changed = True
+    line = (
+        f"• {summary}｜US10Y {sig.get('us10y', '—')}% / HY OAS {sig.get('hy_oas', '—')}% / "
+        f"VIX {sig.get('vix', '—')}{vtr_note} / DXY {sig.get('dxy_broad', '—')}{tail_note}{v15_note}"
+    )
+    assert_clean_debate([line])
+    return {
+        "changed": changed,
+        "prev_regime_id": prev_regime_id,
+        "cur_regime_id": cur_id,
+        "cur_regime_label": reg.get("regime_label"),
+        "summary": summary,
+        "line": line,
+    }
+
+
+def format_watchlist_red_line_digest(store: Any, codes: list[str]) -> str:
+    """v22：盤後掃描自選股／持股是否觸發三條紅線，僅於有異常時輸出白話提醒（無異常回傳空字串）。"""
+    try:
+        from .executive_brief import check_watchlist_red_lines
+        hits = check_watchlist_red_lines(store, codes)
+    except Exception:
+        return ""
+    if not hits:
+        return ""
+    lines = ["🚨 自選股紅線快訊（觸發基本面／籌碼警戒）"]
+    for h in hits[:10]:
+        lines.append(f"• {h['name']}（{h['code']}）：" + "；".join(h["triggers"]))
+    assert_clean_debate(lines)
+    return "\n".join(lines)

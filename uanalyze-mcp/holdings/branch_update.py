@@ -8,6 +8,11 @@
 """
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
+import os
+
 import argparse
 import datetime as dt
 import json
@@ -70,7 +75,20 @@ def rescan(store: Store, src: br.BranchSource, codes: list[str], date: str, log=
         keys = result["stocks"][c]["branches"]
         log(f"{c}：候選 {result['stocks'][c]['candidates']} 個分點，關鍵 {sum(1 for k in keys if k['role'] == '關鍵')} 個")
         KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        KEY_FILE.write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")  # 每檔存一次，中斷也留得住
+        _tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=KEY_FILE.parent, suffix=".tmp", delete=False
+            ) as _tf:
+                _tmp_path = Path(_tf.name)
+                json.dump(result, _tf, ensure_ascii=False, indent=1)
+                _tf.flush()
+                os.fsync(_tf.fileno())
+            os.replace(_tmp_path, KEY_FILE)  # 每檔原子存一次，中斷也留得住
+            _tmp_path = None
+        finally:
+            if _tmp_path is not None:
+                _tmp_path.unlink(missing_ok=True)
     return result
 
 
@@ -79,6 +97,9 @@ def run(force_rescan: bool = False, store: Store | None = None, src: br.BranchSo
     src = src or br.BranchSource()
     codes = sorted({h.code for h in universe(store.names()) if h.market in ("sii", "otc")})
     date = store.latest_date("prices")
+    if not date:
+        log("prices 表無資料日期，略過分點更新")
+        return
     daily_tops(store, src, codes, date, log)
     old = json.loads(KEY_FILE.read_text(encoding="utf-8")) if KEY_FILE.exists() else None
     stale = old is None or (dt.date.fromisoformat(date) - dt.date.fromisoformat(old["asof"])).days >= RESCAN_DAYS
@@ -99,6 +120,9 @@ def main(argv=None):
         store = Store()
         codes = sorted({h.code for h in universe(store.names()) if h.market in ("sii", "otc")})
         date = store.db.execute("SELECT MAX(date) FROM br_top WHERE period='240d'").fetchone()[0]
+        if not date:
+            print("br_top 無 240d 資料日期，略過重算")
+            return
         rescan(store, None, codes, date, fetch=False)
         return
     run(a.rescan)

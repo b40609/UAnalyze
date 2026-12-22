@@ -1067,7 +1067,7 @@ def simulate_variant(
     put_missing_rolls = 0
 
     eq = [1.0] * len(days)
-    eq[s_idx - 1] = cash
+    eq[s_idx - 1] = 1.0
 
     n_calls = 0
     forced_cuts = 0

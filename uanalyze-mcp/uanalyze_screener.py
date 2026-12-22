@@ -1,3 +1,6 @@
+import tempfile
+import re
+import math
 import os
 import sys
 import json
@@ -82,10 +85,40 @@ class UAnalyzeScreener:
             codes = [c.strip() for c in pool_type.replace("，", ",").split(",") if c.strip()]
             return [(c, "") for c in codes]
 
+    _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+
+    @staticmethod
+    def _is_finite_num(v) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+    @staticmethod
+    def _atomic_write_json(path: Path, payload) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
     def _get_cache_path(self, stock_code: str) -> Path:
+        code = str(stock_code or "").strip()
+        if not code or ".." in code or not self._SAFE_CODE_RE.fullmatch(code):
+            raise ValueError(f"無效的股票代碼（拒絕路徑穿越）: {stock_code!r}")
         d = CACHE_DIR if self.data_source == "uanalyze" else CACHE_DIR.parent / f"factors_{self.data_source}"
         d.mkdir(parents=True, exist_ok=True)
-        return d / f"{stock_code}.json"
+        target = (d / f"{code}.json").resolve()
+        if not target.is_relative_to(d.resolve()):
+            raise ValueError(f"快取路徑超出允許目錄: {stock_code!r}")
+        return target
 
     def fetch_stock_factors(self, stock_code: str, use_cache: bool = True) -> dict:
         """抓取並解析單一標的之多因子數據（帶本地快取）"""
@@ -288,10 +321,9 @@ class UAnalyzeScreener:
             "_cache_time": now
         }
 
-        # 寫入快取
+        # 寫入快取（原子寫入）
         try:
-            with open(cache_path, "w", encoding="utf-8") as f:
-                json.dump(factors, f, ensure_ascii=False, indent=2)
+            self._atomic_write_json(cache_path, factors)
         except Exception:
             pass
 
@@ -434,27 +466,27 @@ class UAnalyzeScreener:
             # 檢驗合約負債季增率
             c_val = item.get("contract_qoq_growth_pct")
             if c_growth is not None:
-                if c_val is None or c_val < c_growth:
+                if not self._is_finite_num(c_val) or c_val < c_growth:
                     passed = False
                 else:
                     signals.append(f"合約負債季增 +{c_val}%")
-            elif c_val is not None and c_val > 0:
+            elif self._is_finite_num(c_val) and c_val > 0:
                 signals.append(f"合約負債季增 +{c_val}%")
 
             # 檢驗法人 30 天修正斜率
             s_val = item.get("revision_slope_pct")
             if r_slope is not None:
-                if s_val is None or s_val < r_slope:
+                if not self._is_finite_num(s_val) or s_val < r_slope:
                     passed = False
                 else:
                     signals.append(f"法人30天上修 +{s_val}%")
-            elif s_val is not None and s_val > 0:
+            elif self._is_finite_num(s_val) and s_val > 0:
                 signals.append(f"法人30天上修 +{s_val}%")
 
             # 檢驗 ROE
             roe_val = item.get("roe_pct")
             if r_roe is not None:
-                if roe_val is None or roe_val < r_roe:
+                if not self._is_finite_num(roe_val) or roe_val < r_roe:
                     passed = False
                 else:
                     signals.append(f"ROE {roe_val}%")
@@ -462,7 +494,7 @@ class UAnalyzeScreener:
             # 檢驗 ROIC
             roic_val = item.get("roic_pct")
             if r_roic is not None:
-                if roic_val is None or roic_val < r_roic:
+                if not self._is_finite_num(roic_val) or roic_val < r_roic:
                     passed = False
                 else:
                     signals.append(f"ROIC {roic_val}%")
@@ -484,12 +516,12 @@ class UAnalyzeScreener:
             # 檢驗 EPS 長期成長性
             eps_g = item.get("eps_longterm_growth_pct")
             if require_eps_growth:
-                if eps_g is None or eps_g <= 0:
+                if not self._is_finite_num(eps_g) or eps_g <= 0:
                     passed = False
                 else:
                     signals.append(f"長期EPS成長 +{eps_g}%")
             if min_eps_growth_pct is not None:
-                if eps_g is None or eps_g < min_eps_growth_pct:
+                if not self._is_finite_num(eps_g) or eps_g < min_eps_growth_pct:
                     passed = False
                 else:
                     signals.append(f"長期EPS成長 +{eps_g}% (門檻: {min_eps_growth_pct}%)")
@@ -520,13 +552,13 @@ class UAnalyzeScreener:
 
             # 綜合評級判定
             rating = "符合條件"
-            if item.get("is_q4_trough_up") and inv_dir == "up" and eps_g and eps_g > 30:
-                rating = "擴產備料主升段 (作弊觸發)"
-            elif is_rev and c_val and c_val > 10:
-                rating = "黃金左側買點 (作弊觸發)"
-            elif roic_val and roic_val > 15 and s_val and s_val > 5:
-                rating = "主升動能爆發"
-            elif c_val and c_val > 20:
+            if item.get("is_q4_trough_up") and inv_dir == "up" and self._is_finite_num(eps_g) and eps_g > 30:
+                rating = "擴產備料加速期 (多因子共振)"
+            elif is_rev and self._is_finite_num(c_val) and c_val > 10:
+                rating = "左側庫存反轉區 (多因子共振)"
+            elif self._is_finite_num(roic_val) and roic_val > 15 and self._is_finite_num(s_val) and s_val > 5:
+                rating = "獲利與修正動能轉強"
+            elif self._is_finite_num(c_val) and c_val > 20:
                 rating = "高訂單能見度"
 
             item["is_matched"] = passed
@@ -536,13 +568,16 @@ class UAnalyzeScreener:
             if passed:
                 matched_stocks.append(item)
 
-        # 排序：優先依合約負債季增率、長期EPS成長率或法人修正斜率排序
+        # 排序：優先依合約負債季增率、長期EPS成長率或法人修正斜率排序（保留 0.0 不被覆蓋為 -999）
+        def _sort_num(val):
+            return float(val) if self._is_finite_num(val) else -999.0
+
         matched_stocks.sort(
             key=lambda x: (
-                x.get("is_q4_trough_up", False),
-                x.get("eps_longterm_growth_pct") or -999,
-                x.get("contract_qoq_growth_pct") or -999,
-                x.get("revision_slope_pct") or -999
+                bool(x.get("is_q4_trough_up", False)),
+                _sort_num(x.get("eps_longterm_growth_pct")),
+                _sort_num(x.get("contract_qoq_growth_pct")),
+                _sort_num(x.get("revision_slope_pct"))
             ),
             reverse=True
         )
@@ -685,7 +720,7 @@ class UAnalyzeScreener:
             lines.append(f"- **資本運用效率**：ROE: {roe_str} | ROIC: {roic_str} | 每股本業核心 EPS: {core_eps_str} | 自由現金流: {fcf_str}。")
 
             days_str = f"{s.get('latest_inv_days')} 天" if s.get('latest_inv_days') is not None else "無揭露"
-            reversal_note = "【觸發作弊工具黃金左側買點】" if s.get('is_peaked_and_reversing') else "庫存處於平穩通道。"
+            reversal_note = "【觸發左側庫存反轉區（多因子共振）】" if s.get('is_peaked_and_reversing') else "庫存處於平穩通道。"
             lines.append(f"- **短循環存貨結構**：存銷比軌道 {s.get('inv_ratio_trend')}，最新存貨週轉天數 {days_str}。{reversal_note}")
             lines.append("")
 

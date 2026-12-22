@@ -70,6 +70,9 @@ TPEX_DISPOSITION = f"{TPEX_OPENAPI}/tpex_disposal_information"
 TPEX_ESB_DISPOSITION = f"{TPEX_OPENAPI}/tpex_esb_disposal_information"
 TPEX_ATTENTION_NOTICE = f"{TPEX_OPENAPI}/tpex_trading_warning_information"
 TPEX_ATTENTION_ACCUM = f"{TPEX_OPENAPI}/tpex_trading_warning_note"
+# 官方上市／上櫃每日重大訊息 OpenAPI（專濾 CB／現金增資／私募／GDR 前置稀釋公告）
+TWSE_MATERIAL_INFO = f"{TWSE_OPENAPI}/t187ap04_L"
+TPEX_MATERIAL_INFO = f"{TPEX_OPENAPI}/mopsfin_t187ap04_O"
 
 
 def _roc_compact_to_iso(s: str | None) -> str | None:
@@ -650,6 +653,66 @@ def classify_disposition_records(ev_rows: list[dict[str, Any]], ref_date: dt.dat
     return buckets
 
 
+def parse_material_fundraising_events(
+    raw: bytes,
+    market: str,
+    src_url: str,
+) -> list[dict[str, Any]]:
+    """解析 TWSE t187ap04_L / TPEx mopsfin_t187ap04_O 每日重大訊息，僅篩出 CB／現增／私募／GDR 前置稀釋公告。"""
+    from .catalyst_engine import parse_fundraising_announcement
+
+    try:
+        rows = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+    if not isinstance(rows, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        code = str(
+            r.get("公司代號") or r.get("SecuritiesCompanyCode") or r.get("Code") or ""
+        ).strip()
+        if not code or not code[0].isdigit():
+            continue
+        name = str(r.get("公司名稱") or r.get("CompanyName") or r.get("Name") or code).strip()
+        raw_dt = str(r.get("發言日期") or r.get("Date") or r.get("出表日期") or "").strip()
+        ev_date = _roc_compact_to_iso(raw_dt)
+        if not ev_date:
+            continue
+        subj = str(r.get("主旨") or r.get("Subject") or "").strip()
+        desc = str(r.get("說明") or r.get("Description") or "").strip()
+        blob = f"{subj} {desc}".strip()
+        if not blob:
+            continue
+        parsed = parse_fundraising_announcement(blob)
+        if not parsed.get("matched"):
+            continue
+        label = parsed.get("label") or "籌資公告"
+        title = f"[{label}] {subj[:120]}" if subj else f"[{label}] {name} 籌資重訊"
+        extra_obj = {
+            "market": market,
+            "fundraising_type": parsed.get("fundraising_type"),
+            "issue_amount_twd": parsed.get("issue_amount_twd"),
+            "conversion_or_issue_price": parsed.get("conversion_or_issue_price"),
+            "estimated_new_shares": parsed.get("estimated_new_shares"),
+            "missing_fields": parsed.get("missing_fields") or [],
+        }
+        out.append({
+            "code": code,
+            "event_date": ev_date,
+            "event_type": "fundraising",
+            "name": name,
+            "title": title,
+            "detail": desc[:400] if desc else subj[:400],
+            "extra": json.dumps(extra_obj, ensure_ascii=False),
+            "src": src_url,
+        })
+    return out
+
+
 def sync_governance_and_events(
     store: Store | None = None,
     *,
@@ -664,7 +727,7 @@ def sync_governance_and_events(
     http = http or PublicHttp()
     stats = {
         "pledge": 0, "transfer": 0, "conference": 0, "ex_dividend": 0,
-        "disposition": 0, "attention_notice": 0, "attention_accum": 0,
+        "disposition": 0, "attention_notice": 0, "attention_accum": 0, "fundraising": 0,
         "errors": [],
     }
 
@@ -741,10 +804,21 @@ def sync_governance_and_events(
             stats["errors"].append(f"{label}: {e}")
             log(f"[處置注意] {label} 失敗：{e}")
 
+    # 6. 每日重大訊息之籌資／CB／現增／私募前置稀釋公告（TWSE t187ap04_L / TPEx mopsfin_t187ap04_O）
+    for mkt, url in (("sii", TWSE_MATERIAL_INFO), ("otc", TPEX_MATERIAL_INFO)):
+        try:
+            raw, meta = http.fetch(url, ttl=ttl)
+            parsed = parse_material_fundraising_events(raw, mkt, meta.get("url") or url)
+            if parsed:
+                stats["fundraising"] += store.upsert("corporate_events", parsed)
+        except Exception as e:  # noqa: BLE001
+            stats["errors"].append(f"fundraising_{mkt}: {e}")
+            log(f"[籌資重訊] {mkt} 失敗：{e}")
+
     log(
         f"[治理與行事曆] 同步完成：董監質押 {stats['pledge']} 檔｜內部人轉讓 {stats['transfer']} 筆｜"
         f"法說會 {stats['conference']} 場｜除權息預告 {stats['ex_dividend']} 檔｜"
-        f"處置股 {stats['disposition']} 筆｜注意股 {stats['attention_notice']} 筆｜注意累計警戒 {stats['attention_accum']} 筆"
+        f"處置股 {stats['disposition']} 筆｜注意股 {stats['attention_notice']} 筆｜注意累計警戒 {stats['attention_accum']} 筆｜籌資重訊 {stats['fundraising']} 筆"
     )
     return stats
 
@@ -935,11 +1009,10 @@ def sync_stock_deep_fin(
     synced = 0
     errors: list[str] = []
 
-    for raw_c in codes:
-        c = raw_c.strip()
-        if not c:
-            continue
+    valid_codes = [raw_c.strip() for raw_c in codes if raw_c.strip()]
+    for idx, c in enumerate(valid_codes, start=1):
         mkt = (names.get(c) or {}).get("market")
+        log(f"[深剖 {idx}/{len(valid_codes)}] 正在從 MOPS 補抓 {c}（近 {quarters} 季財報與現金流）…")
         try:
             qs = pd.quarters(c, n=quarters, market=mkt)
             fcf = pd.fcf_ttm(c, market=mkt)
@@ -1051,7 +1124,12 @@ def analyze_stock_deep_structure(store: Store, code: str) -> dict[str, Any]:
         ttm_cogs = _sum4(fin_last4, "cogs")
 
     latest_fin = fin[-1] if fin else {}
-    prev_fin = fin[-2] if len(fin) >= 2 else {}
+    prev_fin = {}
+    if latest_fin.get("date"):
+        _pq_cur = parse_quarter_label(latest_fin["date"])
+        if _pq_cur:
+            _py, _ps = (_pq_cur[0], _pq_cur[1] - 1) if _pq_cur[1] > 1 else (_pq_cur[0] - 1, 4)
+            prev_fin = fin_by_q.get(f"{_py}Q{_ps}", {})
     latest_det = det[-1] if det else {}
     # 嚴格查找去年同季（y-1, s）當作年增基準，不足 4 季絕不以 det[0] 冒充年增
     prev_yoy_det = None
@@ -1064,7 +1142,9 @@ def analyze_stock_deep_structure(store: Store, code: str) -> dict[str, Any]:
     inv_prev = prev_fin.get("inventory")
     cl_cur = latest_fin.get("contract_liab")
     cl_prev = prev_fin.get("contract_liab")
-    latest_rev_q = (fm[-1].get("revenue_q") if fm else None) or latest_fin.get("revenue")
+    _fin_q = latest_fin.get("date")
+    _aligned_fm = fm_by_q.get(_fin_q) if _fin_q else (fm[-1] if fm else None)
+    latest_rev_q = (_aligned_fm.get("revenue_q") if _aligned_fm else None) or latest_fin.get("revenue")
     inv_qoq = round((inv_cur - inv_prev) / abs(inv_prev) * 100.0, 1) if (inv_cur is not None and inv_prev) else None
     cl_qoq = round((cl_cur - cl_prev) / abs(cl_prev) * 100.0, 1) if (cl_cur is not None and cl_prev) else None
     cl_to_rev_pct = (
@@ -1073,7 +1153,7 @@ def analyze_stock_deep_structure(store: Store, code: str) -> dict[str, Any]:
         else None
     )
     doih = round(365.0 * inv_cur / ttm_cogs, 1) if (inv_cur is not None and ttm_cogs and ttm_cogs > 0) else None
-    inv_to_sales = round(inv_cur / (fm[-1]["revenue_q"]), 3) if (inv_cur is not None and fm and fm[-1].get("revenue_q")) else None
+    inv_to_sales = round(inv_cur / latest_rev_q, 3) if (inv_cur is not None and latest_rev_q and latest_rev_q > 0) else None
 
     # 應收帳款週轉天數 DSO（塞貨偵測）
     rec_cur = latest_det.get("receivables")

@@ -288,9 +288,76 @@ def merge_step_errors(summary: dict) -> list[str]:
     return out
 
 
+def run_u6_daily_audit(
+    store: Store,
+    codes: list[str],
+    *,
+    today: dt.date | None = None,
+    guidance_path: Path | None = None,
+    catalyst_path: Path | None = None,
+    out_path: Path | None = None,
+) -> dict:
+    """盤後自動執行 UAnalyze 6.0 四合一研究稽核：前置稀釋／籌碼雷達、月營收毛利交叉、催化劑倒數與管理層誠信跨季回測。"""
+    import json as _json
+    import os as _os
+    from .catalyst_engine import CATALYST_FILE
+    from .notify import build_overhang_alerts, build_pre_event_catalyst_alerts, compute_monthly_revenue_run_rate
+    try:
+        from uanalyze_transcript_analyzer import UAnalyzeTranscriptAnalyzer, backtest_management_credibility
+    except ImportError:
+        _mcp_root = str(Path(__file__).resolve().parent.parent)
+        if _mcp_root not in sys.path:
+            sys.path.insert(0, _mcp_root)
+        from uanalyze_transcript_analyzer import UAnalyzeTranscriptAnalyzer, backtest_management_credibility
+
+    ref_day = today or dt.date.today()
+    cpath = catalyst_path or CATALYST_FILE
+    clean_codes = sorted({str(c).strip() for c in codes if str(c or "").strip()})
+
+    overhang = build_overhang_alerts(store, clean_codes, today=ref_day, catalyst_path=cpath)
+    rev_rr = [
+        x for x in compute_monthly_revenue_run_rate(store, clean_codes)
+        if isinstance(x, dict) and x.get("signal") != "in_line"
+    ]
+    catalysts = build_pre_event_catalyst_alerts(clean_codes or None, today=ref_day, window_days=7, path=cpath)
+
+    # 針對 guidance_ledger.json 中已有紀錄的標的自動重算跨季誠信回測
+    claims = UAnalyzeTranscriptAnalyzer.load_guidance_claims(guidance_path)
+    claim_codes = sorted({str(cl.get("code", "")).strip() for cl in claims if str(cl.get("code", "")).strip()})
+    target_cred_codes = sorted(set(clean_codes) & set(claim_codes)) if clean_codes else claim_codes
+    credibility_scores: list[dict] = []
+    for c in target_cred_codes:
+        bt = backtest_management_credibility(store, c, claims=claims, guidance_path=guidance_path, catalyst_path=cpath)
+        credibility_scores.append({
+            "code": c,
+            "name": bt.get("name"),
+            "composite_score": bt.get("composite_score"),
+            "tier": bt.get("tier"),
+            "optimism_bias_pct": bt.get("optimism_bias_pct"),
+            "verified_count": bt.get("verified_count", 0),
+            "qtd_provisional_count": bt.get("qtd_provisional_count", 0),
+        })
+
+    snapshot = {
+        "as_of_date": ref_day.isoformat(),
+        "scanned_codes_count": len(clean_codes),
+        "overhang_alerts": overhang,
+        "revenue_run_rate_alerts": rev_rr,
+        "upcoming_catalyst_alerts": catalysts,
+        "credibility_backtests": credibility_scores,
+    }
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp.write_text(_json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        _os.replace(tmp, out_path)
+    return snapshot
+
+
 def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: Store | None = None,
         src: MarketSource | None = None, log=print, market_only: bool = False,
-        include_research: bool = False) -> dict:
+        include_research: bool = False, include_u6_audit: bool = False,
+        include_global_macro: bool = False) -> dict:
     """更新全市場公開底座（代號、收盤寬度、籌碼、月營收、集保、5.0 增量研究底座）；若本機有持股清單則同步更新個股日 K、5 年 PE 與季報。"""
     today = today or dt.date.today()
     store = store or Store()
@@ -335,8 +402,9 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     ref = next(iter(sorted(by_mkt["sii"])), None) or (next(iter(codes)) if codes else None)
     tdays = _recent_trading_days(store, src, today, last, days, ref)
     fetched = 0
-    for iso in tdays:
+    for idx, iso in enumerate(tdays, start=1):
         d = dt.date.fromisoformat(iso)
+        day_new = 0
         for mkt in ("sii", "otc"):
             for kind in CHIP_KINDS:
                 if store.fetched(kind + "*", mkt, iso):
@@ -346,6 +414,9 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
                 if rows:
                     store.mark(kind + "*", mkt, iso, n)
                 fetched += 1
+                day_new += 1
+        if day_new:
+            log(f"籌碼同步進度 [{idx}/{len(tdays)}] {iso}：新抓 {day_new} 張（累計 {fetched} 張）")
     log(f"全市場籌碼與評價完成：{len(tdays)} 個交易日，本次新抓 {fetched} 張表")
 
     # 3. 全市場月營收（OpenAPI 最新一個月，上市與上櫃各一次）
@@ -373,9 +444,73 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     if include_research:
         research_sync = sync_research_base(store, today, src=src, log=log)
 
+    u6_audit = None
+    if include_u6_audit:
+        u6_out = (Path(store.path).parent / "u6_daily_audit.json") if str(store.path) != ":memory:" else None
+        u6_audit = run_u6_daily_audit(store, sorted(codes), today=today, out_path=u6_out)
+        log(
+            f"[U6 盤後稽核] 掃描 {u6_audit['scanned_codes_count']} 檔｜"
+            f"前置稀釋/籌碼 {len(u6_audit['overhang_alerts'])} 檔｜"
+            f"月營收毛利異動 {len(u6_audit['revenue_run_rate_alerts'])} 檔｜"
+            f"催化劑倒數 {len(u6_audit['upcoming_catalyst_alerts'])} 項｜"
+            f"誠信回測 {len(u6_audit['credibility_backtests'])} 檔"
+        )
+
+    global_macro = None
+    if include_global_macro:
+        from pathlib import Path as _Path
+        from .global_forecast import (
+            detect_macro_regime_transition,
+            load_global_macro_snapshot,
+            sync_global_macro_fred,
+        )
+        m_out = (_Path(store.path).parent / "global_macro_snapshot.json") if str(store.path) != ":memory:" else None
+        prev_snap = load_global_macro_snapshot(m_out) if (m_out is not None and m_out.exists()) else None
+        cur_snap = sync_global_macro_fred(out_path=m_out)
+        global_macro = detect_macro_regime_transition(prev_snap, cur_snap)
+        log(f"[全球總經 FRED] {global_macro['line']}")
+        from .global_signals import sync_global_signals
+        s_out = (_Path(store.path).parent / "global_signals_snapshot.json") if str(store.path) != ":memory:" else None
+        sig_snap = sync_global_signals(out_path=s_out)
+        global_macro["global_signals_v12"] = {
+            "source": sig_snap.get("source"),
+            "updated_providers": sig_snap.get("updated_providers") or [],
+            "error_count": len(sig_snap.get("errors") or []),
+        }
+        log(f"[全球高頻訊號 v12] 已更新 {len(sig_snap.get('updated_providers') or [])} 項來源（{sig_snap.get('source')}）")
+        from .apac_eu_supply_chain import sync_apac_eu_hard_data
+        hd_out = (_Path(store.path).parent / "apac_eu_hard_data_snapshot.json") if str(store.path) != ":memory:" else None
+        hd_snap = sync_apac_eu_hard_data(out_path=hd_out)
+        global_macro["apac_eu_hard_data_v13"] = {
+            "source": hd_snap.get("source"),
+            "updated_providers": hd_snap.get("updated_providers") or [],
+            "error_count": len(hd_snap.get("errors") or []),
+        }
+        log(f"[亞太歐盟硬數據 v13] 已更新 {len(hd_snap.get('updated_providers') or [])} 項來源（{hd_snap.get('source')}）")
+        from .global_liquidity_energy import sync_global_liquidity_energy
+        le_out = (_Path(store.path).parent / "global_liquidity_energy_snapshot.json") if str(store.path) != ":memory:" else None
+        le_snap = sync_global_liquidity_energy(out_path=le_out)
+        global_macro["global_liquidity_energy_v14"] = {
+            "source": le_snap.get("source"),
+            "updated_providers": le_snap.get("updated_providers") or [],
+            "error_count": len(le_snap.get("errors") or []),
+        }
+        log(f"[全球流動性與能源 v14] 已更新 {len(le_snap.get('updated_providers') or [])} 項來源（{le_snap.get('source')}）")
+        from .regime_falsification_engine import sync_v15_monetary_microstructure_bundle
+        v15_dir = _Path(store.path).parent if str(store.path) != ":memory:" else None
+        if v15_dir is not None:
+            v15_bundle = sync_v15_monetary_microstructure_bundle(data_dir=v15_dir)
+            p9_v15 = v15_bundle.get("pillar_9") or {}
+            global_macro["monetary_plumbing_v15"] = {
+                "systemic_state": p9_v15.get("systemic_state"),
+                "triggered_stress_count": p9_v15.get("triggered_stress_count"),
+                "volatility_band_multiplier": p9_v15.get("volatility_band_multiplier"),
+            }
+            log(f"[全球貨幣管道與微結構 v15] 狀態={p9_v15.get('systemic_state')}（觸發 {p9_v15.get('triggered_stress_count')}/{p9_v15.get('total_falsification_checks')} 項）")
+
     return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes),
             "missing": missing, "market_only": not bool(codes), "research_sync": research_sync,
-            "per_history_errors": per_errors}
+            "u6_audit": u6_audit, "global_macro": global_macro, "per_history_errors": per_errors}
 
 
 def main(argv=None):
@@ -384,8 +519,10 @@ def main(argv=None):
     ap.add_argument("--months", type=int, default=13)
     ap.add_argument("--market-only", action="store_true", help="僅更新全市場公開底座，不讀取個人持股檔")
     ap.add_argument("--skip-research", action="store_true", help="略過 4.0/5.0 全市場季報、多月營收與五維體制增量同步")
+    ap.add_argument("--with-u6-audit", action="store_true", help="盤後同步執行 UAnalyze 6.0 前置稀釋、月營收毛利與誠信回測稽核")
+    ap.add_argument("--with-global-macro", action="store_true", help="盤後透過官方免金鑰 FRED CSV 同步 8 項全球跨資產指標與體制時鐘")
     a = ap.parse_args(argv)
-    print(run(a.days, a.months, market_only=a.market_only, include_research=not a.skip_research))
+    print(run(a.days, a.months, market_only=a.market_only, include_research=not a.skip_research, include_u6_audit=a.with_u6_audit, include_global_macro=a.with_global_macro))
 
 
 if __name__ == "__main__":

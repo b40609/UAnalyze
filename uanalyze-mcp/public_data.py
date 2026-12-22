@@ -17,6 +17,8 @@ import hashlib
 import http.client
 import html as _html
 import json
+import math
+import zlib
 import os
 import re
 import shutil
@@ -24,6 +26,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -129,7 +132,12 @@ class PublicHttp:
 
     @staticmethod
     def check_host(url: str) -> str:
-        host = urllib.parse.urlsplit(url).hostname or ""
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme.lower() != "https":
+            raise PublicDataError(f"公開資料層僅允許 HTTPS 協定：{parts.scheme or '(空)'}")
+        if parts.username or parts.password:
+            raise PublicDataError("公開資料層禁止 URL 內嵌帳號密碼")
+        host = (parts.hostname or "").lower()
         if host.endswith("uanalyze.com.tw"):
             raise PublicDataError(f"公開資料層不連優分析：{host}")
         if host not in ALLOWED_HOSTS:
@@ -180,7 +188,7 @@ class PublicHttp:
         return False
 
     @staticmethod
-    def _schannel_curl_read(url: str, body: bytes | None, timeout: int = 30) -> bytes:
+    def _schannel_curl_read(url: str, body: bytes | None, timeout: int = 30, max_bytes: int = 64 * 1024 * 1024) -> bytes:
         """以 Windows 內建 curl.exe（原生 Schannel TLS，強制驗證系統憑證鏈與主機名，絕不加 --insecure 且禁止跨站轉址）單次安全讀取。"""
         curl_bin = shutil.which("curl.exe")
         if not curl_bin:
@@ -189,6 +197,7 @@ class PublicHttp:
         cmd = [
             curl_bin, "--silent", "--show-error",
             "--proto", "=https", "--max-redirs", "0",
+            "--max-filesize", str(int(max_bytes)),
             "--max-time", str(int(timeout)), "-A", USER_AGENT,
             "-w", "\n__UA_HTTP_STATUS__:%{http_code}",
         ]
@@ -205,10 +214,14 @@ class PublicHttp:
                 http_code = int(tail.strip().decode("ascii", errors="ignore") or "0")
             except ValueError:
                 http_code = 0
+        if len(out) > int(max_bytes):
+            raise PublicDataError(f"curl.exe 回應超過上限 ({max_bytes} bytes)：{url}")
         if http_code >= 400:
             raise urllib.error.HTTPError(url, http_code, f"HTTP Error {http_code}", hdrs=None, fp=None)
         if r.returncode != 0:
             detail = r.stderr.decode("utf-8", errors="replace").strip()
+            if r.returncode == 63:
+                raise PublicDataError(f"curl.exe 回應超過上限 ({max_bytes} bytes, exit 63)：{detail}")
             if r.returncode == 28:
                 raise TimeoutError(f"curl.exe 讀取逾時 (exit 28): {detail}")
             if r.returncode in (52, 56):
@@ -221,7 +234,7 @@ class PublicHttp:
                  extra_headers: dict[str, str] | None = None) -> bytes:
         """送出一次請求；暫時性網路與 5xx 錯誤依 retry_delays 退避重試，每次重試仍經過同主機節流。"""
         use_curl = (not self._custom_opener) and self._mops_via_curl and host == "mopsov.twse.com.tw"
-        req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+        req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*", "Accept-Encoding": "gzip"}
         if extra_headers:
             req_headers.update(extra_headers)
         attempt = 0
@@ -233,8 +246,41 @@ class PublicHttp:
                 req = urllib.request.Request(url, data=body, headers=req_headers,
                                              method="POST" if body else "GET")
                 tls_ctx = self._mops_ctx if host in ("mopsov.twse.com.tw", "doc.twse.com.tw") else self.ctx
-                with self._urlopen(req, context=tls_ctx, timeout=30) as resp:
-                    return resp.read()
+                max_raw = 64 * 1024 * 1024
+                max_decomp = 128 * 1024 * 1024
+                if self._custom_opener or (self._urlopen is not urllib.request.urlopen):
+                    ctx_mgr = self._urlopen(req, context=tls_ctx, timeout=30)
+                else:
+                    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+                        def redirect_request(self, req_obj, fp, code, msg, headers, newurl):
+                            PublicHttp.check_host(newurl)
+                            return super().redirect_request(req_obj, fp, code, msg, headers, newurl)
+                    opener = urllib.request.build_opener(
+                        urllib.request.HTTPSHandler(context=tls_ctx),
+                        _SafeRedirectHandler(),
+                    )
+                    ctx_mgr = opener.open(req, timeout=30)
+                with ctx_mgr as resp:
+                    try:
+                        raw_bytes = resp.read(max_raw + 1)
+                    except TypeError:
+                        raw_bytes = resp.read()
+                    if len(raw_bytes) > max_raw:
+                        raise PublicDataError(f"回應資料超過上限（>{max_raw // (1024 * 1024)}MB）：{host}")
+                    enc = (resp.headers.get("Content-Encoding") or "").lower() if getattr(resp, "headers", None) else ""
+                    if "gzip" in enc or raw_bytes[:2] == b"\x1f\x8b":
+                        try:
+                            dobj = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                            out = dobj.decompress(raw_bytes, max_decomp + 1)
+                            if len(out) > max_decomp or dobj.unconsumed_tail:
+                                raise PublicDataError(f"Gzip 解壓超過上限（>{max_decomp // (1024 * 1024)}MB）：{host}")
+                            out += dobj.flush()
+                            if len(out) > max_decomp:
+                                raise PublicDataError(f"Gzip 解壓超過上限（>{max_decomp // (1024 * 1024)}MB）：{host}")
+                            return out
+                        except (OSError, zlib.error):
+                            return raw_bytes
+                    return raw_bytes
             except (urllib.error.URLError, FileNotFoundError, ssl.SSLError, *RETRYABLE_ERRORS) as e:
                 if (not use_curl) and (not self._custom_opener) and self._is_mops_tls_eof_glitch(e, host):
                     self._mops_via_curl = True
@@ -286,11 +332,15 @@ class PublicHttp:
         cf = self._cache_file(url, body)
         meta_f = cf.with_suffix(".json")
         if store_cache and not force_refresh and cf.exists() and meta_f.exists():
-            age = time.time() - cf.stat().st_mtime
-            if ttl is None or age < ttl:
-                meta = json.loads(meta_f.read_text(encoding="utf-8"))
-                meta["from_cache"] = True
-                return cf.read_bytes(), meta
+            try:
+                age = time.time() - cf.stat().st_mtime
+                if ttl is None or age < ttl:
+                    meta = json.loads(meta_f.read_text(encoding="utf-8"))
+                    if isinstance(meta, dict):
+                        meta["from_cache"] = True
+                        return cf.read_bytes(), meta
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
 
         raw = self._request(url, host, body, extra_headers=headers)
         if not raw.strip():
@@ -302,8 +352,30 @@ class PublicHttp:
             meta["from_cache"] = False
             return raw, meta
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        cf.write_bytes(raw)
-        meta_f.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        meta_b = json.dumps(meta, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        tmp_cf = tmp_meta = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=str(self.cache_dir), prefix=".ua_cache_", suffix=".tmp", delete=False) as tf_cf:
+                tmp_cf = tf_cf.name
+                tf_cf.write(raw)
+                tf_cf.flush()
+                os.fsync(tf_cf.fileno())
+            with tempfile.NamedTemporaryFile(dir=str(self.cache_dir), prefix=".ua_meta_", suffix=".tmp", delete=False) as tf_m:
+                tmp_meta = tf_m.name
+                tf_m.write(meta_b)
+                tf_m.flush()
+                os.fsync(tf_m.fileno())
+            os.replace(tmp_cf, cf)
+            tmp_cf = None
+            os.replace(tmp_meta, meta_f)
+            tmp_meta = None
+        finally:
+            for leftover in (tmp_cf, tmp_meta):
+                if leftover and os.path.exists(leftover):
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
         meta["from_cache"] = False
         return raw, meta
 
@@ -326,10 +398,15 @@ def to_number(s: str | None):
     if s in ("", "-", "--", "N/A"):
         return None
     neg = s.startswith("(") and s.endswith(")")
-    s = s.strip("()")
+    if neg:
+        s = s[1:-1].strip()
+        if s.startswith("-"):
+            return None
     try:
         v = float(s)
     except ValueError:
+        return None
+    if not math.isfinite(v):
         return None
     return -v if neg else v
 
@@ -740,15 +817,26 @@ class PublicData:
             if int(roc_year) <= 101
             else [MOPS_MONTHLY_REVENUE.format(mkt=market, roc_year=roc_year, month=month, kind=kind) for kind in (0, 1)]
         )
+        last_err: Exception | None = None
         for url in urls:
             try:
                 raw, meta = self.http.fetch(url, ttl=None if closed else SNAPSHOT_TTL)
-            except Exception:
+            except PublicDataError:
+                raise
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    raise PublicDataError(f"HTTP 429 頻率受限，停止並稍後再試：{url}") from exc
+                last_err = exc
+                continue
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                last_err = exc
                 continue
             metas.append(meta)
             for code, row in parse_monthly_revenue(decode_html(raw)).items():
                 row_copy = dict(row, _src=meta.get("url") or url)
                 merged[code] = row_copy
+        if not metas and last_err is not None:
+            raise PublicDataError(f"月營收取得失敗 ({market} {roc_year}-{month:02d}): {last_err}") from last_err
         return merged, metas
 
     # ── 逐季財報（每季 2 個 MOPS 請求；已結束的季度永久快取） ──
