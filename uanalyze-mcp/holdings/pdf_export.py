@@ -193,9 +193,10 @@ def _render_chart_card(ch: dict[str, Any]) -> str:
         body = str(ch["svg"])
     elif ch.get("data_uri"):
         uri = str(ch["data_uri"]).strip()
-        if not uri.lower().startswith("data:image/"):
-            raise ValueError("chart.data_uri 必須以 data:image/ 開頭")
-        body = f"<img src='{uri}' alt='{title}' style='width:100%;height:auto;display:block;border-radius:4px'/>"
+        if not re.fullmatch(r"data:image/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=\r\n]+", uri, flags=re.I):
+            raise ValueError("chart.data_uri 格式不合法（僅接受安全 base64 image data URI）")
+        safe_uri = html_lib.escape(re.sub(r"\s+", "", uri), quote=True)
+        body = f"<img src='{safe_uri}' alt='{title}' style='width:100%;height:auto;display:block;border-radius:4px'/>"
     elif ch.get("image_path"):
         p = Path(ch["image_path"])
         if not p.is_file():
@@ -297,17 +298,21 @@ def svg_equity_drawdown_chart(
                             hi_i = mid
                     pos = lo_i
                 pts.append((px(pos), py1(float(v))))
-            last_v = float(vals[-1])
+            fin_vals = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+            last_v = fin_vals[-1] if fin_vals else None
         elif len(vals) == n:
             pts = [(px(i), py1(float(v))) for i, v in enumerate(vals) if v is not None and math.isfinite(float(v))]
-            last_v = float(vals[-1])
+            fin_vals = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+            last_v = fin_vals[-1] if fin_vals else None
         else:
             continue
-        if len(pts) < 2:
+        if len(pts) < 2 or last_v is None:
             continue
-        col = str(c.get("color") or "#0284c7")
+        raw_col = str(c.get("color") or "#0284c7").strip()
+        col = raw_col if re.fullmatch(r"#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20}", raw_col) else "#0284c7"
         sw = float(c.get("width") or 1.8)
-        dash = f" stroke-dasharray='{c['dash']}'" if c.get("dash") else ""
+        raw_dash = str(c.get("dash") or "").strip()
+        dash = f" stroke-dasharray='{raw_dash}'" if (raw_dash and re.fullmatch(r"[0-9.\s,]+", raw_dash)) else ""
         d_str = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (x, y) in enumerate(pts))
         parts.append(f"<path d='{d_str}' fill='none' stroke='{col}' stroke-width='{sw}'{dash} stroke-linejoin='round'/>")
         end_labels.append((py1(last_v), f"{c.get('label', '')} {last_v:.2f}x", col))
@@ -323,26 +328,33 @@ def svg_equity_drawdown_chart(
 
     # 水下回撤區
     if has_dd and dd_series is not None:
-        dd_all = list(dd_series) + (list(bm_dd_series) if bm_dd_series and len(bm_dd_series) == n else [])
-        min_dd = min(-10.0, min(float(x) for x in dd_all))
-        parts.append(f"<text x='{L}' y='{T2 - 5}' font-size='8.8' font-weight='600' fill='#475569'>主策略水下回撤（最低 {min(dd_series):.1f}%）</text>")
-        parts.append(f"<line x1='{L}' y1='{T2}' x2='{width - R}' y2='{T2}' stroke='#cbd5e1' stroke-width='0.9'/>")
+        dd_pts = [(i, float(x)) for i, x in enumerate(dd_series) if x is not None and math.isfinite(float(x))]
+        bm_dd_pts = (
+            [(i, float(x)) for i, x in enumerate(bm_dd_series) if x is not None and math.isfinite(float(x))]
+            if bm_dd_series and len(bm_dd_series) == n else []
+        )
+        if dd_pts:
+            dd_vals = [v for _, v in dd_pts] + [v for _, v in bm_dd_pts]
+            min_dd = min(-10.0, min(dd_vals))
+            min_strat_dd = min(v for _, v in dd_pts)
+            parts.append(f"<text x='{L}' y='{T2 - 5}' font-size='8.8' font-weight='600' fill='#475569'>主策略水下回撤（最低 {min_strat_dd:.1f}%）</text>")
+            parts.append(f"<line x1='{L}' y1='{T2}' x2='{width - R}' y2='{T2}' stroke='#cbd5e1' stroke-width='0.9'/>")
 
-        def py2(v: float) -> float:
-            return T2 + (float(v) / min_dd) * H2
+            def py2(v: float) -> float:
+                return T2 + (float(v) / min_dd) * H2
 
-        for tick_dd in (0.0, min_dd * 0.5, min_dd):
-            yt = py2(tick_dd)
-            parts.append(f"<line x1='{L}' y1='{yt:.1f}' x2='{width - R}' y2='{yt:.1f}' stroke='#f1f5f9' stroke-width='0.7'/>")
-            parts.append(f"<text x='{L - 5}' y='{yt + 3:.1f}' text-anchor='end' font-size='8' fill='#64748b'>{tick_dd:.0f}%</text>")
+            for tick_dd in (0.0, min_dd * 0.5, min_dd):
+                yt = py2(tick_dd)
+                parts.append(f"<line x1='{L}' y1='{yt:.1f}' x2='{width - R}' y2='{yt:.1f}' stroke='#f1f5f9' stroke-width='0.7'/>")
+                parts.append(f"<text x='{L - 5}' y='{yt + 3:.1f}' text-anchor='end' font-size='8' fill='#64748b'>{tick_dd:.0f}%</text>")
 
-        if bm_dd_series and len(bm_dd_series) == n:
-            d_bm = " ".join(f"{'M' if i == 0 else 'L'}{px(i):.1f},{py2(v):.1f}" for i, v in enumerate(bm_dd_series))
-            parts.append(f"<path d='{d_bm}' fill='none' stroke='#94a3b8' stroke-width='1.1' stroke-dasharray='3 2'/>")
-        d_dd = " ".join(f"{'M' if i == 0 else 'L'}{px(i):.1f},{py2(v):.1f}" for i, v in enumerate(dd_series))
-        area_dd = f"M{px(0):.1f},{T2:.1f} " + " ".join(f"L{px(i):.1f},{py2(v):.1f}" for i, v in enumerate(dd_series)) + f" L{px(n - 1):.1f},{T2:.1f} Z"
-        parts.append(f"<path d='{area_dd}' fill='#ef4444' fill-opacity='0.14'/>")
-        parts.append(f"<path d='{d_dd}' fill='none' stroke='#dc2626' stroke-width='1.3'/>")
+            if len(bm_dd_pts) >= 2:
+                d_bm = " ".join(f"{'M' if k == 0 else 'L'}{px(i):.1f},{py2(v):.1f}" for k, (i, v) in enumerate(bm_dd_pts))
+                parts.append(f"<path d='{d_bm}' fill='none' stroke='#94a3b8' stroke-width='1.1' stroke-dasharray='3 2'/>")
+            d_dd = " ".join(f"{'M' if k == 0 else 'L'}{px(i):.1f},{py2(v):.1f}" for k, (i, v) in enumerate(dd_pts))
+            area_dd = f"M{px(dd_pts[0][0]):.1f},{T2:.1f} " + " ".join(f"L{px(i):.1f},{py2(v):.1f}" for i, v in dd_pts) + f" L{px(dd_pts[-1][0]):.1f},{T2:.1f} Z"
+            parts.append(f"<path d='{area_dd}' fill='#ef4444' fill-opacity='0.14'/>")
+            parts.append(f"<path d='{d_dd}' fill='none' stroke='#dc2626' stroke-width='1.3'/>")
 
     # X 軸起迄與中段日期
     tick_idx = sorted({0, n // 4, n // 2, (3 * n) // 4, n - 1})
@@ -394,16 +406,22 @@ def svg_yearly_bar_chart(
             bh = (cnt / max_c) * PH
             yy = T + PH - bh
             # 紅＝正報酬、綠＝負報酬、灰＝無交易（台灣色票習慣）
-            col = "#cbd5e1" if cnt == 0 else ("#dc2626" if (mr is not None and float(mr) > 0) else "#0d9488")
+            mr_ok = (mr is not None and math.isfinite(float(mr)))
+            col = "#cbd5e1" if cnt == 0 else ("#dc2626" if (mr_ok and float(mr) > 0) else "#0d9488")
             parts.append(f"<rect x='{cx - bw / 2:.1f}' y='{yy:.1f}' width='{bw:.1f}' height='{max(1.0, bh):.1f}' fill='{col}' rx='2' fill-opacity='0.85'/>")
             if cnt > 0:
-                lbl_top = f"{cnt}筆" if cnt >= 100 else (f"{mr:+.0f}%" if mr is not None else str(cnt))
+                lbl_top = f"{cnt}筆" if cnt >= 100 else (f"{float(mr):+.0f}%" if mr_ok else str(cnt))
                 parts.append(f"<text x='{cx:.1f}' y='{max(T + 8, yy - 3):.1f}' text-anchor='middle' font-size='7.2' font-weight='600' fill='#334155'>{lbl_top}</text>")
             yr_short = str(r.get("year") or "")[-2:]
             parts.append(f"<text x='{cx:.1f}' y='{height - 9}' text-anchor='middle' font-size='7.8' fill='#475569'>{html_lib.escape(yr_short)}</text>")
         parts.append(f"<text x='{width - R}' y='15' text-anchor='end' font-size='8' fill='#64748b'>柱高＝交易筆數｜紅＝當年平均正報酬｜綠＝負報酬</text>")
     else:
-        vals = [float(v) for r in yearly_rows for v in (r.get("strat_ret_pct"), r.get("bm_ret_pct")) if v is not None]
+        vals = [
+            float(v)
+            for r in yearly_rows
+            for v in (r.get("strat_ret_pct"), r.get("bm_ret_pct"))
+            if v is not None and math.isfinite(float(v))
+        ]
         mx = max(10.0, max(abs(x) for x in vals)) if vals else 20.0
         y0 = T + PH * 0.5
         parts.append(f"<line x1='{L}' y1='{y0:.1f}' x2='{width - R}' y2='{y0:.1f}' stroke='#94a3b8' stroke-width='0.9'/>")
@@ -413,9 +431,12 @@ def svg_yearly_bar_chart(
         bw = max(4.0, min(14.0, step * 0.34))
         for i, r in enumerate(yearly_rows):
             cx = L + (i + 0.5) * step
-            sv = float(r.get("strat_ret_pct") or 0.0)
-            bv = float(r.get("bm_ret_pct") or 0.0)
-            for off, v, col in ((-bw - 1, sv, "#0284c7"), (1, bv, "#94a3b8")):
+            raw_sv = r.get("strat_ret_pct")
+            raw_bv = r.get("bm_ret_pct")
+            for off, rv, col in ((-bw - 1, raw_sv, "#0284c7"), (1, raw_bv, "#94a3b8")):
+                if rv is None or not math.isfinite(float(rv)):
+                    continue
+                v = float(rv)
                 h = abs(v) / mx * (PH * 0.46)
                 yy = y0 - h if v >= 0 else y0
                 parts.append(f"<rect x='{cx + off:.1f}' y='{yy:.1f}' width='{bw:.1f}' height='{max(1.0, h):.1f}' fill='{col}' rx='1.5'/>")
@@ -572,7 +593,19 @@ def render_html_to_pdf(
             from playwright.sync_api import sync_playwright
 
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                import shutil
+                try:
+                    browser = p.chromium.launch(headless=True)
+                except Exception as launch_exc:
+                    sys_bin = next(
+                        (shutil.which(c) for c in ("chromium", "chromium-browser", "google-chrome", "msedge") if shutil.which(c)),
+                        None,
+                    )
+                    if not sys_bin:
+                        raise RuntimeError(
+                            f"無法啟動 Playwright Chromium（請執行 playwright install chromium 或安裝系統 Chromium）：{launch_exc}"
+                        ) from launch_exc
+                    browser = p.chromium.launch(headless=True, executable_path=sys_bin)
                 try:
                     context = browser.new_context(offline=True)
                     page = context.new_page()
@@ -715,6 +748,28 @@ def build_backtest_print_html(
     return _build_sim_engine_print_html(res, rep_title=rep_title, mode=mode)
 
 
+def _fmt_num(v: Any, digits: int = 2, signed: bool = False, suffix: str = "") -> str:
+    if v is None:
+        return "—"
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(fv):
+        return "—"
+    fmt = f"{fv:+.{digits}f}" if signed else f"{fv:.{digits}f}"
+    return f"{fmt}{suffix}"
+
+
+def _fmt_int(v: Any) -> str:
+    if v is None:
+        return "0"
+    try:
+        return f"{int(v):,}"
+    except (TypeError, ValueError):
+        return "—"
+
+
 def _fmt_pct(v: Any, digits: int = 2, signed: bool = False) -> str:
     if v is None:
         return "—"
@@ -785,13 +840,13 @@ def _build_custom_signals_print_html(res: dict[str, Any], *, rep_title: str, mod
     tk_only = ex.get("top_k_only") or {}
     ex_only = ex.get("ex_top_k") or {}
     strip_rows = (
-        f"<tr><td><b>全期實戰基準</b></td><td style='text-align:right'>{ts.get('n', 0):,}</td>"
+        f"<tr><td><b>全期實戰基準</b></td><td style='text-align:right'>{_fmt_int(ts.get('n'))}</td>"
         f"<td style='text-align:right'>{_fmt_pct(ts.get('win_rate_pct'), 1)}</td><td style='text-align:right'>{_fmt_pct(ts.get('mean_net_ret_pct'), 2, True)}</td>"
         f"<td style='text-align:right'>{ts.get('profit_factor', '—')}</td><td style='text-align:right'>{_fmt_pct(pp.get('cagr_pct'), 2, True)}</td></tr>"
-        f"<tr><td>前 {ex.get('top_k', 3)} 大事件叢集（佔 {ex.get('top_k_share_pct', 0):.1f}%）</td><td style='text-align:right'>{tk_only.get('n', 0):,}</td>"
+        f"<tr><td>前 {ex.get('top_k', 3)} 大事件叢集（佔 {_fmt_num(ex.get('top_k_share_pct'), 1, False, '%')}）</td><td style='text-align:right'>{_fmt_int(tk_only.get('n'))}</td>"
         f"<td style='text-align:right'>{_fmt_pct(tk_only.get('win_rate_pct'), 1)}</td><td style='text-align:right'>{_fmt_pct(tk_only.get('mean_net_ret_pct'), 2, True)}</td>"
         f"<td style='text-align:right'>{tk_only.get('profit_factor', '—')}</td><td style='text-align:right'>—</td></tr>"
-        f"<tr><td><b>剔除前 {ex.get('top_k', 3)} 大事件後（常態樣本）</b></td><td style='text-align:right'>{ex_only.get('n', 0):,}</td>"
+        f"<tr><td><b>剔除前 {ex.get('top_k', 3)} 大事件後（常態樣本）</b></td><td style='text-align:right'>{_fmt_int(ex_only.get('n'))}</td>"
         f"<td style='text-align:right'>{_fmt_pct(ex_only.get('win_rate_pct'), 1)}</td><td style='text-align:right'>{_fmt_pct(ex_only.get('mean_net_ret_pct'), 2, True)}</td>"
         f"<td style='text-align:right'>{ex_only.get('profit_factor', '—')}</td><td style='text-align:right'>{_fmt_pct(ex_p.get('cagr_pct'), 2, True)}</td></tr>"
     )
@@ -811,11 +866,11 @@ def _build_custom_signals_print_html(res: dict[str, Any], *, rep_title: str, mod
     # stat_guard 表
     ho = sg.get("temporal_holdout") or {}
     bm_p = (sg.get("monthly_excess_bootstrap") or {}).get("p_one_sided")
-    sh2_s = f"{float(cs2['portfolio_sharpe']):.2f}" if cs2.get("portfolio_sharpe") is not None else "—"
+    sh2_s = _fmt_num(cs2.get("portfolio_sharpe"), 2)
     sg_rows = (
         f"<tr><td>Deflated Sharpe Ratio (DSR, trials={sg.get('n_trials_used', 1)})</td><td style='text-align:right'><b>{dsr_info.get('dsr', '—')}</b></td>"
         f"<td>PSR vs 0 = {sg.get('psr_vs_zero', '—')}｜MinTRL = {sg.get('min_trl_years', '—')} 年</td></tr>"
-        f"<tr><td>事件叢集 Bootstrap（Kish N_eff = {cb.get('kish_n_eff_events', 0):.2f}）</td><td style='text-align:right'><b>{_fmt_pct(cb.get('event_equal_weighted_mean_pct'), 2, True)}</b></td>"
+        f"<tr><td>事件叢集 Bootstrap（Kish N_eff = {_fmt_num(cb.get('kish_n_eff_events'), 2)}）</td><td style='text-align:right'><b>{_fmt_pct(cb.get('event_equal_weighted_mean_pct'), 2, True)}</b></td>"
         f"<td>事件等權 p = {cb.get('event_equal_weighted_p_val', '—')}｜95% CI {cb.get('event_equal_weighted_ci95_pct', '—')}</td></tr>"
         f"<tr><td>時序前後期切分 / 對基準月超額檢定</td><td style='text-align:right'><b>{'通過' if ho.get('passed') else '未通過'}</b></td>"
         f"<td>對 {esc(bm_lbl)} 月超額單尾 p = {bm_p if bm_p is not None else '—'}</td></tr>"
@@ -831,7 +886,7 @@ def _build_custom_signals_print_html(res: dict[str, Any], *, rep_title: str, mod
 <div class="doc-banner">
   <div class="doc-kicker">UANALYZE 6.1 PIT 全市場開放式回測報告 · ZERO-LOOKAHEAD VERIFIED</div>
   <h1>{esc(rep_title)}</h1>
-  <div class="doc-sub">區間 {esc(str(pp.get('from_date', '')))} ～ {esc(str(pp.get('to_date', '')))}（{pp.get('years', 0)} 年）｜基準：{esc(bm_lbl)}｜進場：{esc(str(esem.get('entry', '')))}｜雙邊成本 {esem.get('roundtrip_cost_pct', 0):.3f}%</div>
+  <div class="doc-sub">區間 {esc(str(pp.get('from_date', '')))} ～ {esc(str(pp.get('to_date', '')))}（{pp.get('years', 0)} 年）｜基準：{esc(bm_lbl)}｜進場：{esc(str(esem.get('entry', '')))}｜雙邊成本 {_fmt_num(esem.get('roundtrip_cost_pct'), 3, False, '%')}</div>
 </div>
 
 <div class="callout"><b>一句話核心結論：</b>{esc(str(res.get('verdict_summary') or ''))}</div>
@@ -840,22 +895,22 @@ def _build_custom_signals_print_html(res: dict[str, Any], *, rep_title: str, mod
   <div class="kpi-card">
     <div class="kpi-k">單筆實戰勝率 / 淨報酬</div>
     <div class="kpi-v">{_fmt_pct(ts.get('win_rate_pct'), 1)} / {_fmt_pct(ts.get('mean_net_ret_pct'), 2, True)}</div>
-    <div class="kpi-d">共 {ts.get('n', 0):,} 筆（PF {ts.get('profit_factor', '—')}）</div>
+    <div class="kpi-d">共 {_fmt_int(ts.get('n'))} 筆（PF {ts.get('profit_factor', '—')}）</div>
   </div>
   <div class="kpi-card">
     <div class="kpi-k">有效獨立事件 / 事件等權</div>
-    <div class="kpi-v">N_eff {cb.get('kish_n_eff_events', 0):.2f} / {_fmt_pct(cb.get('event_equal_weighted_mean_pct'), 2, True)}</div>
+    <div class="kpi-v">N_eff {_fmt_num(cb.get('kish_n_eff_events'), 2)} / {_fmt_pct(cb.get('event_equal_weighted_mean_pct'), 2, True)}</div>
     <div class="kpi-d">共 {cb.get('n_clusters', 0)} 叢集（p = {cb.get('event_equal_weighted_p_val', '—')}）</div>
   </div>
   <div class="kpi-card">
     <div class="kpi-k">{max_slots} 槽年化 vs {esc(bm_lbl)}</div>
     <div class="kpi-v">{_fmt_pct(pp.get('cagr_pct'), 2, True)} vs {_fmt_pct(pp.get('bm_cagr_pct'), 2, True)}</div>
-    <div class="kpi-d">超額 {pp.get('excess_cagr_pp', 0):+.2f} pp/年｜Sharpe {pp.get('sharpe', 0):.2f}</div>
+    <div class="kpi-d">超額 {_fmt_num(pp.get('excess_cagr_pp'), 2, True)} pp/年｜Sharpe {_fmt_num(pp.get('sharpe'), 2)}</div>
   </div>
   <div class="kpi-card">
     <div class="kpi-k">最大回撤 / 資金利用率</div>
-    <div class="kpi-v">{_fmt_pct(pp.get('mdd_pct'), 1)} / {pp.get('avg_capital_utilization_pct', 0):.1f}%</div>
-    <div class="kpi-d">接單率 {pp.get('acceptance_rate_pct', 0):.1f}%（{pp.get('accepted_trades', 0)} 筆成交）</div>
+    <div class="kpi-v">{_fmt_pct(pp.get('mdd_pct'), 1)} / {_fmt_num(pp.get('avg_capital_utilization_pct'), 1, False, '%')}</div>
+    <div class="kpi-d">接單率 {_fmt_num(pp.get('acceptance_rate_pct'), 1, False, '%')}（{pp.get('accepted_trades', 0)} 筆成交）</div>
   </div>
 </div>
 
@@ -880,8 +935,8 @@ def _build_custom_signals_print_html(res: dict[str, Any], *, rep_title: str, mod
 
 <div class="risk-grid">
   <div class="risk-card"><b>停損實際滑價風險</b>觸及停損 {ts.get('stop_loss_count', 0)} 筆，含跳空與費稅平均實損 {_fmt_pct(sl_avg, 2) if sl_avg is not None else '無觸發'}。</div>
-  <div class="risk-card"><b>長尾卡倉時間成本</b>持有 &gt; 60 日佔 {ts.get('hold_gt_60d_pct', 0):.1f}%、&gt; 250 日佔 {ts.get('hold_gt_250d_pct', 0):.1f}%，最長單筆達 {ts.get('max_hold_days', 0)} 交易日。</div>
-  <div class="risk-card"><b>集中爆發槽位瓶頸</b>{max_slots} 槽僅承接 {pp.get('accepted_trades', 0)} / {ts.get('n', 0)} 筆（{pp.get('acceptance_rate_pct', 0):.1f}%），平均資金利用率 {pp.get('avg_capital_utilization_pct', 0):.1f}%。</div>
+  <div class="risk-card"><b>長尾卡倉時間成本</b>持有 &gt; 60 日佔 {_fmt_num(ts.get('hold_gt_60d_pct'), 1, False, '%')}、&gt; 250 日佔 {_fmt_num(ts.get('hold_gt_250d_pct'), 1, False, '%')}，最長單筆達 {ts.get('max_hold_days', 0)} 交易日。</div>
+  <div class="risk-card"><b>集中爆發槽位瓶頸</b>{max_slots} 槽僅承接 {pp.get('accepted_trades', 0)} / {ts.get('n', 0)} 筆（{_fmt_num(pp.get('acceptance_rate_pct'), 1, False, '%')}），平均資金利用率 {_fmt_num(pp.get('avg_capital_utilization_pct'), 1, False, '%')}。</div>
 </div>
 
 <div class="disclaimer">{esc(str(res.get('disclaimer') or ''))}</div>
@@ -963,8 +1018,8 @@ def _build_custom_weights_print_html(res: dict[str, Any], *, rep_title: str, mod
         f"## 績效與 stat_guard 防自欺摘要\n\n"
         f"| 指標 | 策略數值 | {bm_lbl} / 判讀 |\n"
         f"| :--- | ---: | :--- |\n"
-        f"| 年化報酬 (CAGR) | **`{_fmt_pct(m.get('cagr_pct'), 2, True)}`** | 基準 {_fmt_pct(m.get('bm_cagr_pct'), 2, True)}（超額 {m.get('excess_cagr_pp', 0):+.2f} pp） |\n"
-        f"| 夏普 / 索提諾 | `{m.get('sharpe', 0):.2f} / {m.get('sortino', 0):.2f}` | 年化波動 {_fmt_pct(m.get('ann_vol_pct'), 1)} |\n"
+        f"| 年化報酬 (CAGR) | **`{_fmt_pct(m.get('cagr_pct'), 2, True)}`** | 基準 {_fmt_pct(m.get('bm_cagr_pct'), 2, True)}（超額 {_fmt_num(m.get('excess_cagr_pp'), 2, True)} pp） |\n"
+        f"| 夏普 / 索提諾 | `{_fmt_num(m.get('sharpe'), 2)} / {_fmt_num(m.get('sortino'), 2)}` | 年化波動 {_fmt_pct(m.get('ann_vol_pct'), 1)} |\n"
         f"| 最大水下回撤 (MDD) | `{_fmt_pct(m.get('mdd_pct'), 2)}` | 基準 {_fmt_pct(m.get('bm_mdd_pct'), 2)} |\n"
         f"| Deflated Sharpe (DSR) | `{dsr_info.get('dsr', '—')}` | PSR = {sg.get('psr_vs_zero', '—')}｜MinTRL = {sg.get('min_trl_years', '—')} 年 |\n"
         f"| 2 倍費稅壓力測試 | `{_fmt_pct(cs2.get('portfolio_cagr_pct'), 2, True)}` | 雙邊 2x 費稅 {cs2.get('roundtrip_cost_2x_pct', '—')}% |\n\n"
@@ -988,8 +1043,8 @@ def _build_sim_engine_print_html(res: dict[str, Any], *, rep_title: str, mode: s
     rc_lights = rc.get("lights") or {}
     bm_lbl = str(res.get("benchmark_name") or "含息 0050")
     cs = m.get("chart_series") or {}
-    s_eq = [float(x) / 100.0 for x in (cs.get("strategy_eq") or [])]
-    b_eq = [float(x) / 100.0 for x in (cs.get("benchmark_eq") or [])]
+    s_eq = [float(x) / 100.0 if (x is not None and math.isfinite(float(x))) else None for x in (cs.get("strategy_eq") or [])]
+    b_eq = [float(x) / 100.0 if (x is not None and math.isfinite(float(x))) else None for x in (cs.get("benchmark_eq") or [])]
 
     eq_svg = svg_equity_drawdown_chart(
         cs.get("dates") or [],
@@ -1016,13 +1071,13 @@ def _build_sim_engine_print_html(res: dict[str, Any], *, rep_title: str, mode: s
     ]
     md = (
         f"# {rep_title}\n\n"
-        f"> **報告卡總評**：{rc.get('overall_label', '—')}｜年化報酬 `{_fmt_pct(m.get('cagr_pct'), 2, True)}` vs {bm_lbl} `{_fmt_pct(m.get('bm_cagr_pct'), 2, True)}`（超額 `{m.get('excess_cagr_pp', 0):+.2f} pp/年`）\n\n"
+        f"> **報告卡總評**：{rc.get('overall_label', '—')}｜年化報酬 `{_fmt_pct(m.get('cagr_pct'), 2, True)}` vs {bm_lbl} `{_fmt_pct(m.get('bm_cagr_pct'), 2, True)}`（超額 `{_fmt_num(m.get('excess_cagr_pp'), 2, True)} pp/年`）\n\n"
         f"## 核心績效與三關防自欺檢驗\n\n"
         f"| 構面 | 策略數值 | 對照與說明 |\n"
         f"| :--- | ---: | :--- |\n"
         f"| 年化報酬 (CAGR) | **`{_fmt_pct(m.get('cagr_pct'), 2, True)}`** | {bm_lbl} {_fmt_pct(m.get('bm_cagr_pct'), 2, True)} |\n"
         f"| 累積總報酬 | `{_fmt_pct(m.get('total_return_pct'), 1, True)}` | {bm_lbl} {_fmt_pct(m.get('bm_total_return_pct'), 1, True)} |\n"
-        f"| 夏普 / 索提諾 | `{m.get('sharpe', 0):.2f} / {m.get('sortino', 0):.2f}` | 年化波動 {_fmt_pct(m.get('ann_vol_pct'), 1)} |\n"
+        f"| 夏普 / 索提諾 | `{_fmt_num(m.get('sharpe'), 2)} / {_fmt_num(m.get('sortino'), 2)}` | 年化波動 {_fmt_pct(m.get('ann_vol_pct'), 1)} |\n"
         f"| 最大水下回撤 (MDD) | `{_fmt_pct(m.get('max_drawdown_pct'), 2)}` | {bm_lbl} {_fmt_pct(m.get('bm_max_drawdown_pct'), 2)} |\n"
         f"| 2 倍成本壓力 | `{_fmt_pct(gates.get('stress_2x_cagr_pct'), 2, True)}` | 前後期切分：{'通過' if gates.get('temporal_holdout_pass') else '待觀察'} |\n"
         f"| 已平倉勝率 / 換手 | `{_fmt_pct(ts.get('win_rate_pct'), 1)}` | 共 {ts.get('closed_trades', 0)} 筆｜年化單邊換手 {_fmt_pct(ts.get('annualized_one_way_turnover_pct'), 1)} |\n\n"

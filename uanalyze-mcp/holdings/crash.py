@@ -18,6 +18,8 @@
 """
 from __future__ import annotations
 
+import math
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
@@ -213,7 +215,17 @@ def detect_single_spike_skew(returns_1y: list[float], min_trimmed_avg: float = 2
 
 def compute_market_status(taiex_rows: list[dict[str, Any]]) -> dict[str, Any]:
     """由加權指數日收盤計算近 1 年高點回檔幅度、近 1／3 月漲跌與歷史三分門檻進度（-9% / -18% / -27%）。"""
-    rows = [r for r in taiex_rows if r.get("close") is not None]
+    rows = []
+    for r in taiex_rows:
+        _c = r.get("close")
+        if _c is None or isinstance(_c, bool):
+            continue
+        try:
+            _cf = float(_c)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(_cf) and _cf > 0:
+            rows.append(r)
     rows.sort(key=lambda x: x["date"])
     if not rows:
         return {
@@ -388,19 +400,23 @@ def sync_crash_data(
             s_d = dt.date.fromisoformat(s_iso)
             e_d = dt.date.fromisoformat(e_iso)
             combined: list[dict[str, Any]] = []
+            adj_ok = True
             try:
                 combined.extend(src.exright_range(mkt, s_d, e_d))
             except Exception as e:
+                adj_ok = False
                 errors.append(f"{mkt} exright {tag}: {e}")
             try:
                 combined.extend(src.capred_range(mkt, s_d, e_d))
             except Exception as e:
+                adj_ok = False
                 errors.append(f"{mkt} capred {tag}: {e}")
             try:
                 combined.extend(src.split_range(mkt, s_d, e_d))
             except Exception as e:
+                adj_ok = False
                 errors.append(f"{mkt} split {tag}: {e}")
-            adj_results.append((tag, f"{s_iso}_{e_iso}", combined))
+            adj_results.append((tag, f"{s_iso}_{e_iso}", combined, adj_ok))
             log(f"  [{mkt.upper()}] 除權息＋減資還原表 {tag}（{s_iso}～{e_iso}）：{len(combined)} 筆")
 
         if need_per:
@@ -438,11 +454,13 @@ def sync_crash_data(
                     store.mark("crash_q", mkt, d_iso, len(clean_px))
             if d_iso == last_date_iso and rows:
                 store.upsert("names", [{"code": r["code"], "market": mkt, "name": r["name"]} for r in rows])
-        for tag, key_date, arows in res["adj"]:
+        for item in res["adj"]:
+            tag, key_date, arows = item[0], item[1], item[2]
+            adj_ok = item[3] if len(item) >= 4 else True
             clean_adj = [r for r in arows if _clean_stock_code(r.get("code") or "")]
             if clean_adj:
                 inserted_adj += store.upsert("crash_adj", clean_adj)
-            if tag != "recent_1y":
+            if tag != "recent_1y" and adj_ok:
                 store.mark("crash_adj", mkt, key_date, len(clean_adj))
         if res["per"]:
             store.upsert("per", res["per"])
@@ -1073,11 +1091,30 @@ def build_crash_html(store: Store | None = None, *, out_path: Path = OUT_HTML) -
     tpl = inject_os_ui((HERE / "crash_dashboard.html").read_text(encoding="utf-8"))
     payload = json.dumps(bundle, ensure_ascii=False).replace("</", "<\\/")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(tpl.replace("/*__DATA__*/null", payload), encoding="utf-8")
+    _atomic_write_text_v32(out_path, tpl.replace("/*__DATA__*/null", payload))
     return out_path
 
 
 # ── CLI 入口 ──────────────────────────────────────────────────────────────────
+
+def _atomic_write_text_v32(path: Path, text: str) -> None:
+    import os as _os
+    import tempfile as _tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with _tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False) as tf:
+            tmp_name = tf.name
+            tf.write(text.encode("utf-8"))
+            tf.flush()
+            _os.fsync(tf.fileno())
+        _os.replace(tmp_name, path)
+    finally:
+        if tmp_name and _os.path.exists(tmp_name):
+            try:
+                _os.unlink(tmp_name)
+            except OSError:
+                pass
 
 def main(argv: list[str] | None = None) -> int:
     if sys.stdout and hasattr(sys.stdout, "reconfigure"):

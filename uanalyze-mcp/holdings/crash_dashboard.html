@@ -195,8 +195,11 @@ if (!DATA) { document.body.innerHTML = '<p style="padding:24px">缺少內嵌資�
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-const fmtPct = v => v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(1) + '%';
-const pctCls = v => v == null ? 'mut' : (v > 0 ? 'up' : (v < 0 ? 'down' : ''));
+const isNum = v => typeof v === 'number' && Number.isFinite(v);
+const fmtNum = (v, d = 1) => isNum(v) ? v.toFixed(d) : '—';
+const fmtLoc = (v, d = 2) => isNum(v) ? v.toLocaleString('zh-TW', {minimumFractionDigits: d, maximumFractionDigits: d}) : '—';
+const fmtPct = v => !isNum(v) ? '—' : (v > 0 ? '+' : '') + v.toFixed(1) + '%';
+const pctCls = v => !isNum(v) ? 'mut' : (v > 0 ? 'up' : (v < 0 ? 'down' : ''));
 
 let curSet = 'classic4';
 let viewTrack = 'veteran'; // veteran | emerging
@@ -212,15 +215,15 @@ function renderHeader() {
 
   if (m.available) {
     const trHtml = (m.tranches || []).map(t => `
-      <div class="tr ${t.hit ? 'hit' : ''}">
-        <div class="t-top"><span>第 ${t.step} 份門檻</span><span>${t.hit ? '已觸及' : '未觸及'}</span></div>
-        <div class="t-val">${t.threshold_pct}%</div>
-        <div class="t-sub">差距 ${t.gap_pct > 0 ? '+' : ''}${t.gap_pct}%</div>
+      <div class="tr ${t && t.hit ? 'hit' : ''}">
+        <div class="t-top"><span>第 ${esc(t?.step ?? '—')} 份門檻</span><span>${t && t.hit ? '已觸及' : '未觸及'}</span></div>
+        <div class="t-val">${isNum(t?.threshold_pct) ? t.threshold_pct + '%' : esc(t?.threshold_pct ?? '—')}</div>
+        <div class="t-sub">差距 ${isNum(t?.gap_pct) ? (t.gap_pct > 0 ? '+' : '') + t.gap_pct + '%' : '—'}</div>
       </div>`).join('');
     $('#mktCard').innerHTML = `
       <div class="lbl">台灣加權指數（${esc(m.last_date)}）｜ 歷史三分回檔進度</div>
-      <div class="big">${m.last_close.toLocaleString('zh-TW', {minimumFractionDigits:2})} <span class="${pctCls(m.drawdown_pct)}" style="font-size:15px">自高點 ${fmtPct(m.drawdown_pct)}</span></div>
-      <div class="sub">近 1 年高點 ${m.peak_close.toLocaleString('zh-TW', {minimumFractionDigits:2})}（${esc(m.peak_date)}）｜ 近 1 月 ${fmtPct(m.ret_1m_pct)} ｜ 近 3 月 ${fmtPct(m.ret_3m_pct)}</div>
+      <div class="big">${fmtLoc(m.last_close, 2)} <span class="${pctCls(m.drawdown_pct)}" style="font-size:15px">自高點 ${fmtPct(m.drawdown_pct)}</span></div>
+      <div class="sub">近 1 年高點 ${fmtLoc(m.peak_close, 2)}（${esc(m.peak_date)}）｜ 近 1 月 ${fmtPct(m.ret_1m_pct)} ｜ 近 3 月 ${fmtPct(m.ret_3m_pct)}</div>
       <div class="tranches">${trHtml}</div>`;
   } else {
     $('#mktCard').innerHTML = `<div class="lbl">大盤狀態</div><div class="sub">${esc(m.note || '無加權指數資料')}</div>`;
@@ -293,20 +296,20 @@ function renderTableHeader() {
 }
 
 function renderSummary() {
-  const s = DATA.sets[curSet];
+  const s = (DATA.sets && DATA.sets[curSet]) || {};
   const sm = s.summary || {};
   const emList = s.emerging_growth_rows || [];
   const emCount = sm.emerging_growth_count ?? emList.length;
   $('#trkEmerging').textContent = `2012 後新掛牌科技池 (${emCount})`;
-  const evNames = (s.events || []).map(e => `${e.short}(大盤${fmtPct(e.taiex_dd)}→1年${fmtPct(e.taiex_1y)})`).join(' · ');
+  const evNames = (Array.isArray(s.events) ? s.events : []).filter(Boolean).map(e => `${e.short}(大盤${fmtPct(e.taiex_dd)}→1年${fmtPct(e.taiex_1y)})`).join(' · ');
   $('#sumCard').innerHTML = `
     <div class="lbl">全市場統計摘要（${viewTrack === 'emerging' ? '2012 後新世代科技池' : (curSet === 'classic4' ? '經典 4 次' : '完整 6 次')}，官方除權息＋減資還原）</div>
     <div class="kpis">
-      <div class="kpi"><div class="k-n">${sm.total_universe ?? 0}</div><div class="k-l">全市場掃描檔數</div></div>
-      <div class="kpi"><div class="k-n down">${sm.core_matched ?? 0}</div><div class="k-l">符合林區三條件</div></div>
-      <div class="kpi"><div class="k-n">${sm.hist_consistent ?? 0}</div><div class="k-l">歷史勝率達標</div></div>
-      <div class="kpi"><div class="k-n warn">${sm.skew_excluded ?? 0}</div><div class="k-l">單次扭曲標記</div></div>
-      <div class="kpi clickable" id="kpiEmerging"><div class="k-n" style="color:var(--accent)">${emCount}</div><div class="k-l">新世代科技池(點此切換)</div></div>
+      <div class="kpi"><div class="k-n">${esc(sm.total_universe ?? 0)}</div><div class="k-l">全市場掃描檔數</div></div>
+      <div class="kpi"><div class="k-n down">${esc(sm.core_matched ?? 0)}</div><div class="k-l">符合林區三條件</div></div>
+      <div class="kpi"><div class="k-n">${esc(sm.hist_consistent ?? 0)}</div><div class="k-l">歷史勝率達標</div></div>
+      <div class="kpi"><div class="k-n warn">${esc(sm.skew_excluded ?? 0)}</div><div class="k-l">單次扭曲標記</div></div>
+      <div class="kpi clickable" id="kpiEmerging"><div class="k-n" style="color:var(--accent)">${esc(emCount)}</div><div class="k-l">新世代科技池(點此切換)</div></div>
     </div>
     <div class="sub" style="margin-top:10px">歷史基準事件：${esc(evNames)}</div>`;
   const kpiEm = $('#kpiEmerging');
@@ -315,14 +318,14 @@ function renderSummary() {
   // 更新產業下拉選單
   const prev = $('#indSel').value;
   const pool = viewTrack === 'emerging' ? emList : (s.rows || []);
-  const inds = [...new Set(pool.map(r => r.industry).filter(Boolean))].sort();
+  const inds = [...new Set(pool.filter(Boolean).map(r => r.industry).filter(Boolean))].sort();
   $('#indSel').innerHTML = '<option value="">全部產業</option>' + inds.map(i => `<option value="${esc(i)}">${esc(i)}</option>`).join('');
   if (inds.includes(prev)) $('#indSel').value = prev;
   $('#holdWrap').hidden = !(sm.holdings_count > 0);
 }
 
 function filteredRows() {
-  const s = DATA.sets[curSet];
+  const s = (DATA.sets && DATA.sets[curSet]) || {};
   const rows = (viewTrack === 'emerging' ? (s.emerging_growth_rows || []) : (s.rows || [])).slice();
   const q = $('#q').value.trim().toLowerCase();
   const ind = $('#indSel').value;
@@ -335,16 +338,18 @@ function filteredRows() {
   const fHold = $('#fHold').checked;
 
   const out = rows.filter(r => {
-    if (q && !(r.code.includes(q) || (r.name || '').toLowerCase().includes(q) || (r.industry || '').toLowerCase().includes(q))) return false;
+    if (!r) return false;
+    const ck = r.checks || {};
+    if (q && !(String(r.code || '').toLowerCase().includes(q) || String(r.name || '').toLowerCase().includes(q) || String(r.industry || '').toLowerCase().includes(q))) return false;
     if (ind && r.industry !== ind) return false;
     if (viewTrack === 'veteran') {
       if (fCore && r.status !== '符合三條件（核心觀察）') return false;
-      if (fTech && !r.checks.cond1_tech) return false;
-      if (fHist && !r.checks.cond2_hist) return false;
+      if (fTech && !ck.cond1_tech) return false;
+      if (fHist && !ck.cond2_hist) return false;
       if (fDeep && !r.deeper_than_market) return false;
-      if (fFund && !r.checks.cond3_fund) return false;
+      if (fFund && !ck.cond3_fund) return false;
     }
-    if (fNoLow && (r.zombie_warning || (r.price != null && r.price < 20))) return false;
+    if (fNoLow && (r.zombie_warning || (isNum(r.price) && r.price < 20))) return false;
     if (fHold && !r.is_holding) return false;
     return true;
   });
@@ -361,15 +366,16 @@ function filteredRows() {
 }
 
 function badgeCls(st) {
-  if (st === '符合三條件（核心觀察）') return 'badge core';
-  if (st === '留意基本面惡化') return 'badge high';
-  if (st.includes('歷史高彈性')) return 'badge warn';
+  const s = String(st || '');
+  if (s === '符合三條件（核心觀察）') return 'badge core';
+  if (s === '留意基本面惡化') return 'badge high';
+  if (s.includes('歷史高彈性')) return 'badge warn';
   return 'badge';
 }
 
 function renderTable() {
   const rows = filteredRows();
-  const s = DATA.sets[curSet];
+  const s = (DATA.sets && DATA.sets[curSet]) || {};
   const basePool = viewTrack === 'emerging' ? (s.emerging_growth_rows || []) : (s.rows || []);
   const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
   if (page > totalPages) page = totalPages;
@@ -388,11 +394,11 @@ function renderTable() {
 
   if (viewTrack === 'emerging') {
     $('#tb').innerHTML = slice.map(r => {
-      const mHit = r.modern_hit_rate != null ? `${r.modern_hit_rate.toFixed(0)}%` : '—';
+      const mHit = isNum(r.modern_hit_rate) ? `${r.modern_hit_rate.toFixed(0)}%` : '—';
       return `<tr data-code="${esc(r.code)}">
         <td><span class="code">${esc(r.code)}</span><strong>${esc(r.name)}</strong>${r.is_holding ? '<span class="star" title="目前本機持股">★</span>' : ''}</td>
         <td class="left mut">${esc(r.industry)}</td>
-        <td class="num">${r.price != null ? r.price.toFixed(1) : '—'}</td>
+        <td class="num">${fmtNum(r.price, 1)}</td>
         <td class="num ${pctCls(r.ret_from_peak)}">${fmtPct(r.ret_from_peak)}</td>
         <td class="num ${pctCls(r.ret_1m)}">${fmtPct(r.ret_1m)}</td>
         <td class="num ${pctCls(r.ret_1y)}">${fmtPct(r.ret_1y)}</td>
@@ -400,7 +406,7 @@ function renderTable() {
         <td class="num">${mHit}</td>
         <td class="left mut">${esc(r.modern_crash_summary || '—')}</td>
         <td class="num ${pctCls(r.cum_yoy)}">${fmtPct(r.cum_yoy)}</td>
-        <td class="num">${r.pe != null ? r.pe.toFixed(1) : '—'}</td>
+        <td class="num">${fmtNum(r.pe, 1)}</td>
         <td class="left"><span class="badge core">${esc(r.emerging_track || '新世代成長')}</span></td>
       </tr>`;
     }).join('');
@@ -408,13 +414,13 @@ function renderTable() {
   }
 
   $('#tb').innerHTML = slice.map(r => {
-    const ck = r.checks;
+    const ck = r.checks || {};
     const mk = b => b ? '<span class="m-ok">✓</span>' : '<span class="m-no">✗</span>';
-    const hitTxt = `${r.big_hits}/${r.valid_events}` + (r.single_spike_skew ? ' <span class="warn">(偏)</span>' : '');
+    const hitTxt = `${esc(r.big_hits ?? '—')}/${esc(r.valid_events ?? '—')}` + (r.single_spike_skew ? ' <span class="warn">(偏)</span>' : '');
     return `<tr data-code="${esc(r.code)}">
       <td><span class="code">${esc(r.code)}</span><strong>${esc(r.name)}</strong>${r.is_holding ? '<span class="star" title="目前本機持股">★</span>' : ''}</td>
       <td class="left mut">${esc(r.industry)}</td>
-      <td class="num">${r.price != null ? r.price.toFixed(1) : '—'}</td>
+      <td class="num">${fmtNum(r.price, 1)}</td>
       <td class="num ${pctCls(r.ret_from_peak)}">${fmtPct(r.ret_from_peak)}</td>
       <td class="num ${pctCls(r.ret_1m)}">${fmtPct(r.ret_1m)}</td>
       <td class="num ${pctCls(r.ret_1y)}">${fmtPct(r.ret_1y)}</td>
@@ -424,7 +430,7 @@ function renderTable() {
       <td class="num ${pctCls(r.avg_6m)}">${fmtPct(r.avg_6m)}</td>
       <td class="num">${hitTxt}</td>
       <td class="num ${pctCls(r.cum_yoy)}">${fmtPct(r.cum_yoy)}</td>
-      <td class="num">${r.pe != null ? r.pe.toFixed(1) : '—'}</td>
+      <td class="num">${fmtNum(r.pe, 1)}</td>
       <td class="left marks">${mk(ck.cond1_tech)}${mk(ck.cond2_hist)}${mk(ck.cond2_deep)}${mk(ck.cond3_fund)}</td>
       <td class="left"><span class="${badgeCls(r.status)}">${esc(r.status)}</span></td>
     </tr>`;
@@ -432,8 +438,8 @@ function renderTable() {
 }
 
 function openDetail(code) {
-  const s = DATA.sets[curSet];
-  const r = (s.rows || []).find(x => x.code === code) || (s.emerging_growth_rows || []).find(x => x.code === code);
+  const s = (DATA.sets && DATA.sets[curSet]) || {};
+  const r = (s.rows || []).find(x => x && String(x.code) === String(code)) || (s.emerging_growth_rows || []).find(x => x && String(x.code) === String(code));
   if (!r) return;
   document.querySelectorAll('tbody tr.sel').forEach(el => el.classList.remove('sel'));
   const tr = document.querySelector(`tbody tr[data-code="${CSS.escape(code)}"]`);
@@ -442,16 +448,17 @@ function openDetail(code) {
   const emgHtml = r.emerging_track
     ? `<div style="margin:8px 0;padding:8px 10px;border-radius:8px;background:var(--accent-weak);color:var(--accent);font-size:12px"><b>${esc(r.emerging_track)}</b>｜${esc(r.modern_crash_summary || '2012 後新掛牌高成長標的')}</div>`
     : '';
-  const warnHtml = r.warn_reasons && r.warn_reasons.length
-    ? `<div style="margin:8px 0;padding:8px 10px;border-radius:8px;background:var(--warn-weak);color:var(--warn);font-size:12px">風險提醒：${esc(r.warn_reasons.join('；'))}</div>`
+  const warnList = Array.isArray(r.warn_reasons) ? r.warn_reasons : (r.warn_reasons ? [r.warn_reasons] : []);
+  const warnHtml = warnList.length
+    ? `<div style="margin:8px 0;padding:8px 10px;border-radius:8px;background:var(--warn-weak);color:var(--warn);font-size:12px">風險提醒：${esc(warnList.join('；'))}</div>`
     : '';
   const skewHtml = r.single_spike_skew
     ? `<div style="margin:8px 0;padding:8px 10px;border-radius:8px;background:var(--warn-weak);color:var(--warn);font-size:12px">單次極端扭曲提示：最高單次漲幅佔比過高且去最高值平均偏低，依方法庫不列為一致反彈。</div>`
     : '';
 
-  const evCards = (r.events || []).map(ev => {
-    const wStock = ev.r1y == null ? 0 : Math.min(100, Math.max(4, Math.abs(ev.r1y) / 2.2));
-    const wMkt = Math.min(100, Math.max(4, Math.abs(ev.taiex_1y) / 2.2));
+  const evCards = (Array.isArray(r.events) ? r.events : []).filter(Boolean).map(ev => {
+    const wStock = !isNum(ev.r1y) ? 0 : Math.min(100, Math.max(4, Math.abs(ev.r1y) / 2.2));
+    const wMkt = !isNum(ev.taiex_1y) ? 0 : Math.min(100, Math.max(4, Math.abs(ev.taiex_1y) / 2.2));
     return `<div class="ev-card">
       <div class="ev-head">
         <span>${esc(ev.name)}（低點 ${esc(ev.trough_date)}）</span>
@@ -459,7 +466,7 @@ function openDetail(code) {
       </div>
       <div class="bar-row">
         <span>個股 1 年</span>
-        <div class="bar-track"><div class="bar-fill ${ev.r1y != null && ev.r1y >= 0 ? 'up' : 'down'}" style="width:${wStock}%"></div></div>
+        <div class="bar-track"><div class="bar-fill ${isNum(ev.r1y) && ev.r1y >= 0 ? 'up' : 'down'}" style="width:${wStock}%"></div></div>
         <span class="num ${pctCls(ev.r1y)}" style="text-align:right"><strong>${fmtPct(ev.r1y)}</strong></span>
       </div>
       <div class="bar-row">
@@ -468,7 +475,7 @@ function openDetail(code) {
         <span class="num" style="text-align:right">${fmtPct(ev.taiex_1y)}</span>
       </div>
       <div class="meta" style="margin-top:6px">
-        低點收盤 ${ev.trough_price ?? '—'} → 1 年後 ${ev.y1_price ?? '—'}（還原係數 ${ev.adj_mult_1y ? '×' + ev.adj_mult_1y.toFixed(3) : '—'}）｜
+        低點收盤 ${esc(ev.trough_price ?? '—')} → 1 年後 ${esc(ev.y1_price ?? '—')}（還原係數 ${isNum(ev.adj_mult_1y) ? '×' + ev.adj_mult_1y.toFixed(3) : '—'}）｜
         3 個月 ${fmtPct(ev.r3m)} ｜ 半年 ${fmtPct(ev.r6m)}
       </div>
     </div>`;
@@ -476,13 +483,13 @@ function openDetail(code) {
 
   $('#detailBody').innerHTML = `
     <h3>${esc(r.code)} ${esc(r.name)} <span class="${badgeCls(r.status)}" style="margin-left:6px">${esc(r.status)}</span></h3>
-    <div class="meta">${esc(r.industry)} ｜ 現價 ${r.price ?? '—'} ｜ 累計營收 ${fmtPct(r.cum_yoy)} ｜ PE ${r.pe ?? '—'}（同業中位 ${r.ind_pe_median ?? '—'}）｜ PB ${r.pb ?? '—'} ｜ 殖利率 ${r.yield != null ? r.yield + '%' : '—'}</div>
+    <div class="meta">${esc(r.industry)} ｜ 現價 ${esc(r.price ?? '—')} ｜ 累計營收 ${fmtPct(r.cum_yoy)} ｜ PE ${esc(r.pe ?? '—')}（同業中位 ${esc(r.ind_pe_median ?? '—')}）｜ PB ${esc(r.pb ?? '—')} ｜ 殖利率 ${isNum(r.yield) ? r.yield + '%' : '—'}</div>
     ${emgHtml}${warnHtml}${skewHtml}
     <div class="kpis" style="margin-top:12px">
       <div class="kpi"><div class="k-n ${pctCls(r.avg_1y)}">${fmtPct(r.avg_1y)}</div><div class="k-l">1 年後平均還原</div></div>
       <div class="kpi"><div class="k-n ${pctCls(r.median_1y)}">${fmtPct(r.median_1y)}</div><div class="k-l">1 年後中位數</div></div>
       <div class="kpi"><div class="k-n ${pctCls(r.trimmed_avg_1y)}">${fmtPct(r.trimmed_avg_1y)}</div><div class="k-l">去最高單次均</div></div>
-      <div class="kpi"><div class="k-n">${r.big_hits}/${r.valid_events}</div><div class="k-l">歷史勝率（勝大盤 ${r.beat_mkt_hits}）</div></div>
+      <div class="kpi"><div class="k-n">${esc(r.big_hits ?? '—')}/${esc(r.valid_events ?? '—')}</div><div class="k-l">歷史勝率（勝大盤 ${esc(r.beat_mkt_hits ?? '—')}）</div></div>
     </div>
     <h4 style="margin:18px 0 4px;font-size:14px">歷次崩盤落底後 1 年還原對照</h4>
     ${evCards}

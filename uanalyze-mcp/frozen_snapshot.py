@@ -26,8 +26,27 @@ CODE_FILES: tuple[str, ...] = ("paper_tracker.py", "b1_monthly_lab.py", "b1_audi
 EXTRA_FILES: tuple[str, ...] = ("test_paper_tracker.py",)
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    import os
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def file_sha(p: Path) -> str | None:
-    if not p.exists():
+    if p.is_symlink() or not p.is_file():
         return None
     return hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
@@ -48,10 +67,17 @@ def snapshot(base: Path) -> dict[str, str | None]:
 def check(live_dir: Path = LIVE_DIR, frozen_dir: Path = FROZEN_DIR, manifest_path: Path = MANIFEST) -> dict:
     """回傳 {ok, problems, live_present, code_sha256}。live 目錄不存在（例如另一台電腦）只檢查快照自身。"""
     problems: list[str] = []
-    if not manifest_path.exists():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         return {"ok": False, "problems": [f"找不到 {manifest_path}"], "live_present": live_dir.exists(), "code_sha256": None}
-    man = json.loads(manifest_path.read_text(encoding="utf-8"))
-    want: dict[str, str] = man.get("files") or {}
+    try:
+        man = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+        return {"ok": False, "problems": [f"MANIFEST 損毀或無法解析：{e}"], "live_present": live_dir.exists(), "code_sha256": None}
+    if not isinstance(man, dict):
+        return {"ok": False, "problems": ["MANIFEST 格式錯誤（非 JSON 物件）"], "live_present": live_dir.exists(), "code_sha256": None}
+    want: dict[str, str] = man.get("files") if isinstance(man.get("files"), dict) else {}
+    if not want:
+        problems.append("MANIFEST 缺少有效的 files 清單")
     frozen = snapshot(frozen_dir)
     for name, digest in want.items():
         if frozen.get(name) != digest:
@@ -72,12 +98,19 @@ def update(live_dir: Path = LIVE_DIR, frozen_dir: Path = FROZEN_DIR, manifest_pa
     frozen_dir.mkdir(parents=True, exist_ok=True)
     for name in CODE_FILES + EXTRA_FILES:
         src = live_dir / name
-        if not src.exists():
+        if src.is_symlink() or not src.is_file():
             raise FileNotFoundError(src)
-        (frozen_dir / name).write_bytes(src.read_bytes().replace(b"\r\n", b"\n"))
+        _atomic_write_bytes(frozen_dir / name, src.read_bytes().replace(b"\r\n", b"\n"))
     files = snapshot(frozen_dir)
-    prev = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
-    hist = list(prev.get("history") or [])
+    prev = {}
+    if not manifest_path.is_symlink() and manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev = loaded
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            prev = {}
+    hist = list(prev.get("history") or []) if isinstance(prev.get("history"), list) else []
     new_sha = combined_sha(files)
     if prev.get("code_sha256") != new_sha:
         hist.append({"date": dt.date.today().isoformat(), "code_sha256": new_sha, "note": note})
@@ -89,7 +122,8 @@ def update(live_dir: Path = LIVE_DIR, frozen_dir: Path = FROZEN_DIR, manifest_pa
         "files": files,
         "history": hist,
     }
-    manifest_path.write_text(json.dumps(man, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    manifest_bytes = (json.dumps(man, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(manifest_path, manifest_bytes)
     return man
 
 

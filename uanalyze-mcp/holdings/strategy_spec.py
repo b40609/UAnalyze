@@ -248,10 +248,21 @@ class CustomStrategySpec:
             if not math.isfinite(tp) or tp <= 0.0:
                 raise ValueError(f"take_profit_pct 須 > 0，實得 {self.take_profit_pct}")
             object.__setattr__(self, "take_profit_pct", tp)
-        if float(self.fee_discount) < 0.0 or float(self.tax_rate) < 0.0 or float(self.slippage_bps) < 0.0:
-            raise ValueError("手續費折數、證交稅率與滑價不可為負數")
-        if self.roundtrip_cost_override_pct is not None and float(self.roundtrip_cost_override_pct) < 0.0:
-            raise ValueError("roundtrip_cost_override_pct 不可為負數")
+        for _cname, _cval in (
+            ("fee_discount", self.fee_discount),
+            ("tax_rate", self.tax_rate),
+            ("slippage_bps", self.slippage_bps),
+        ):
+            _fv = float(_cval)
+            if not math.isfinite(_fv) or _fv < 0.0:
+                raise ValueError(f"{_cname} 須為有限非負數，實得 {_cval}")
+        if self.roundtrip_cost_override_pct is not None:
+            _rov = float(self.roundtrip_cost_override_pct)
+            if not math.isfinite(_rov) or _rov < 0.0:
+                raise ValueError(f"roundtrip_cost_override_pct 須為有限非負數，實得 {self.roundtrip_cost_override_pct}")
+        _dh = float(self.delisted_haircut)
+        if not math.isfinite(_dh) or _dh < 0.0 or _dh > 0.95:
+            raise ValueError(f"delisted_haircut 須為有限數且介於 [0, 0.95]，實得 {self.delisted_haircut}")
         if int(self.max_slots) < 1 or int(self.max_slots) > 200:
             raise ValueError(f"max_slots 須介於 1～200，實得 {self.max_slots}")
         if self.slot_rank_by not in VALID_SLOT_RANK:
@@ -2025,15 +2036,27 @@ def _simulate_weights_core(
     equity = 1.0
     n_steps = t_end_excl - t_start
     eq_curve = np.ones(n_steps, dtype=np.float64)
-    bm_base = float(panel.bm_0050_tri[t_start])
-    if not math.isfinite(bm_base) or bm_base <= 0.0:
-        bm_base = 1.0
-    bm_curve = panel.bm_0050_tri[t_start:t_end_excl] / bm_base
+    bm_slice = np.asarray(panel.bm_0050_tri[t_start:t_end_excl], dtype=np.float64)
+    bm_curve = np.ones(n_steps, dtype=np.float64)
+    bm_base = 0.0
+    for _bi in range(n_steps):
+        _bv = float(bm_slice[_bi])
+        if math.isfinite(_bv) and _bv > 0.0:
+            bm_base = _bv
+            break
+    if bm_base > 0.0:
+        _last_bm = bm_base
+        for _bi in range(n_steps):
+            _bv = float(bm_slice[_bi])
+            if math.isfinite(_bv) and _bv > 0.0:
+                _last_bm = _bv
+            bm_curve[_bi] = _last_bm / bm_base
 
     total_one_way_turn = 0.0
     rebal_count = 0
     limit_blocked_buys = 0
     limit_delayed_sells = 0
+    delist_hc = max(0.0, min(0.95, float(spec.delisted_haircut)))
     exec_delay = 0 if spec.exec_timing == "same_close" else 1
     use_open_rebal = spec.exec_timing == "next_open"
     tri_obs = observed_tri(panel)
@@ -2061,7 +2084,7 @@ def _simulate_weights_core(
                 r_t = 0.0
                 pos["missing_days"] = pos.get("missing_days", 0) + 1
                 if pos["missing_days"] >= 30:
-                    r_t = -0.50
+                    r_t = -delist_hc
                     delisted_now.append(ci)
             else:
                 pos["missing_days"] = 0
@@ -2220,14 +2243,14 @@ def _simulate_weights_core(
                             # 當日缺收盤價時，last_close 已為開盤價 op_v，計入 missing_days 不重算隔夜漲幅
                             pos["missing_days"] = pos.get("missing_days", 0) + 1
                             if pos["missing_days"] >= 30:
-                                pos["weight"] *= 0.50
+                                pos["weight"] *= (1.0 - delist_hc)
                                 delisted_now_op.append(ci)
                     elif step > 0 and ci not in overnight_done:
                         if not math.isfinite(c_now) or c_now <= 0.0:
                             r_t = 0.0
                             pos["missing_days"] = pos.get("missing_days", 0) + 1
                             if pos["missing_days"] >= 30:
-                                r_t = -0.50
+                                r_t = -delist_hc
                                 delisted_now_op.append(ci)
                         else:
                             pos["missing_days"] = 0
@@ -2511,8 +2534,10 @@ def run_custom_event_study(
             t = int(t_raw)
             if t - last_t <= cd:
                 continue
-            if min_to_m > 0.0 and float(panel.avg_turnover_20d_m[t, j]) < min_to_m:
-                continue
+            if min_to_m > 0.0:
+                _to_m = float(panel.avg_turnover_20d_m[t, j])
+                if not math.isfinite(_to_m) or _to_m < min_to_m:
+                    continue
             e_t = t if spec.exec_timing == "same_close" else (t + 1)
             if e_t >= t_end:
                 continue

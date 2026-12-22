@@ -20,6 +20,10 @@
 """
 from __future__ import annotations
 
+import tempfile
+
+import os
+
 import argparse
 import base64
 import datetime as dt
@@ -336,13 +340,36 @@ def ingest_items(
             if not snapshot_path.exists() and base_stocks:
                 # 預寫承接底稿，確保今日只側錄 1 檔時不遮蔽其餘持股
                 ua_dir.mkdir(parents=True, exist_ok=True)
-                snapshot_path.write_text(
-                    json.dumps({"asof": asof, "stocks": base_stocks}, ensure_ascii=False, indent=1),
-                    encoding="utf-8",
-                )
+                _tmp0: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", dir=snapshot_path.parent, suffix=".tmp", delete=False
+                    ) as _tf:
+                        _tmp0 = Path(_tf.name)
+                        json.dump({"asof": asof, "stocks": base_stocks}, _tf, ensure_ascii=False, indent=1)
+                        _tf.flush()
+                        os.fsync(_tf.fileno())
+                    os.replace(_tmp0, snapshot_path)
+                    _tmp0 = None
+                finally:
+                    if _tmp0 is not None:
+                        _tmp0.unlink(missing_ok=True)
             snap = merge_snapshot(snapshot_path, asof, consensus_parsed)
             snap["read_by"] = "ua_ingest（看盤被動側錄，零額外請求）"
-            snapshot_path.write_text(json.dumps(snap, ensure_ascii=False, indent=1), encoding="utf-8")
+            _tmp1: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=snapshot_path.parent, suffix=".tmp", delete=False
+                ) as _tf:
+                    _tmp1 = Path(_tf.name)
+                    json.dump(snap, _tf, ensure_ascii=False, indent=1)
+                    _tf.flush()
+                    os.fsync(_tf.fileno())
+                os.replace(_tmp1, snapshot_path)
+                _tmp1 = None
+            finally:
+                if _tmp1 is not None:
+                    _tmp1.unlink(missing_ok=True)
 
     # 2. 全市場 2 張整表與新高名單（嚴格驗證 column_title ＋ 增量合併防覆蓋 ＋ 防舊檔覆新）
     eps_parsed = parse_eps_growth_rankings(eps_table_body, strict=strict_schema) if eps_table_body else None

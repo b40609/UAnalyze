@@ -1051,7 +1051,12 @@ def analyze_stock_deep_structure(store: Store, code: str) -> dict[str, Any]:
         ttm_cogs = _sum4(fin_last4, "cogs")
 
     latest_fin = fin[-1] if fin else {}
-    prev_fin = fin[-2] if len(fin) >= 2 else {}
+    prev_fin = {}
+    if latest_fin.get("date"):
+        _pq_cur = parse_quarter_label(latest_fin["date"])
+        if _pq_cur:
+            _py, _ps = (_pq_cur[0], _pq_cur[1] - 1) if _pq_cur[1] > 1 else (_pq_cur[0] - 1, 4)
+            prev_fin = fin_by_q.get(f"{_py}Q{_ps}", {})
     latest_det = det[-1] if det else {}
     # 嚴格查找去年同季（y-1, s）當作年增基準，不足 4 季絕不以 det[0] 冒充年增
     prev_yoy_det = None
@@ -1064,7 +1069,9 @@ def analyze_stock_deep_structure(store: Store, code: str) -> dict[str, Any]:
     inv_prev = prev_fin.get("inventory")
     cl_cur = latest_fin.get("contract_liab")
     cl_prev = prev_fin.get("contract_liab")
-    latest_rev_q = (fm[-1].get("revenue_q") if fm else None) or latest_fin.get("revenue")
+    _fin_q = latest_fin.get("date")
+    _aligned_fm = fm_by_q.get(_fin_q) if _fin_q else (fm[-1] if fm else None)
+    latest_rev_q = (_aligned_fm.get("revenue_q") if _aligned_fm else None) or latest_fin.get("revenue")
     inv_qoq = round((inv_cur - inv_prev) / abs(inv_prev) * 100.0, 1) if (inv_cur is not None and inv_prev) else None
     cl_qoq = round((cl_cur - cl_prev) / abs(cl_prev) * 100.0, 1) if (cl_cur is not None and cl_prev) else None
     cl_to_rev_pct = (
@@ -1073,7 +1080,7 @@ def analyze_stock_deep_structure(store: Store, code: str) -> dict[str, Any]:
         else None
     )
     doih = round(365.0 * inv_cur / ttm_cogs, 1) if (inv_cur is not None and ttm_cogs and ttm_cogs > 0) else None
-    inv_to_sales = round(inv_cur / (fm[-1]["revenue_q"]), 3) if (inv_cur is not None and fm and fm[-1].get("revenue_q")) else None
+    inv_to_sales = round(inv_cur / latest_rev_q, 3) if (inv_cur is not None and latest_rev_q and latest_rev_q > 0) else None
 
     # 應收帳款週轉天數 DSO（塞貨偵測）
     rec_cur = latest_det.get("receivables")

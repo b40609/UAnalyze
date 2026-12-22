@@ -89,7 +89,7 @@ def _slim_stock_row(r: dict[str, Any]) -> dict[str, Any]:
         "opx": r.get("opex_dilution_pp"),
         "dol": r.get("dol"),
         "rqy": r.get("rev_q_yoy_pct"),
-        "rev": round(r["ttm_rev"] / 1e6, 2) if r.get("ttm_rev") else None,  # TTM 營收（十億）
+        "rev": round(r["ttm_rev"] / 1e6, 2) if r.get("ttm_rev") is not None else None,  # TTM 營收（十億）
         "eps": r.get("ttm_eps"),
         "roe": r.get("roe_ttm_pct"),
         "roic": r.get("roic_approx_pct"),
@@ -281,7 +281,7 @@ def _build_freshness_summary(
         items.append(tag_record({
             "key": "daily_price",
             "label": "行情日K",
-            "date": (mq or px).get("latest_date"),
+            "date": chosen.get("latest_date"),
             "lag_days": chosen.get("lag_trading_days"),
             "status": chosen.get("status") or "pass",
             "detail": chosen.get("detail") or "",

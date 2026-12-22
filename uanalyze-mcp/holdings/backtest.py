@@ -58,6 +58,8 @@ def _summarize_trades(trades: list[dict[str, Any]]) -> dict[str, Any]:
     r6 = [t["r6m"] for t in trades if t.get("r6m") is not None]
     r1 = [t["r1y"] for t in trades if t.get("r1y") is not None]
     n1 = len(r1)
+    bm_pairs = [(t["r1y"], t["taiex_1y"]) for t in trades if t.get("r1y") is not None and t.get("taiex_1y") is not None]
+    n_bm = len(bm_pairs)
     return {
         "count": len(trades),
         "avg_3m": round(sum(r3) / len(r3), 1) if r3 else None,
@@ -65,7 +67,7 @@ def _summarize_trades(trades: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_1y": round(sum(r1) / n1, 1) if n1 else None,
         "med_1y": round(statistics.median(r1), 1) if n1 else None,
         "win_rate_1y": round(sum(1 for x in r1 if x > 0) / n1 * 100.0, 1) if n1 else None,
-        "beat_taiex_rate_1y": round(sum(1 for t in trades if t.get("r1y") is not None and t["r1y"] > t["taiex_1y"]) / n1 * 100.0, 1) if n1 else None,
+        "beat_taiex_rate_1y": round(sum(1 for a, b in bm_pairs if a > b) / n_bm * 100.0, 1) if n_bm else None,
         "blowup_rate_1y": round(sum(1 for x in r1 if x <= -20.0) / n1 * 100.0, 1) if n1 else None,
     }
 

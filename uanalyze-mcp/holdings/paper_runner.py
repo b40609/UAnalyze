@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import os
+import tempfile
 import json
 import math
 import subprocess
@@ -350,7 +352,8 @@ def step_route_a_ledger(
 
     if ledger is None:
         w6, w0 = float(tgt["w_00631L"]), float(tgt["w_0050"])
-        scale = 1.0 / (1.0 + cost_rate) if (w6 + w0) > 1.0 - 1e-9 else 1.0
+        tot_w = w6 + w0
+        scale = 1.0 / (tot_w * (1.0 + cost_rate)) if tot_w > 0 and tot_w * (1.0 + cost_rate) > 1.0 - 1e-12 else 1.0
         b6, b0 = initial_cash * w6 * scale, initial_cash * w0 * scale
         fee = (b6 + b0) * cost_rate
         cash = max(0.0, initial_cash - b6 - b0 - fee)
@@ -556,7 +559,20 @@ def run_daily(
         existing = json.loads(route_a_ledger_path.read_text(encoding="utf-8")) if route_a_ledger_path.exists() else None
         updated = step_route_a_ledger(existing, snap)
         route_a_ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        route_a_ledger_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+        _tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=route_a_ledger_path.parent, suffix=".tmp", delete=False
+            ) as _tf:
+                _tmp_path = Path(_tf.name)
+                json.dump(updated, _tf, ensure_ascii=False, indent=2, allow_nan=False)
+                _tf.flush()
+                os.fsync(_tf.fileno())
+            os.replace(_tmp_path, route_a_ledger_path)
+            _tmp_path = None
+        finally:
+            if _tmp_path is not None:
+                _tmp_path.unlink(missing_ok=True)
         route_a_result.update({
             "as_of_date": snap["as_of_date"],
             "regime": snap["regime_label"],

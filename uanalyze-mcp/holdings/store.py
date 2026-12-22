@@ -282,13 +282,20 @@ class Store:
         else:
             sql = f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})"
         n = 0
-        for r in rows:
-            r = {RENAME.get(k, k): v for k, v in r.items()}
-            if codes is not None and r.get("code") not in codes:
-                continue
-            self.db.execute(sql, [r.get(c) for c in cols])
-            n += 1
-        self.db.commit()
+        try:
+            for r in rows:
+                r = {RENAME.get(k, k): v for k, v in r.items()}
+                if codes is not None and r.get("code") not in codes:
+                    continue
+                self.db.execute(sql, [r.get(c) for c in cols])
+                n += 1
+            self.db.commit()
+        except Exception:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+            raise
         self._try_wal(after_commit=True)
         return n
 

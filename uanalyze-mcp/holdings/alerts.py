@@ -52,7 +52,7 @@ def evaluate(h: dict, t: dict = THRESHOLDS) -> list[dict]:
     # 2. 法人預估過舊或沒有
     est = m.get("est_date", {})
     age = _val(m, "est_age")
-    has_fc = any(k.endswith("f") for k in (m.get("ua_eps") or {}))
+    has_fc = any(isinstance(k, str) and k.endswith("f") and v is not None for k, v in (m.get("ua_eps") or {}).items())
     if est and est.get("v") is None and "ua_status" not in m and has_fc:
         out.append(_a(h, "ua_date_missing", "watch", "有法人預估但日期沒讀到", "下次讀優分析時補預估日期",
                       m.get("ua_read"), m.get("ua_src")))
@@ -86,16 +86,23 @@ def evaluate(h: dict, t: dict = THRESHOLDS) -> list[dict]:
 
     # 6. 借券賣出放量
     s1, s20 = _val(m, "sbl_sell_1d"), _val(m, "sbl_sell_avg20")
-    if s1 and s1 >= t["sbl_min_lots"] and s20 and s1 >= s20 * t["sbl_spike_x"]:
-        x = m["sbl_sell_1d"]
-        out.append(_a(h, "sbl_spike", "change", f"借券賣出 {int(s1):,} 張，是 20 日均量 {s20} 張的 {round(s1 / s20, 1)} 倍",
-                      f"門檻 {t['sbl_spike_x']} 倍", x["date"], x["src"]))
+    if s1 is not None and s1 >= t["sbl_min_lots"] and s20 is not None:
+        if s20 > 0 and s1 >= s20 * t["sbl_spike_x"]:
+            x = m["sbl_sell_1d"]
+            out.append(_a(h, "sbl_spike", "change", f"借券賣出 {int(s1):,} 張，是 20 日均量 {s20} 張的 {round(s1 / s20, 1)} 倍",
+                          f"門檻 {t['sbl_spike_x']} 倍", x["date"], x["src"]))
+        elif s20 == 0:
+            x = m["sbl_sell_1d"]
+            out.append(_a(h, "sbl_spike", "change", f"借券賣出突增 {int(s1):,} 張（前 20 日均量為 0 張）",
+                          f"門檻 {t['sbl_min_lots']} 張以上", x["date"], x["src"]))
 
     # 7. 外資連賣
     st = _val(m, "foreign_streak")
     if st is not None and st <= t["foreign_sell_streak"]:
         x = m["foreign_streak"]
-        out.append(_a(h, "foreign_streak", "watch", f"外資連賣 {abs(st)} 天（5 日合計 {_val(m, 'foreign_5d'):,} 張）",
+        f5 = _val(m, "foreign_5d")
+        f5_txt = f"（5 日合計 {f5:,} 張）" if f5 is not None else ""
+        out.append(_a(h, "foreign_streak", "watch", f"外資連賣 {abs(st)} 天{f5_txt}",
                       "三大法人買賣超日報", x["date"], x["src"]))
 
     # 8. 集保大戶週變化

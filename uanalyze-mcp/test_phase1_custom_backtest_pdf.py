@@ -286,6 +286,28 @@ class TestPdfExportGuardsAndBridge(unittest.TestCase):
             '<html><body><svg viewBox="0 0 10 10"></svg><img src="data:image/png;base64,iVBORw0KGgo="/></body></html>'
         )
 
+    def test_bridge_output_paths_no_double_folder_and_allow_absolute_inside_root(self):
+        import bridge
+
+        with tempfile.TemporaryDirectory() as td:
+            for folder, arg, suffix in (("dashboard", "html_out", ".html"), ("reports", "pdf_out", ".pdf")):
+                root = (Path(td) / "private" / folder).resolve()
+                flat = root / f"a{suffix}"
+                for raw in (f"a{suffix}", f"private/{folder}/a{suffix}", f"private\\{folder}\\a{suffix}"):
+                    self.assertEqual(bridge._resolve_safe_output(raw, root, arg, suffix), flat, raw)
+                for inside in (flat, root / "sub" / f"a{suffix}"):
+                    self.assertEqual(bridge._resolve_safe_output(str(inside), root, arg, suffix), inside)
+                for bad in (
+                    str(Path(td).resolve() / f"evil{suffix}"),
+                    f"../evil{suffix}",
+                    f"C:evil{suffix}",
+                    f"\\\\server\\share\\evil{suffix}",
+                    f"//server/share/evil{suffix}",
+                    "a.exe",
+                ):
+                    with self.assertRaisesRegex(ValueError, arg):
+                        bridge._resolve_safe_output(bad, root, arg, suffix)
+
     def test_bridge_blocks_out_of_bounds_pdf_out_and_bad_custom_spec_before_store(self):
         with tempfile.TemporaryDirectory() as td:
             env_b = {**os.environ, "UANALYZE_DB_PATH": str(Path(td) / "should_not_exist.db")}

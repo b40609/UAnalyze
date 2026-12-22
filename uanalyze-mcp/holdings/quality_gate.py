@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -186,8 +187,16 @@ def validate_stock_dossier(
     # 正獲利且非轉機股必須具備反推 DCF（防止字典鍵名寫錯導致靜默歸零）
     ttm_eps = dossier.get("ttm_eps")
     lynch = dossier.get("lynch_class")
-    if (ttm_eps is not None and float(ttm_eps) > 0) and lynch != "轉機":
-        if dossier.get("implied_a") is None and dossier.get("implied_b") is None:
+    def _has_finite_num(v: Any) -> bool:
+        if v is None or isinstance(v, bool):
+            return False
+        try:
+            return math.isfinite(float(v))
+        except (TypeError, ValueError):
+            return False
+
+    if (_has_finite_num(ttm_eps) and float(ttm_eps) > 0) and lynch != "轉機":
+        if not _has_finite_num(dossier.get("implied_a")) and not _has_finite_num(dossier.get("implied_b")):
             issues.append(QualityIssue(
                 "P0",
                 "DOSSIER_MISSING_DUAL_DCF",
@@ -327,6 +336,10 @@ def validate_portfolio_dossier(
         )
         for it in sub["issues"]:
             issues.append(QualityIssue(it["severity"], it["code"], it["message"], it["target"]))
+        if require_html and c_html is None:
+            is_special = (not c.isdigit()) or c.startswith("00") or (td.get("market") or "").lower() == "esb"
+            if not is_special:
+                issues.append(QualityIssue("P0", "DOSSIER_MISSING_CHART_HTML", f"7 圖離線網頁未產出（缺少 chart_files 項目：{c}）", c))
 
     # Gate 2B：渲染後反假綠燈硬檢核（防字典鍵名猜錯導致整張表格全空 — 或金融股錯套製造業存貨）
     if eff_style == "brief":

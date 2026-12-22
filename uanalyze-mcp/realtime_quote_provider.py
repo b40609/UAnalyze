@@ -9,15 +9,59 @@
 5. 提供即時市價強制校驗防線 (Real-Time Price Guard)，杜絕以歷史過期股價進行估值計算。
 """
 
+import math
+import re
 import time
 import json
 import ssl
+import urllib.parse
 import urllib.request
 import urllib.error
 from datetime import datetime
 from typing import Dict, Any, Optional
 
 from public_data import USER_AGENT
+
+_MAX_QUOTE_BYTES = 2 * 1024 * 1024
+_STOCK_CODE_RE = re.compile(r"^[0-9A-Za-z]{4,6}$")
+
+
+def _finite_pos(val) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = float(val)
+    except (ValueError, TypeError):
+        return None
+    return n if (math.isfinite(n) and n > 0) else None
+
+
+def _finite_num(val) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = float(val)
+    except (ValueError, TypeError):
+        return None
+    return n if math.isfinite(n) else None
+
+
+def _read_bounded_json(resp, max_bytes: int = _MAX_QUOTE_BYTES):
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError("response body too large")
+    return json.loads(raw.decode("utf-8"))
+
+
+def _parse_bool_flag(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return math.isfinite(val) and bool(val)
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes", "y")
+    return False
+
 
 class RealtimePriceGuardError(RuntimeError):
     """即時市價校驗失敗異常：無法獲取最新真實市價時強制中斷，防止歷史過期數據誤導"""
@@ -62,7 +106,11 @@ class RealtimeQuoteProvider:
             "source": "TPEX_OFFICIAL_REALTIME"
         }
         """
+        if not isinstance(stock_code, str):
+            raise RealtimePriceGuardError(f"[INVALID CODE] 無效的股票代碼型別: {type(stock_code).__name__}")
         code = stock_code.strip()
+        if not _STOCK_CODE_RE.fullmatch(code):
+            raise RealtimePriceGuardError(f"[INVALID CODE] 股票代碼格式不合法: {code!r}")
         now = time.time()
         
         # 1. 檢查 60 秒本地記憶體快取
@@ -74,20 +122,20 @@ class RealtimeQuoteProvider:
         # 2. 首選：TWSE/TPEX 官方 MIS 即時行情
         quote = self._fetch_twse_tpex_mis(code)
         if quote:
-            self._cache[code] = {"data": quote, "cached_at": now}
-            return quote
+            self._cache[code] = {"data": dict(quote), "cached_at": now}
+            return dict(quote)
 
         # 3. 備援 1：Yahoo Finance TW 專用即時 API
         quote = self._fetch_yahoo_tw_stocklist(code)
         if quote:
-            self._cache[code] = {"data": quote, "cached_at": now}
-            return quote
+            self._cache[code] = {"data": dict(quote), "cached_at": now}
+            return dict(quote)
 
         # 4. 備援 2：Yahoo Finance Query Chart API
         quote = self._fetch_yahoo_chart(code)
         if quote:
-            self._cache[code] = {"data": quote, "cached_at": now}
-            return quote
+            self._cache[code] = {"data": dict(quote), "cached_at": now}
+            return dict(quote)
 
         # 5. 全部失敗：拋出重大防禦警報
         raise RealtimePriceGuardError(
@@ -102,10 +150,13 @@ class RealtimeQuoteProvider:
         }
         
         # 上市與上櫃代碼嘗試清單
+        if not _STOCK_CODE_RE.fullmatch(code):
+            return None
         exch = self._determine_exchange(code)
-        primary_ch = f"otc_{code}.tw" if exch == "TPEX" else f"tse_{code}.tw"
-        secondary_ch = f"tse_{code}.tw" if exch == "TPEX" else f"otc_{code}.tw"
-        channels = f"{primary_ch}|{secondary_ch}"
+        q_code = urllib.parse.quote(code, safe="")
+        primary_ch = f"otc_{q_code}.tw" if exch == "TPEX" else f"tse_{q_code}.tw"
+        secondary_ch = f"tse_{q_code}.tw" if exch == "TPEX" else f"otc_{q_code}.tw"
+        channels = urllib.parse.quote(f"{primary_ch}|{secondary_ch}", safe="|._")
 
         ts = int(time.time() * 1000)
         url = f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={channels}&json=1&delay=0&_={ts}"
@@ -113,13 +164,17 @@ class RealtimeQuoteProvider:
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, context=self.ctx, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                msg_array = data.get("msgArray", [])
-                if not msg_array:
+                data = _read_bounded_json(resp)
+                if not isinstance(data, dict):
+                    return None
+                msg_array = data.get("msgArray")
+                if not isinstance(msg_array, list) or not msg_array:
                     return None
 
                 # 優先匹配代碼吻合且有成交價或昨收價的項目
                 for item in msg_array:
+                    if not isinstance(item, dict):
+                        continue
                     item_code = item.get("c")
                     if item_code != code:
                         continue
@@ -133,58 +188,38 @@ class RealtimeQuoteProvider:
                     time_str = item.get("t", "") # 時間 HH:MM:SS
                     ex_type = item.get("ex", "") # tse or otc
 
-                    prev_close = float(raw_prev_close) if raw_prev_close and raw_prev_close != "-" else None
+                    prev_close = _finite_pos(raw_prev_close) if raw_prev_close and raw_prev_close != "-" else None
                     
                     # 處理當盤成交價
-                    current_price = None
-                    if raw_price and raw_price != "-":
-                        try:
-                            current_price = float(raw_price)
-                        except ValueError:
-                            pass
+                    current_price = _finite_pos(raw_price) if raw_price and raw_price != "-" else None
                     
-                    # 若成交價暫無（例如跌停鎖死無撮合），從買價/賣價或昨收退守
-                    # 若現價無（例如跌停鎖死無撮合），從買賣盤、最近成交或昨收推導
-                    if current_price is None or current_price <= 0:
-                        current_price = None
+                    # 若成交價暫無（例如跌停鎖死無撮合），從買賣盤、最近成交或昨收推導
+                    if current_price is None:
                         trade_obj = item.get('trade', {})
                         if isinstance(trade_obj, dict) and trade_obj.get('z'):
-                            try:
-                                z_val = float(trade_obj['z'])
-                                if z_val > 0:
-                                    current_price = z_val
-                            except (ValueError, TypeError):
-                                pass
-                        if current_price is None or current_price <= 0:
-                            bids = [p for p in item.get('b', '').split('_') if p and p != '-']
-                            asks = [p for p in item.get('a', '').split('_') if p and p != '-']
+                            current_price = _finite_pos(trade_obj['z'])
+                        if current_price is None:
+                            bids = [p for p in str(item.get('b') or '').split('_') if p and p != '-']
+                            asks = [p for p in str(item.get('a') or '').split('_') if p and p != '-']
                             for cand in bids + asks:
-                                try:
-                                    val = float(cand)
-                                    if val > 0:
-                                        current_price = val
-                                        break
-                                except (ValueError, TypeError):
-                                    pass
-                        if (current_price is None or current_price <= 0) and limit_down_str and limit_down_str != '-':
-                            try:
-                                w_val = float(limit_down_str)
-                                if w_val > 0:
-                                    current_price = w_val
-                            except (ValueError, TypeError):
-                                pass
-                        if (current_price is None or current_price <= 0) and prev_close and prev_close > 0:
+                                val = _finite_pos(cand)
+                                if val is not None:
+                                    current_price = val
+                                    break
+                        if current_price is None and limit_down_str and limit_down_str != '-':
+                            current_price = _finite_pos(limit_down_str)
+                        if current_price is None and prev_close is not None:
                             current_price = prev_close
 
-                    if current_price is None or current_price <= 0 or prev_close is None or prev_close <= 0:
+                    if current_price is None or prev_close is None:
                         continue
 
                     # 計算漲跌與幅度
                     change = round(current_price - prev_close, 2)
-                    change_pct = round((change / prev_close) * 100, 2) if prev_close > 0 else 0.0
+                    change_pct = round((change / prev_close) * 100, 2)
 
                     # 判斷是否跌停
-                    limit_down_price = float(limit_down_str) if limit_down_str and limit_down_str != "-" else None
+                    limit_down_price = _finite_pos(limit_down_str) if limit_down_str and limit_down_str != "-" else None
                     is_limit_down = False
                     if limit_down_price is not None and current_price <= limit_down_price + 0.001:
                         is_limit_down = True
@@ -218,50 +253,63 @@ class RealtimeQuoteProvider:
         # 嘗試 .TWO 與 .TW
         suffixes = [".TWO", ".TW"] if code in self.known_otc else [".TW", ".TWO"]
         
+        if not _STOCK_CODE_RE.fullmatch(code):
+            return None
         for suffix in suffixes:
-            symbol = f"{code}{suffix}"
+            symbol = urllib.parse.quote(f"{code}{suffix}", safe=".")
             url = f"https://tw.stock.yahoo.com/_td-stock/api/resource/StockServices.stockList;fields=avgPrice%2Corder%2Cchange%2CchangePercent%2CpreviousClose%2Cprice%2CregularMarketTime%2Csymbol%2Cvolume%2CtradeTime;symbols={symbol}"
             headers = {"User-Agent": self.user_agent}
             try:
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, context=self.ctx, timeout=4) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    items = data if isinstance(data, list) else data.get("list", [])
-                    if not items:
+                    data = _read_bounded_json(resp)
+                    items = data if isinstance(data, list) else (data.get("list", []) if isinstance(data, dict) else [])
+                    if not items or not isinstance(items[0], dict):
                         continue
                     
                     item = items[0]
-                    price_info = item.get("price") or {}
-                    raw_price = price_info.get("raw") if isinstance(price_info, dict) else item.get("price")
+                    price_info = item.get("price")
+                    raw_price = price_info.get("raw") if isinstance(price_info, dict) else price_info
                     if raw_price is None or raw_price == "-":
                         continue
 
-                    current_price = float(raw_price)
-                    prev_close_info = item.get("regularMarketPreviousClose") or item.get("previousClose") or {}
-                    prev_close = float(prev_close_info.get("raw") if isinstance(prev_close_info, dict) else prev_close_info)
+                    current_price = _finite_pos(raw_price)
+                    prev_close_info = item.get("regularMarketPreviousClose") or item.get("previousClose")
+                    raw_prev = prev_close_info.get("raw") if isinstance(prev_close_info, dict) else prev_close_info
+                    prev_close = _finite_pos(raw_prev)
+                    if current_price is None or prev_close is None:
+                        continue
                     
-                    change_info = item.get("change") or {}
-                    change = float(change_info.get("raw") if isinstance(change_info, dict) else (item.get("change") or (current_price - prev_close)))
+                    change_info = item.get("change")
+                    raw_change = change_info.get("raw") if isinstance(change_info, dict) else change_info
+                    change = _finite_num(raw_change)
+                    if change is None:
+                        change = current_price - prev_close
                     
                     # 處理 changePercent (可能為字串 "-9.99%" 或數字)
                     pct_val = item.get("changePercent")
                     if isinstance(pct_val, str):
-                        change_pct = float(pct_val.replace("%", "").strip())
-                    elif isinstance(pct_val, (int, float)):
-                        change_pct = float(pct_val)
+                        change_pct = _finite_num(pct_val.replace("%", "").strip())
                     else:
-                        change_pct = round((change / prev_close) * 100, 2) if prev_close > 0 else 0.0
+                        change_pct = _finite_num(pct_val)
+                    if change_pct is None:
+                        change_pct = round((change / prev_close) * 100, 2)
 
-                    is_limit_down = bool(item.get("limitDown", False))
+                    is_limit_down = _parse_bool_flag(item.get("limitDown", False))
                     if not is_limit_down and change_pct <= -9.85:
                         is_limit_down = True
 
                     symbol_name = item.get("symbolName") or code
                     
                     # 交易時間
-                    reg_time = item.get("regularMarketTime") or ""
-                    if "T" in reg_time:
+                    reg_time = item.get("regularMarketTime")
+                    if isinstance(reg_time, str) and "T" in reg_time:
                         trade_time = reg_time.replace("T", " ").replace("Z", "").split(".")[0]
+                    elif isinstance(reg_time, (int, float)) and not isinstance(reg_time, bool) and math.isfinite(reg_time):
+                        try:
+                            trade_time = datetime.fromtimestamp(reg_time).strftime("%Y-%m-%d %H:%M:%S")
+                        except (ValueError, OverflowError, OSError):
+                            trade_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     else:
                         trade_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -286,32 +334,41 @@ class RealtimeQuoteProvider:
     def _fetch_yahoo_chart(self, code: str) -> Optional[Dict[str, Any]]:
         """串接 Yahoo Finance Chart API (query1.finance.yahoo.com)"""
         suffixes = [".TWO", ".TW"] if code in self.known_otc else [".TW", ".TWO"]
+        if not _STOCK_CODE_RE.fullmatch(code):
+            return None
         for suffix in suffixes:
-            symbol = f"{code}{suffix}"
+            symbol = urllib.parse.quote(f"{code}{suffix}", safe=".")
             url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1m&range=1d"
             headers = {"User-Agent": self.user_agent}
             try:
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, context=self.ctx, timeout=4) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    result = data.get("chart", {}).get("result", [])
-                    if not result:
+                    data = _read_bounded_json(resp)
+                    result = (data.get("chart") or {}).get("result") if isinstance(data, dict) else None
+                    if not result or not isinstance(result[0], dict):
                         continue
-                    meta = result[0].get("meta", {})
-                    current_price = meta.get("regularMarketPrice")
-                    prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
+                    meta = result[0].get("meta") or {}
+                    current_price = _finite_pos(meta.get("regularMarketPrice"))
+                    prev_close = _finite_pos(meta.get("chartPreviousClose"))
+                    if prev_close is None:
+                        prev_close = _finite_pos(meta.get("previousClose"))
                     
                     if current_price is None or prev_close is None:
                         continue
 
-                    current_price = float(current_price)
-                    prev_close = float(prev_close)
                     change = round(current_price - prev_close, 2)
-                    change_pct = round((change / prev_close) * 100, 2) if prev_close > 0 else 0.0
+                    change_pct = round((change / prev_close) * 100, 2)
                     is_limit_down = (change_pct <= -9.85)
 
                     ts = meta.get("regularMarketTime")
-                    trade_time = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    trade_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+                        try:
+                            trade_time = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+                        except (ValueError, OverflowError, OSError):
+                            pass
+                    elif isinstance(ts, str) and "T" in ts:
+                        trade_time = ts.replace("T", " ").replace("Z", "").split(".")[0]
 
                     return {
                         "stock_code": code,
@@ -342,12 +399,13 @@ def validate_realtime_price(stock_code: str, force_refresh: bool = False) -> flo
     - 回傳當前有效 float 價格
     """
     quote = get_realtime_quote(stock_code, force_refresh=force_refresh)
-    price = quote.get("current_price")
-    if price is None or price <= 0:
+    raw_price = quote.get("current_price")
+    price = _finite_pos(raw_price)
+    if price is None:
         raise RealtimePriceGuardError(
-            f"[PRICE GUARD VIOLATION] 標的 {stock_code} 即時市價為空或無效 ({price})！嚴禁使用過期或預設價格計算！"
+            f"[PRICE GUARD VIOLATION] 標的 {stock_code} 即時市價為空或無效 ({raw_price})！嚴禁使用過期或預設價格計算！"
         )
-    return float(price)
+    return price
 
 if __name__ == "__main__":
     print("=== 測試 RealtimeQuoteProvider ===")

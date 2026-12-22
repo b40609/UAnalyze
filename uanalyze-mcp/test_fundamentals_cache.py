@@ -35,8 +35,9 @@ from test_system_invariants import _build_golden_fixture_store
 
 # 這兩個雜湊是在 d74b65c（加快取之前）的程式上，對同一份黃金夾具算出來的（連跑兩次相同）。
 # 不要為了讓測試變綠而更新它們：除非是刻意改變寬表內容，而且在提交說明裡寫清楚改了什麼。
-GOLDEN_PUBLIC_SHA = "e20dd211fa3256c19b1a1d86fb675880671120be2a09da1ed4773ef87c5bc396"
-GOLDEN_UA_SHA = "1c395c547ad684266a85553537332e6529872980908116b2528790051e614cb8"
+# v24 刻意更新寬表內容：金融股 implied_g_val=None、F-Score 嚴格限縮於 general、core_purity_pct 夾限 [0,100]（保留 core_purity_raw_pct）並新增結構化 non_op_trap 子旗標
+GOLDEN_PUBLIC_SHA = "3f33be00a0f328273d113e661616e2c05ad54b75b3612fcd2ca667adb8204349"
+GOLDEN_UA_SHA = "da56ce4e7119391eec56af9c5a2bc9b58ffe070666da9f5d847d5a62e45edddb"
 
 UA_FIXTURE = {
     "asof": "2026-11-27",

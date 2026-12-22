@@ -111,6 +111,8 @@ class TestGateOnSyntheticDb(unittest.TestCase):
             con = sqlite3.connect(str(db))
             try:
                 self.assertEqual(con.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                if not hasattr(con, "setconfig"):
+                    self.skipTest("sqlite3.Connection.setconfig 需要 Python 3.12+")
                 con.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)  # 關閉時不併回：留下有內容的 -wal
                 con.execute("UPDATE names SET name = name || '改'")  # 內容要真的變：寫回一模一樣的值 SQLite 不會動到頁面
                 con.commit()

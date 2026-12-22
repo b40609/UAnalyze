@@ -20,6 +20,7 @@ import argparse
 import base64
 import copy
 import datetime as dt
+import html as _html
 import json
 import os
 import secrets
@@ -196,7 +197,9 @@ def sanitize_for_share(data: dict, *, public_only: bool = False) -> dict:
 
 def render_html(data: dict) -> str:
     """將資料 dict 塞入 dashboard.html 模板，回傳完整單檔 HTML。"""
+    from .charts import load_lwc_vendor_js
     tpl = inject_os_ui((HERE / "dashboard.html").read_text(encoding="utf-8"))
+    tpl = tpl.replace("/*__VENDOR_LWC__*/", load_lwc_vendor_js().replace("</script>", "<\\/script>"))
     tpl = tpl.replace(ops_status.SCRIPT_PLACEHOLDER, "")  # 對外頁面不引用本機的 ops_status.js
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace("</", "<\\/")
     return tpl.replace("/*__DATA__*/null", payload)
@@ -632,14 +635,26 @@ try {
 """
 
 
+def _safe_child_path(base: Path, name: str, *, kind: str = "path") -> Path:
+    s = str(name or "").strip()
+    if not s or "/" in s or "\\" in s or "\x00" in s or s in (".", "..") or ".." in s:
+        raise ValueError(f"不合法的匯出路徑名稱（{kind}）：{name!r}")
+    base_res = base.resolve()
+    target = (base_res / s).resolve()
+    if not target.is_relative_to(base_res):
+        raise ValueError(f"路徑超出目標目錄範圍（{kind}）：{name!r}")
+    return target
+
+
 def encrypt_html(plain_html: str, password: str, *, page_title: str = "存取驗證",
                  iterations: int = PBKDF2_ITERATIONS) -> str:
     """將完整互動 HTML 加密並封裝成前端自動解密的單頁 HTML。"""
     blob = encrypt_payload(plain_html.encode("utf-8"), password, iterations=iterations)
     blob_json = json.dumps(blob, ensure_ascii=True).replace("</", "<\\/")
+    safe_title = _html.escape(str(page_title or ""), quote=True)
     return (_UNLOCK_TEMPLATE
-            .replace("__PAGE_TITLE__", page_title)
-            .replace("/*__BLOB__*/null", blob_json))
+            .replace("/*__BLOB__*/null", blob_json)
+            .replace("__PAGE_TITLE__", safe_title))
 
 
 _ROOT_INDEX_HTML = """<!doctype html>
@@ -843,7 +858,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
             assert_no_secret_leak(plain_html, cfg=cfg, context=f"portfolio:{name}:plain")
 
             # 乾淨單檔（供偶爾私下直接傳檔）
-            plain_path = files_dir / f"{name}-{today_str}.html"
+            plain_path = _safe_child_path(files_dir, f"{name}-{today_str}.html", kind="portfolio_file")
             plain_path.write_text(plain_html, encoding="utf-8")
 
             # 加密網頁（依 auth 模式：link=免密碼 # 專屬連結秒開；password=密碼輸入頁）
@@ -853,7 +868,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
             else:
                 enc_html = encrypt_html(plain_html, info["password"])
             assert_no_secret_leak(enc_html, cfg=cfg, context=f"portfolio:{name}:encrypted")
-            slug_dir = site_dir / info["slug"]
+            slug_dir = _safe_child_path(site_dir, info["slug"], kind="portfolio_slug")
             slug_dir.mkdir(parents=True, exist_ok=True)
             enc_path = slug_dir / "index.html"
             enc_path.write_text(enc_html, encoding="utf-8")
@@ -893,7 +908,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
             else:
                 r_enc_html = encrypt_html(r_plain_html, r_info["password"], page_title="UAnalyze 5.0 研究工作檯驗證")
             assert_no_secret_leak(r_enc_html, cfg=cfg, context="research:encrypted")
-            r_slug_dir = site_dir / r_info["slug"]
+            r_slug_dir = _safe_child_path(site_dir, r_info["slug"], kind="research_slug")
             r_slug_dir.mkdir(parents=True, exist_ok=True)
             r_enc_path = r_slug_dir / "index.html"
             r_enc_path.write_text(r_enc_html, encoding="utf-8")
