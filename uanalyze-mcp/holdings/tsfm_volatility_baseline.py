@@ -3,7 +3,7 @@
 設計原則（基於 2025–2026 TSFM 金融實證邊界）：
 1. 嚴格禁止將時間序列基礎模型用於「零樣本預測股價方向」（2026 實證顯示通用 TSFM 預測報酬方向 R² 為負、近乎隨機）。
 2. 僅將時間序列模型限定於兩個已證實具超額價值的任務：
-   (A) 已實現波動率區間預測（Corsi HAR-RV 基準，並保留 Chronos-2 / Moirai 2.0 選配外掛介面），用於動態量化部位風險與區間寬度。
+   (A) 已實現波動率區間預測（多期間已實現波動率固定權重基準，並保留 Chronos-2 / Moirai 2.0 選配外掛介面），用於動態量化部位風險與區間寬度。
    (B) 強季節性月度營收基準分位數（乘性季節性分解＋阻尼趨勢＋無母數殘差覆蓋區間），消除農曆年與旺季錯覺，輸出當月去季節性意外 Z-Score。
 """
 from __future__ import annotations
@@ -60,7 +60,8 @@ def forecast_realized_volatility_baseline(
             w = log_rets[i - 20 : i]
             rolling_rv20.append(statistics.pstdev(w) * ann)
 
-    # 預設採 Corsi HAR-RV 經典權重（0.35 短期 + 0.40 月度 + 0.25 季度），零外部依賴
+    # 固定啟發式權重（0.35 / 0.40 / 0.25）。Corsi (2009) HAR-RV 的係數是對日／週／月已實現波動率做迴歸估出來的，
+    # 沒有「經典固定權重」；這裡沒有估計係數，也沒有驗證過覆蓋率，只能當粗略基準。
     engine_used = "har_rv_conformal_baseline"
     p50 = 0.35 * rv_5d + 0.40 * rv_20d + 0.25 * rv_60d
 
@@ -125,6 +126,7 @@ def forecast_realized_volatility_baseline(
         "forecast_vol_p90_pct": round(p90 * 100.0, 2),
         "vol_regime": vol_regime,
         "vol_label": vol_label,
+        "method_note": "固定權重多期間已實現波動率基準；權重非迴歸估計，P10/P90 未經覆蓋率驗證",
     }
 
 
@@ -180,16 +182,20 @@ def forecast_revenue_seasonality_baseline(
     deseas = [val / seasonal_factors_exact[int(ym[5:7])] for ym, val in pts]
     recent_level = statistics.mean(deseas[-3:])
     if len(deseas) >= 12:
-        yoy_trend = (statistics.mean(deseas[-3:]) / max(1e-6, statistics.mean(deseas[-12:-9]))) - 1.0
+        # 兩個 3 個月視窗的中心相距幾個月，就開幾次方：[-12:-9] 對 [-3:] 連續無缺月時是 9 個月，不是 12
+        month_idx = [int(ym[:4]) * 12 + int(ym[5:7]) for ym, _ in pts]
+        gap_months = statistics.mean(month_idx[-3:]) - statistics.mean(month_idx[-12:-9])
+        window_growth = (statistics.mean(deseas[-3:]) / max(1e-6, statistics.mean(deseas[-12:-9]))) - 1.0
         # 阻尼月成長（避免極端爆發外推失真，限幅每月 -3% ~ +3%）
-        monthly_drift = max(-0.03, min(0.03, ((1.0 + max(-0.5, min(1.5, yoy_trend))) ** (1.0 / 12.0)) - 1.0))
+        monthly_drift = max(-0.03, min(0.03, ((1.0 + max(-0.5, min(1.5, window_growth))) ** (1.0 / gap_months)) - 1.0))
     else:
         monthly_drift = 0.0
 
     # 計算去季節性相對殘差（供 p10/p90 覆蓋帶與最新月意外 Z-Score）
     rel_errors: list[float] = []
     for i in range(3, len(deseas)):
-        pred_i = statistics.mean(deseas[i - 3 : i]) * (1.0 + monthly_drift)
+        # 前 3 個月平均的中心在 i-2，推到第 i 月是 2 個月
+        pred_i = statistics.mean(deseas[i - 3 : i]) * (1.0 + monthly_drift) ** 2
         if pred_i > 0:
             rel_errors.append((deseas[i] - pred_i) / pred_i)
 
@@ -198,6 +204,7 @@ def forecast_revenue_seasonality_baseline(
     surprise_z = (latest_err / err_std) if err_std > 1e-6 else 0.0
     q10_err = _quantile(rel_errors, 0.10) if rel_errors else -0.15
     q90_err = _quantile(rel_errors, 0.90) if rel_errors else 0.15
+    q10_err, q90_err = min(0.0, q10_err), max(0.0, q90_err)  # 區間必須包住 p50
 
     last_ym = pts[-1][0]
     engine_used = "multiplicative_seasonal_damped_baseline"
@@ -225,7 +232,8 @@ def forecast_revenue_seasonality_baseline(
         for h in range(1, horizon_months + 1):
             tgt_ym = _next_ym(last_ym, h)
             sf = seasonal_factors[int(tgt_ym[5:7])]
-            base_h = recent_level * ((1.0 + monthly_drift) ** h) * sf
+            # recent_level 是最近 3 個月平均，中心在最新月的前 1 個月，所以第 h 個月要推 h+1 步
+            base_h = recent_level * ((1.0 + monthly_drift) ** (h + 1)) * sf
             forecasts.append({
                 "ym": tgt_ym,
                 "seasonal_factor": sf,

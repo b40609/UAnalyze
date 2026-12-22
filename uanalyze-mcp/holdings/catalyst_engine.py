@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from pathlib import Path
 from typing import Any
 
+from . import snapshot_provenance as prov
 from .portfolio import PRIVATE
 
 CATALYST_FILE = PRIVATE / "data" / "catalysts.json"
@@ -138,7 +140,7 @@ GLOBAL_DRIVERS: dict[str, dict[str, Any]] = {
         "falsification_trigger": "ASML 單季 EUV 新增訂單連兩季腰斬，或台積電／三星／海力士下修 2027 WFE 資本支出逾 15%",
         "tailwind_codes": {"3680", "6196", "3413", "3131", "3583", "6187", "2404", "6139", "1560", "8028", "6223", "6515"},
         "headwind_codes": set(),
-        "tailwind_models": {"backlog_equipment_fab"},
+        "tailwind_models": {"custom_equipment"},
         "headwind_models": set(),
     },
     "jp_kr_mlcc_capacity_wall": {
@@ -205,8 +207,9 @@ SEED_CATALYSTS: list[dict[str, Any]] = [
         "source": "Morningstar / TIKR (2026/12)",
     },
     {
-        "id": "seed_20270319_fed_fomc",
-        "date": "2027-03-19",
+        # 聯準會公布的 2027 年 3 月會議為 16–17 日，決議在第二天公布
+        "id": "seed_20270317_fed_fomc",
+        "date": "2027-03-17",
         "title": "聯準會 Q1 利率決策會議（檢驗 4.5–4.75% 利率頂點）",
         "scope": "driver:fed_rates_higher_for_longer",
         "codes": ["3529", "2881", "2882", "2330"],
@@ -236,22 +239,33 @@ SEED_CATALYSTS: list[dict[str, Any]] = [
 
 # ── 三、本機催化劑與管理層誠信度帳本（Catalyst & Credibility Ledger）────────
 
-def _load_ledger(path: Path = CATALYST_FILE) -> dict[str, Any]:
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data.setdefault("catalysts", [])
-                data.setdefault("guidance_checks", [])
-                return data
-        except Exception:
-            pass
-    return {"catalysts": [], "guidance_checks": []}
+def _read_json_object(path: Path, *, for_write: bool) -> dict[str, Any]:
+    """讀本機 JSON 物件。檔案存在但讀不出來時：唯讀情境當作沒有資料，寫入情境直接報錯，避免把損毀檔蓋掉。"""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("最外層不是 JSON 物件")
+        return data
+    except (OSError, ValueError) as exc:
+        if for_write:
+            raise ValueError(f"{path.name} 無法讀取（{exc}），拒絕覆寫；請先修復或移開該檔") from exc
+        return {}
+
+
+def _load_ledger(path: Path = CATALYST_FILE, *, for_write: bool = False) -> dict[str, Any]:
+    data = _read_json_object(path, for_write=for_write)
+    for key in ("catalysts", "guidance_checks"):
+        if not isinstance(data.get(key), list):
+            if for_write and data.get(key) is not None:
+                raise ValueError(f"{path.name} 的 {key} 不是清單，拒絕覆寫")
+            data[key] = []
+    return data
 
 
 def _save_ledger(data: dict[str, Any], path: Path = CATALYST_FILE) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    prov.atomic_write_json(path, data)
 
 
 def add_catalyst(
@@ -264,7 +278,7 @@ def add_catalyst(
     path: Path = CATALYST_FILE,
 ) -> dict[str, Any]:
     """寫入一筆個股或產業前瞻催化劑至本機帳本。"""
-    ledger = _load_ledger(path)
+    ledger = _load_ledger(path, for_write=True)
     entry = {
         "id": f"cat_{date.replace('-', '')}_{len(ledger['catalysts']) + 1}",
         "date": date,
@@ -294,7 +308,7 @@ def record_guidance_check(
     v_norm = verdict.strip().lower()
     if v_norm not in ("beat", "meet", "miss"):
         raise ValueError("verdict 必須為 'beat'、'meet' 或 'miss'")
-    ledger = _load_ledger(path)
+    ledger = _load_ledger(path, for_write=True)
     entry = {
         "code": str(code).strip(),
         "period": period.strip(),
@@ -389,12 +403,67 @@ from .ontology import CYCLICAL_CODES_MAP as _ONTOLOGY_CYCLICAL_MAP
 _CYCLICAL_CODES = set(_ONTOLOGY_CYCLICAL_MAP.keys()) | {"3481", "2409", "2002", "1301", "1303", "1326", "6505"}
 
 
+# 公開募集之國內轉換公司債面額限為新臺幣十萬元或其倍數（發行人募集與發行有價證券處理準則第 30 條）；
+# 「一張」可轉債是一張債券，不是 1,000 股。普通股一張才是 1,000 股。
+CB_FACE_VALUE_TWD = 100_000.0
+SHARES_PER_LOT = 1_000.0
+
 _FUNDRAISING_PATTERNS: list[tuple[str, str, tuple[str, ...]]] = [
-    ("cb_issue", "可轉債（CB）", ("可轉債", "轉換公司債", "國內無擔保轉換", "國內有擔保轉換", "海外可轉債", "ecb")),
+    ("cb_issue", "可轉債（CB）", ("可轉債", "轉換公司債", "國內無擔保轉換", "國內有擔保轉換", "海外可轉債")),
     ("private_placement", "私募籌資", ("私募普通股", "私募特別股", "私募轉換公司債", "辦理私募", "私募")),
     ("rights_issue", "現金增資", ("現金增資", "現增發行新股", "辦理現增", "現增")),
     ("overseas_offering", "海外存託憑證（GDR）", ("海外存託憑證", "gdr")),
 ]
+# ECB 同時是歐洲央行的縮寫，必須與發行或募集連用才算海外可轉債
+_ECB_BOND_RE = re.compile(r"(?:發行|募集|海外|私募)[^。；;\n]{0,16}\becb\b|\becb\b[^。；;\n]{0,16}(?:發行|募集|轉換價|每張)")
+# 已經取消的籌資案
+_FUNDRAISING_CANCEL_RE = re.compile(
+    r"不(?:再|予)?(?:繼續)?(?:辦理|發行|募集)|未(?:繼續)?(?:辦理|發行)|取消|撤銷|撤回|終止(?:辦理|發行|募集)|停止(?:辦理|發行)"
+)
+# 既有債券到期還本、贖回或下櫃，不增加股數（新發行公告也會寫到還本與贖回條款，所以要排除有發行字樣的句子）
+_BOND_RETIRE_RE = re.compile(r"到期(?:還本|償還|兌付)|還本付息|贖回|買回|賣回|收回|註銷|下櫃|下市|終止(?:上櫃|上市|櫃檯買賣)")
+_NEW_ISSUE_RE = re.compile(r"(?:決議|擬|預計|通過|辦理|申報)[^，,]{0,10}(?:發行|募集)|發行總額|總面額|募集")
+
+
+def _is_void_clause(clause: str, follow: str) -> bool:
+    if _FUNDRAISING_CANCEL_RE.search(clause) or _FUNDRAISING_CANCEL_RE.search(follow):
+        return True
+    if _NEW_ISSUE_RE.search(clause):
+        return False
+    return bool(_BOND_RETIRE_RE.search(clause) or ("發行" not in clause and _BOND_RETIRE_RE.search(follow)))
+
+
+_AMOUNT_UNITS = {"億元": 1e8, "億": 1e8, "百萬元": 1e6, "萬元": 1e4, "萬": 1e4, "仟元": 1e3, "千元": 1e3, "元": 1.0}
+_SHARE_UNITS = {"萬股": 1e4, "仟股": 1e3, "千股": 1e3, "股": 1.0}
+_NUM = r"([\d,]+(?:\.\d+)?)"
+_CCY = r"(?:新台幣|新臺幣|NT\$|\$)?"
+_FOREIGN_CCY = r"(?!\s*(?:美元|美金|美圓|歐元|日圓|日元|港幣|人民幣))"
+
+
+def _num(raw: str) -> float | None:
+    try:
+        return float(raw.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _match_fundraising_type(low: str) -> tuple[str | None, str | None, bool]:
+    """回傳（類型、名稱、是否只剩已取消／還本等不增加股數的敘述）。"""
+    voided = False
+    for tid, lbl, kws in _FUNDRAISING_PATTERNS:
+        for sentence in re.split(r"[。；;\n]", low):
+            clauses = re.split(r"[，,]", sentence)
+            for i, clause in enumerate(clauses):
+                hit = any(k in clause for k in kws) or (tid == "cb_issue" and bool(_ECB_BOND_RE.search(clause)))
+                if not hit:
+                    continue
+                follow = clauses[i + 1] if i + 1 < len(clauses) else ""
+                follow_is_other = any(k in follow for _, _, ks in _FUNDRAISING_PATTERNS for k in ks)
+                if _is_void_clause(clause, "" if follow_is_other else follow):
+                    voided = True
+                    continue
+                return tid, lbl, False
+    return None, None, voided
 
 
 def parse_fundraising_announcement(
@@ -403,76 +472,125 @@ def parse_fundraising_announcement(
     outstanding_shares: float | None = None,
     share_capital_k: float | None = None,
 ) -> dict[str, Any]:
-    """確定性解析可轉債（CB）／現金增資／私募／GDR 公告，估算轉換或增資後潛在稀釋率。"""
-    import re as _re
+    """確定性解析可轉債（CB）／現金增資／私募／GDR 公告，估算轉換或增資後潛在稀釋率。
 
+    可轉債：新股數 = 發行總面額 ÷ 轉換價；公告只寫張數時，國內公開募集以每張面額 10 萬元換算總面額。
+    現金增資／私募普通股：新股數 = 公告股數（一張 1,000 股），或 募集金額 ÷ 每股價格。
+    稀釋率 = 新股數 ÷（原股數 + 新股數）。
+    """
     raw = str(text or "").strip()
     low = raw.lower()
-    ftype: str | None = None
-    flabel: str | None = None
-    for tid, lbl, kws in _FUNDRAISING_PATTERNS:
-        if any(k in low for k in kws):
-            ftype, flabel = tid, lbl
-            break
+    ftype, flabel, voided = _match_fundraising_type(low)
     if not ftype:
-        return {"matched": False, "fundraising_type": None, "label": None}
+        out: dict[str, Any] = {"matched": False, "fundraising_type": None, "label": None}
+        if voided:
+            out["excluded_reason"] = "公告內容為取消、到期還本、贖回或註銷，不增加股數"
+        return out
+    is_cb = ftype == "cb_issue"
+    is_overseas = any(k in low for k in ("海外", "ecb", "gdr"))
+    is_private = "私募" in raw
 
-    # 1. 解析發行總額（元）
+    # 1. 每張／每股面額先取出，再從原文移除，避免被當成發行總額
+    face_value: float | None = None
+    m_face = re.search(r"每張[^\d。；;，,]{0,16}" + _NUM + r"\s*(萬元|仟元|千元|元)", raw)
+    if m_face:
+        fv = _num(m_face.group(1))
+        face_value = fv * _AMOUNT_UNITS[m_face.group(2)] if fv else None
+    elif re.search(r"每張[^\d。；;，,]{0,16}(?:壹拾萬|十萬|拾萬)元", raw):
+        face_value = CB_FACE_VALUE_TWD
+    body = re.sub(r"每[張股][^\d。；;，,]{0,16}面(?:額|值)?[^\d。；;，,]{0,10}[\d,]+(?:\.\d+)?\s*(?:萬元|仟元|千元|元)", " ", raw)
+    body = re.sub(r"(?<!總)(?:票面金額|面額|面值)[^\d。；;，,]{0,10}[\d,]+(?:\.\d+)?\s*(?:萬元|仟元|千元|元)", " ", body)
+
+    # 2. 發行總額（元）；「發行價格 45 元」是單價不是總額，外幣金額不換算
     issue_amount_twd: float | None = None
-    m_amt = _re.search(
-        r"(?:發行總額|總面額|募集總金額|總金額|上限|預計發行|發行|募資)[^\d]{0,12}(?:新台幣|NT\$|\$)?\s*([\d,]+(?:\.\d+)?)\s*(億元|億|萬元|萬|千元|元)",
-        raw,
-    )
+    foreign_currency = False
+    unit_alt = "億元|億|百萬元|萬元|萬|仟元|千元|元"
+    kw_alt = "發行總額|總面額|募集總金額|總金額|總額|上限|預計發行|發行|募資"
+    m_amt = re.search(rf"(?:{kw_alt})[^\d價]{{0,12}}{_CCY}\s*{_NUM}\s*({unit_alt})(?!股|張){_FOREIGN_CCY}", body)
     if not m_amt:
-        m_amt = _re.search(r"([\d,]+(?:\.\d+)?)\s*(億元|億|萬元)", raw)
+        m_amt = re.search(rf"{_NUM}\s*(億元|億|百萬元|萬元)(?!股|張){_FOREIGN_CCY}", body)
     if m_amt:
-        val = float(m_amt.group(1).replace(",", ""))
-        unit = m_amt.group(2)
-        mult = 1e8 if "億" in unit else (1e4 if "萬" in unit else (1e3 if "千" in unit else 1.0))
-        issue_amount_twd = round(val * mult, 2)
+        val = _num(m_amt.group(1))
+        lead = body[max(0, m_amt.start(1) - 6):m_amt.start(1)]
+        if re.search(r"美元|美金|USD|US\$|歐元|日圓|日元", lead, re.I):
+            foreign_currency = True
+        elif val:
+            issue_amount_twd = round(val * _AMOUNT_UNITS[m_amt.group(2)], 2)
+    if issue_amount_twd is None and re.search(r"美元|美金|USD|US\$|歐元|日圓|日元", raw, re.I):
+        foreign_currency = True
 
-    # 2. 解析轉換價／發行價／認購價（元）
+    # 3. 每股價格（元）。可轉債只認轉換價；「發行價格」是每張債券的價格
     conv_price: float | None = None
-    m_px = _re.search(
-        r"(?:轉換價(?:格)?|發行價(?:格)?|認購價(?:格)?|私募價(?:格)?|暫定價(?:格)?)[^\d]{0,10}(?:新台幣|NT\$|\$)?\s*([\d,]+(?:\.\d+)?)\s*元?",
-        raw,
-    )
+    px_kw = r"轉換價(?:格)?" if is_cb else r"(?:發行價(?:格)?|認購價(?:格)?|私募價(?:格)?|暫定價(?:格)?|每股價格)"
+    m_px = re.search(px_kw + r"[^\d]{0,14}" + _CCY + r"\s*" + _NUM + r"\s*元", body)
     if m_px:
-        px = float(m_px.group(1).replace(",", ""))
-        if px > 0:
+        px = _num(m_px.group(1))
+        if px and px > 0:
             conv_price = px
 
-    # 3. 解析直接公告的新股股數（股）
+    # 4. 數量
     direct_new_shares: float | None = None
-    m_sh = _re.search(
-        r"(?:發行|增資|私募|總計|上限)[^\d]{0,12}([\d,]+(?:\.\d+)?)\s*(萬股|仟股|千股|張|股)",
-        raw,
-    )
-    if m_sh:
-        sh_val = float(m_sh.group(1).replace(",", ""))
-        sh_unit = m_sh.group(2)
-        sh_mult = 1e4 if sh_unit == "萬股" else (1e3 if sh_unit in ("仟股", "千股", "張") else 1.0)
-        direct_new_shares = round(sh_val * sh_mult, 2)
+    bond_count: float | None = None
+    if is_cb:
+        m_bond = re.search(r"(?:發行|私募|總計|上限|共計?)[^\d。；;]{0,30}" + _NUM + r"\s*張", body)
+        if m_bond:
+            bond_count = _num(m_bond.group(1))
+        m_sh = re.search(r"(?:可轉換|轉換(?:為|成)|換發)[^\d。；;]{0,16}" + _NUM + r"\s*(萬股|仟股|千股|股)", body)
+        if m_sh:
+            q = _num(m_sh.group(1))
+            direct_new_shares = q * _SHARE_UNITS[m_sh.group(2)] if q else None
+    else:
+        m_sh = re.search(r"(?:發行|增資|私募|總計|上限)[^\d價]{0,12}" + _NUM + r"\s*(萬股|仟股|千股|張|股)", body)
+        if m_sh:
+            q = _num(m_sh.group(1))
+            mult = SHARES_PER_LOT if m_sh.group(2) == "張" else _SHARE_UNITS[m_sh.group(2)]
+            direct_new_shares = round(q * mult, 2) if q else None
 
-    est_new_shares: float | None = direct_new_shares
-    if est_new_shares is None and issue_amount_twd and conv_price and conv_price > 0:
-        est_new_shares = round(issue_amount_twd / conv_price, 2)
+    # 5. 新股數
+    assumptions: list[str] = []
+    par_total: float | None = None
+    if is_cb:
+        par_total = issue_amount_twd
+        if bond_count and not is_overseas:
+            face = face_value or (None if is_private else CB_FACE_VALUE_TWD)
+            if face:
+                by_bonds = bond_count * face
+                if face_value is None:
+                    assumptions.append("公告未寫每張面額，以國內可轉債法定最低面額 10 萬元計")
+                if par_total is not None and abs(par_total - by_bonds) / by_bonds > 0.05:
+                    assumptions.append(f"張數換算總面額 {by_bonds:,.0f} 元與公告總額 {par_total:,.0f} 元不符，採公告總額")
+                elif par_total is None:
+                    par_total = by_bonds
+    est_new_shares = direct_new_shares
+    if est_new_shares is None and conv_price:
+        gross = par_total if is_cb else issue_amount_twd
+        if gross:
+            est_new_shares = round(gross / conv_price, 2)
 
-    base_shares = float(outstanding_shares) if (outstanding_shares and outstanding_shares > 0) else (
-        float(share_capital_k) * 100.0 if (share_capital_k and share_capital_k > 0) else None
-    )
+    base_shares: float | None = None
+    if outstanding_shares and outstanding_shares > 0:
+        base_shares = float(outstanding_shares)
+    elif share_capital_k and share_capital_k > 0:
+        base_shares = float(share_capital_k) * 100.0
+        assumptions.append("原股數以股本 ÷ 每股面額 10 元估算")
     dilution_pct: float | None = None
     expansion_pct: float | None = None
-    if est_new_shares and base_shares and base_shares > 0:
+    if est_new_shares and base_shares:
         dilution_pct = round(est_new_shares / (base_shares + est_new_shares) * 100.0, 2)
         expansion_pct = round(est_new_shares / base_shares * 100.0, 2)
 
     missing_fields: list[str] = []
     if est_new_shares is None:
-        if issue_amount_twd is None:
-            missing_fields.append("發行總額")
-        if conv_price is None and direct_new_shares is None:
-            missing_fields.append("轉換價／發行股數")
+        if is_cb:
+            if par_total is None:
+                missing_fields.append("發行總額（新台幣）" if foreign_currency else "發行總額")
+            if conv_price is None:
+                missing_fields.append("轉換價")
+        else:
+            if issue_amount_twd is None:
+                missing_fields.append("發行總額（新台幣）" if foreign_currency else "發行總額")
+            if conv_price is None:
+                missing_fields.append("每股發行價／發行股數")
     if base_shares is None:
         missing_fields.append("流通股數基準")
 
@@ -480,13 +598,37 @@ def parse_fundraising_announcement(
         "matched": True,
         "fundraising_type": ftype,
         "label": flabel,
-        "issue_amount_twd": issue_amount_twd,
+        "issue_amount_twd": issue_amount_twd if not is_cb else par_total,
+        "bond_count": bond_count,
         "conversion_or_issue_price": conv_price,
         "estimated_new_shares": est_new_shares,
         "estimated_dilution_pct": dilution_pct,
         "pre_money_expansion_pct": expansion_pct,
+        "assumptions": assumptions,
         "missing_fields": missing_fields,
     }
+
+
+def _stock_dividend_events(store: Any, code: str, after_q: str, upto_q: str) -> list[str]:
+    """兩個季底之間有配發股票股利的除權日（來自除權息預告；查不到不代表沒有）。"""
+    ends = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31"}
+    try:
+        lo, hi = f"{after_q[:4]}-{ends[after_q[5]]}", f"{upto_q[:4]}-{ends[upto_q[5]]}"
+        rows = store.db.execute(
+            "SELECT event_date, extra FROM corporate_events WHERE code=? AND event_type='ex_dividend' AND event_date > ? AND event_date <= ?",
+            (code, lo, hi),
+        ).fetchall()
+    except Exception:
+        return []
+    hits: list[str] = []
+    for ev_date, extra in rows:
+        try:
+            ratio = prov.finite((json.loads(extra or "{}") or {}).get("stock_dividend"))
+        except (ValueError, AttributeError):
+            ratio = None
+        if ratio and ratio > 0:
+            hits.append(str(ev_date))
+    return sorted(hits)
 
 
 def detect_equity_dilution(
@@ -502,8 +644,6 @@ def detect_equity_dilution(
     3) CB／現增／私募前置公告解析（corporate_events + catalysts.json）
     4) 內部人真實賣壓申報轉讓（排除贈與／信託）與高董監設質（insider_pledge）。
     """
-    import re as _re
-
     c = str(code).strip()
     ref_day = today or dt.date.today()
     out: dict[str, Any] = {
@@ -511,6 +651,7 @@ def detect_equity_dilution(
         "latest_quarter": None,
         "prev_quarter": None,
         "share_capital_yoy_pct": None,
+        "share_capital_change_cause": None,
         "outstanding_shares": None,
         "dilution_warning": False,
         "severity": "none",
@@ -564,16 +705,26 @@ def detect_equity_dilution(
                 yoy = round((latest_cap_k - prev_cap) / prev_cap * 100.0, 2)
                 out["prev_quarter"] = target_prev
                 out["share_capital_yoy_pct"] = yoy
-                if yoy >= 15.0:
-                    out["overhang_flags"].append("share_capital_expansion_high")
-                    out["overhang_warnings"].append(
-                        f"高度股本稀釋警示：{latest_q} 股本較 {target_prev} 膨脹 {yoy:+.1f}%（留意 CB 轉股／現金增資／分割對歷史 EPS 與 PE 分位之失真）"
-                    )
-                elif yoy >= 8.0:
-                    out["overhang_flags"].append("share_capital_expansion_moderate")
-                    out["overhang_warnings"].append(
-                        f"股本稀釋留意：{latest_q} 股本較 {target_prev} 膨脹 {yoy:+.1f}%（須檢核稀釋後 EPS 與資本效率）"
-                    )
+                if yoy >= 8.0:
+                    # 股本增加不等於稀釋：股票股利讓每位股東等比例增加，現金增資與 CB 轉股才會攤薄
+                    sd_dates = _stock_dividend_events(store, c, target_prev, latest_q)
+                    out["share_capital_change_cause"] = "stock_dividend_recorded" if sd_dates else "unconfirmed"
+                    if sd_dates:
+                        out["overhang_flags"].append("share_capital_expansion_with_stock_dividend")
+                        out["overhang_warnings"].append(
+                            f"股本變動留意：{latest_q} 股本較 {target_prev} 增加 {yoy:+.1f}%，期間有配發股票股利（除權日 {'、'.join(sd_dates[:2])}）；"
+                            "股票股利不攤薄持股比例，是否另有現金增資或 CB 轉股待確認，歷史 EPS 須以還原股數比較"
+                        )
+                    elif yoy >= 15.0:
+                        out["overhang_flags"].append("share_capital_expansion_high")
+                        out["overhang_warnings"].append(
+                            f"高度股本稀釋警示：{latest_q} 股本較 {target_prev} 膨脹 {yoy:+.1f}%（成因待確認：CB 轉股／現金增資會攤薄，股票股利不會；歷史 EPS 與 PE 分位可能失真）"
+                        )
+                    else:
+                        out["overhang_flags"].append("share_capital_expansion_moderate")
+                        out["overhang_warnings"].append(
+                            f"股本稀釋留意：{latest_q} 股本較 {target_prev} 膨脹 {yoy:+.1f}%（成因待確認；須檢核稀釋後 EPS 與資本效率）"
+                        )
 
             # Layer B: 非流動負債突增異常（未轉換 CB／大額舉債指紋，排除金融業）
             is_fin_sector = any(k in sector_type for k in ("fin", "bank", "ins", "sec"))
@@ -678,7 +829,7 @@ def detect_equity_dilution(
         d_str = str(detail or "")
         if any(benign in t_str for benign in ("贈與", "信託")):
             continue
-        m_lots = _re.search(r"([\d,]+(?:\.\d+)?)\s*張", d_str)
+        m_lots = re.search(r"([\d,]+(?:\.\d+)?)\s*張", d_str)
         lots = float(m_lots.group(1).replace(",", "")) if m_lots else 0.0
         total_sell_lots += lots
         sell_items.append({"date": str(ev_date or ""), "title": t_str, "lots": lots, "detail": d_str})
@@ -832,14 +983,7 @@ def upsert_global_driver(
     did = str(driver_id).strip()
     if not did:
         raise ValueError("driver_id 不可為空")
-    existing: dict[str, Any] = {}
-    if path.exists():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except Exception:
-            pass
+    existing = _read_json_object(path, for_write=True)
     cur = existing.get(did) if isinstance(existing.get(did), dict) else {}
     cur.update(updates)
     today_d = dt.date.today()
@@ -848,8 +992,7 @@ def upsert_global_driver(
     if "expires_at" not in updates:
         cur["expires_at"] = (today_d + dt.timedelta(days=120)).isoformat()
     existing[did] = cur
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+    prov.atomic_write_json(path, existing)
     all_drv = load_global_drivers(path, include_expired=True)
     out = dict(all_drv[did])
     for sf in ("tailwind_codes", "headwind_codes", "tailwind_models", "headwind_models"):
@@ -997,6 +1140,7 @@ def map_stock_to_drivers(
                 "falsification_trigger": drv["falsification_trigger"],
                 "as_of_date": drv.get("as_of_date"),
                 "expires_at": drv.get("expires_at"),
+                "source_tier": drv.get("source_tier"),
             })
         if is_hw:
             headwinds.append({
@@ -1010,6 +1154,7 @@ def map_stock_to_drivers(
                 "falsification_trigger": drv["falsification_trigger"],
                 "as_of_date": drv.get("as_of_date"),
                 "expires_at": drv.get("expires_at"),
+                "source_tier": drv.get("source_tier"),
             })
 
     return {
@@ -1026,9 +1171,11 @@ def map_stock_to_drivers(
 def simulate_driver_shock(
     driver_id: str,
     direction: str = "positive",
+    *,
+    today: dt.date | None = None,
 ) -> dict[str, Any]:
     """模擬單一全球驅動因子出現正向強化或負向衝擊時，對台股供應鏈的傳導影響。"""
-    drivers = load_global_drivers()
+    drivers = load_global_drivers(today=today)
     if driver_id not in drivers:
         return {
             "error": f"未知的 driver_id：{driver_id}",
@@ -1131,7 +1278,9 @@ def extract_industry_kpis(card: dict[str, Any]) -> dict[str, Any]:
     roic = _pick(fin_m, "roic_approx_pct") if fin_m else fin.get("roic")
     roe = _pick(fin_m, "roe_ttm_pct") if fin_m else fin.get("roe")
     purity = _pick(fin_m, "core_purity_pct") if fin_m else fin.get("op_purity")
-    opex_dil = _pick(fin_m, "opex_dilution_pp")
+    ocf_ni = _pick(fin_m, "ocf_to_ni_pct")
+    if ocf_ni is None:
+        ocf_ni = fin.get("ocf_ni_ratio")
     implied = _pick(dcf, "implied", "implied_g1")
     pe_cur = _pick(pe_pos, "pe", "current")
     pb_cur = _pick(pb_pos, "pb", "current")
@@ -1175,7 +1324,7 @@ def extract_industry_kpis(card: dict[str, Any]) -> dict[str, Any]:
             },
             {
                 "name": "現金流含金量（OCF／淨利比）",
-                "value": _fmt((_pick(fin_m, 'ocf_to_ni_pct') or fin.get('ocf_ni_ratio') or (f'費用率稀釋 {opex_dil:+.1f}pp' if opex_dil is not None else None)), "%"),
+                "value": _fmt(ocf_ni, "%"),
                 "read": "高資本支出期必須以強勁營業現金流（OCF）支撐擴產",
             },
             {
@@ -1239,7 +1388,7 @@ def extract_industry_kpis(card: dict[str, Any]) -> dict[str, Any]:
             },
             {
                 "name": "資本效率（ROIC 與 FCF 轉化）",
-                "value": f"ROIC {_fmt(roic, '%')}｜OCF/淨利 {_fmt((_pick(fin_m, 'ocf_to_ni_pct') or fin.get('ocf_ni_ratio')), '%')}",
+                "value": f"ROIC {_fmt(roic, '%')}｜OCF/淨利 {_fmt(ocf_ni, '%')}",
                 "read": "輕資產模式理想現金流轉化率應維持高檔，無重資本折舊包袱",
             },
             {
@@ -1285,7 +1434,7 @@ def extract_industry_kpis(card: dict[str, Any]) -> dict[str, Any]:
             },
             {
                 "name": "資本回報與現金含金量",
-                "value": f"ROIC {_fmt(roic, '%')}｜OCF/淨利 {_fmt((_pick(fin_m, 'ocf_to_ni_pct') or fin.get('ocf_ni_ratio')), '%')}",
+                "value": f"ROIC {_fmt(roic, '%')}｜OCF/淨利 {_fmt(ocf_ni, '%')}",
                 "read": "區分帳面紙上獲利與可自由支配之真現金流",
             },
             {
@@ -1349,6 +1498,8 @@ def diagnose_expectation_gap(
         warnings.append("景氣循環高波動體質：禁止將低反推成長誤判為正向低估（市場常預先折價週期見頂）")
     if not (drivers.get("tailwinds") or drivers.get("headwinds")):
         warnings.append("尚未映射至任何有效全球結構驅動因子（屬未分類覆蓋盲區）")
+    if any(d.get("source_tier") == "template_seed" for k in ("tailwinds", "headwinds") for d in (drivers.get(k) or [])):
+        warnings.append("命中的全球驅動為內建模板，敘述中的數字未經一手來源核對")
     if drivers.get("expired_drivers_skipped"):
         warnings.append(f"有 {len(drivers['expired_drivers_skipped'])} 項全球驅動已過期停用，需更新外部驅動設定檔")
     dil = card.get("dilution_risk") or {}
@@ -1813,10 +1964,8 @@ def analyze_global_bellwether_transcript(
     auto_log_catalyst: bool = False,
 ) -> dict[str, Any]:
     """解析全球指標龍頭（美／歐／日／韓）法說會或財報原文，帶否定詞防護自動判定對台股供應鏈之順逆風外溢。"""
-    import re as _re
-
     tk = str(ticker or "").strip().upper()
-    if tk not in GLOBAL_BELLWETHERS:
+    if len(tk) >= 2 and tk not in GLOBAL_BELLWETHERS:
         # 允許用公司簡稱模糊匹配（如 ASML / MURATA / MAERSK / HYNIX / TEL）
         for k, v in GLOBAL_BELLWETHERS.items():
             if tk in k or tk in v["name"].upper():
@@ -1830,7 +1979,7 @@ def analyze_global_bellwether_transcript(
     if not raw:
         return {"ok": False, "error": "請提供法說會摘要、財報新聞稿或逐字稿內容"}
 
-    sentences = [s.strip() for s in _re.split(r"[。！？.!?\n;；]+", raw) if s.strip()]
+    sentences = [s.strip() for s in re.split(r"[。！？.!?\n;；]+", raw) if s.strip()]
     pos_hits: list[dict[str, str]] = []
     neg_hits: list[dict[str, str]] = []
 

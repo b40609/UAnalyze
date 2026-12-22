@@ -1,6 +1,6 @@
 """UAnalyze 6.0 v13 亞太半導體高頻硬數據 × 歐盟 ESEF XBRL × OpenFIGI 跨市場對齊引擎。
 
-所有來源均為免費官方／監管介面，純 Python 標準庫實作、逐一容錯隔離，離線環境自動退回驗證基準快照：
+所有來源均為免費官方／監管介面，純 Python 標準庫實作、逐一容錯隔離，抓不到時沿用上次實測值並標 cached，從未抓到則不計分：
 1. 韓國關稅廳（관세청）10 日 / 20 日出口暫定值與 HS 10 位數半導體明細（data.go.kr ID 15157941）
 2. 日本半導體製造裝置協會（SEAJ）月度日本製半導體設備銷售額速報（3 個月移動平均）
 3. 台灣經濟部（MOEA）月度外銷訂單（總額、資通訊與電子產品年增率）
@@ -21,6 +21,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+
+from . import snapshot_provenance as prov
 
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 APAC_EU_HARD_DATA_FILE = PRIVATE_DATA_DIR / "apac_eu_hard_data_snapshot.json"
@@ -50,10 +52,14 @@ OFFLINE_BELLWETHER_FIGI_MAP: dict[str, dict[str, str]] = {
     "6981": {"ticker": "6981", "exchCode": "JP", "name": "MURATA MANUFACTURING CO LTD", "figi": "BBG000BC0S83", "isin": "JP3914400001", "market": "JP"},
 }
 
-# 2026 年 12 月驗證之亞太半導體硬數據與歐盟申報基準快照
+# 各區塊可接受的最大資料年齡（天）：皆為月頻或旬頻，次月中下旬才公布上月數字。
+MAX_AGE_DAYS: dict[str, int] = {"kr_customs_semi": 45, "jp_seaj_equipment": 65, "tw_moea_orders": 60, "eu_esef_filings": 30}
+SCORED_BLOCKS = ("kr_customs_semi", "jp_seaj_equipment", "tw_moea_orders")
+
+# 程式內建範例值：只供從未同步時顯示結構，status=baseline 一律不計分（數字未附可重查的官方來源）。
 DEFAULT_APAC_EU_HARD_DATA: dict[str, Any] = {
     "as_of_date": "2026-12-18",
-    "source": "verified_baseline_v13",
+    "source": "v13_baseline_only",
     "kr_customs_semi": {
         "period": "2026-12-01..2026-12-10",
         "semi_export_usd_bn": 18.12,
@@ -95,7 +101,7 @@ DEFAULT_APAC_EU_HARD_DATA: dict[str, Any] = {
 # 具備半導體／硬體資本支出高度連動的商業模式 ID
 _TECH_SUPPLY_CHAIN_BMS = frozenset({
     "moat_heavy_capex",
-    "backlog_equipment_fab",
+    "custom_equipment",
     "spec_upgrade_mfg",
     "asset_light_design_retail",
 })
@@ -120,7 +126,7 @@ def _to_float(val: Any) -> float | None:
 
 def parse_kr_customs_semi_response(raw_bytes: bytes) -> dict[str, Any]:
     """解析韓國關稅廳（관세청）10日/20日出口暫定值或 HS 確定值（同時支援 JSON 與 XML）。"""
-    text = raw_bytes.decode("utf-8", errors="replace").strip()
+    text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
     if not text:
         return {"ok": False, "error": "韓國關稅廳回傳空白"}
 
@@ -159,12 +165,14 @@ def parse_kr_customs_semi_response(raw_bytes: bytes) -> dict[str, Any]:
     if not items:
         return {"ok": False, "error": "韓國關稅廳資料列為空"}
 
-    # 篩選半導體（반도체 / semiconductor / HS 8542）優先，否則取最後一筆總計
+    # 篩選半導體（반도체 / semiconductor / HS 8542）；找不到就視為解析失敗
     semi_rows: list[dict[str, Any]] = []
     for r in items:
         blob = " ".join(str(v) for v in r.values()).lower()
         if any(k in blob for k in ("반도체", "semiconductor", "8542", "dram", "memory")):
             semi_rows.append(r)
+    if not semi_rows and not any("semi_export_usd_bn" in r or "semi_yoy_pct" in r for r in items):
+        return {"ok": False, "error": "韓國關稅廳回傳沒有半導體列（不得以出口總計代替）"}
     chosen = semi_rows[-1] if semi_rows else items[-1]
 
     period = str(
@@ -174,6 +182,8 @@ def parse_kr_customs_semi_response(raw_bytes: bytes) -> dict[str, Any]:
         or chosen.get("statDate")
         or ""
     ).strip()
+    m_ym = re.search(r"(20\d{2})\s*[-./年]?\s*(0[1-9]|1[0-2])(?:\s*[-./月]?\s*(\d{2}))?", period)
+    obs = (f"{m_ym.group(1)}-{m_ym.group(2)}" + (f"-{m_ym.group(3)}" if m_ym.group(3) else "")) if m_ym else ""
     # 支援美元金額（expDlr 單位通常為千美元或美元，另支援直接欄位 semi_export_usd_bn）
     usd_bn = _to_float(chosen.get("semi_export_usd_bn"))
     if usd_bn is None:
@@ -201,7 +211,8 @@ def parse_kr_customs_semi_response(raw_bytes: bytes) -> dict[str, Any]:
 
     return {
         "ok": True,
-        "period": period or dt.date.today().isoformat(),
+        "period": period,
+        "date": obs,  # 認不出日期就留空，不以今天代替；沒有日期的區塊不計分
         "semi_export_usd_bn": round(usd_bn, 2) if usd_bn is not None else None,
         "semi_yoy_pct": round(yoy, 1) if yoy is not None else None,
         "rows_parsed": len(items),
@@ -212,7 +223,7 @@ def parse_kr_customs_semi_response(raw_bytes: bytes) -> dict[str, Any]:
 
 def parse_jp_seaj_html_or_json(raw_bytes: bytes) -> dict[str, Any]:
     """解析日本 SEAJ 月度日本製半導體設備銷售速報（3 個月移動平均，支援 JSON 與官網 HTML）。"""
-    text = raw_bytes.decode("utf-8", errors="replace").strip()
+    text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
     if not text:
         return {"ok": False, "error": "SEAJ 回傳空白"}
 
@@ -267,7 +278,7 @@ def parse_jp_seaj_html_or_json(raw_bytes: bytes) -> dict[str, Any]:
 
 def parse_tw_moea_orders(raw_bytes: bytes) -> dict[str, Any]:
     """解析台灣經濟部外銷訂單（支援標準 JSON 與 HTML 表格）。"""
-    text = raw_bytes.decode("utf-8", errors="replace").strip()
+    text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
     if not text:
         return {"ok": False, "error": "經濟部外銷訂單回傳空白"}
 
@@ -335,7 +346,7 @@ def parse_tw_moea_orders(raw_bytes: bytes) -> dict[str, Any]:
 def parse_eu_esef_filings_json(raw_bytes: bytes) -> dict[str, Any]:
     """解析歐盟 ESEF XBRL 公開 API（`filings.xbrl.org/api/filings`，JSON:API `data` + `included`）。"""
     try:
-        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        payload = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
     except ValueError as e:
         return {"ok": False, "error": f"ESEF JSON 解析失敗：{e}"}
 
@@ -382,6 +393,7 @@ def parse_eu_esef_filings_json(raw_bytes: bytes) -> dict[str, Any]:
 
     return {
         "ok": True,
+        "date": max((f["processed"] for f in filings), default=""),
         "total_fetched": len(filings),
         "countries_covered": sorted(countries),
         "latest_filings": filings[:15],
@@ -392,7 +404,7 @@ def parse_eu_esef_filings_json(raw_bytes: bytes) -> dict[str, Any]:
 def parse_openfigi_response(raw_bytes: bytes, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """解析 Bloomberg OpenFIGI `/v3/mapping` 批次對齊結果。"""
     try:
-        arr = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        arr = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
     except ValueError:
         return []
     if not isinstance(arr, list):
@@ -486,7 +498,7 @@ def load_apac_eu_hard_data_snapshot(
     path: Path = APAC_EU_HARD_DATA_FILE,
     overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """載入本機 v13 亞太半導體硬數據與歐盟 ESEF 快照；若無則退回驗證基準。"""
+    """載入本機 v13 亞太半導體硬數據與歐盟 ESEF 快照；若無則回傳內建範例結構（不計分）。"""
     snap = json.loads(json.dumps(DEFAULT_APAC_EU_HARD_DATA))
     if path.exists():
         try:
@@ -498,12 +510,7 @@ def load_apac_eu_hard_data_snapshot(
     if overrides and isinstance(overrides, dict):
         for k, v in overrides.items():
             if v is not None:
-                if isinstance(v, dict) and isinstance(snap.get(k), dict):
-                    merged = dict(snap[k])
-                    merged.update(v)
-                    snap[k] = merged
-                else:
-                    snap[k] = v
+                snap[k] = prov.merge_override(snap.get(k), v) if isinstance(v, dict) else v
     return snap
 
 
@@ -516,7 +523,7 @@ def sync_apac_eu_hard_data(
 ) -> dict[str, Any]:
     """同步韓國關稅廳、日本 SEAJ、台灣經濟部外銷訂單與歐盟 ESEF XBRL，逐一容錯隔離。"""
     snap = load_apac_eu_hard_data_snapshot(out_path) if out_path is not None else json.loads(json.dumps(DEFAULT_APAC_EU_HARD_DATA))
-    snap["source"] = "v13_live_apac_eu_hard_data"
+    prov.demote_live_to_cached(snap, MAX_AGE_DAYS)
     updated: list[str] = []
     errors: list[str] = []
 
@@ -540,7 +547,7 @@ def sync_apac_eu_hard_data(
             raw = _fetch("kr_customs_semi", kr_url)
             parsed = parse_kr_customs_semi_response(raw)
             if parsed.get("ok"):
-                snap["kr_customs_semi"] = {**snap["kr_customs_semi"], **parsed}
+                snap["kr_customs_semi"] = parsed  # 整塊換掉，不把內建欄位混進實測區塊
                 updated.append("kr_customs_semi")
             else:
                 errors.append(f"kr_customs_semi: {parsed.get('error')}")
@@ -552,7 +559,7 @@ def sync_apac_eu_hard_data(
         raw = _fetch("jp_seaj_equipment", JP_SEAJ_EN_STATS_URL)
         parsed = parse_jp_seaj_html_or_json(raw)
         if parsed.get("ok"):
-            snap["jp_seaj_equipment"] = {**snap["jp_seaj_equipment"], **parsed}
+            snap["jp_seaj_equipment"] = parsed  # 整塊換掉，不把內建欄位混進實測區塊
             updated.append("jp_seaj_equipment")
         else:
             errors.append(f"jp_seaj_equipment: {parsed.get('error')}")
@@ -564,7 +571,7 @@ def sync_apac_eu_hard_data(
         raw = _fetch("tw_moea_orders", TW_MOEA_ORDERS_URL)
         parsed = parse_tw_moea_orders(raw)
         if parsed.get("ok"):
-            snap["tw_moea_orders"] = {**snap["tw_moea_orders"], **parsed}
+            snap["tw_moea_orders"] = parsed  # 整塊換掉，不把內建欄位混進實測區塊
             updated.append("tw_moea_orders")
         else:
             errors.append(f"tw_moea_orders: {parsed.get('error')}")
@@ -583,33 +590,14 @@ def sync_apac_eu_hard_data(
     except Exception as e:
         errors.append(f"eu_esef_filings: {e}")
 
-    if updated:
-        snap["as_of_date"] = dt.date.today().isoformat()
-    else:
-        snap["source"] = "fallback_baseline_v13"
+    prov.summarize_sources(snap, MAX_AGE_DAYS, version="v13", baseline_as_of=DEFAULT_APAC_EU_HARD_DATA["as_of_date"])
+    snap["fetched_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds") if updated else None
     snap["updated_providers"] = updated
     snap["errors"] = errors
 
     if out_path is not None:
-        _atomic_write_json(out_path, snap)
+        prov.atomic_write_json(out_path, snap)
     return snap
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    import tempfile
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 # ── 三、第八柱：亞太半導體硬數據週期評分（嚴格產業門檻過濾）────────────────────
@@ -619,12 +607,13 @@ def score_supply_chain_hard_data(
     *,
     business_model_id: str = "general_operating",
     is_tech_supply_chain: bool = False,
+    today: dt.date | None = None,
 ) -> dict[str, Any]:
     """依韓關稅廳 10/20 日出口、日 SEAJ 設備與台外銷訂單判定亞太半導體景氣週期，並僅對科技供應鏈標的施加受限對數勝算。"""
     hd = hard_data if isinstance(hard_data, dict) else load_apac_eu_hard_data_snapshot()
-    kr = hd.get("kr_customs_semi") if isinstance(hd.get("kr_customs_semi"), dict) else {}
-    jp = hd.get("jp_seaj_equipment") if isinstance(hd.get("jp_seaj_equipment"), dict) else {}
-    tw = hd.get("tw_moea_orders") if isinstance(hd.get("tw_moea_orders"), dict) else {}
+    kr = prov.usable(hd.get("kr_customs_semi"), max_age_days=MAX_AGE_DAYS["kr_customs_semi"], today=today)
+    jp = prov.usable(hd.get("jp_seaj_equipment"), max_age_days=MAX_AGE_DAYS["jp_seaj_equipment"], today=today)
+    tw = prov.usable(hd.get("tw_moea_orders"), max_age_days=MAX_AGE_DAYS["tw_moea_orders"], today=today)
 
     kr_yoy = _to_float(kr.get("semi_yoy_pct"))
     jp_yoy = _to_float(jp.get("yoy_pct"))
@@ -664,7 +653,13 @@ def score_supply_chain_hard_data(
         elif tw_elec_yoy < 0.0:
             pts -= 0.4
 
-    if pts >= 2.2:
+    n_series = sum(1 for v in (kr_yoy, jp_yoy, tw_elec_yoy) if v is not None)
+    if n_series < 2:
+        # 三個來源至少要有兩個實測值才談「週期」；不足時不給任何加減分
+        pts = 0.0
+        cycle_id = "insufficient_data"
+        cycle_label = f"可用實測數據不足（{n_series}/3），無法判定週期"
+    elif pts >= 2.2:
         cycle_id = "supercycle_expansion"
         cycle_label = "亞太半導體超週期擴張（韓出口×日設備×台訂單三線共振）"
     elif pts >= 0.8:
@@ -682,7 +677,7 @@ def score_supply_chain_hard_data(
     if applicable:
         raw_delta = (pts / 3.0) * 0.25
         delta = max(-0.25, min(0.25, round(raw_delta, 3)))
-        detail = f"{cycle_label}｜" + ("；".join(notes) if notes else "基準數據")
+        detail = f"{cycle_label}｜" + ("；".join(notes) if notes else "沒有可用的實測數據")
     else:
         delta = 0.0
         detail = f"非半導體／科技硬體鏈（{business_model_id}），不套用亞太硬數據偏移（目前週期：{cycle_id}）"
@@ -695,5 +690,7 @@ def score_supply_chain_hard_data(
         "cycle_label": cycle_label,
         "signal": cycle_label if applicable else "產業不適用（中性 0.0）",
         "detail": detail,
-        "hard_data_source": str(hd.get("source") or "baseline"),
+        "hard_data_source": str(hd.get("source") or "caller_input"),
+        "data_available": n_series >= 2,
+        "coverage": prov.coverage_of(hd, {k: MAX_AGE_DAYS[k] for k in SCORED_BLOCKS}, today=today),
     }

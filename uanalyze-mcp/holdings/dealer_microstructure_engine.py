@@ -14,34 +14,23 @@ import calendar
 import datetime as dt
 import json
 import math
+import statistics
 from pathlib import Path
 from statistics import NormalDist
 from typing import Any
 
+from . import snapshot_provenance as prov
 from .options_gex import GEX_SNAPSHOT_PATH, bs_greeks, estimate_time_to_expiry_years, normalize_option_type, parse_txo_expiry_date
 
 _STD_NORMAL = NormalDist()
 _MIN_T_YEARS = 1.0 / (365.0 * 24.0)
 
-DEFAULT_MICROSTRUCTURE_INPUT: dict[str, Any] = {
-    "as_of_date": "2026-12-18",
-    "txo_net_gex_twd_bn": 12.5,
-    "txo_zero_gamma_level": 22850.0,
-    "txo_spot": 23100.0,
-    "txo_charm_txf_contracts": 420.0,
-    "vix_level": 17.8,
-    "vix_2d_change": -1.2,
-    "breadth": {
-        "index_return_pct": 0.65,
-        "median_stock_return_pct": 0.28,
-        "pct_above_50ma": 54.0,
-        "advance_ratio_pct": 56.0,
-    },
-    "leveraged_etfs": [
-        {"ticker": "TQQQ", "aum_usd_bn": 24.0, "leverage": 3.0, "daily_return_pct": 0.9, "annual_vol_pct": 24.0},
-        {"ticker": "SOXL", "aum_usd_bn": 12.5, "leverage": 3.0, "daily_return_pct": 1.4, "annual_vol_pct": 38.0},
-    ],
-}
+USER_AGENT = "UAnalyze/6.0 (+local-research)"
+# 本模組自己的快照檔。不得寫入 options_gex 的 txo_gex_latest.json：兩邊欄位名稱與單位不同，互相覆寫會讓對方讀不到值。
+OPENAPI_GEX_FILENAME = "txo_gex_openapi_v15.json"
+GEX_MAX_AGE_DAYS = 5
+BREADTH_MAX_AGE_DAYS = 10
+MA_WINDOW = 50
 
 
 def bs_vanna(
@@ -163,26 +152,29 @@ def compute_leveraged_etf_rebalance(
 def compute_breadth_divergence(
     index_return_pct: float,
     median_stock_return_pct: float,
-    pct_above_50ma: float,
+    pct_above_50ma: float | None,
     advance_ratio_pct: float,
 ) -> dict[str, Any]:
-    """偵測市場寬度結構性背離（權重股拉指數但多數個股下跌、或站上 50MA 比例過低）。"""
+    """偵測市場寬度結構性背離（權重股拉指數但多數個股下跌、或站上 50MA 比例過低）。
+
+    pct_above_50ma 為 None 代表歷史不足 50 個交易日：此時不判「寬度健康」，也不判「寬度過窄」。
+    """
     spread = index_return_pct - median_stock_return_pct
     fragile_rally = (index_return_pct > 0.3 and advance_ratio_pct < 42.0 and median_stock_return_pct < 0.0)
-    narrow_breadth = pct_above_50ma < 35.0
+    narrow_breadth = pct_above_50ma is not None and pct_above_50ma < 35.0
 
     if fragile_rally and narrow_breadth:
         state = "SEVERE_BREADTH_DIVERGENCE"
     elif fragile_rally or narrow_breadth or spread >= 2.0:
         state = "NARROW_TOP_HEAVY"
-    elif pct_above_50ma >= 55.0 and advance_ratio_pct >= 55.0:
+    elif pct_above_50ma is not None and pct_above_50ma >= 55.0 and advance_ratio_pct >= 55.0:
         state = "HEALTHY_BROAD_PARTICIPATION"
     else:
         state = "NEUTRAL"
 
     return {
         "index_vs_median_spread_pct": round(spread, 2),
-        "pct_above_50ma": round(pct_above_50ma, 1),
+        "pct_above_50ma": round(pct_above_50ma, 1) if pct_above_50ma is not None else None,
         "advance_ratio_pct": round(advance_ratio_pct, 1),
         "fragile_rally_flag": fragile_rally,
         "state": state,
@@ -317,7 +309,9 @@ def parse_taifex_txo_lines(
         {"strike": k, "call_oi": v["call_oi"], "put_oi": v["put_oi"]}
         for k, v in sorted(strikes_map.items())
     ]
-    if spot_hint is None or spot_hint <= 0:
+    spot_source = "caller" if (spot_hint is not None and spot_hint > 0) else "oi_weighted_strike_proxy"
+    if spot_source != "caller":
+        # 未平倉加權履約價不是現貨價，只供檢視；評分端看到 proxy 不會採用
         tot_w = sum(x["call_oi"] + x["put_oi"] for x in chain) or 1.0
         spot = sum(x["strike"] * (x["call_oi"] + x["put_oi"]) for x in chain) / tot_w
     else:
@@ -359,17 +353,18 @@ def parse_taifex_txo_lines(
 
     net_gex_bn = round(_net_gex_at(spot), 3)
 
-    # Black-Scholes 1 日 Charm 對沖口數（換算為大台 TXF 200 元/點口數）
-    charm_delta_pts = 0.0
+    # 1 日 Charm 對沖口數（換算為大台 TXF 200 元/點）。
+    # bs_greeks 的 charm = -(dDelta/dT)/365，已經是「過一天 Delta 變多少」，不可再除 365。
+    # 造市商做多 Call、做空 Put：部位 Delta 日變動 = Σ(Call OI × charm) - Σ(Put OI × charm)；
+    # 維持中性要反向交易，所以對沖口數取負號（正值 = 造市商須買進），與 options_gex._compute_net_gex_at_spot 相同。
+    dealer_delta_change = 0.0
     for row in chain:
         k_val = row["strike"]
         if row["call_oi"] > 0:
-            gc = bs_greeks(spot, k_val, T, r, sigma, "call")
-            charm_delta_pts += row["call_oi"] * float(gc.get("charm", 0.0)) * (1.0 / 365.0) * 50.0
+            dealer_delta_change += row["call_oi"] * bs_greeks(spot, k_val, T, r, sigma, "call")["charm"]
         if row["put_oi"] > 0:
-            gp = bs_greeks(spot, k_val, T, r, sigma, "put")
-            charm_delta_pts -= row["put_oi"] * float(gp.get("charm", 0.0)) * (1.0 / 365.0) * 50.0
-    charm_txf_contracts = round(charm_delta_pts / 200.0, 1)
+            dealer_delta_change -= row["put_oi"] * bs_greeks(spot, k_val, T, r, sigma, "put")["charm"]
+    charm_txf_contracts = round(-dealer_delta_change * 50.0 / 200.0, 1)
 
     # 掃描 spot ± 8% 尋找真實穿零點（若未發生正負號翻轉，標記 zero_gamma_crossed=False 並回傳 None）
     grid_s = [spot * (1.0 + step * 0.005) for step in range(-16, 17)]
@@ -393,6 +388,9 @@ def parse_taifex_txo_lines(
     dist_pct = round(((spot - zero_gamma) / spot) * 100.0, 2) if (zero_gamma is not None and spot > 0) else None
     return {
         "source": "taifex_openapi_live",
+        "scope": "single_expiry_max_oi",  # 只算未平倉量最大的一個到期月，不是全市場合計
+        "iv_source": "flat_assumption",  # 全部履約價用同一個假設波動率，不是由選擇權價格反推
+        "spot_source": spot_source,
         "as_of_date": as_of_date,
         "expiry": best_exp,
         "dte_days_used": round(used_dte_days, 2),
@@ -425,9 +423,7 @@ def fetch_taifex_txo_gex_live(
     try:
         req = _ur.Request(
             url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
-            },
+            headers={"User-Agent": USER_AGENT},  # 不冒充其他公司的爬蟲
         )
         with _ur.urlopen(req, timeout=timeout) as resp:
             lines: list[bytes] = []
@@ -435,7 +431,7 @@ def fetch_taifex_txo_gex_live(
             for raw_line in resp:
                 read_bytes += len(raw_line)
                 if read_bytes > _TAIFEX_MAX_BYTES:
-                    break
+                    return None  # 只收到一部分的選擇權鏈算不出正確的 Net GEX
                 if b'"TXO"' in raw_line:
                     lines.append(raw_line)
         return parse_taifex_txo_lines(lines, spot_hint=spot_hint, iv_annual=iv_annual)
@@ -443,80 +439,112 @@ def fetch_taifex_txo_gex_live(
         return None
 
 
+def _normalize_gex_snapshot(data: dict[str, Any]) -> dict[str, Any] | None:
+    """把 options_gex（億元、charm_txf_lots、date）與本模組（十億元、charm_txf_contracts、as_of_date）統一成十億元制。"""
+    out: dict[str, Any] = {
+        "as_of_date": str(data.get("as_of_date") or data.get("date") or "")[:10],
+        "spot": prov.finite(data.get("spot")),
+        "zero_gamma_level": prov.finite(data.get("zero_gamma_level")),
+        "spot_source": data.get("spot_source"),
+        "source": data.get("source"),
+    }
+    if data.get("net_gex_twd_bn") is not None:
+        out["net_gex_twd_bn"] = prov.finite(data.get("net_gex_twd_bn"))
+        out["charm_txf_contracts"] = prov.finite(data.get("charm_txf_contracts"))
+        out["schema"] = "openapi_v15"
+    elif data.get("net_gex_100m") is not None:
+        v = prov.finite(data.get("net_gex_100m"))
+        out["net_gex_twd_bn"] = v / 10.0 if v is not None else None  # 1 億 = 0.1 個十億
+        out["charm_txf_contracts"] = prov.finite(data.get("charm_txf_lots"))
+        out["schema"] = "options_gex"
+    else:
+        return None
+    return out if out["net_gex_twd_bn"] is not None else None
+
+
 def load_txo_gex_if_available(path: Path = GEX_SNAPSHOT_PATH) -> dict[str, Any] | None:
-    """嘗試讀取本機最新 TXO GEX 快照（兼容 txo_gex_latest.json 與 txo_gex_snapshot.json，並回報解析錯誤）。"""
-    candidates = [path]
-    if path.name == "txo_gex_latest.json":
-        candidates.append(path.with_name("txo_gex_snapshot.json"))
-    elif path.name == "txo_gex_snapshot.json":
-        candidates.append(path.with_name("txo_gex_latest.json"))
-    for cand in candidates:
+    """讀取同資料夾內最新的 TXO GEX 快照並統一單位；全部損毀時回報錯誤，沒有檔案時回 None。"""
+    names = [path.name, "txo_gex_latest.json", OPENAPI_GEX_FILENAME, "txo_gex_snapshot.json"]
+    best: dict[str, Any] | None = None
+    first_error: dict[str, Any] | None = None
+    for name in dict.fromkeys(names):
+        cand = path.with_name(name)
         if not cand.exists():
             continue
         try:
             data = json.loads(cand.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-            return {"_load_error": "invalid_json_type", "_path": str(cand)}
+            norm = _normalize_gex_snapshot(data) if isinstance(data, dict) else None
+            if norm is None:
+                raise ValueError("缺少 net_gex_twd_bn／net_gex_100m")
         except Exception as exc:
-            return {"_load_error": f"parse_failed: {exc}", "_path": str(cand)}
-    return None
+            first_error = first_error or {"_load_error": f"parse_failed: {exc}", "_path": str(cand)}
+            continue
+        # 日期較新者優先；同日以排在前面的為準
+        if best is None or norm["as_of_date"] > best["as_of_date"]:
+            best = norm
+    return best or first_error
 
 
 def score_dealer_microstructure(
     inputs: dict[str, Any] | None = None,
     txo_gex_path: Path = GEX_SNAPSHOT_PATH,
+    *,
+    today: dt.date | None = None,
 ) -> dict[str, Any]:
-    """整合 TXO GEX、VIX/Vanna 環境、槓桿 ETF 尾盤機械流、市場寬度與行事曆視窗，輸出微結構狀態。"""
-    cfg = json.loads(json.dumps(DEFAULT_MICROSTRUCTURE_INPUT))
-    if isinstance(inputs, dict):
-        cfg.update(inputs)
+    """整合 TXO GEX、VIX/Vanna 環境、槓桿 ETF 尾盤機械流、市場寬度與行事曆視窗，輸出微結構狀態。
 
-    # 若本機已有最新 TXO GEX 快照，自動覆寫實測欄位；損毀時明確標記 stale_warning
-    txo_live = load_txo_gex_if_available(txo_gex_path)
-    txo_source = "baseline"
+    沒有內建預設值：GEX、VIX、寬度、ETF 任何一項沒有實測輸入就是 None，不參與判定。
+    """
+    cfg = dict(inputs) if isinstance(inputs, dict) else {}
+    ref = today or dt.date.today()
+
+    net_gex = prov.finite(cfg.get("txo_net_gex_twd_bn"))
+    spot = prov.finite(cfg.get("txo_spot"))
+    zero_gamma = prov.finite(cfg.get("txo_zero_gamma_level"))
+    charm = prov.finite(cfg.get("txo_charm_txf_contracts"))
+    txo_source = "caller_input" if net_gex is not None else "none"
+    txo_date = str(cfg.get("as_of_date") or "")[:10] or None if net_gex is not None else None
     txo_load_error: str | None = None
-    txo_zero_gamma_crossed = True
-    if isinstance(txo_live, dict) and txo_live.get("_load_error"):
-        txo_load_error = str(txo_live["_load_error"])
-        txo_source = "baseline_fallback_corrupt_snapshot"
-    elif isinstance(txo_live, dict) and txo_live.get("net_gex_twd_bn") is not None:
-        cfg["txo_net_gex_twd_bn"] = float(txo_live["net_gex_twd_bn"])
-        if "zero_gamma_level" in txo_live:
-            cfg["txo_zero_gamma_level"] = float(txo_live["zero_gamma_level"]) if txo_live["zero_gamma_level"] is not None else None
-        if "zero_gamma_crossed" in txo_live:
-            txo_zero_gamma_crossed = bool(txo_live["zero_gamma_crossed"])
-        if txo_live.get("spot") is not None:
-            cfg["txo_spot"] = float(txo_live["spot"])
-        if txo_live.get("charm_txf_contracts") is not None:
-            cfg["txo_charm_txf_contracts"] = float(txo_live["charm_txf_contracts"])
-        txo_source = "live_options_gex"
-
-    net_gex = float(cfg.get("txo_net_gex_twd_bn", 0.0))
-    spot = float(cfg.get("txo_spot", 23000.0))
-    raw_zg = cfg.get("txo_zero_gamma_level", 22850.0)
-    try:
-        _zg_f = float(raw_zg) if raw_zg is not None else None
-        zero_gamma = _zg_f if (_zg_f is not None and math.isfinite(_zg_f) and _zg_f > 0) else None
-    except Exception:
+    if net_gex is None:
+        snap = load_txo_gex_if_available(txo_gex_path)
+        if isinstance(snap, dict) and snap.get("_load_error"):
+            txo_load_error = str(snap["_load_error"])
+            txo_source = "corrupt_snapshot"
+        elif isinstance(snap, dict):
+            txo_date = snap["as_of_date"] or None
+            state = prov.block_state({"date": txo_date, "status": prov.LIVE}, max_age_days=GEX_MAX_AGE_DAYS, today=ref)
+            if state != "ok":
+                txo_source = f"unusable_snapshot_{state}"
+            elif snap.get("spot_source") == "oi_weighted_strike_proxy" or snap.get("spot") is None:
+                txo_source = "unusable_snapshot_no_spot"
+            else:
+                net_gex, spot, zero_gamma, charm = (snap[k] for k in ("net_gex_twd_bn", "spot", "zero_gamma_level", "charm_txf_contracts"))
+                txo_source = "live_options_gex"
+    if zero_gamma is not None and zero_gamma <= 0:
         zero_gamma = None
-    vix = float(cfg.get("vix_level", 17.8))
-    vix_2d = float(cfg.get("vix_2d_change", 0.0))
 
-    b = cfg.get("breadth") or DEFAULT_MICROSTRUCTURE_INPUT["breadth"]
-    breadth = compute_breadth_divergence(
-        float(b.get("index_return_pct", 0.0)),
-        float(b.get("median_stock_return_pct", 0.0)),
-        float(b.get("pct_above_50ma", 50.0)),
-        float(b.get("advance_ratio_pct", 50.0)),
-    )
-    lev_etf = compute_leveraged_etf_rebalance(cfg.get("leveraged_etfs") or [])
-    window = detect_mechanical_window(cfg.get("as_of_date"))
+    vix = prov.finite(cfg.get("vix_level"))
+    vix_2d = prov.finite(cfg.get("vix_2d_change"))
 
-    neg_gamma = (net_gex < 0.0) or (zero_gamma is not None and spot < zero_gamma) or (vix >= 20.0)
-    vanna_tailwind = (vix_2d <= -2.0)
+    breadth: dict[str, Any] | None = None
+    b = cfg.get("breadth")
+    if isinstance(b, dict):
+        b_date = prov.parse_obs_date(b.get("as_of_date"))
+        fresh = b_date is None or 0 <= (ref - b_date).days <= BREADTH_MAX_AGE_DAYS
+        core = [prov.finite(b.get(k)) for k in ("index_return_pct", "median_stock_return_pct", "advance_ratio_pct")]
+        if fresh and None not in core:
+            breadth = compute_breadth_divergence(core[0], core[1], prov.finite(b.get("pct_above_50ma")), core[2])
+    lev_etf = compute_leveraged_etf_rebalance(cfg.get("leveraged_etfs") or []) if cfg.get("leveraged_etfs") else None
+    window = detect_mechanical_window(cfg.get("as_of_date") or ref)
 
-    if neg_gamma and (breadth["state"] in ("SEVERE_BREADTH_DIVERGENCE", "NARROW_TOP_HEAVY") or window["mechanical_window_active"]):
+    # 負 Gamma 只由 GEX 判定。VIX 高不等於造市商負 Gamma，沒有 GEX 時就是「不知道」。
+    neg_gamma: bool | None = None
+    if net_gex is not None:
+        neg_gamma = net_gex < 0.0 or (zero_gamma is not None and spot is not None and spot < zero_gamma)
+    vanna_tailwind = (vix_2d <= -2.0) if vix_2d is not None else None
+    breadth_state = breadth["state"] if breadth else None
+
+    if neg_gamma and (breadth_state in ("SEVERE_BREADTH_DIVERGENCE", "NARROW_TOP_HEAVY") or window["mechanical_window_active"]):
         regime = "MECHANICAL_SQUEEZE_TRAP"
         regime_zh = "負Gamma疊加機械流放大期（高波動陷阱警戒）"
         delta = -0.22
@@ -524,7 +552,11 @@ def score_dealer_microstructure(
         regime = "NEGATIVE_GAMMA_AMPLIFIER"
         regime_zh = "負Gamma波動放大環境（造市商順勢避險）"
         delta = -0.14
-    elif not neg_gamma and breadth["state"] == "HEALTHY_BROAD_PARTICIPATION":
+    elif neg_gamma is None:
+        regime = "INSUFFICIENT_DATA"
+        regime_zh = "沒有可用的 GEX 實測值，無法判定"
+        delta = 0.0
+    elif breadth_state == "HEALTHY_BROAD_PARTICIPATION":
         regime = "POSITIVE_GAMMA_DAMPENING"
         regime_zh = "正Gamma波動收斂且市場寬度健康"
         delta = 0.08
@@ -533,27 +565,31 @@ def score_dealer_microstructure(
         regime_zh = "微結構中性平衡"
         delta = 0.0
 
+    def _rnd(v: float | None, nd: int = 2) -> float | None:
+        return round(v, nd) if v is not None else None
+
     return {
         "schema_version": "u6_dealer_microstructure_v15",
         "as_of_date": window["as_of_date"],
         "txo_gex_source": txo_source,
+        "txo_gex_date": txo_date,
         "txo_load_error": txo_load_error,
-        "stale_warning": txo_source != "live_options_gex",
+        "stale_warning": net_gex is None,
+        "data_available": net_gex is not None,
         "microstructure_regime": regime,
         "microstructure_regime_zh": regime_zh,
         "negative_gamma_active": neg_gamma,
         "vanna_tailwind_active": vanna_tailwind,
         "txo_gex": {
-            "net_gex_twd_bn": round(net_gex, 2),
-            "spot": round(spot, 2),
-            "zero_gamma_level": round(zero_gamma, 2) if zero_gamma is not None else None,
-            "zero_gamma_crossed": txo_zero_gamma_crossed,
-            "distance_to_zero_gamma_pct": round((spot - zero_gamma) / spot * 100.0, 2) if (zero_gamma is not None and spot > 0) else None,
-            "charm_txf_contracts": round(float(cfg.get("txo_charm_txf_contracts", 0.0)), 1),
+            "net_gex_twd_bn": _rnd(net_gex),
+            "spot": _rnd(spot),
+            "zero_gamma_level": _rnd(zero_gamma),
+            "distance_to_zero_gamma_pct": round((spot - zero_gamma) / spot * 100.0, 2) if (zero_gamma is not None and spot) else None,
+            "charm_txf_contracts": _rnd(charm, 1),
         },
         "vix_context": {
-            "vix_level": round(vix, 2),
-            "vix_2d_change": round(vix_2d, 2),
+            "vix_level": _rnd(vix),
+            "vix_2d_change": _rnd(vix_2d),
         },
         "breadth_divergence": breadth,
         "leveraged_etf_flows": lev_etf,
@@ -592,7 +628,6 @@ def compute_tw_market_breadth_from_store(store: Any) -> dict[str, Any] | None:
         if len(dates) < 2:
             return None
         d_latest, d_prev = dates[0], dates[1]
-        d_50_cutoff = dates[min(49, len(dates) - 1)]
 
         # 計算個股最新日報酬與上漲比例
         rows_latest = dict(
@@ -613,32 +648,29 @@ def compute_tw_market_breadth_from_store(store: Any) -> dict[str, Any] | None:
         if len(rets) < 5:
             return None
         rets.sort()
-        median_ret = rets[len(rets) // 2]
+        median_ret = statistics.median(rets)
         adv_ratio = (adv / len(rets)) * 100.0
 
-        # 計算站上 50MA（或可用區間均線）比例
-        ma_rows = cur.execute(
-            f"SELECT code, AVG(close) FROM {src_tbl} WHERE date >= ? AND date <= ? AND close > 0 GROUP BY code",
-            (d_50_cutoff, d_latest),
-        ).fetchall()
-        above_ma = 0
-        total_ma = 0
-        for code, ma_v in ma_rows:
-            c_now = rows_latest.get(code)
-            if c_now is not None and ma_v and ma_v > 0:
-                total_ma += 1
-                if c_now >= ma_v:
-                    above_ma += 1
-        pct_above_50ma = (above_ma / total_ma * 100.0) if total_ma > 0 else 50.0
+        # 站上 50MA 比例：全市場不足 50 個交易日就不算；個股至少要有 40 個收盤價
+        pct_above_50ma: float | None = None
+        if len(dates) >= MA_WINDOW:
+            ma_rows = cur.execute(
+                f"SELECT code, AVG(close), COUNT(*) FROM {src_tbl} WHERE date >= ? AND date <= ? AND close > 0 GROUP BY code",
+                (dates[MA_WINDOW - 1], d_latest),
+            ).fetchall()
+            above_ma = total_ma = 0
+            for code, ma_v, n_obs in ma_rows:
+                c_now = rows_latest.get(code)
+                if c_now is not None and ma_v and ma_v > 0 and n_obs >= 40:
+                    total_ma += 1
+                    above_ma += 1 if c_now >= ma_v else 0
+            pct_above_50ma = (above_ma / total_ma * 100.0) if total_ma > 0 else None
 
-        # 取得加權指數當日報酬（缺席時以個股平均代替）
-        idx_rows = cur.execute(
-            "SELECT close FROM taiex WHERE close > 0 ORDER BY date DESC LIMIT 2"
-        ).fetchall()
-        if len(idx_rows) >= 2 and idx_rows[1][0] > 0:
-            idx_ret = (idx_rows[0][0] - idx_rows[1][0]) / idx_rows[1][0] * 100.0
-        else:
-            idx_ret = sum(rets) / len(rets)
+        # 加權指數報酬必須與個股同一天、同一個前一交易日；對不上就不算背離（不得以個股平均冒充指數）
+        idx = dict(cur.execute("SELECT date, close FROM taiex WHERE date IN (?, ?) AND close > 0", (d_latest, d_prev)).fetchall())
+        if not idx.get(d_latest) or not idx.get(d_prev):
+            return None
+        idx_ret = (idx[d_latest] - idx[d_prev]) / idx[d_prev] * 100.0
 
         return {
             "source": "live_market_db",
@@ -646,7 +678,7 @@ def compute_tw_market_breadth_from_store(store: Any) -> dict[str, Any] | None:
             "sample_stocks": len(rets),
             "index_return_pct": round(idx_ret, 2),
             "median_stock_return_pct": round(median_ret, 2),
-            "pct_above_50ma": round(pct_above_50ma, 1),
+            "pct_above_50ma": round(pct_above_50ma, 1) if pct_above_50ma is not None else None,
             "advance_ratio_pct": round(adv_ratio, 1),
         }
     except Exception:

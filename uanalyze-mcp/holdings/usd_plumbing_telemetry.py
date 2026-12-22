@@ -24,6 +24,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import snapshot_provenance as prov
+
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 USD_PLUMBING_FILE = PRIVATE_DATA_DIR / "usd_plumbing_v15_snapshot.json"
 
@@ -33,12 +35,22 @@ USER_AGENT = "UAnalyze/6.0 (+local-research)"
 NYFED_SOFR_URL = "https://markets.newyorkfed.org/api/rates/secured/sofr/last/30.json"
 NYFED_TGCR_URL = "https://markets.newyorkfed.org/api/rates/secured/tgcr/last/30.json"
 NYFED_REPO_SRF_URL = "https://markets.newyorkfed.org/api/rp/repo/all/results/last/10.json"
-NYFED_CB_SWAPS_URL = "https://markets.newyorkfed.org/api/cbls/all/results/last/10.json"
+# 原網址 /api/cbls/... 實測回 HTTP 400；現行端點為 /api/fxs/usdollar/last/N.json（2026-12-22 實測可用）
+NYFED_CB_SWAPS_URL = "https://markets.newyorkfed.org/api/fxs/usdollar/last/60.json"
 FRED_CSV_TMPL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
 
+# 各區塊可接受的最大資料年齡（天）。日頻留連假緩衝；WALCL／貼現窗口為週頻。
+MAX_AGE_DAYS: dict[str, int] = {"net_liquidity": 16, "repo_plumbing": 10, "credit_collateral": 10}
+NET_LIQ_FIELDS = ("walcl_usd_bn", "tga_usd_bn", "rrp_usd_bn", "net_liquidity_usd_bn", "change_6w_pct", "credit_impulse_2nd_deriv_pct")
+REPO_FIELDS = ("sofr_pct", "iorb_pct", "tgcr_pct", "sofr99_pct", "sofr_iorb_bps", "sofr_tail_bps", "sofr_tgcr_bps",
+               "srf_takeup_usd_bn", "cb_swap_usd_bn", "discount_window_usd_bn")
+# MOVE 指數沒有免金鑰官方來源，不列入預期欄位；只有呼叫端明確提供時才計分。
+CREDIT_FIELDS = ("cp_tbill_spread_bps", "hy_oas_bps", "hy_oas_20d_chg_bps", "ig_oas_bps")
+
+# 程式內建範例值：只供從未同步時顯示結構，status=baseline 一律不計分。
 DEFAULT_USD_PLUMBING: dict[str, Any] = {
     "as_of_date": "2026-12-18",
-    "source": "verified_baseline_v15",
+    "source": "v15_baseline_only",
     "net_liquidity": {
         "date": "2026-12-16",
         "walcl_usd_bn": 6890.0,
@@ -99,7 +111,7 @@ def parse_nyfed_rates_json(raw_bytes: bytes, expected_type: str = "SOFR") -> dic
     if not raw_bytes:
         return {"ok": False, "error": "NY Fed 回傳空內容"}
     try:
-        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        payload = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
     except ValueError as e:
         return {"ok": False, "error": f"NY Fed JSON 解析失敗：{e}"}
 
@@ -144,7 +156,7 @@ def parse_nyfed_repo_ops_json(raw_bytes: bytes) -> dict[str, Any]:
     if not raw_bytes:
         return {"ok": False, "error": "NY Fed Repo JSON 為空"}
     try:
-        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        payload = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
     except ValueError as e:
         return {"ok": False, "error": f"NY Fed Repo JSON 解析失敗：{e}"}
 
@@ -183,36 +195,40 @@ def parse_nyfed_cb_swaps_json(raw_bytes: bytes) -> dict[str, Any]:
     if not raw_bytes:
         return {"ok": False, "error": "NY Fed CB Swaps JSON 為空"}
     try:
-        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        payload = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
     except ValueError as e:
         return {"ok": False, "error": f"NY Fed CB Swaps JSON 解析失敗：{e}"}
 
-    cbls_blk = payload.get("cbls") if isinstance(payload, dict) else None
-    ops = cbls_blk.get("operations") if isinstance(cbls_blk, dict) else None
+    blk = None
+    if isinstance(payload, dict):
+        blk = payload.get("fxSwaps") if isinstance(payload.get("fxSwaps"), dict) else payload.get("cbls")
+    ops = blk.get("operations") if isinstance(blk, dict) else None
     if not isinstance(ops, list) or not ops:
         return {"ok": False, "error": "NY Fed CB Swaps operations 為空"}
 
-    by_date: dict[str, float] = {}
+    rows: list[tuple[str, str, str, float]] = []
     for op in ops:
         if not isinstance(op, dict):
             continue
-        d = str(op.get("operationDate") or op.get("settlementDate") or "")[:10]
-        raw_amt = op.get("amount") if op.get("amount") is not None else op.get("usdAmount")
-        amt_raw = _to_float(raw_amt)
-        if not d or amt_raw is None:
+        trade_d = str(op.get("tradeDate") or op.get("operationDate") or op.get("settlementDate") or "")[:10]
+        amt_raw = _to_float(op.get("amount") if op.get("amount") is not None else op.get("usdAmount"))
+        if not trade_d or amt_raw is None:
             continue
-        # NY Fed CBLS API amount 單位固定為百萬美元，統一換算為十億美元
-        amt_bn = amt_raw / 1e3
-        by_date[d] = by_date.get(d, 0.0) + max(0.0, amt_bn)
-
-    if not by_date:
+        # NY Fed API amount 單位為百萬美元，統一換算為十億美元
+        rows.append((trade_d, str(op.get("settlementDate") or trade_d)[:10], str(op.get("maturityDate") or "")[:10], max(0.0, amt_raw / 1e3)))
+    if not rows:
         return {"ok": False, "error": "NY Fed CB Swaps 無有效數值"}
 
-    latest_d = max(by_date.keys())
+    latest_d = max(r[0] for r in rows)
+    if any(r[2] for r in rows):
+        # 有到期日就算「餘額」：最新交易日當下尚未到期者全部加總，不是只看單日新承作量
+        total = sum(amt for trade_d, _settle, mat, amt in rows if trade_d <= latest_d and (not mat or mat > latest_d))
+    else:
+        total = sum(amt for trade_d, _settle, _mat, amt in rows if trade_d == latest_d)
     return {
         "ok": True,
         "date": latest_d,
-        "cb_swap_usd_bn": round(by_date[latest_d], 4),
+        "cb_swap_usd_bn": round(total, 4),
         "status": "live",
     }
 
@@ -276,31 +292,40 @@ def compute_net_liquidity_metrics(
     """整合 FRED WALCL（百萬美元）、WTREGEN（百萬美元）、RRPONTSYD（十億美元）計算淨流動性與 6 週動量。"""
     if not walcl_pts:
         return {"ok": False, "error": "WALCL 數列為空"}
+    # 淨流動性 = WALCL - TGA - RRP，三項缺一就不能算（不得以固定值代替缺漏項）
+    missing = [n for n, p in (("WTREGEN", tga_pts), ("RRPONTSYD", rrp_pts)) if not p]
+    if missing:
+        return {"ok": False, "error": f"缺少 {'、'.join(missing)}，無法計算淨流動性"}
 
-    # FRED WALCL 與 WTREGEN 單位固定為百萬美元，統一換算為十億美元（USD Bn）
-    def _to_bn_millions(val: float) -> float:
-        return val / 1000.0
+    # FRED WALCL 與 WTREGEN 單位固定為百萬美元，統一換算為十億美元（USD Bn）；RRPONTSYD 已是十億美元
+    def _net_at(ref_iso: str) -> tuple[float, float, float] | None:
+        w = prov.value_on_or_before(walcl_pts, ref_iso)
+        t = prov.value_on_or_before(tga_pts, ref_iso)
+        r = prov.value_on_or_before(rrp_pts, ref_iso)
+        if w is None or t is None or r is None:
+            return None
+        return w[1] / 1000.0, t[1] / 1000.0, r[1]
 
-    walcl_latest_d, walcl_raw = walcl_pts[-1]
-    walcl_bn = _to_bn_millions(walcl_raw)
-    tga_bn = _to_bn_millions(tga_pts[-1][1]) if tga_pts else 745.0
-    # RRPONTSYD 在 FRED 單位為十億美元
-    rrp_bn = rrp_pts[-1][1] if rrp_pts else 165.0
+    walcl_latest_d = walcl_pts[-1][0]
+    now = _net_at(walcl_latest_d)
+    if now is None:
+        return {"ok": False, "error": f"TGA／RRP 沒有 {walcl_latest_d} 前 10 天內的觀測值，日期對不上"}
+    walcl_bn, tga_bn, rrp_bn = now
     net_now = walcl_bn - tga_bn - rrp_bn
 
-    # 計算 6 週（約 6 筆週頻 WALCL）動量
-    idx_6w = max(0, len(walcl_pts) - 7)
-    walcl_6w = _to_bn_millions(walcl_pts[idx_6w][1])
-    tga_6w = _to_bn_millions(tga_pts[max(0, len(tga_pts) - 7)][1]) if tga_pts else tga_bn
-    rrp_6w = rrp_pts[max(0, len(rrp_pts) - 31)][1] if rrp_pts else rrp_bn
-    net_6w = walcl_6w - tga_6w - rrp_6w
+    # 6 週動量：三項都取 42 天前同一基準日的值（依日期對齊，不依列數）
+    ref_day = prov.parse_obs_date(walcl_latest_d)
+    prev = _net_at((ref_day - dt.timedelta(days=42)).isoformat()) if ref_day else None
+    chg_6w_bn: float | None = None
+    chg_6w_pct: float | None = None
+    if prev is not None:
+        net_6w = prev[0] - prev[1] - prev[2]
+        chg_6w_bn = round(net_now - net_6w, 2)
+        chg_6w_pct = round(chg_6w_bn / abs(net_6w) * 100.0, 3) if abs(net_6w) > 1e-6 else None
 
-    chg_6w_bn = net_now - net_6w
-    chg_6w_pct = (chg_6w_bn / abs(net_6w) * 100.0) if abs(net_6w) > 1e-6 else 0.0
-
-    # 計算二階信用脈衝（以 WALCL 週頻序列近似 12 週加速度）
-    walcl_series = [_to_bn_millions(v) for _, v in walcl_pts]
-    impulse = compute_credit_impulse_second_derivative(walcl_series, window=6)
+    # 二階信用脈衝（以 WALCL 週頻序列近似；需要 2 × 6 週＋當週，共 13 筆）
+    walcl_series = [v / 1000.0 for _, v in walcl_pts]
+    impulse = compute_credit_impulse_second_derivative(walcl_series, window=6) if len(walcl_series) >= 13 else None
 
     return {
         "ok": True,
@@ -309,38 +334,53 @@ def compute_net_liquidity_metrics(
         "tga_usd_bn": round(tga_bn, 2),
         "rrp_usd_bn": round(rrp_bn, 2),
         "net_liquidity_usd_bn": round(net_now, 2),
-        "change_6w_usd_bn": round(chg_6w_bn, 2),
-        "change_6w_pct": round(chg_6w_pct, 3),
+        "change_6w_usd_bn": chg_6w_bn,
+        "change_6w_pct": chg_6w_pct,
         "credit_impulse_2nd_deriv_pct": impulse,
         "status": "live",
     }
 
 
-def score_usd_plumbing(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
-    """依機構四層壓力門檻評估美元分層清算與全球流動性狀態，輸出可歸因風險分數（0–100）。"""
-    snap = snapshot if isinstance(snapshot, dict) else DEFAULT_USD_PLUMBING
-    net_liq = snap.get("net_liquidity") or DEFAULT_USD_PLUMBING["net_liquidity"]
-    repo = snap.get("repo_plumbing") or DEFAULT_USD_PLUMBING["repo_plumbing"]
-    cred = snap.get("credit_collateral") or DEFAULT_USD_PLUMBING["credit_collateral"]
+def _rnd(val: float | None, nd: int = 2) -> float | None:
+    return None if val is None else round(val, nd)
 
-    sofr_iorb = _to_float(repo.get("sofr_iorb_bps")) or 0.0
-    sofr_tail = _to_float(repo.get("sofr_tail_bps")) or 0.0
-    sofr_tgcr = _to_float(repo.get("sofr_tgcr_bps")) or 0.0
-    srf_bn = _to_float(repo.get("srf_takeup_usd_bn")) or 0.0
-    dw_bn = _to_float(repo.get("discount_window_usd_bn")) or 0.0
-    cb_swap_bn = _to_float(repo.get("cb_swap_usd_bn")) or 0.0
 
-    cp_spread = _to_float(cred.get("cp_tbill_spread_bps")) or 0.0
-    _hy_oas = _to_float(cred.get("hy_oas_bps"))
-    hy_oas = _hy_oas if _hy_oas is not None else 355.0
-    _hy_20d = _to_float(cred.get("hy_oas_20d_chg_bps"))
-    hy_20d = _hy_20d if _hy_20d is not None else 0.0
-    _move = _to_float(cred.get("move_index"))
-    move = _move if _move is not None else 94.5
-    coll_mult = compute_collateral_quality_multiplier(move)
+def score_usd_plumbing(snapshot: dict[str, Any] | None = None, *, today: dt.date | None = None) -> dict[str, Any]:
+    """依機構四層壓力門檻評估美元分層清算與全球流動性狀態，輸出可歸因風險分數（0–100）。
 
-    chg_6w_pct = _to_float(net_liq.get("change_6w_pct")) or 0.0
-    impulse = _to_float(net_liq.get("credit_impulse_2nd_deriv_pct")) or 0.0
+    只有實際抓到且未過期的欄位計分。缺資料時最多判為 INSUFFICIENT_DATA，不會判為 NORMAL、也不給加分。
+    """
+    snap = snapshot if isinstance(snapshot, dict) else load_usd_plumbing_snapshot()
+
+    def _get(blk: str, name: str) -> float | None:
+        return prov.field_value(snap.get(blk), name, max_age_days=MAX_AGE_DAYS[blk], today=today)
+
+    _sofr_iorb = _get("repo_plumbing", "sofr_iorb_bps")
+    _sofr_tail = _get("repo_plumbing", "sofr_tail_bps")
+    _sofr_tgcr = _get("repo_plumbing", "sofr_tgcr_bps")
+    _srf = _get("repo_plumbing", "srf_takeup_usd_bn")
+    _dw = _get("repo_plumbing", "discount_window_usd_bn")
+    _cbs = _get("repo_plumbing", "cb_swap_usd_bn")
+    _cp = _get("credit_collateral", "cp_tbill_spread_bps")
+    _hy_oas = _get("credit_collateral", "hy_oas_bps")
+    _hy_20d = _get("credit_collateral", "hy_oas_20d_chg_bps")
+    _move = _get("credit_collateral", "move_index")
+    _chg = _get("net_liquidity", "change_6w_pct")
+    _imp = _get("net_liquidity", "credit_impulse_2nd_deriv_pct")
+
+    layer_available = {
+        "L1_REPO": _sofr_iorb is not None,
+        "L2_COLLATERAL_CP": _cp is not None or _move is not None,
+        "L3_CREDIT_SPREAD": _hy_oas is not None,
+        "L4_NET_LIQUIDITY": _chg is not None,
+    }
+
+    # 門檻全部是「越壞越高」，缺值以 0 代入只會少計壓力；是否足以判 NORMAL 由下方覆蓋率決定。
+    sofr_iorb, sofr_tail, sofr_tgcr = _sofr_iorb or 0.0, _sofr_tail or 0.0, _sofr_tgcr or 0.0
+    srf_bn, dw_bn, cb_swap_bn = _srf or 0.0, _dw or 0.0, _cbs or 0.0
+    cp_spread, hy_oas, hy_20d, move = _cp or 0.0, _hy_oas or 0.0, _hy_20d or 0.0, _move or 0.0
+    chg_6w_pct, impulse = _chg or 0.0, _imp or 0.0
+    coll_mult = compute_collateral_quality_multiplier(_move) if _move is not None else None
 
     stress_pts = 0.0
     breached_layers: list[str] = []
@@ -369,10 +409,10 @@ def score_usd_plumbing(snapshot: dict[str, Any] | None = None) -> dict[str, Any]
         "layer": "L1_美元回購與央行清算管道",
         "stress_contribution": round(l1_pts, 1),
         "metrics": {
-            "sofr_iorb_bps": round(sofr_iorb, 2),
-            "sofr_tail_bps": round(sofr_tail, 2),
-            "srf_takeup_usd_bn": round(srf_bn, 3),
-            "discount_window_usd_bn": round(dw_bn, 2),
+            "sofr_iorb_bps": _rnd(_sofr_iorb),
+            "sofr_tail_bps": _rnd(_sofr_tail),
+            "srf_takeup_usd_bn": _rnd(_srf, 3),
+            "discount_window_usd_bn": _rnd(_dw),
         },
     })
     stress_pts += l1_pts
@@ -394,9 +434,9 @@ def score_usd_plumbing(snapshot: dict[str, Any] | None = None) -> dict[str, Any]
         "layer": "L2_美債抵押品品質與短期商票融資",
         "stress_contribution": round(l2_pts, 1),
         "metrics": {
-            "move_index": round(move, 2),
+            "move_index": _rnd(_move),
             "collateral_multiplier": coll_mult,
-            "cp_tbill_spread_bps": round(cp_spread, 2),
+            "cp_tbill_spread_bps": _rnd(_cp),
         },
     })
     stress_pts += l2_pts
@@ -416,8 +456,8 @@ def score_usd_plumbing(snapshot: dict[str, Any] | None = None) -> dict[str, Any]
         "layer": "L3_企業信用利差與風險溢價",
         "stress_contribution": round(l3_pts, 1),
         "metrics": {
-            "hy_oas_bps": round(hy_oas, 1),
-            "hy_oas_20d_chg_bps": round(hy_20d, 1),
+            "hy_oas_bps": _rnd(_hy_oas, 1),
+            "hy_oas_20d_chg_bps": _rnd(_hy_20d, 1),
         },
     })
     stress_pts += l3_pts
@@ -439,9 +479,9 @@ def score_usd_plumbing(snapshot: dict[str, Any] | None = None) -> dict[str, Any]
         "layer": "L4_淨流動性6週動量與信用脈衝二階導數",
         "stress_contribution": round(l4_pts, 1),
         "metrics": {
-            "net_liquidity_usd_bn": net_liq.get("net_liquidity_usd_bn"),
-            "change_6w_pct": round(chg_6w_pct, 3),
-            "credit_impulse_2nd_deriv_pct": round(impulse, 3),
+            "net_liquidity_usd_bn": _get("net_liquidity", "net_liquidity_usd_bn"),
+            "change_6w_pct": _rnd(_chg, 3),
+            "credit_impulse_2nd_deriv_pct": _rnd(_imp, 3),
         },
     })
     stress_pts += l4_pts
@@ -456,9 +496,12 @@ def score_usd_plumbing(snapshot: dict[str, Any] | None = None) -> dict[str, Any]
     elif stress_score >= 18.0 or len(breached_layers) == 1:
         regime = "TIGHTENING"
         regime_zh = "邊際流動性趨緊"
-    else:
+    elif sum(layer_available.values()) >= 3 and layer_available["L1_REPO"]:
         regime = "NORMAL"
         regime_zh = "美元清算管道充裕平穩"
+    else:
+        regime = "INSUFFICIENT_DATA"
+        regime_zh = "可用資料不足，無法判定"
 
     # 換算為可供 Pillar 9 整合之 log-odds 增量（[-0.55, +0.25]）
     if regime == "SYSTEMIC_DRY_UP":
@@ -467,15 +510,20 @@ def score_usd_plumbing(snapshot: dict[str, Any] | None = None) -> dict[str, Any]
         delta = -0.32
     elif regime == "TIGHTENING":
         delta = -0.12
+    elif regime == "INSUFFICIENT_DATA":
+        delta = 0.0
     else:
-        delta = 0.12 if (chg_6w_pct >= 1.0 and impulse >= 0.0) else 0.04
+        delta = 0.12 if (_chg is not None and _imp is not None and _chg >= 1.0 and _imp >= 0.0) else 0.04
 
     return {
         "schema_version": "u6_usd_plumbing_v15",
-        "as_of_date": snap.get("as_of_date", DEFAULT_USD_PLUMBING["as_of_date"]),
+        "as_of_date": snap.get("as_of_date"),
+        "source": snap.get("source"),
         "plumbing_regime": regime,
         "plumbing_regime_zh": regime_zh,
-        "stress_score_0_100": stress_score,
+        "data_available": regime != "INSUFFICIENT_DATA",
+        "layer_available": layer_available,
+        "stress_score_0_100": None if regime == "INSUFFICIENT_DATA" else stress_score,
         "breached_layers": breached_layers,
         "collateral_multiplier": coll_mult,
         "log_odds_delta": round(delta, 4),
@@ -515,69 +563,62 @@ def sync_usd_plumbing_telemetry(
     timeout: float = 8.0,
     fetcher: Any = None,
 ) -> dict[str, Any]:
-    """逐一故障隔離同步 NY Fed 與 FRED 美元管道指標，離線時自動保留驗證基準。"""
+    """逐一故障隔離同步 NY Fed 與 FRED 美元管道指標，抓不到的欄位沿用上次實測值並標 cached，從未抓到則不計分。"""
     fetch = fetcher or _fetch_bytes
     snap = load_usd_plumbing_snapshot(out_path) if (out_path and out_path.exists()) else json.loads(json.dumps(DEFAULT_USD_PLUMBING))
     errors: dict[str, str] = {}
-    live_count = 0
+    live_sources: list[str] = []
+    repo = prov.begin_fields(snap.get("repo_plumbing"))
+    cred = prov.begin_fields(snap.get("credit_collateral"))
+    netl = prov.begin_fields(snap.get("net_liquidity"))
 
-    # 1. NY Fed SOFR + TGCR + SRF + CB Swaps
-    sofr_res: dict[str, Any] = {}
-    tgcr_res: dict[str, Any] = {}
-    try:
-        sofr_res = parse_nyfed_rates_json(fetch(NYFED_SOFR_URL, timeout=timeout), "SOFR")
-        if sofr_res.get("ok"):
-            snap["repo_plumbing"]["date"] = sofr_res["date"]
-            snap["repo_plumbing"]["sofr_pct"] = sofr_res["rate_pct"]
-            if sofr_res.get("p99_pct") is not None:
-                snap["repo_plumbing"]["sofr99_pct"] = sofr_res["p99_pct"]
-            snap["repo_plumbing"]["status"] = "live"
-            live_count += 1
-        else:
-            errors["nyfed_sofr"] = str(sofr_res.get("error"))
-    except Exception as e:
-        errors["nyfed_sofr"] = str(e)
+    # 1. NY Fed SOFR + TGCR + SRF + CB Swaps（每個欄位各自記觀測日）
+    def _nyfed(name: str, url: str, parser: Any) -> dict[str, Any]:
+        try:
+            res = parser(fetch(url, timeout=timeout))
+        except Exception as e:
+            errors[name] = str(e)
+            return {}
+        if not res.get("ok"):
+            errors[name] = str(res.get("error"))
+            return {}
+        live_sources.append(name)
+        return res
 
-    try:
-        tgcr_res = parse_nyfed_rates_json(fetch(NYFED_TGCR_URL, timeout=timeout), "TGCR")
-        if tgcr_res.get("ok"):
-            snap["repo_plumbing"]["tgcr_pct"] = tgcr_res["rate_pct"]
-            live_count += 1
-        else:
-            errors["nyfed_tgcr"] = str(tgcr_res.get("error"))
-    except Exception as e:
-        errors["nyfed_tgcr"] = str(e)
-
-    try:
-        srf_res = parse_nyfed_repo_ops_json(fetch(NYFED_REPO_SRF_URL, timeout=timeout))
-        if srf_res.get("ok"):
-            snap["repo_plumbing"]["srf_takeup_usd_bn"] = srf_res["srf_takeup_usd_bn"]
-            live_count += 1
-        else:
-            errors["nyfed_srf"] = str(srf_res.get("error"))
-    except Exception as e:
-        errors["nyfed_srf"] = str(e)
-
-    try:
-        cb_res = parse_nyfed_cb_swaps_json(fetch(NYFED_CB_SWAPS_URL, timeout=timeout))
-        if cb_res.get("ok"):
-            snap["repo_plumbing"]["cb_swap_usd_bn"] = cb_res["cb_swap_usd_bn"]
-            live_count += 1
-        else:
-            errors["nyfed_cb_swaps"] = str(cb_res.get("error"))
-    except Exception as e:
-        errors["nyfed_cb_swaps"] = str(e)
+    sofr = _nyfed("nyfed_sofr", NYFED_SOFR_URL, lambda b: parse_nyfed_rates_json(b, "SOFR"))
+    tgcr = _nyfed("nyfed_tgcr", NYFED_TGCR_URL, lambda b: parse_nyfed_rates_json(b, "TGCR"))
+    srf = _nyfed("nyfed_srf", NYFED_REPO_SRF_URL, parse_nyfed_repo_ops_json)
+    cbs = _nyfed("nyfed_cb_swaps", NYFED_CB_SWAPS_URL, parse_nyfed_cb_swaps_json)
+    if sofr:
+        # 換了新的 SOFR，舊利差就對不上，先清掉再依同日資料重算
+        for k in ("sofr_iorb_bps", "sofr_tail_bps", "sofr_tgcr_bps", "sofr99_pct"):
+            prov.clear_field(repo, k)
+        prov.set_field(repo, "sofr_pct", sofr["rate_pct"], sofr["date"])
+        if sofr.get("p99_pct") is not None:
+            prov.set_field(repo, "sofr99_pct", sofr["p99_pct"], sofr["date"])
+            prov.set_field(repo, "sofr_tail_bps", round((sofr["p99_pct"] - sofr["rate_pct"]) * 100.0, 2), sofr["date"])
+    if tgcr:
+        prov.set_field(repo, "tgcr_pct", tgcr["rate_pct"], tgcr["date"])
+        if sofr and sofr["date"] == tgcr["date"]:
+            prov.set_field(repo, "sofr_tgcr_bps", round((sofr["rate_pct"] - tgcr["rate_pct"]) * 100.0, 2), sofr["date"])
+    if srf:
+        prov.set_field(repo, "srf_takeup_usd_bn", srf["srf_takeup_usd_bn"], srf["date"])
+    if cbs:
+        prov.set_field(repo, "cb_swap_usd_bn", cbs["cb_swap_usd_bn"], cbs["date"])
 
     # 2. FRED 關鍵序列（WALCL, WTREGEN, RRPONTSYD, IORB, WLCFLPCL, DCPF3M, DTB3, BAMLH0A0HYM2, BAMLC0A0CM）
     fred_series: dict[str, list[tuple[str, float]]] = {}
     for sid in ("WALCL", "WTREGEN", "RRPONTSYD", "IORB", "WLCFLPCL", "DCPF3M", "DTB3", "BAMLH0A0HYM2", "BAMLC0A0CM"):
         try:
             pts = parse_fred_csv_series(fetch(FRED_CSV_TMPL.format(series_id=sid), timeout=timeout))
-            if pts:
-                fred_series[sid] = pts
-                live_count += 1
         except Exception as e:
             errors[f"fred_{sid}"] = str(e)
+            continue
+        if pts:
+            fred_series[sid] = pts
+            live_sources.append(f"fred_{sid}")
+        else:
+            errors[f"fred_{sid}"] = "無有效觀測值"
 
     if fred_series.get("WALCL"):
         nl = compute_net_liquidity_metrics(
@@ -586,66 +627,54 @@ def sync_usd_plumbing_telemetry(
             fred_series.get("RRPONTSYD", []),
         )
         if nl.get("ok"):
-            snap["net_liquidity"] = {k: v for k, v in nl.items() if k != "ok"}
+            netl = prov.begin_fields(None)
+            for k in (*NET_LIQ_FIELDS, "change_6w_usd_bn"):
+                prov.set_field(netl, k, nl.get(k), nl["date"])
+        else:
+            errors["net_liquidity"] = str(nl.get("error"))
 
     if fred_series.get("IORB"):
-        snap["repo_plumbing"]["iorb_pct"] = round(fred_series["IORB"][-1][1], 4)
+        # FRED 的 IORB 會先列出未來幾天的生效值，欄位日期最多記到今天
+        today_iso = dt.date.today().isoformat()
+        cur = prov.value_on_or_before(fred_series["IORB"], today_iso, 30)
+        if cur is not None:
+            prov.set_field(repo, "iorb_pct", round(cur[1], 4), cur[0])
+        # 利差只在兩邊都是這次抓到、且 IORB 取 SOFR 同日（或前 7 天內）生效值時才算
+        same = prov.value_on_or_before(fred_series["IORB"], sofr["date"], 7) if sofr else None
+        if same is not None:
+            prov.set_field(repo, "sofr_iorb_bps", round((sofr["rate_pct"] - same[1]) * 100.0, 2), sofr["date"])
     if fred_series.get("WLCFLPCL"):
-        dw_raw = fred_series["WLCFLPCL"][-1][1]
+        d, v = fred_series["WLCFLPCL"][-1]
         # FRED WLCFLPCL 單位固定為百萬美元，統一換算為十億美元
-        snap["repo_plumbing"]["discount_window_usd_bn"] = round(dw_raw / 1000.0, 3)
-
-    # 重新計算利差
-    rp = snap["repo_plumbing"]
-    rp["sofr_iorb_bps"] = round((float(rp["sofr_pct"]) - float(rp["iorb_pct"])) * 100.0, 2)
-    rp["sofr_tail_bps"] = round((float(rp["sofr99_pct"]) - float(rp["sofr_pct"])) * 100.0, 2)
-    rp["sofr_tgcr_bps"] = round((float(rp["sofr_pct"]) - float(rp["tgcr_pct"])) * 100.0, 2)
+        prov.set_field(repo, "discount_window_usd_bn", round(v / 1000.0, 3), d)
 
     if fred_series.get("DCPF3M") and fred_series.get("DTB3"):
-        snap["credit_collateral"]["cp_tbill_spread_bps"] = round(
-            (fred_series["DCPF3M"][-1][1] - fred_series["DTB3"][-1][1]) * 100.0, 2
-        )
+        d, cp_v = fred_series["DCPF3M"][-1]
+        tbill = prov.value_on_or_before(fred_series["DTB3"], d, 7)
+        if tbill is not None:
+            prov.set_field(cred, "cp_tbill_spread_bps", round((cp_v - tbill[1]) * 100.0, 2), d)
     if fred_series.get("BAMLH0A0HYM2"):
         hy_pts = fred_series["BAMLH0A0HYM2"]
-        hy_now = hy_pts[-1][1] * 100.0 if hy_pts[-1][1] < 50.0 else hy_pts[-1][1]
-        hy_prev_idx = max(0, len(hy_pts) - 21)
-        hy_prev = hy_pts[hy_prev_idx][1] * 100.0 if hy_pts[hy_prev_idx][1] < 50.0 else hy_pts[hy_prev_idx][1]
-        snap["credit_collateral"]["hy_oas_bps"] = round(hy_now, 1)
-        snap["credit_collateral"]["hy_oas_20d_chg_bps"] = round(hy_now - hy_prev, 1)
-        snap["credit_collateral"]["date"] = hy_pts[-1][0]
-        snap["credit_collateral"]["status"] = "live"
+        d, hy_v = hy_pts[-1]
+        prov.clear_field(cred, "hy_oas_20d_chg_bps")
+        prov.set_field(cred, "hy_oas_bps", round(hy_v * 100.0, 1), d)  # FRED 單位固定為百分比
+        if len(hy_pts) >= 21:
+            prov.set_field(cred, "hy_oas_20d_chg_bps", round((hy_v - hy_pts[-21][1]) * 100.0, 1), d)
     if fred_series.get("BAMLC0A0CM"):
-        ig_v = fred_series["BAMLC0A0CM"][-1][1]
-        snap["credit_collateral"]["ig_oas_bps"] = round(ig_v * 100.0 if ig_v < 20.0 else ig_v, 1)
+        d, v = fred_series["BAMLC0A0CM"][-1]
+        prov.set_field(cred, "ig_oas_bps", round(v * 100.0, 1), d)
 
-    snap["credit_collateral"]["collateral_multiplier"] = compute_collateral_quality_multiplier(
-        snap["credit_collateral"].get("move_index")
-    )
-    if live_count > 0:
-        snap["as_of_date"] = dt.date.today().isoformat()
-    snap["source"] = "live_v15" if live_count > 0 else "verified_baseline_v15"
-    snap["live_sources_count"] = live_count
-    if errors:
-        snap["sync_errors"] = errors
+    snap = {
+        "net_liquidity": prov.finish_fields(netl, NET_LIQ_FIELDS, DEFAULT_USD_PLUMBING["net_liquidity"]),
+        "repo_plumbing": prov.finish_fields(repo, REPO_FIELDS, DEFAULT_USD_PLUMBING["repo_plumbing"]),
+        "credit_collateral": prov.finish_fields(cred, CREDIT_FIELDS, DEFAULT_USD_PLUMBING["credit_collateral"]),
+    }
+    prov.summarize_sources(snap, MAX_AGE_DAYS, version="v15", baseline_as_of=DEFAULT_USD_PLUMBING["as_of_date"])
+    snap["fetched_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds") if live_sources else None
+    snap["live_sources"] = live_sources
+    snap["live_sources_count"] = len(live_sources)
+    snap["sync_errors"] = errors
 
     if out_path is not None:
-        _atomic_write_json(out_path, snap)
+        prov.atomic_write_json(out_path, snap)
     return snap
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    import os
-    import tempfile
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise

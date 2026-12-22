@@ -1,6 +1,6 @@
 """UAnalyze 6.0 v14 跨國央行流動性 × 能源衝擊官方介面面板（BIS v2 / ECB / OECD / 美國財政部 / EIA v2）。
 
-全數採官方 SDMX CSV / REST JSON 介面與純 Python 標準庫實作，逐一容錯隔離，離線自動退回驗證基準快照：
+全數採官方 SDMX CSV / REST JSON 介面與純 Python 標準庫實作，逐一容錯隔離，抓不到時沿用上次實測值並標 cached，從未抓到則不計分：
 1. 美國財政部 Fiscal Data API（免金鑰）：TGA 財政部一般帳戶現金餘額變動（美元流動性抽水／注水指標）
 2. 歐洲央行 ECB Data Portal API（免金鑰 SDMX CSV）：歐元區存款機制利率（DFR）
 3. 國際清算銀行 BIS Stats API v2（免金鑰 SDMX v2.1.0 CSV）：全球主要央行政策利率基準
@@ -22,6 +22,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import snapshot_provenance as prov
+
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 GLOBAL_LIQUIDITY_ENERGY_FILE = PRIVATE_DATA_DIR / "global_liquidity_energy_snapshot.json"
 
@@ -31,12 +33,14 @@ USER_AGENT = "UAnalyze/6.0 (+local-research)"
 US_TREASURY_TGA_URL = (
     "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/"
     "v1/accounting/dts/operating_cash_balance?sort=-record_date&page[size]=40"
+    # 每個營業日有 4 列；只取期末餘額列，40 筆才涵蓋約 56 天（原本 40 列只有約 10 個營業日，算不出 30 日變動）
+    "&filter=account_type:eq:Treasury%20General%20Account%20(TGA)%20Closing%20Balance"
 )
 ECB_DFR_CSV_URL = (
     "https://data-api.ecb.europa.eu/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV?format=csvdata&lastNObservations=135"
 )
 BIS_CBPOL_V2_CSV_URL = (
-    "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_CBPOL/1.0/M.US+EA+JP?format=csv&lastNObservations=6"
+    "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_CBPOL/1.0/M.US+XM+JP?format=csv&lastNObservations=6"
 )
 OECD_G20_CLI_CSV_URL = (
     "https://sdmx.oecd.org/public/rest/data/OECD.SDD.STES,DSD_STES@DF_CLI,4.1/"
@@ -44,9 +48,17 @@ OECD_G20_CLI_CSV_URL = (
 )
 US_EIA_CRUDE_V2_BASE = "https://api.eia.gov/v2/petroleum/sum/sndw/data/"
 
+# 各區塊可接受的最大資料年齡（天）：TGA／ECB 日頻、EIA 週頻、BIS／OECD 月頻且落後公布。
+MAX_AGE_DAYS: dict[str, int] = {
+    "us_treasury_tga": 10, "ecb_policy": 10, "bis_global_rates": 65, "oecd_g20_cli": 75, "eia_energy": 16,
+}
+# 會進入評分的區塊（BIS 只揭露，不計分）
+SCORED_BLOCKS = ("us_treasury_tga", "ecb_policy", "oecd_g20_cli", "eia_energy")
+
+# 程式內建範例值：只供從未同步時顯示結構，status=baseline 一律不計分。
 DEFAULT_GLOBAL_LIQUIDITY_ENERGY: dict[str, Any] = {
     "as_of_date": "2026-12-18",
-    "source": "verified_baseline_v14",
+    "source": "v14_baseline_only",
     "us_treasury_tga": {
         "date": "2026-12-17",
         "tga_balance_usd_bn": 745.0,
@@ -100,7 +112,7 @@ def _to_float(val: Any) -> float | None:
 def parse_us_treasury_tga_json(raw_bytes: bytes) -> dict[str, Any]:
     """解析美國財政部 Fiscal Data API `operating_cash_balance` JSON，計算 TGA 餘額與近 30 日變動。"""
     try:
-        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        payload = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
     except ValueError as e:
         return {"ok": False, "error": f"Fiscal Data JSON 解析失敗：{e}"}
 
@@ -108,36 +120,34 @@ def parse_us_treasury_tga_json(raw_bytes: bytes) -> dict[str, Any]:
     if not isinstance(rows, list) or not rows:
         return {"ok": False, "error": "Fiscal Data 回傳資料列為空"}
 
-    by_date: dict[str, tuple[int, float]] = {}
+    pts_map: dict[str, float] = {}
     for r in rows:
         if not isinstance(r, dict):
             continue
-        acct = str(r.get("account_type") or "").lower()
-        if acct and ("treasury general account" not in acct) and ("closing balance" not in acct):
+        # 只採期末餘額；期初餘額是前一營業日的數字，混用會讓日期錯一天
+        if "closing balance" not in str(r.get("account_type") or "").lower():
             continue
         d_iso = str(r.get("record_date") or "")[:10]
-        # Fiscal Data 欄位 open_today_bal / close_today_bal 單位為百萬美元（millions）；同日優先採用 Closing Balance
-        raw_bal = r.get("close_today_bal") if r.get("close_today_bal") is not None else r.get("open_today_bal")
-        bal_m = _to_float(raw_bal)
-        if d_iso and bal_m is not None and bal_m >= 0:
-            prio = 2 if "closing balance" in acct else 1
-            prev = by_date.get(d_iso)
-            if prev is None or prio >= prev[0]:
-                by_date[d_iso] = (prio, bal_m / 1000.0)
-    pts: list[tuple[str, float]] = [(d, v) for d, (_, v) in by_date.items()]
-
-    if not pts:
+        # 單位為百萬美元。2022-04 改版後期末餘額列的數字放在 open_today_bal，close_today_bal 固定是字串 "null"
+        bal_m = _to_float(r.get("close_today_bal"))
+        if bal_m is None:
+            bal_m = _to_float(r.get("open_today_bal"))
+        if prov.parse_obs_date(d_iso) and bal_m is not None and bal_m >= 0:
+            pts_map[d_iso] = bal_m / 1000.0
+    if not pts_map:
         return {"ok": False, "error": "Fiscal Data 無有效 TGA 現金餘額列"}
 
-    pts.sort(key=lambda x: x[0])
+    pts = sorted(pts_map.items())
     d_latest, bal_latest = pts[-1]
-    bal_prev = pts[0][1]
-    chg_bn = bal_latest - bal_prev
+    # 30 日變動：取最新日往前 30 天當天或之前最近一筆；資料不夠長就不算（不得拿較短區間冒充 30 日）
+    target = prov.parse_obs_date(d_latest) - dt.timedelta(days=30)
+    prev = prov.value_on_or_before(pts, target, 7)
     return {
         "ok": True,
         "date": d_latest,
         "tga_balance_usd_bn": round(bal_latest, 2),
-        "tga_change_30d_usd_bn": round(chg_bn, 2),
+        "tga_change_30d_usd_bn": round(bal_latest - prev[1], 2) if prev else None,
+        "tga_change_base_date": prev[0] if prev else None,
         "sample_count": len(pts),
         "status": "live",
     }
@@ -168,20 +178,15 @@ def parse_ecb_sdmx_csv(raw_bytes: bytes) -> dict[str, Any]:
         return {"ok": False, "error": "ECB SDMX CSV 無有效觀測值"}
     pts.sort(key=lambda x: x[0])
     d_l, v_l = pts[-1]
-    ref_val = pts[0][1]
-    try:
-        target_6m = (dt.date.fromisoformat(d_l[:10]) - dt.timedelta(days=180)).isoformat()
-        older = [v for d, v in pts if d[:10] <= target_6m]
-        if older:
-            ref_val = older[-1]
-    except ValueError:
-        pass
-    chg_bps = (v_l - ref_val) * 100.0 if len(pts) >= 2 else 0.0
+    target_6m = (dt.date.fromisoformat(d_l) - dt.timedelta(days=180)).isoformat()
+    older = [v for d, v in pts if d <= target_6m]
+    # 沒有 180 天前的資料就不算半年變動
+    chg_bps = round((v_l - older[-1]) * 100.0, 1) if older else None
     return {
         "ok": True,
         "date": d_l,
         "dfr_pct": round(v_l, 3),
-        "change_6m_bps": round(chg_bps, 1),
+        "change_6m_bps": chg_bps,
         "sample_count": len(pts),
         "status": "live",
     }
@@ -193,6 +198,7 @@ def parse_bis_v2_sdmx_csv(raw_bytes: bytes) -> dict[str, Any]:
     by_area: dict[str, list[tuple[str, float]]] = {}
     for r in rows:
         area = str(r.get("REF_AREA") or r.get("ref_area") or "").strip().upper()
+        area = "EA" if area == "XM" else area  # BIS 的歐元區代碼是 XM
         d = str(r.get("TIME_PERIOD") or r.get("time_period") or "").strip()
         v = _to_float(r.get("OBS_VALUE") or r.get("obs_value"))
         if area and d and v is not None:
@@ -208,11 +214,12 @@ def parse_bis_v2_sdmx_csv(raw_bytes: bytes) -> dict[str, Any]:
         latest_dates.append(pts[-1][0])
         latest_rates[area] = round(pts[-1][1], 3)
 
-    avg_rate = sum(latest_rates.values()) / len(latest_rates)
+    g3 = [latest_rates.get(a) for a in ("US", "EA", "JP")]
+    avg_rate = round(sum(g3) / 3.0, 3) if None not in g3 else None  # 三個都有才叫 G3 平均
     return {
         "ok": True,
-        "date": max(latest_dates),
-        "avg_g3_policy_rate_pct": round(avg_rate, 3),
+        "date": min(latest_dates),
+        "avg_g3_policy_rate_pct": avg_rate,
         "rates_by_area": latest_rates,
         "status": "live",
     }
@@ -231,13 +238,12 @@ def parse_oecd_cli_csv(raw_bytes: bytes) -> dict[str, Any]:
         return {"ok": False, "error": "OECD CLI CSV 無有效數值"}
     pts.sort(key=lambda x: x[0])
     d_l, v_l = pts[-1]
-    prev_idx = max(0, len(pts) - 4)
-    chg_3m = v_l - pts[prev_idx][1]
+    chg_3m = round(v_l - pts[-4][1], 3) if len(pts) >= 4 else None
     return {
         "ok": True,
         "date": d_l,
         "cli_latest": round(v_l, 3),
-        "cli_3m_change": round(chg_3m, 3),
+        "cli_3m_change": chg_3m,
         "sample_count": len(pts),
         "status": "live",
     }
@@ -246,7 +252,7 @@ def parse_oecd_cli_csv(raw_bytes: bytes) -> dict[str, Any]:
 def parse_eia_v2_crude_json(raw_bytes: bytes) -> dict[str, Any]:
     """解析美國 EIA API v2 每週原油庫存 JSON（`response.data`）。"""
     try:
-        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        payload = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
     except ValueError as e:
         return {"ok": False, "error": f"EIA v2 JSON 解析失敗：{e}"}
 
@@ -271,12 +277,13 @@ def parse_eia_v2_crude_json(raw_bytes: bytes) -> dict[str, Any]:
 
     pts.sort(key=lambda x: x[0])
     d_l, v_l = pts[-1]
-    chg = (v_l - pts[-2][1]) if len(pts) >= 2 else 0.0
+    prev = prov.value_on_or_before(pts[:-1], d_l, 10)
+    chg = round(v_l - prev[1], 2) if prev else None
     return {
         "ok": True,
         "date": d_l,
         "crude_stocks_mbbl": round(v_l, 2),
-        "weekly_change_mbbl": round(chg, 2),
+        "weekly_change_mbbl": chg,
         "sample_count": len(pts),
         "status": "live",
     }
@@ -299,12 +306,7 @@ def load_global_liquidity_energy_snapshot(
     if overrides and isinstance(overrides, dict):
         for k, v in overrides.items():
             if v is not None:
-                if isinstance(v, dict) and isinstance(snap.get(k), dict):
-                    merged = dict(snap[k])
-                    merged.update(v)
-                    snap[k] = merged
-                else:
-                    snap[k] = v
+                snap[k] = prov.merge_override(snap.get(k), v) if isinstance(v, dict) else v
     return snap
 
 
@@ -317,7 +319,7 @@ def sync_global_liquidity_energy(
 ) -> dict[str, Any]:
     """同步美國財政部 TGA、ECB、BIS v2、OECD CLI 與 EIA v2，逐源容錯隔離。"""
     snap = load_global_liquidity_energy_snapshot(out_path)
-    snap["source"] = "v14_live_liquidity_energy"
+    prov.demote_live_to_cached(snap, MAX_AGE_DAYS)
     updated: list[str] = []
     errors: list[str] = []
 
@@ -368,44 +370,30 @@ def sync_global_liquidity_energy(
         except Exception as e:
             errors.append(f"eia_energy: {e}")
 
-    if updated:
-        snap["as_of_date"] = dt.date.today().isoformat()
-    else:
-        snap["source"] = "fallback_baseline_v14"
+    prov.summarize_sources(snap, MAX_AGE_DAYS, version="v14", baseline_as_of=DEFAULT_GLOBAL_LIQUIDITY_ENERGY["as_of_date"])
+    snap["fetched_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds") if updated else None
     snap["updated_providers"] = updated
     snap["errors"] = errors
 
     if out_path is not None:
-        _atomic_write_json(out_path, snap)
+        prov.atomic_write_json(out_path, snap)
     return snap
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    import tempfile
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 def score_liquidity_energy_panel(
     panel: dict[str, Any] | None = None,
+    *,
+    today: dt.date | None = None,
 ) -> dict[str, Any]:
-    """評估全球央行流動性（TGA / ECB / BIS / OECD CLI）與能源庫存衝擊，輸出受限壓力分與紅旗。"""
+    """評估全球央行流動性（TGA / ECB / BIS / OECD CLI）與能源庫存衝擊，輸出受限壓力分與紅旗。
+
+    內建值、日期不明或過期的區塊不計分；可用區塊不足 2 個且沒有紅旗時回 insufficient_data。
+    """
     p = panel if isinstance(panel, dict) else load_global_liquidity_energy_snapshot()
-    tga = p.get("us_treasury_tga") if isinstance(p.get("us_treasury_tga"), dict) else {}
-    ecb = p.get("ecb_policy") if isinstance(p.get("ecb_policy"), dict) else {}
-    oecd = p.get("oecd_g20_cli") if isinstance(p.get("oecd_g20_cli"), dict) else {}
-    eia = p.get("eia_energy") if isinstance(p.get("eia_energy"), dict) else {}
+    tga = prov.usable(p.get("us_treasury_tga"), max_age_days=MAX_AGE_DAYS["us_treasury_tga"], today=today)
+    ecb = prov.usable(p.get("ecb_policy"), max_age_days=MAX_AGE_DAYS["ecb_policy"], today=today)
+    oecd = prov.usable(p.get("oecd_g20_cli"), max_age_days=MAX_AGE_DAYS["oecd_g20_cli"], today=today)
+    eia = prov.usable(p.get("eia_energy"), max_age_days=MAX_AGE_DAYS["eia_energy"], today=today)
 
     score = 0.0
     flags: list[str] = []
@@ -447,7 +435,12 @@ def score_liquidity_energy_panel(
             flags.append(f"美國商業原油單週驟降 {crude_chg:.1f}M 桶（能源供應緊俏與通膨抬頭風險）")
 
     score = max(-0.25, min(0.25, round(score, 3)))
-    if len(flags) >= 2 or score <= -0.15:
+    cov = prov.coverage_of(p, {k: MAX_AGE_DAYS[k] for k in SCORED_BLOCKS}, today=today)
+    if cov["usable"] < 2 and not flags:
+        score = 0.0
+        liq_regime = "insufficient_data"
+        liq_label = f"可用資料不足（{cov['usable']}/{cov['total']}），無法判定"
+    elif len(flags) >= 2 or score <= -0.15:
         liq_regime = "energy_liquidity_squeeze"
         liq_label = "全球流動性收縮／能源衝擊警戒"
     elif tga_chg is not None and tga_chg >= 120.0:
@@ -465,6 +458,7 @@ def score_liquidity_energy_panel(
         "liquidity_label": liq_label,
         "score": score,
         "stress_flags": flags,
-        "summary": "；".join(notes) if notes else "基準流動性快照",
-        "source": str(p.get("source") or "baseline"),
+        "summary": "；".join(notes) if notes else "沒有可用的實測資料",
+        "source": str(p.get("source") or "caller_input"),
+        "coverage": cov,
     }

@@ -4,7 +4,7 @@
 1. 美國財政部 OFR Financial Stress Index（`financialresearch.gov/financial-stress-index/data/fsi.csv`）：
    - 33 項市場變數主成分（PCA）分解：5 維度（Credit / Equity Valuation / Funding / Safe Assets / Volatility）
    - 3 區域壓力歸因（US / Other Advanced Economies / Emerging Markets）
-2. 美國財政部 TIC Major Foreign Holders（`ticdata.treasury.gov/Publish/mfh.txt`）：
+2. 美國財政部 TIC Major Foreign Holders（`ticdata.treasury.gov` 的 `slt_table5.txt`）：
    - 追蹤日本、英國（離岸託管中心）、中國大陸、比利時（Euroclear 託管）等主要美債持有國餘額與月變動
 3. 國際清算銀行 BIS Stats API v2（`WS_EER` SDMX CSV）：
    - 計算美/中/日/台 NEER 與 REER 結構性背離（捕捉通縮/通膨驅動的實質有效匯率重估）
@@ -25,21 +25,29 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import snapshot_provenance as prov
+
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 GLOBAL_STRESS_FX_FILE = PRIVATE_DATA_DIR / "global_stress_fx_v15_snapshot.json"
 
 USER_AGENT = "UAnalyze/6.0 (+local-research)"
 
 OFR_FSI_CSV_URL = "https://www.financialresearch.gov/financial-stress-index/data/fsi.csv"
-US_TREASURY_TIC_MFH_URL = "https://ticdata.treasury.gov/Publish/mfh.txt"
+# 舊網址 /Publish/mfh.txt 仍可下載但內容停在 2023-01（2026-12-22 實測）；財政部現行表為 slt_table5.txt
+US_TREASURY_TIC_MFH_URL = "https://ticdata.treasury.gov/resource-center/data-chart-center/tic/Documents/slt_table5.txt"
 BIS_EER_V2_CSV_URL = (
     "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_EER/1.0/"
     "M.N+R.B.US+CN+JP+TW?format=csv&lastNObservations=12"
 )
 
+# 各區塊可接受的最大資料年齡（天）：FSI 日頻；TIC 約落後六週公布、次月才更新；BIS EER 月頻。
+MAX_AGE_DAYS: dict[str, int] = {"ofr_fsi": 10, "treasury_tic": 85, "bis_eer": 65}
+FX_VALUATION_MAX_AGE_DAYS = 10
+
+# 程式內建範例值：只供從未同步時顯示結構，status=baseline 一律不計分。
 DEFAULT_GLOBAL_STRESS_FX: dict[str, Any] = {
     "as_of_date": "2026-12-18",
-    "source": "verified_baseline_v15",
+    "source": "v15_baseline_only",
     "ofr_fsi": {
         "date": "2026-12-16",
         "fsi_total": -1.294,
@@ -96,6 +104,8 @@ DEFAULT_GLOBAL_STRESS_FX: dict[str, Any] = {
         "jp_10y_pct": 1.12,
         "usdjpy_20d_chg_pct": -1.8,
         "jgb_vol_bps": 7.5,
+        # 這一塊沒有任何同步來源，永遠是內建範例；要計分必須由呼叫端傳入實測值
+        "status": "baseline",
     },
 }
 
@@ -144,26 +154,49 @@ def parse_ofr_fsi_csv(raw_bytes: bytes) -> dict[str, Any]:
 
     valid_rows.sort(key=lambda x: x[0])
     d_latest, m = valid_rows[-1]
-    fsi_total = _to_float(m.get("ofr fsi") or m.get("fsi")) or 0.0
+    fsi_total = _to_float(m.get("ofr fsi") or m.get("fsi"))
+
+    def _col(name: str) -> float | None:
+        v = _to_float(m.get(name))
+        return round(v, 4) if v is not None else None
+
     return {
         "ok": True,
         "date": d_latest,
         "fsi_total": round(fsi_total, 4),
         "categories": {
-            "credit": round(_to_float(m.get("credit")) or 0.0, 4),
-            "equity_valuation": round(_to_float(m.get("equity valuation")) or 0.0, 4),
-            "safe_assets": round(_to_float(m.get("safe assets")) or 0.0, 4),
-            "funding": round(_to_float(m.get("funding")) or 0.0, 4),
-            "volatility": round(_to_float(m.get("volatility")) or 0.0, 4),
+            "credit": _col("credit"),
+            "equity_valuation": _col("equity valuation"),
+            "safe_assets": _col("safe assets"),
+            "funding": _col("funding"),
+            "volatility": _col("volatility"),
         },
         "regions": {
-            "us": round(_to_float(m.get("united states")) or 0.0, 4),
-            "other_advanced": round(_to_float(m.get("other advanced economies")) or 0.0, 4),
-            "emerging_markets": round(_to_float(m.get("emerging markets")) or 0.0, 4),
+            "us": _col("united states"),
+            "other_advanced": _col("other advanced economies"),
+            "emerging_markets": _col("emerging markets"),
         },
         "sample_count": len(valid_rows),
         "status": "live",
     }
+
+
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def _tic_header_month(header: str, prev_line: str) -> str:
+    """由 TIC 表頭取最新一期 YYYY-MM；認不出月份就回空字串（不得用今天代替）。"""
+    m = re.search(r"\b(20\d{2})-(\d{2})\b", header)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    m = re.search(r"\b([A-Za-z]{3})[a-z]*\.?\s+(20\d{2})\b", header)
+    if m and m.group(1).lower() in _MONTHS:
+        return f"{m.group(2)}-{_MONTHS.index(m.group(1).lower()) + 1:02d}"
+    yr = re.search(r"\b(20\d{2})\b", header)
+    mo = re.search(r"\b([A-Za-z]{3})\b", prev_line)
+    if yr and mo and mo.group(1).lower() in _MONTHS:
+        return f"{yr.group(1)}-{_MONTHS.index(mo.group(1).lower()) + 1:02d}"
+    return ""
 
 
 def parse_treasury_tic_mfh_text(raw_bytes: bytes) -> dict[str, Any]:
@@ -179,15 +212,14 @@ def parse_treasury_tic_mfh_text(raw_bytes: bytes) -> dict[str, Any]:
     mom_chg: dict[str, float] = {}
     as_of_month = ""
 
-    for line in text.splitlines():
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
         s = line.strip()
         if not s:
             continue
-        # 嘗試從表頭抓最新月份（如 Oct 2026 / 2026-10）
-        if not as_of_month and re.search(r"\b20\d{2}\b", s) and ("Country" in s or "Jan" in s or "Oct" in s or "Dec" in s):
-            m_yr = re.search(r"(20\d{2})", s)
-            if m_yr:
-                as_of_month = m_yr.group(1)
+        # 表頭的「第一欄月份」就是最新一期；現行表為 `Country<TAB>2026-10`，舊表為月份列在上、年份列在 Country 同列
+        if not as_of_month and s.startswith("Country"):
+            as_of_month = _tic_header_month(s, lines[i - 1] if i > 0 else "")
         for country in targets:
             if s.startswith(country):
                 rest = s[len(country):].strip()
@@ -200,6 +232,8 @@ def parse_treasury_tic_mfh_text(raw_bytes: bytes) -> dict[str, Any]:
 
     if not holders:
         return {"ok": False, "error": "TIC MFH 未解析到主要美債持有國列"}
+    if not as_of_month:
+        return {"ok": False, "error": "TIC MFH 表頭認不出資料月份，無法判斷新舊"}
 
     # 託管地偏移警示：中國大陸減持但英國或比利時明顯增持
     cn_chg = mom_chg.get("China, Mainland", 0.0)
@@ -208,7 +242,7 @@ def parse_treasury_tic_mfh_text(raw_bytes: bytes) -> dict[str, Any]:
 
     return {
         "ok": True,
-        "as_of_month": as_of_month or dt.date.today().strftime("%Y-%m"),
+        "as_of_month": as_of_month,
         "holders_usd_bn": holders,
         "mom_change_usd_bn": mom_chg,
         "custody_shift_alert": custody_shift_alert,
@@ -247,22 +281,28 @@ def parse_bis_eer_csv(raw_bytes: bytes) -> dict[str, Any]:
         r_pts = sorted(by_key.get((area, "R"), []), key=lambda x: x[0])
         if not n_pts and not r_pts:
             continue
-        neer = n_pts[-1][1] if n_pts else None
-        reer = r_pts[-1][1] if r_pts else None
-        if n_pts:
-            all_dates.append(n_pts[-1][0])
-        if r_pts:
-            all_dates.append(r_pts[-1][0])
-        gap_pct = ((reer - neer) / neer * 100.0) if (neer and reer and neer > 0) else 0.0
+        # NEER 與 REER 必須是同一個月才能相減
+        n_map, r_map = dict(n_pts), dict(r_pts)
+        common = sorted(set(n_map) & set(r_map))
+        if not common:
+            continue
+        d_common = common[-1]
+        neer, reer = n_map[d_common], r_map[d_common]
+        if neer <= 0:
+            continue
+        all_dates.append(d_common)
         areas_out[area] = {
-            "neer": round(neer, 2) if neer is not None else 0.0,
-            "reer": round(reer, 2) if reer is not None else 0.0,
-            "reer_neer_gap_pct": round(gap_pct, 2),
+            "neer": round(neer, 2),
+            "reer": round(reer, 2),
+            "reer_neer_gap_pct": round((reer - neer) / neer * 100.0, 2),
+            "month": d_common,
         }
 
+    if not areas_out:
+        return {"ok": False, "error": "BIS EER 沒有同月份的 NEER／REER 配對"}
     return {
         "ok": True,
-        "date": max(all_dates) if all_dates else dt.date.today().strftime("%Y-%m"),
+        "date": min(all_dates),
         "areas": areas_out,
         "status": "live",
     }
@@ -330,7 +370,7 @@ def compute_yen_carry_unwind_pressure(
             "usdjpy_20d_chg_pct": 0.0,
             "jgb_vol_bps": 0.0,
             "unwind_pressure_score": 0.0,
-            "state": "CONTAINED",
+            "state": "NO_DATA",
         }
     spread_pct = us_10y_pct - jp_10y_pct
     score = 0.0
@@ -371,38 +411,33 @@ def compute_yen_carry_unwind_pressure(
     }
 
 
-def score_global_stress_fx(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
-    """綜合 OFR FSI、TIC 美債流向、BIS REER/NEER 與多極匯率模型輸出結構化壓力評估。"""
-    snap = snapshot if isinstance(snapshot, dict) else DEFAULT_GLOBAL_STRESS_FX
-    fsi = snap.get("ofr_fsi") if isinstance(snap.get("ofr_fsi"), dict) else DEFAULT_GLOBAL_STRESS_FX["ofr_fsi"]
-    tic = snap.get("treasury_tic") if isinstance(snap.get("treasury_tic"), dict) else DEFAULT_GLOBAL_STRESS_FX["treasury_tic"]
-    eer = snap.get("bis_eer") if isinstance(snap.get("bis_eer"), dict) else DEFAULT_GLOBAL_STRESS_FX["bis_eer"]
-    fxv = snap.get("fx_valuation") if isinstance(snap.get("fx_valuation"), dict) else DEFAULT_GLOBAL_STRESS_FX["fx_valuation"]
+def score_global_stress_fx(snapshot: dict[str, Any] | None = None, *, today: dt.date | None = None) -> dict[str, Any]:
+    """綜合 OFR FSI、TIC 美債流向、BIS REER/NEER 與多極匯率模型輸出結構化壓力評估。
 
-    def _num(d: dict[str, Any], key: str, default: float) -> float:
-        v = _to_float(d.get(key)) if isinstance(d, dict) else None
-        return v if v is not None else default
+    只採用實際抓到且未過期的區塊；缺資料時狀態為 NO_DATA、對數勝算為 0，不以內建值代替。
+    """
+    snap = snapshot if isinstance(snapshot, dict) else load_global_stress_fx_snapshot()
+    fsi = prov.usable(snap.get("ofr_fsi"), max_age_days=MAX_AGE_DAYS["ofr_fsi"], today=today)
+    tic = prov.usable(snap.get("treasury_tic"), max_age_days=MAX_AGE_DAYS["treasury_tic"], today=today)
+    eer = prov.usable(snap.get("bis_eer"), max_age_days=MAX_AGE_DAYS["bis_eer"], today=today)
+    fxv = prov.usable(snap.get("fx_valuation"), max_age_days=FX_VALUATION_MAX_AGE_DAYS, today=today)
 
-    fsi_val = _num(fsi, "fsi_total", 0.0)
-    uip = compute_uip_fair_fx(
-        _num(fxv, "usdcny_spot", 7.18),
-        _num(fxv, "us_5y_pct", 4.35),
-        _num(fxv, "cn_5y_pct", 1.45),
-        years=5.0,
-    )
-    shadow = compute_shadow_fx_from_etf_premium(
-        _num(fxv, "usdcny_spot", 7.18),
-        _num(fxv, "qdii_etf_premium_pct", 8.5),
-    )
-    yen_carry = compute_yen_carry_unwind_pressure(
-        _num(fxv, "us_10y_pct", 4.45),
-        _num(fxv, "jp_10y_pct", 1.12),
-        _num(fxv, "usdjpy_20d_chg_pct", -1.8),
-        _num(fxv, "jgb_vol_bps", 7.5),
-    )
+    fsi_val = _to_float(fsi.get("fsi_total"))
+    spot, us5, cn5, qdii = (_to_float(fxv.get(k)) for k in ("usdcny_spot", "us_5y_pct", "cn_5y_pct", "qdii_etf_premium_pct"))
+    uip = compute_uip_fair_fx(spot, us5, cn5, years=5.0) if None not in (spot, us5, cn5) else None
+    shadow = compute_shadow_fx_from_etf_premium(spot, qdii) if None not in (spot, qdii) else None
+    us10, jp10, jpy20, jgbv = (_to_float(fxv.get(k)) for k in ("us_10y_pct", "jp_10y_pct", "usdjpy_20d_chg_pct", "jgb_vol_bps"))
+    if None not in (us10, jp10, jpy20, jgbv):
+        yen_carry = compute_yen_carry_unwind_pressure(us10, jp10, jpy20, jgbv)
+    else:
+        yen_carry = {"us_jp_10y_spread_pct": None, "usdjpy_20d_chg_pct": None, "jgb_vol_bps": None,
+                     "unwind_pressure_score": None, "state": "NO_DATA"}
 
     # OFR FSI 壓力分級（0 為長期平均；> +2.5 警戒；> +6.0 危機）
-    if fsi_val >= 6.0:
+    if fsi_val is None:
+        fsi_regime = "NO_DATA"
+        delta = 0.0
+    elif fsi_val >= 6.0:
         fsi_regime = "CRISIS_STRESS"
         delta = -0.35
     elif fsi_val >= 2.5:
@@ -430,14 +465,17 @@ def score_global_stress_fx(snapshot: dict[str, Any] | None = None) -> dict[str, 
 
     return {
         "schema_version": "u6_global_stress_fx_v15",
-        "as_of_date": snap.get("as_of_date", DEFAULT_GLOBAL_STRESS_FX["as_of_date"]),
-        "ofr_fsi_total": round(fsi_val, 4),
+        "as_of_date": snap.get("as_of_date"),
+        "source": snap.get("source"),
+        "data_available": fsi_val is not None,
+        "ofr_fsi_total": round(fsi_val, 4) if fsi_val is not None else None,
         "ofr_fsi_regime": fsi_regime,
         "ofr_top_stress_category": top_cat,
         "ofr_top_stress_region": top_reg,
         "ofr_categories": cats,
         "ofr_regions": regs,
-        "tic_custody_shift_alert": bool(tic.get("custody_shift_alert", False)),
+        "tic_custody_shift_alert": bool(tic["custody_shift_alert"]) if "custody_shift_alert" in tic else None,
+        "tic_as_of_month": tic.get("as_of_month"),
         "tic_holders_usd_bn": tic.get("holders_usd_bn") or {},
         "bis_eer_areas": eer.get("areas") or {},
         "uip_cny_5y": uip,
@@ -479,11 +517,15 @@ def sync_global_stress_fx(
     timeout: float = 8.0,
     fetcher: Any = None,
 ) -> dict[str, Any]:
-    """逐一故障隔離同步 OFR FSI、US Treasury TIC、BIS EER，離線自動保留驗證基準。"""
+    """逐一故障隔離同步 OFR FSI、US Treasury TIC、BIS EER，抓不到的區塊沿用上次實測值並標 cached；從未抓到則不計分。"""
     fetch = fetcher or _fetch_bytes
     snap = load_global_stress_fx_snapshot(out_path) if (out_path and out_path.exists()) else json.loads(json.dumps(DEFAULT_GLOBAL_STRESS_FX))
     errors: dict[str, str] = {}
     live_count = 0
+    prov.demote_live_to_cached(snap, MAX_AGE_DAYS)
+    # fx_valuation 沒有同步來源；舊快照若沒標狀態，一律視為內建範例
+    if isinstance(snap.get("fx_valuation"), dict):
+        snap["fx_valuation"].setdefault("status", prov.BASELINE)
 
     try:
         fsi_res = parse_ofr_fsi_csv(fetch(OFR_FSI_CSV_URL, timeout=timeout))
@@ -515,31 +557,11 @@ def sync_global_stress_fx(
     except Exception as e:
         errors["bis_eer"] = str(e)
 
-    if live_count > 0:
-        snap["as_of_date"] = dt.date.today().isoformat()
-    snap["source"] = "live_v15" if live_count > 0 else "verified_baseline_v15"
+    prov.summarize_sources(snap, MAX_AGE_DAYS, version="v15", baseline_as_of=DEFAULT_GLOBAL_STRESS_FX["as_of_date"])
+    snap["fetched_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds") if live_count else None
     snap["live_sources_count"] = live_count
-    if errors:
-        snap["sync_errors"] = errors
+    snap["sync_errors"] = errors
 
     if out_path is not None:
-        _atomic_write_json(out_path, snap)
+        prov.atomic_write_json(out_path, snap)
     return snap
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    import os
-    import tempfile
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise

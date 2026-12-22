@@ -17,23 +17,28 @@ from typing import Any
 
 import datetime as dt
 import json
+from . import snapshot_provenance as prov
 from .dealer_microstructure_engine import (
+    OPENAPI_GEX_FILENAME,
     compute_tw_market_breadth_from_store,
     score_dealer_microstructure,
 )
 from .global_stress_fx_matrix import (
+    MAX_AGE_DAYS as FX_MAX_AGE,
     GLOBAL_STRESS_FX_FILE,
     load_global_stress_fx_snapshot,
     score_global_stress_fx,
     sync_global_stress_fx,
 )
 from .onchain_stablecoin_liquidity import (
+    MAX_AGE_DAYS as ONCHAIN_MAX_AGE,
     ONCHAIN_STABLECOIN_FILE,
     load_onchain_stablecoin_snapshot,
     score_onchain_liquidity,
     sync_onchain_stablecoins,
 )
 from .usd_plumbing_telemetry import (
+    MAX_AGE_DAYS as PLUMBING_MAX_AGE,
     USD_PLUMBING_FILE,
     load_usd_plumbing_snapshot,
     score_usd_plumbing,
@@ -43,48 +48,44 @@ from .usd_plumbing_telemetry import (
 
 
 
+# 8 項檢核中目前沒有任何同步來源的兩項；只有呼叫端明確提供才會有值
+CHECKS_WITHOUT_SOURCE = ("move_collateral_vol", "yen_carry_unwind")
+# 至少要有這麼多項實測值，才有資格說「平穩」
+MIN_CHECKS_FOR_NORMAL = 5
+
+
 def compute_snapshot_freshness(
     plumbing_snap: dict[str, Any] | None,
     fx_snap: dict[str, Any] | None,
     onchain_snap: dict[str, Any] | None,
     today: dt.date | None = None,
 ) -> dict[str, Any]:
-    """稽核 v15 各資料源快照新鮮度，避免靜默沿用過期超過 7 天之歷史快照。"""
+    """逐區塊稽核新鮮度。不看頂層標籤：一個區塊更新，不代表其他區塊也是新的。"""
     ref_day = today or dt.date.today()
     per_source: dict[str, dict[str, Any]] = {}
     ages: list[int] = []
-    any_live = False
-    for name, snap in (
-        ("usd_plumbing", plumbing_snap),
-        ("global_stress_fx", fx_snap),
-        ("onchain_stablecoin", onchain_snap),
+    for name, snap, max_age in (
+        ("usd_plumbing", plumbing_snap, PLUMBING_MAX_AGE),
+        ("global_stress_fx", fx_snap, FX_MAX_AGE),
+        ("onchain_stablecoin", {"total": onchain_snap or {}}, {"total": ONCHAIN_MAX_AGE}),
     ):
-        src = str((snap or {}).get("source") or "verified_baseline_v15")
-        is_live = src.startswith("live")
-        if is_live:
-            any_live = True
-        d_str = str((snap or {}).get("as_of_date") or "")[:10]
-        age_days: int | None = None
-        if len(d_str) == 10:
-            try:
-                age_days = max(0, (ref_day - dt.date.fromisoformat(d_str)).days)
-                ages.append(age_days)
-            except ValueError:
-                pass
-        per_source[name] = {
-            "source": src,
-            "is_live": is_live,
-            "as_of_date": d_str or None,
-            "age_days": age_days,
-            "stale": (age_days is not None and age_days > 7) or (not is_live),
-        }
-    max_age = max(ages) if ages else None
-    stale_warning = (not any_live) or (max_age is not None and max_age > 7)
+        blocks = snap if isinstance(snap, dict) else {}
+        cov = prov.coverage_of(blocks, max_age, today=ref_day)
+        detail: dict[str, Any] = {}
+        for k in max_age:
+            blk = blocks.get(k)
+            d = prov.observation_date(blk)
+            is_builtin = isinstance(blk, dict) and str(blk.get("status") or "").startswith(prov.BASELINE)
+            age = (ref_day - d).days if (d is not None and not is_builtin) else None
+            if age is not None:
+                ages.append(age)
+            detail[k] = {"state": cov["states"][k], "date": d.isoformat() if d and not is_builtin else None, "age_days": age,
+                         "missing_fields": (blk or {}).get("missing_fields") if isinstance(blk, dict) else None}
+        per_source[name] = {"usable": cov["usable"], "total": cov["total"], "stale": cov["usable"] < cov["total"], "blocks": detail}
     return {
-        "any_live": any_live,
-        "max_age_days": max_age,
-        "stale_warning": stale_warning,
-        "stale_threshold_days": 7,
+        "any_live": any(v["usable"] > 0 for v in per_source.values()),
+        "max_age_days": max(ages) if ages else None,
+        "stale_warning": any(v["stale"] for v in per_source.values()),
         "per_source": per_source,
     }
 
@@ -102,91 +103,116 @@ def build_falsification_triggers(
     l3 = att_map.get("L3_企業信用利差與風險溢價", {})
     l4 = att_map.get("L4_淨流動性6週動量與信用脈衝二階導數", {})
 
-    sofr_iorb = float(l1.get("sofr_iorb_bps", 0.0))
-    move = float(l2.get("move_index", 95.0))
-    hy_oas = float(l3.get("hy_oas_bps", 355.0))
-    chg_6w = float(l4.get("change_6w_pct", 0.0))
-    ofr_fsi = float(fx_score.get("ofr_fsi_total", 0.0))
-    yen_score = float((fx_score.get("yen_carry_pressure") or {}).get("unwind_pressure_score", 0.0))
-    stbl_30d = float(onchain_score.get("change_30d_pct", 0.0))
-    vix = float((micro_score.get("vix_context") or {}).get("vix_level", 18.0))
-    above_50ma = float((micro_score.get("breadth_divergence") or {}).get("pct_above_50ma", 50.0))
-    neg_gamma = bool(micro_score.get("negative_gamma_active", False))
+    sofr_iorb = prov.finite(l1.get("sofr_iorb_bps"))
+    move = prov.finite(l2.get("move_index"))
+    hy_oas = prov.finite(l3.get("hy_oas_bps"))
+    chg_6w = prov.finite(l4.get("change_6w_pct"))
+    ofr_fsi = prov.finite(fx_score.get("ofr_fsi_total"))
+    yen_score = prov.finite((fx_score.get("yen_carry_pressure") or {}).get("unwind_pressure_score"))
+    stbl_30d = prov.finite(onchain_score.get("change_30d_pct"))
+    vix = prov.finite((micro_score.get("vix_context") or {}).get("vix_level"))
+    above_50ma = prov.finite((micro_score.get("breadth_divergence") or {}).get("pct_above_50ma"))
+    neg_gamma = micro_score.get("negative_gamma_active")
 
-    return [
+    def _hit(value: float | None, test: Any) -> bool | None:
+        """缺資料回 None（未知），不是 False（未觸發）。"""
+        return None if value is None else bool(test(value))
+
+    def _show(value: float | None, nd: int) -> float | None:
+        return None if value is None else round(value, nd)
+
+    # 負 Gamma × (VIX>=20 或 50MA<35%)：任一條件已確定不成立就是 False；不確定才是 None
+    second: bool | None
+    if (vix is not None and vix >= 20.0) or (above_50ma is not None and above_50ma < 35.0):
+        second = True
+    else:
+        second = False if (vix is not None and above_50ma is not None) else None
+    if neg_gamma is False or second is False:
+        gamma_hit: bool | None = False
+    else:
+        gamma_hit = True if (neg_gamma and second) else None
+
+    rows = [
         {
             "id": "sofr_iorb_plumbing",
             "metric": "SOFR - IORB 隔夜清算利差",
-            "current_value": round(sofr_iorb, 2),
+            "current_value": _show(sofr_iorb, 2),
             "unit": "bps",
             "stress_threshold": ">= 10.0 bps",
-            "stress_triggered": sofr_iorb >= 10.0,
+            "stress_triggered": _hit(sofr_iorb, lambda v: v >= 10.0),
             "interpretation": "超過 +10 bps 代表銀行間回購管道邊際趨緊，超過 +30 bps 屬系統性清算異常。",
         },
         {
             "id": "move_collateral_vol",
             "metric": "美債波動率 MOVE（抵押品品質）",
-            "current_value": round(move, 2),
+            "current_value": _show(move, 2),
             "unit": "pts",
             "stress_threshold": ">= 120.0 pts",
-            "stress_triggered": move >= 120.0,
+            "stress_triggered": _hit(move, lambda v: v >= 120.0),
             "interpretation": "MOVE 升破 120 會壓縮美債作為回購抵押品的槓桿承載力。",
         },
         {
             "id": "hy_oas_credit",
             "metric": "美國高收益債信用利差（HY OAS）",
-            "current_value": round(hy_oas, 1),
+            "current_value": _show(hy_oas, 1),
             "unit": "bps",
             "stress_threshold": ">= 500.0 bps",
-            "stress_triggered": hy_oas >= 500.0,
+            "stress_triggered": _hit(hy_oas, lambda v: v >= 500.0),
             "interpretation": "突破 500 bps 代表企業融資成本與違約風險定價明顯惡化。",
         },
         {
             "id": "net_liq_6w_momentum",
             "metric": "美國淨流動性 6 週動量（WALCL-TGA-RRP）",
-            "current_value": round(chg_6w, 2),
+            "current_value": _show(chg_6w, 2),
             "unit": "%",
             "stress_threshold": "<= -1.5%",
-            "stress_triggered": chg_6w <= -1.5,
+            "stress_triggered": _hit(chg_6w, lambda v: v <= -1.5),
             "interpretation": "6 週淨流動性轉為顯著收縮通常領先風險資產估值壓縮。",
         },
         {
             "id": "ofr_fsi_systemic",
             "metric": "美國財政部 OFR 金融壓力指數（33變數PCA）",
-            "current_value": round(ofr_fsi, 3),
+            "current_value": _show(ofr_fsi, 3),
             "unit": "idx",
             "stress_threshold": ">= 2.5",
-            "stress_triggered": ofr_fsi >= 2.5,
+            "stress_triggered": _hit(ofr_fsi, lambda v: v >= 2.5),
             "interpretation": "0 為長期均值；突破 +2.5 代表跨市場系統性壓力同步升溫。",
         },
         {
             "id": "yen_carry_unwind",
             "metric": "日圓套利平倉壓力分數（美日利差×匯率回撤）",
-            "current_value": round(yen_score, 1),
+            "current_value": _show(yen_score, 1),
             "unit": "score",
             "stress_threshold": ">= 60.0",
-            "stress_triggered": yen_score >= 60.0,
+            "stress_triggered": _hit(yen_score, lambda v: v >= 60.0),
             "interpretation": "高分代表低息日圓融資部位面臨強制去槓桿與外資亞股提款風險。",
         },
         {
             "id": "stablecoin_30d_velocity",
             "metric": "鏈上美元穩定幣 30 日淨鑄造速度",
-            "current_value": round(stbl_30d, 2),
+            "current_value": _show(stbl_30d, 2),
             "unit": "%",
             "stress_threshold": "<= -3.0%",
-            "stress_triggered": stbl_30d <= -3.0,
+            "stress_triggered": _hit(stbl_30d, lambda v: v <= -3.0),
             "interpretation": "鏈上美元淨銷毀反映離岸高風險資金邊際撤離與雙重 Beta 壓縮。",
         },
         {
             "id": "dealer_gamma_and_breadth",
             "metric": "微結構負 Gamma 與 50MA 寬度共振",
-            "current_value": f"VIX {round(vix, 1)} / 50MA寬度 {round(above_50ma, 1)}%",
+            "current_value": (
+                f"VIX {'無資料' if vix is None else round(vix, 1)} / "
+                f"50MA寬度 {'無資料' if above_50ma is None else str(round(above_50ma, 1)) + '%'}"
+            ),
             "unit": "state",
             "stress_threshold": "負Gamma 且 (VIX>=20 或 50MA<35%)",
-            "stress_triggered": neg_gamma and (vix >= 20.0 or above_50ma < 35.0),
+            "stress_triggered": gamma_hit,
             "interpretation": "負 Gamma 疊加狹窄市場寬度會放大單日雙向跳空與機械流甩尾波動。",
         },
     ]
+    for r in rows:
+        r["available"] = r["stress_triggered"] is not None
+        r["has_sync_source"] = r["id"] not in CHECKS_WITHOUT_SOURCE
+    return rows
 
 
 def score_monetary_microstructure_pillar(
@@ -195,14 +221,24 @@ def score_monetary_microstructure_pillar(
     onchain_snap: dict[str, Any] | None = None,
     micro_inputs: dict[str, Any] | None = None,
     txo_gex_path: Path | None = None,
+    *,
+    today: dt.date | None = None,
 ) -> dict[str, Any]:
     """合成 Pillar 9：全球貨幣管道 × 跨國資金流 × 衍生品微結構狀態機。"""
-    p_score = score_usd_plumbing(plumbing_snap)
-    f_score = score_global_stress_fx(fx_snap)
-    o_score = score_onchain_liquidity(onchain_snap)
-    m_score = score_dealer_microstructure(micro_inputs, txo_gex_path=txo_gex_path) if txo_gex_path is not None else score_dealer_microstructure(micro_inputs)
+    # 沒有傳入就讀本機快照（與 load_v15_monetary_microstructure_bundle 相同）；讀不到就是沒有資料
+    plumbing_snap = plumbing_snap if isinstance(plumbing_snap, dict) else load_usd_plumbing_snapshot()
+    fx_snap = fx_snap if isinstance(fx_snap, dict) else load_global_stress_fx_snapshot()
+    onchain_snap = onchain_snap if isinstance(onchain_snap, dict) else load_onchain_stablecoin_snapshot()
+    p_score = score_usd_plumbing(plumbing_snap, today=today)
+    f_score = score_global_stress_fx(fx_snap, today=today)
+    o_score = score_onchain_liquidity(onchain_snap, today=today)
+    m_kwargs: dict[str, Any] = {"today": today}
+    if txo_gex_path is not None:
+        m_kwargs["txo_gex_path"] = txo_gex_path
+    m_score = score_dealer_microstructure(micro_inputs, **m_kwargs)
 
     triggers = build_falsification_triggers(p_score, f_score, o_score, m_score)
+    available_count = sum(1 for t in triggers if t["available"])
     triggered_count = sum(1 for t in triggers if t["stress_triggered"])
 
     # 計算跨層綜合波動率放大乘數（供 v14 HAR-RV 區間參考，不做方向承諾）
@@ -239,12 +275,18 @@ def score_monetary_microstructure_pillar(
     elif triggered_count >= 1 or p_score["plumbing_regime"] == "TIGHTENING":
         systemic_state = "TIGHTENING"
         systemic_state_zh = "邊際流動性趨緊／局部結構分化"
-    else:
+    elif available_count >= MIN_CHECKS_FOR_NORMAL and p_score["data_available"]:
         systemic_state = "NORMAL"
         systemic_state_zh = "全球貨幣管道與微結構平穩"
+    else:
+        systemic_state = "INSUFFICIENT_DATA"
+        systemic_state_zh = f"可用資料不足（{available_count}/{len(triggers)} 項），無法判定是否平穩"
+    if available_count < MIN_CHECKS_FOR_NORMAL:
+        # 覆蓋不足時，已量到的壓力照扣，但不給任何加分
+        pillar_delta = min(0.0, pillar_delta)
 
     summary = (
-        f"{systemic_state_zh}（觸發 {triggered_count}/{len(triggers)} 項證偽壓力條件；"
+        f"{systemic_state_zh}（{available_count}/{len(triggers)} 項有實測值，其中觸發 {triggered_count} 項壓力條件；"
         f"美元管道={p_score['plumbing_regime_zh']}、OFR FSI={f_score['ofr_fsi_total']}、"
         f"日圓套利={f_score['yen_carry_pressure']['state']}、微結構={m_score['microstructure_regime_zh']}）"
     )
@@ -256,11 +298,13 @@ def score_monetary_microstructure_pillar(
         "systemic_state": systemic_state,
         "systemic_state_zh": systemic_state_zh,
         "triggered_stress_count": triggered_count,
+        "available_checks": available_count,
         "total_falsification_checks": len(triggers),
+        "data_available": systemic_state != "INSUFFICIENT_DATA",
         "volatility_band_multiplier": vol_multiplier,
         "direction_prediction_prohibited": True,
         "summary": summary,
-        "freshness": compute_snapshot_freshness(plumbing_snap, fx_snap, onchain_snap),
+        "freshness": compute_snapshot_freshness(plumbing_snap, fx_snap, onchain_snap, today=today),
         "falsification_triggers": triggers,
         "components": {
             "usd_plumbing": p_score,
@@ -271,16 +315,17 @@ def score_monetary_microstructure_pillar(
     }
 
 
-def _build_live_micro_inputs(base: Path, store: Any = None) -> dict[str, Any]:
+def _build_live_micro_inputs(base: Path, store: Any = None, today: dt.date | None = None) -> dict[str, Any]:
     """跨層自動串接既有的 global_macro_snapshot（VIX）與 market.db 真實台股寬度。"""
     micro_in: dict[str, Any] = {}
     macro_p = base / "global_macro_snapshot.json"
     if macro_p.exists():
         try:
             mdata = json.loads(macro_p.read_text(encoding="utf-8"))
-            vix_v = mdata.get("vix") or ((mdata.get("series") or {}).get("VIXCLS") or {}).get("latest")
-            if isinstance(vix_v, (int, float)) and vix_v > 0:
-                micro_in["vix_level"] = float(vix_v)
+            # 只採有自己觀測日且未過期的 VIX；舊格式快照可能混有內建值，不採用
+            vix_v = prov.field_value(mdata, "vix", max_age_days=10, today=today)
+            if vix_v is not None and vix_v > 0:
+                micro_in["vix_level"] = vix_v
         except Exception:
             pass
     live_breadth = compute_tw_market_breadth_from_store(store)
@@ -293,17 +338,17 @@ def _build_live_micro_inputs(base: Path, store: Any = None) -> dict[str, Any]:
 def load_v15_monetary_microstructure_bundle(
     data_dir: Path | None = None,
     store: Any = None,
+    *,
+    today: dt.date | None = None,
 ) -> dict[str, Any]:
     """讀取本機已同步之 v15 四模組快照（並自動跨層串接 VIX 與 market.db 真實寬度）並回傳狀態機評估。"""
     base = data_dir or USD_PLUMBING_FILE.parent
     p_snap = load_usd_plumbing_snapshot(base / USD_PLUMBING_FILE.name)
     f_snap = load_global_stress_fx_snapshot(base / GLOBAL_STRESS_FX_FILE.name)
     o_snap = load_onchain_stablecoin_snapshot(base / ONCHAIN_STABLECOIN_FILE.name)
-    micro_in = _build_live_micro_inputs(base, store=store)
-    _txo_p = base / "txo_gex_latest.json"
-    if not _txo_p.exists() and (base / "txo_gex_snapshot.json").exists():
-        _txo_p = base / "txo_gex_snapshot.json"
-    pillar9 = score_monetary_microstructure_pillar(p_snap, f_snap, o_snap, micro_in or None, txo_gex_path=_txo_p)
+    micro_in = _build_live_micro_inputs(base, store=store, today=today)
+    _txo_p = base / "txo_gex_latest.json"  # 載入端會同時檢查同資料夾的其他 GEX 快照，取日期較新者
+    pillar9 = score_monetary_microstructure_pillar(p_snap, f_snap, o_snap, micro_in or None, txo_gex_path=_txo_p, today=today)
     return {
         "schema_version": "u6_monetary_plumbing_bundle_v15",
         "snapshots": {
@@ -327,6 +372,7 @@ def sync_v15_monetary_microstructure_bundle(
     p_snap = sync_usd_plumbing_telemetry(out_path=base / USD_PLUMBING_FILE.name, timeout=timeout)
     f_snap = sync_global_stress_fx(out_path=base / GLOBAL_STRESS_FX_FILE.name, timeout=timeout)
     o_snap = sync_onchain_stablecoins(out_path=base / ONCHAIN_STABLECOIN_FILE.name, timeout=timeout)
+    gex_error: str | None = None
     try:
         from .dealer_microstructure_engine import fetch_taifex_txo_gex_live
         _spot_h = None
@@ -340,26 +386,14 @@ def sync_v15_monetary_microstructure_bundle(
             _iv_h = max(0.08, min(0.80, float(_m_in_pre["vix_level"]) / 100.0))
         _gex_live = fetch_taifex_txo_gex_live(spot_hint=_spot_h, iv_annual=_iv_h, timeout=max(8, int(timeout)))
         if _gex_live:
-            import os as _os, tempfile as _tf
-            _gpath = base / "txo_gex_latest.json"
-            _gpath.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = _tf.mkstemp(prefix=".txo_gex_", suffix=".tmp", dir=str(_gpath.parent))
-            try:
-                with _os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps(_gex_live, ensure_ascii=False, indent=2))
-                _os.replace(tmp_name, _gpath)
-            except Exception:
-                try:
-                    _os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-    except Exception:
-        pass
+            # 寫自己的檔，不覆寫 options_gex 的 txo_gex_latest.json
+            prov.atomic_write_json(base / OPENAPI_GEX_FILENAME, _gex_live)
+        else:
+            gex_error = "期交所選擇權資料抓取或解析失敗"
+    except Exception as exc:
+        gex_error = str(exc)
     micro_in = _build_live_micro_inputs(base, store=store)
-    _txo_p = base / "txo_gex_latest.json"
-    if not _txo_p.exists() and (base / "txo_gex_snapshot.json").exists():
-        _txo_p = base / "txo_gex_snapshot.json"
+    _txo_p = base / "txo_gex_latest.json"  # 載入端會同時檢查同資料夾的其他 GEX 快照，取日期較新者
     pillar9 = score_monetary_microstructure_pillar(p_snap, f_snap, o_snap, micro_in or None, txo_gex_path=_txo_p)
     return {
         "schema_version": "u6_monetary_plumbing_bundle_v15",
@@ -370,5 +404,6 @@ def sync_v15_monetary_microstructure_bundle(
             "dealer_microstructure": micro_in or None,
             "txo_gex_path": str(_txo_p),
         },
+        "txo_gex_error": gex_error,
         "pillar_9": pillar9,
     }

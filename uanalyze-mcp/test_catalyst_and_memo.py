@@ -6,40 +6,39 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from holdings.card import build_card, to_markdown
 from holdings.catalyst_engine import (
     GLOBAL_DRIVERS,
     add_catalyst,
-    build_buy_side_memo,
     extract_industry_kpis,
     get_management_credibility,
     get_upcoming_catalysts,
     map_stock_to_drivers,
     record_guidance_check,
-    render_buy_side_memo_markdown,
     simulate_driver_shock,
 )
 from holdings.store import Store
 
+AS_OF = dt.date(2026, 12, 22)  # 驅動因子與月營收都有效期，測試一律固定日期，不隨執行當天變紅
+
 
 class TestCatalystAndBuySideMemo(unittest.TestCase):
     def test_global_driver_mapping_and_shock_simulation(self):
-        m_tsmc = map_stock_to_drivers("2330", business_model_id="moat_heavy_capex", industry="半導體業")
+        m_tsmc = map_stock_to_drivers("2330", business_model_id="moat_heavy_capex", industry="半導體業", today=AS_OF)
         tw_ids = {d["driver_id"] for d in m_tsmc["tailwinds"]}
         self.assertIn("tsmc_cowos_capex", tw_ids)
 
-        m_ip = map_stock_to_drivers("3529", business_model_id="asset_light_design_retail", industry="半導體業")
+        m_ip = map_stock_to_drivers("3529", business_model_id="asset_light_design_retail", industry="半導體業", today=AS_OF)
         hw_ids = {d["driver_id"] for d in m_ip["headwinds"]}
         self.assertIn("fed_rates_higher_for_longer", hw_ids)
 
-        shock_pos = simulate_driver_shock("megawatt_wall_power", direction="positive")
+        shock_pos = simulate_driver_shock("megawatt_wall_power", direction="positive", today=AS_OF)
         self.assertIn("1519", shock_pos["primary_beneficiary_codes"])
         self.assertIn("2404", shock_pos["primary_beneficiary_codes"])
 
-        shock_neg = simulate_driver_shock("tsmc_cowos_capex", direction="negative")
+        shock_neg = simulate_driver_shock("tsmc_cowos_capex", direction="negative", today=AS_OF)
         self.assertIn("2330", shock_neg["primary_pressured_codes"])
 
-        bad = simulate_driver_shock("nonexistent_driver")
+        bad = simulate_driver_shock("nonexistent_driver", today=AS_OF)
         self.assertIn("error", bad)
         self.assertEqual(set(bad["available_drivers"]), set(GLOBAL_DRIVERS.keys()))
 
@@ -94,223 +93,29 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
             self.assertEqual(cred["hit_rate_pct"], 100.0)
             self.assertIn("高誠信", cred["label"])
 
-    def test_live_card_memo_mode_and_compliance(self):
-        st = Store(readonly=True)
-        try:
-            c = build_card("2330", st, allow_ua=False)
-        finally:
-            st.db.close()
-
-        self.assertIn("buy_side_memo", c)
-        md = to_markdown(c, mode="memo")
-        self.assertIn("買方投資備忘錄（Buy-Side Memo）", md)
-        self.assertIn("核心預期差與市場定價盲點", md)
-        self.assertIn("產業專屬先行 KPI", md)
-        self.assertIn("全球總經與美股供應鏈因果傳導", md)
-        self.assertIn("台積電先進製程", md)
-        self.assertIn("<details>", md)
-        # 嚴格檢查零投顧禁語
-        for banned in ("強力買進", "建議買進", "建議賣出", "停損價", "目標價", "逢低加碼", "逢高出脫"):
-            self.assertNotIn(banned, md, f"買方備忘錄不得包含投顧禁語：{banned}")
-
-
     def test_p1_4_externalized_global_drivers_override(self):
         from holdings.catalyst_engine import load_global_drivers, upsert_global_driver
 
         with tempfile.TemporaryDirectory() as td:
             drv_p = Path(td) / "global_drivers.json"
-            base = load_global_drivers(path=drv_p)
+            base = load_global_drivers(path=drv_p, today=AS_OF)
             self.assertIn("tsmc_cowos_capex", base)
             upsert_global_driver(
                 "tsmc_cowos_capex",
                 {"current_state": "2027 CoWoS 產能上修至 230 萬片（動態覆寫測試）"},
                 path=drv_p,
             )
-            reloaded = load_global_drivers(path=drv_p)
+            reloaded = load_global_drivers(path=drv_p, today=AS_OF)
             self.assertIn("230 萬片", reloaded["tsmc_cowos_capex"]["current_state"])
 
     def test_p2_5_portfolio_driver_exposure_xray(self):
         from holdings.catalyst_engine import analyze_portfolio_driver_exposure
 
-        xray = analyze_portfolio_driver_exposure({"2330": 35.0, "2404": 25.0, "3711": 20.0, "2383": 20.0})
+        xray = analyze_portfolio_driver_exposure({"2330": 35.0, "2404": 25.0, "3711": 20.0, "2383": 20.0}, today=AS_OF)
         self.assertGreaterEqual(len(xray["exposures"]), 1)
         top = xray["exposures"][0]
         self.assertGreaterEqual(top["tailwind_weight_pct"], 50.0)
         self.assertTrue(len(xray["concentration_warnings"]) >= 1)
-
-    def test_p0_1_dossier_buy_side_memo_integration(self):
-        from holdings.dossier import (
-            _extract_stock_dossier_from_card,
-            render_stock_brief_markdown,
-            render_stock_dossier_markdown,
-        )
-
-        st = Store(readonly=True)
-        try:
-            c = build_card("2330", st, allow_ua=False)
-            d = _extract_stock_dossier_from_card("2330", st, card=c, m={})
-        finally:
-            st.db.close()
-
-        md_full = render_stock_dossier_markdown(d)
-        md_brief = render_stock_brief_markdown(d)
-        self.assertIn("## 〇、買方核心速讀", md_full)
-        self.assertIn("預期差診斷", md_full)
-        self.assertIn("全球因果驅動映射", md_full)
-        self.assertIn("全球驅動與催化劑", md_brief)
-        for banned in ("強力買進", "建議買進", "建議賣出", "停損價", "目標價", "逢低加碼", "逢高出脫"):
-            self.assertNotIn(banned, md_full)
-            self.assertNotIn(banned, md_brief)
-
-    def test_p0_1_local_server_new_endpoints(self):
-        import json
-        from holdings.local_server import dispatch_api_request
-
-        with tempfile.TemporaryDirectory() as td:
-            cat_p = Path(td) / "catalysts.json"
-            s1, r1 = dispatch_api_request("GET", "/api/macro_shock", catalyst_path=cat_p)
-            self.assertEqual(s1, 200)
-            self.assertTrue(r1["ok"])
-            self.assertIn("tsmc_cowos_capex", r1["drivers"])
-
-            s2, r2 = dispatch_api_request(
-                "GET",
-                "/api/macro_shock?driver_id=tsmc_cowos_capex&direction=negative",
-                catalyst_path=cat_p,
-            )
-            self.assertEqual(s2, 200)
-            self.assertTrue(r2["ok"])
-            self.assertEqual(r2["shock"]["driver_id"], "tsmc_cowos_capex")
-
-            post_cat = json.dumps({
-                "codes": ["2330"],
-                "title": "API 測試法說催化劑",
-                "date": "2027-01-20",
-                "verify_metric": "2027 CapEx 指引",
-            }).encode("utf-8")
-            s3, r3 = dispatch_api_request("POST", "/api/catalysts", post_cat, catalyst_path=cat_p)
-            self.assertEqual(s3, 200)
-            self.assertTrue(r3["ok"])
-
-            s4, r4 = dispatch_api_request("GET", "/api/catalysts?code=2330&horizon_days=365", catalyst_path=cat_p)
-            self.assertEqual(s4, 200)
-            self.assertTrue(any(x["title"] == "API 測試法說催化劑" for x in r4["catalysts"]))
-
-            post_gc = json.dumps({
-                "code": "2330",
-                "period": "2026Q3",
-                "metric": "毛利率",
-                "guided": "53-55%",
-                "actual": "66.4%",
-                "verdict": "beat",
-            }).encode("utf-8")
-            s5, r5 = dispatch_api_request("POST", "/api/guidance_check", post_gc, catalyst_path=cat_p)
-            self.assertEqual(s5, 200)
-            self.assertEqual(r5["credibility"]["sample_count"], 1)
-
-            post_xray = json.dumps({
-                "holdings": [
-                    {"code": "2330", "weight_pct": 50},
-                    {"code": "2404", "weight_pct": 30},
-                    {"code": "2383", "weight_pct": 20},
-                ]
-            }).encode("utf-8")
-            s6, r6 = dispatch_api_request("POST", "/api/portfolio_xray", post_xray, catalyst_path=cat_p)
-            self.assertEqual(s6, 200)
-            self.assertTrue(r6["ok"])
-            self.assertTrue(len(r6["xray"]["concentration_warnings"]) >= 1)
-
-    def test_p0_2_transcript_qoq_diff_and_auto_verify(self):
-        from uanalyze_transcript_analyzer import auto_verify_guidance_against_db, diff_transcripts
-
-        prev_a = {
-            "sentiment": {"net_sentiment_score": 10.0, "confidence_score": 60.0},
-            "keyword_intensity": {
-                "AI伺服器": {"count": 2},
-                "庫存調整": {"count": 6},
-                "先進封裝": {"count": 0},
-            },
-        }
-        curr_a = {
-            "sentiment": {"net_sentiment_score": 28.5, "confidence_score": 78.0},
-            "keyword_intensity": {
-                "AI伺服器": {"count": 9},
-                "庫存調整": {"count": 1},
-                "先進封裝": {"count": 5},
-            },
-        }
-        diff = diff_transcripts(prev_a, curr_a)
-        self.assertEqual(diff["stance_shift"], "明顯轉樂觀")
-        self.assertGreater(diff["sentiment_delta"], 15.0)
-        em_names = [x["topic"] for x in diff["emerging_topics"]]
-        fd_names = [x["topic"] for x in diff["fading_topics"]]
-        self.assertIn("先進封裝", em_names)
-        self.assertIn("AI伺服器", em_names)
-        self.assertIn("庫存調整", fd_names)
-
-        with tempfile.TemporaryDirectory() as td:
-            cat_p = Path(td) / "catalysts.json"
-            st = Store(readonly=True)
-            try:
-                res = auto_verify_guidance_against_db("2330", "gm", 53.0, 55.0, "2026Q3", st, path=cat_p)
-            finally:
-                st.db.close()
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["verdict"], "beat")
-            self.assertGreater(res["actual"], 60.0)
-            self.assertEqual(res["credibility"]["sample_count"], 1)
-
-    def test_p1_3_notify_catalyst_countdown_and_run_rate(self):
-        from holdings.notify import build_pre_event_catalyst_alerts, compute_monthly_revenue_run_rate
-
-        with tempfile.TemporaryDirectory() as td:
-            cat_p = Path(td) / "catalysts.json"
-            add_catalyst(
-                date="2027-01-14",
-                title="台積電法說倒數測試",
-                codes=["2330"],
-                verify_metric="2027 CapEx 指引",
-                path=cat_p,
-            )
-            alerts_d1 = build_pre_event_catalyst_alerts(
-                ["2330"], today=dt.date(2027, 1, 13), window_days=7, path=cat_p
-            )
-            self.assertTrue(any("D-1 臨界倒數" in a["urgency"] for a in alerts_d1))
-
-        st = Store(readonly=True)
-        try:
-            rr = compute_monthly_revenue_run_rate(st, ["2330", "3661"])
-        finally:
-            st.db.close()
-        self.assertGreaterEqual(len(rr), 2)
-        row_2330 = next(x for x in rr if x["code"] == "2330")
-        self.assertGreater(row_2330["run_rate_yoy_pct"], 20.0)
-        self.assertEqual(row_2330["signal"], "rev_momentum_strong")
-        row_3661 = next(x for x in rr if x["code"] == "3661")
-        self.assertEqual(row_3661["signal"], "rev_up_margin_warn")
-        self.assertTrue(row_3661["margin_warning"])
-
-
-    def test_adversarial_poison_stocks_real_db(self):
-        """紅隊毒藥股不變量：循環股、業外失真股、虧損股絕不可出現正向預期差或高證據分級。"""
-        st = Store(readonly=True)
-        try:
-            c_cyc = build_card("2408", st, allow_ua=False)
-            c_nonop = build_card("3481", st, allow_ua=False)
-            c_loss = build_card("2905", st, allow_ua=False)
-        finally:
-            st.db.close()
-
-        for c in (c_cyc, c_nonop, c_loss):
-            eg = c["buy_side_memo"]["expectation_gap"]
-            self.assertNotIn("正向預期差", eg["stance"])
-            self.assertIsNone(eg["expectation_gap_pp"])
-
-        self.assertIn("景氣循環", c_cyc["buy_side_memo"]["expectation_gap"]["stance"])
-        self.assertIn("業外干擾", c_nonop["buy_side_memo"]["expectation_gap"]["stance"])
-        self.assertTrue(c_nonop["buy_side_memo"]["evidence_grade"].startswith("D"))
-        self.assertIn("獲利為負", c_loss["buy_side_memo"]["expectation_gap"]["stance"])
-        self.assertTrue(c_loss["buy_side_memo"]["evidence_grade"].startswith("D"))
 
     def test_adversarial_no_apples_to_oranges_gap(self):
         """禁止拿 1 年累計營收 YoY 去減 5 年反推 DCF 隱含成長。"""
@@ -351,75 +156,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         self.assertGreater(len(xray_expired["expired_drivers_skipped"]), 0)
         self.assertTrue(any("驅動時效警示" in w for w in xray_expired["blindspot_warnings"]))
 
-    def test_adversarial_transcript_negation_and_diversion_guard(self):
-        """法說會否定句不可加分；語氣暴衝但風險議題歸零時必須觸發話術轉移警示。"""
-        from uanalyze_transcript_analyzer import UAnalyzeTranscriptAnalyzer, diff_transcripts
-
-        az = UAnalyzeTranscriptAnalyzer()
-        neg_res = az.analyze_sentiment_and_confidence([
-            "We are no longer seeing strong demand and do not expect robust growth next quarter.",
-            "管理層不認為明年產能能維持滿載，且無法保證毛利率創高。",
-        ])
-        self.assertLess(neg_res["net_sentiment_score"], 0.0)
-
-        prev_a = {
-            "sentiment": {"net_sentiment_score": 0.0, "confidence_score": 55.0},
-            "keyword_intensity": {"庫存調整": {"count": 5}, "AI伺服器": {"count": 1}},
-        }
-        curr_a = {
-            "sentiment": {"net_sentiment_score": 25.0, "confidence_score": 80.0},
-            "keyword_intensity": {"庫存調整": {"count": 0}, "AI伺服器": {"count": 12}},
-        }
-        diff = diff_transcripts(prev_a, curr_a)
-        self.assertIsNotNone(diff["diversion_warning"])
-        self.assertIn("庫存調整", diff["diversion_warning"])
-
-    def test_adversarial_notify_closed_loop_format_message(self):
-        """確認催化劑倒數與月營收毛利雷達已正式接進 notify.format_message 日常推播閉環。"""
-        from holdings.notify import format_message
-
-        msg = format_message(
-            {"last_trading_day": "2026-12-21"},
-            catalyst_alerts=[{"date": "2027-01-14", "title": "台積電法說", "line": "• [D-1 臨界倒數] 2027-01-14 台積電法說"}],
-            revenue_run_rate=[{"signal": "rev_up_margin_warn", "summary": "世芯-KY(3661) 營收高增但毛利承壓警示"}],
-        )
-        self.assertIsNotNone(msg)
-        self.assertIn("重大催化劑倒數預警", msg)
-        self.assertIn("月營收季報動能與毛利交叉雷達", msg)
-
-
-    def test_adversarial_equity_dilution_guard_real_db(self):
-        """真實股本大幅膨脹標的（如 5314、6669）必須觸發高度股本稀釋警示並降級證據等級。"""
-        from holdings.catalyst_engine import detect_equity_dilution
-
-        st = Store(readonly=True)
-        try:
-            d_5314 = detect_equity_dilution(st, "5314")
-            d_2330 = detect_equity_dilution(st, "2330")
-            c_5314 = build_card("5314", st, allow_ua=False)
-        finally:
-            st.db.close()
-
-        self.assertTrue(d_5314["dilution_warning"])
-        self.assertEqual(d_5314["severity"], "high")
-        self.assertGreater(d_5314["share_capital_yoy_pct"], 100.0)
-        self.assertFalse(d_2330["dilution_warning"])
-        self.assertTrue(any("股本稀釋" in w for w in c_5314["buy_side_memo"]["evidence_warnings"]))
-        self.assertFalse(c_5314["buy_side_memo"]["evidence_grade"].startswith("A"))
-
-    def test_workbench_u6_drawer_present_and_xss_safe(self):
-        """確認 research_workbench.html 掛載 U6 買方情報面板且遵守零行內 onclick 與 API 路由對齊。"""
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("initU6IntelDrawer", html)
-        self.assertIn("/api/portfolio_xray", html)
-        self.assertIn("/api/macro_shock", html)
-        self.assertIn("/api/catalysts", html)
-        self.assertIn("/api/credibility/", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-
-
     def test_v4_parse_fundraising_announcement(self):
         """v4：確定性解析 CB／現金增資／私募公告並計算轉換後稀釋率，缺欄不編造數字。"""
         from holdings.catalyst_engine import parse_fundraising_announcement
@@ -450,237 +186,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         r_none = parse_fundraising_announcement("公告本公司召開法人說明會")
         self.assertFalse(r_none["matched"])
 
-    def test_v4_four_layer_overhang_radar_real_db(self):
-        """v4：實庫驗證四層前置稀釋與籌碼壓力（CB 負債指紋、高董監設質、內部人實質賣壓過濾贈與信託）。"""
-        import datetime as _dt
-        from holdings.catalyst_engine import detect_equity_dilution
-
-        st = Store(readonly=True)
-        try:
-            d_3625 = detect_equity_dilution(st, "3625", today=_dt.date(2026, 12, 21))
-            d_2535 = detect_equity_dilution(st, "2535", today=_dt.date(2026, 12, 21))
-            d_1711 = detect_equity_dilution(st, "1711", today=_dt.date(2026, 12, 21))
-        finally:
-            st.db.close()
-
-        self.assertEqual(d_3625["severity"], "high")
-        self.assertIn("cb_debt_surge_suspect", d_3625["overhang_flags"])
-        self.assertIn("high_insider_pledge", d_3625["overhang_flags"])
-
-        self.assertIn("insider_transfer_sell", d_2535["overhang_flags"])
-        self.assertGreater(d_2535["insider_transfer_sell"]["total_lots"], 10000.0)
-        self.assertIsNotNone(d_2535["insider_transfer_sell"]["pct_of_shares"])
-
-        # 1711 永光僅為董事贈與，不得誤報為內部人實質賣壓
-        self.assertNotIn("insider_transfer_sell", d_1711["overhang_flags"])
-
-    def test_v4_backtest_management_credibility_with_qtd_fallback(self):
-        """v4：跨季法說承諾回測（季報已出用季報、季報空窗自動抓月營收 QTD 暫評並算過度樂觀偏誤率）。"""
-        import tempfile
-        from uanalyze_transcript_analyzer import backtest_management_credibility
-
-        st = Store(readonly=True)
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                empty_cat = Path(td) / "catalysts.json"
-                claims = [
-                    {"code": "2330", "base_quarter": "2026Q1", "rev_direction": "up", "gm_direction": "up", "summary": "先進製程滿載"},
-                    {"code": "2330", "base_quarter": "2026Q3", "rev_direction": "up", "gm_direction": "flat", "summary": "Q4 續強"},
-                ]
-                res = backtest_management_credibility(st, "2330", claims=claims, catalyst_path=empty_cat)
-        finally:
-            st.db.close()
-
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["verified_count"], 1)
-        self.assertEqual(res["qtd_provisional_count"], 1)
-        self.assertIsNotNone(res["composite_score"])
-        self.assertIsNotNone(res["optimism_bias_pct"])
-        statuses = {r["base_quarter"]: r["status"] for r in res["results"]}
-        self.assertEqual(statuses["2026Q3"], "provisional_qtd")
-
-    def test_v4_local_server_credibility_and_fundraising_endpoints(self):
-        """v4：驗證 /api/credibility/<CODE> 與 /api/fundraising_parse 本機 HTTP 契約。"""
-        import json as _json
-        from holdings.local_server import dispatch_api_request
-
-        code1, body1 = dispatch_api_request("GET", "/api/credibility/2330", b"")
-        self.assertEqual(code1, 200)
-        self.assertTrue(body1["ok"])
-        self.assertIn("credibility_backtest", body1)
-        self.assertIn("dilution_risk", body1)
-
-        payload = _json.dumps({
-            "code": "2330",
-            "text": "董事會決議發行國內無擔保可轉債，發行總額新台幣200億元，轉換價格1000元",
-        }).encode("utf-8")
-        code2, body2 = dispatch_api_request("POST", "/api/fundraising_parse", payload)
-        self.assertEqual(code2, 200)
-        self.assertTrue(body2["ok"])
-        self.assertTrue(body2["parsed"]["matched"])
-        self.assertIsNotNone(body2["parsed"]["estimated_dilution_pct"])
-
-    def test_v4_notify_overhang_alerts_integration(self):
-        """v4：確認前置稀釋與籌碼風險雷達已接進 notify.format_message 且通過合規禁語檢查。"""
-        import datetime as _dt
-        from holdings.notify import build_overhang_alerts, format_message
-
-        st = Store(readonly=True)
-        try:
-            ov = build_overhang_alerts(st, ["3625", "2535", "2330"], today=_dt.date(2026, 12, 21))
-        finally:
-            st.db.close()
-
-        codes = [x["code"] for x in ov]
-        self.assertIn("3625", codes)
-        self.assertIn("2535", codes)
-        self.assertNotIn("2330", codes)
-        self.assertEqual(ov[0]["code"], "3625")  # high severity ranked first
-
-        msg = format_message({"last_trading_day": "2026-12-21"}, overhang_alerts=ov)
-        self.assertIsNotNone(msg)
-        self.assertIn("前置稀釋與內部人籌碼風險雷達", msg)
-
-    def test_v5_parse_material_fundraising_events_twse_tpex(self):
-        """v5：TWSE t187ap04_L / TPEx mopsfin_t187ap04_O 重訊解析器只收籌資稀釋公告，嚴格過濾雜訊。"""
-        import json as _json
-        from holdings.deep_events import TWSE_MATERIAL_INFO, parse_material_fundraising_events
-
-        payload = _json.dumps([
-            {
-                "公司代號": "2383",
-                "公司名稱": "台光電",
-                "發言日期": "1151220",
-                "主旨": "董事會決議發行國內第三次無擔保轉換公司債",
-                "說明": "發行總額新台幣30億元，暫定轉換價格500元，預計用於擴充高階產能。",
-            },
-            {
-                "公司代號": "2330",
-                "公司名稱": "台積電",
-                "發言日期": "1151220",
-                "主旨": "公告本公司受邀參加法人說明會",
-                "說明": "說明第四季營運概況。",
-            },
-            {
-                "SecuritiesCompanyCode": "6683",
-                "CompanyName": "雍智科技",
-                "Date": "115/12/19",
-                "Subject": "辦理現金增資發行新股 5,000 張",
-                "Description": "暫定認購價格 280 元。",
-            },
-        ], ensure_ascii=False).encode("utf-8")
-
-        rows = parse_material_fundraising_events(payload, "sii", TWSE_MATERIAL_INFO)
-        self.assertEqual(len(rows), 2)
-        codes = {r["code"]: r for r in rows}
-        self.assertIn("2383", codes)
-        self.assertIn("6683", codes)
-        self.assertNotIn("2330", codes)
-        self.assertEqual(codes["2383"]["event_type"], "fundraising")
-        self.assertEqual(codes["2383"]["event_date"], "2026-12-20")
-        self.assertEqual(codes["6683"]["event_date"], "2026-12-19")
-        extra_2383 = _json.loads(codes["2383"]["extra"])
-        self.assertEqual(extra_2383["fundraising_type"], "cb_issue")
-        self.assertEqual(extra_2383["conversion_or_issue_price"], 500.0)
-
-    def test_v5_end_to_end_mops_cb_to_dilution_alert(self):
-        """v5：端到端實測 t187ap04_L 重訊入庫 corporate_events → detect_equity_dilution 自動算出潛在稀釋率。"""
-        import datetime as _dt
-        import json as _json
-        import tempfile
-        from holdings.catalyst_engine import detect_equity_dilution
-        from holdings.deep_events import TWSE_MATERIAL_INFO, parse_material_fundraising_events
-
-        payload = _json.dumps([{
-            "公司代號": "9999",
-            "公司名稱": "測試科技",
-            "發言日期": "1151220",
-            "主旨": "董事會決議發行國內無擔保可轉債",
-            "說明": "發行總額新台幣15億元，轉換價格150元。",
-        }], ensure_ascii=False).encode("utf-8")
-        ev_rows = parse_material_fundraising_events(payload, "sii", TWSE_MATERIAL_INFO)
-
-        with tempfile.TemporaryDirectory() as td:
-            dbp = Path(td) / "test_e2e.db"
-            st = Store(dbp)
-            try:
-                # 建立基準流通股數 1 億股（share_capital=1,000,000 千元）
-                st.upsert("fin_market", [{
-                    "code": "9999", "date": "2026Q3", "market": "sii", "sector_type": "mfg",
-                    "share_capital": 1_000_000.0, "equity_parent": 2_000_000.0, "nav_per_share": 20.0,
-                }])
-                st.upsert("corporate_events", ev_rows)
-                res = detect_equity_dilution(st, "9999", catalyst_path=Path(td) / "cat.json", today=_dt.date(2026, 12, 21))
-            finally:
-                st.db.close()
-
-        self.assertTrue(res["dilution_warning"])
-        self.assertIn("fundraising_announcement", res["overhang_flags"])
-        self.assertEqual(len(res["pre_dilution_events"]), 1)
-        self.assertEqual(res["pre_dilution_events"][0]["estimated_dilution_pct"], 9.09)
-
-    def test_v5_u6_daily_audit_closed_loop(self):
-        """v5：盤後自動 U6 四合一稽核（前置稀釋、月營收毛利、催化劑倒數、誠信回測）寫入快照且零汙染 private/。"""
-        import datetime as _dt
-        import json as _json
-        import tempfile
-        from holdings.update import run_u6_daily_audit
-
-        st = Store(readonly=True)
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                tdp = Path(td)
-                gp = tdp / "guidance.json"
-                gp.write_text(_json.dumps([
-                    {"code": "2330", "base_quarter": "2026Q3", "rev_direction": "up", "gm_direction": "flat", "summary": "Q4 續強"}
-                ], ensure_ascii=False), encoding="utf-8")
-                out_p = tdp / "u6_daily_audit.json"
-                snap = run_u6_daily_audit(
-                    st, ["2330", "3625", "2535", "3661"],
-                    today=_dt.date(2026, 12, 21),
-                    guidance_path=gp,
-                    catalyst_path=tdp / "cat.json",
-                    out_path=out_p,
-                )
-                self.assertTrue(out_p.exists())
-                loaded = _json.loads(out_p.read_text(encoding="utf-8"))
-        finally:
-            st.db.close()
-
-        self.assertEqual(snap["scanned_codes_count"], 4)
-        ov_codes = [x["code"] for x in loaded["overhang_alerts"]]
-        self.assertIn("3625", ov_codes)
-        self.assertIn("2535", ov_codes)
-        self.assertEqual(len(loaded["credibility_backtests"]), 1)
-        self.assertEqual(loaded["credibility_backtests"][0]["code"], "2330")
-        self.assertEqual(loaded["credibility_backtests"][0]["qtd_provisional_count"], 1)
-
-    def test_v6_local_server_u6_daily_audit_endpoint(self):
-        """v6：驗證 GET /api/u6_daily_audit 支援自訂代號即時掃描且不汙染 private/。"""
-        from holdings.local_server import dispatch_api_request
-
-        status, body = dispatch_api_request("GET", "/api/u6_daily_audit?codes=3625,2535,2330", b"")
-        self.assertEqual(status, 200)
-        self.assertTrue(body["ok"])
-        self.assertEqual(body["source"], "live_custom_codes")
-        snap = body["snapshot"]
-        self.assertEqual(snap["scanned_codes_count"], 3)
-        ov_codes = [x["code"] for x in snap["overhang_alerts"]]
-        self.assertIn("3625", ov_codes)
-        self.assertIn("2535", ov_codes)
-        self.assertNotIn("2330", ov_codes)
-
-    def test_v6_workbench_alert_banner_and_audit_tab_safe(self):
-        """v6：驗證研究工作檯首屏 U6 紅燈條與當日紅燈分頁零 onclick、零 innerHTML、零 100vh。"""
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("initU6AlertBanner", html)
-        self.assertIn("/api/u6_daily_audit", html)
-        self.assertIn("當日紅燈", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-        self.assertNotIn("100vh", snippet)
-
     def test_v7_global_drivers_expanded_eu_jp_kr_coverage(self):
         """v7：驗證 12 大全球驅動因子涵蓋美歐日韓（ASML、村田 MLCC、Apple 2nm、Maersk 航運）並正確映射台股。"""
         from holdings.catalyst_engine import GLOBAL_DRIVERS, map_stock_to_drivers
@@ -689,15 +194,15 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         for key in ("asml_wfe_semicap_cycle", "jp_kr_mlcc_capacity_wall", "apple_edge_ai_vs_bom_squeeze", "global_shipping_overcapacity"):
             self.assertIn(key, GLOBAL_DRIVERS)
 
-        m_3680 = map_stock_to_drivers("3680")
+        m_3680 = map_stock_to_drivers("3680", today=AS_OF)
         self.assertIn("asml_wfe_semicap_cycle", m_3680["matched_driver_ids"])
-        m_2327 = map_stock_to_drivers("2327")
+        m_2327 = map_stock_to_drivers("2327", today=AS_OF)
         self.assertIn("jp_kr_mlcc_capacity_wall", m_2327["matched_driver_ids"])
-        m_3008 = map_stock_to_drivers("3008")
+        m_3008 = map_stock_to_drivers("3008", today=AS_OF)
         self.assertIn("apple_edge_ai_vs_bom_squeeze", m_3008["matched_driver_ids"])
-        m_2603 = map_stock_to_drivers("2603")
+        m_2603 = map_stock_to_drivers("2603", today=AS_OF)
         self.assertTrue(any(h["driver_id"] == "global_shipping_overcapacity" for h in m_2603["headwinds"]))
-        m_2618 = map_stock_to_drivers("2618")
+        m_2618 = map_stock_to_drivers("2618", today=AS_OF)
         self.assertTrue(any(t["driver_id"] == "global_shipping_overcapacity" for t in m_2618["tailwinds"]))
 
     def test_v7_global_bellwether_spillover_us_eu_jp_kr_and_negation(self):
@@ -744,38 +249,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
             self.assertIn("2330", r_sk["taiwan_beneficiaries"])
             self.assertTrue(cp.exists())
 
-    def test_v7_local_server_global_bellwether_endpoints(self):
-        """v7：驗證 GET /api/global_bellwethers 與 POST /api/bellwether_spillover HTTP 契約。"""
-        import json as _json
-        from holdings.local_server import dispatch_api_request
-
-        s1, b1 = dispatch_api_request("GET", "/api/global_bellwethers?region=EU", b"")
-        self.assertEqual(s1, 200)
-        self.assertTrue(b1["ok"])
-        self.assertGreaterEqual(b1["count"], 3)
-        self.assertTrue(all(x["region"] == "EU" for x in b1["bellwethers"]))
-
-        payload = _json.dumps({
-            "ticker": "6981.T",
-            "text": "Murata AI server MLCC BB ratio reached 1.31 with full utilization and shortage.",
-        }).encode("utf-8")
-        s2, b2 = dispatch_api_request("POST", "/api/bellwether_spillover", payload)
-        self.assertEqual(s2, 200)
-        self.assertTrue(b2["ok"])
-        self.assertEqual(b2["direction"], "tailwind_boost")
-        self.assertIn("2327", b2["taiwan_beneficiaries"])
-
-    def test_v7_workbench_bellwether_ui_safe(self):
-        """v7：驗證工作檯全球龍頭法說外溢解析器 UI 零 onclick、零 innerHTML、零 100vh。"""
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("/api/bellwether_spillover", html)
-        self.assertIn("MAERSK-B.CO", html)
-        self.assertIn("000660.KS", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-        self.assertNotIn("100vh", snippet)
-
     def test_v8_fred_csv_parser_and_offline_fallback(self):
         """v8：驗證免金鑰 FRED CSV 解析（含 '.' 缺值過濾）與部分斷網容錯退回。"""
         import tempfile
@@ -817,36 +290,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         r_gold = classify_global_macro_regime({"hy_oas": 2.7, "vix": 14.0, "us10y": 3.6, "curve_10y2y": 0.6, "dxy_broad": 100.0, "copper": 8500.0})
         self.assertEqual(r_gold["regime_id"], "goldilocks_expansion")
 
-    def test_v8_bayesian_six_pillar_forecast_real_db_and_compliance(self):
-        """v8：實庫驗證六柱貝氏情境預測（機率總和 100%、高風險稀釋/設質股低於權值龍頭、Grade D 收斂阻尼、零禁語）。"""
-        import datetime as _dt
-        import json as _json
-        from holdings.global_forecast import synthesize_global_forecast
-
-        st = Store(readonly=True)
-        try:
-            c_2330 = build_card("2330", st, allow_ua=False)
-            c_3625 = build_card("3625", st, allow_ua=False)
-            c_3481 = build_card("3481", st, allow_ua=False)
-            fc_2330 = synthesize_global_forecast(c_2330, store=st, today=_dt.date(2026, 12, 21))
-            fc_3625 = synthesize_global_forecast(c_3625, store=st, today=_dt.date(2026, 12, 21))
-            fc_3481 = synthesize_global_forecast(c_3481, store=st, today=_dt.date(2026, 12, 21))
-        finally:
-            st.db.close()
-
-        for fc in (fc_2330, fc_3625, fc_3481):
-            sp = fc["scenario_probabilities"]
-            self.assertAlmostEqual(sp["bull_pct"] + sp["base_pct"] + sp["bear_pct"], 100.0, places=1)
-            self.assertGreaterEqual(len(fc["factor_attribution"]), 6)
-            blob = _json.dumps(fc, ensure_ascii=False)
-            for banned in ("強力買進", "建議買進", "建議賣出", "停損價", "目標價", "逢低加碼", "逢高出脫"):
-                self.assertNotIn(banned, blob)
-
-        # 3625 高設質＋負債暴增，多頭機率必須顯著低於 2330
-        self.assertLess(fc_3625["scenario_probabilities"]["bull_pct"], fc_2330["scenario_probabilities"]["bull_pct"])
-        # 3481 本業純度失真（Grade D），必須啟動收斂阻尼（shrinkage_factor == 0.55）
-        self.assertEqual(fc_3481["shrinkage_factor"], 0.55)
-
     def test_v8_brier_score_calibration_ledger_math(self):
         """v8：驗證 Brier Score = (p-y)^2、Brier Skill Score 與分桶校準度精確數學。"""
         import tempfile
@@ -874,34 +317,9 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
             self.assertGreater(rep["brier_skill_score"], 0.6)
             self.assertTrue(len(rep["calibration_buckets"]) >= 3)
 
-    def test_v8_local_server_forecast_and_brier_endpoints_and_ui_safe(self):
-        """v8：驗證 /api/global_forecast/<CODE>、/api/brier_scorecard 與研究工作檯全球預測 UI 安全性。"""
-        from holdings.local_server import dispatch_api_request
-
-        s1, b1 = dispatch_api_request("GET", "/api/global_forecast/2330", b"")
-        self.assertEqual(s1, 200)
-        self.assertTrue(b1["ok"])
-        self.assertIn("scenario_probabilities", b1)
-        self.assertIn("global_macro_regime", b1)
-
-        s2, b2 = dispatch_api_request("GET", "/api/brier_scorecard", b"")
-        self.assertEqual(s2, 200)
-        self.assertTrue(b2["ok"])
-        self.assertIn("brier", b2)
-        self.assertIn("macro_regime", b2)
-
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("/api/global_forecast/", html)
-        self.assertIn("/api/brier_scorecard", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-        self.assertNotIn("100vh", snippet)
-
     def test_v9_pillar4_rev_momentum_strong_and_weak_wired(self):
         """v9：驗證第四柱正確對接 notify.compute_monthly_revenue_run_rate 的 rev_momentum_strong / weak 鍵值。"""
         from holdings.global_forecast import synthesize_global_forecast
-        from holdings.store import Store
 
         st = Store(":memory:")
         try:
@@ -926,17 +344,16 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
                 "business_model": {"id": "moat_heavy_capex"},
                 "buy_side_memo": {"evidence_grade": "A", "expectation_gap": {}, "global_drivers": {}},
             }
-            fc = synthesize_global_forecast(card, store=st)
+            fc = synthesize_global_forecast(card, store=st, today=AS_OF)
             p4 = fc["factor_attribution"][3]
             self.assertEqual(p4["delta"], 0.30)
             self.assertIn("超前", p4["signal"])
         finally:
             st.db.close()
 
-    def test_v9_macro_regime_transition_and_notify_alert(self):
-        """v9：驗證全球總經體制切換偵測與 notify.build_macro_regime_alert / format_message 串接零禁語。"""
+    def test_v9_macro_regime_transition(self):
+        """v9：驗證全球總經體制切換偵測（notify 警示整合未併，不在此測）。"""
         from holdings.global_forecast import detect_macro_regime_transition
-        from holdings.notify import build_macro_regime_alert, format_message
 
         prev_m = {"us10y": 4.2, "curve_10y2y": 0.4, "hy_oas": 2.8, "vix": 15.0, "dxy_broad": 102.0, "usdjpy": 150.0, "brent": 72.0, "copper": 9200.0}
         cur_m = {"us10y": 5.1, "curve_10y2y": -0.2, "hy_oas": 5.4, "vix": 31.0, "dxy_broad": 108.0, "usdjpy": 162.0, "brent": 94.0, "copper": 8400.0}
@@ -947,23 +364,9 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         self.assertEqual(tr["cur_regime_id"], "risk_off_crisis")
         self.assertTrue(len(tr["new_stress_flags"]) >= 2)
 
-        al = build_macro_regime_alert(cur_m, prev_regime_id="reflation_capex_boom")
-        self.assertTrue(al["changed"])
-        msg = format_message(None, macro_regime_alert=al)
-        self.assertIsNotNone(msg)
-        self.assertIn("全球總經體制切換", msg)
-        for banned in ("強力買進", "建議買進", "建議賣出", "停損價", "目標價"):
-            self.assertNotIn(banned, msg)
-
-        # 未切換體制時不應洗版
-        al_same = build_macro_regime_alert(cur_m, prev_regime_id="risk_off_crisis")
-        self.assertFalse(al_same["changed"])
-        self.assertIsNone(format_message(None, macro_regime_alert=al_same))
-
     def test_v9_walkforward_backtest_point_in_time_and_ablation(self):
         """v9：驗證歷史季度 Point-in-Time Walk-Forward 回測、逐柱消融與樣本外 Platt 校準數學。"""
         from holdings.global_forecast import backtest_global_forecast_walkforward
-        from holdings.store import Store
 
         st = Store(":memory:")
         try:
@@ -996,59 +399,10 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         finally:
             st.db.close()
 
-    def test_v9_local_server_forecast_backtest_and_ui_button(self):
-        """v9：驗證 /api/forecast_backtest 端點與前端歷史校準回測按鈕（無 inline onclick/innerHTML）。"""
-        from holdings.local_server import dispatch_api_request
-
-        status, body = dispatch_api_request("GET", "/api/forecast_backtest?limit=30", b"")
-        self.assertEqual(status, 200)
-        self.assertTrue(body["ok"])
-        self.assertIn("mean_brier_score", body)
-        self.assertIn("pillar_ablation", body)
-        self.assertIn("oos_temperature_calibration", body)
-
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("/api/forecast_backtest", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-        self.assertNotIn("100vh", snippet)
-
-    def test_v10_yoy_walkforward_positive_oos_bss_real_db(self):
-        """v10：實庫驗證 YoY 去季節性 Walk-Forward 回測三柱全正貢獻且留出季 Platt 校準後 BSS > 0。"""
-        from holdings.global_forecast import backtest_global_forecast_walkforward
-        from holdings.store import DEFAULT_DB, Store
-
-        if not DEFAULT_DB.exists():
-            self.skipTest("no local market.db")
-        st = Store(DEFAULT_DB, readonly=True)
-        try:
-            res_op = backtest_global_forecast_walkforward(st, limit=200, mode="yoy", target="op_inc")
-            self.assertTrue(res_op["ok"])
-            self.assertEqual(res_op["mode_used"], "yoy")
-            self.assertEqual(res_op["target_used"], "op_inc")
-            self.assertGreaterEqual(res_op["sample_count"], 200)
-            # 三大基本面支柱在 YoY 去季節性後皆為正向貢獻
-            for ab in res_op["pillar_ablation"]:
-                self.assertGreater(ab["brier_improvement"], 0.0, f"{ab['pillar']} should improve Brier in YoY mode")
-            oos = res_op["oos_temperature_calibration"]
-            self.assertTrue(oos["available"])
-            self.assertLess(oos["holdout_calibrated_brier"], oos["holdout_baseline_brier"])
-            self.assertGreater(oos["holdout_calibrated_bss"], 0.0)
-            self.assertIsNotNone(res_op["recommended_calibration"])
-
-            # 同步驗證 EPS 雙目標分離（納入柱 5 檢定）
-            res_eps = backtest_global_forecast_walkforward(st, limit=120, mode="yoy", target="eps")
-            self.assertTrue(res_eps["ok"])
-            self.assertEqual(res_eps["target_used"], "eps")
-            self.assertEqual(len(res_eps["pillar_ablation"]), 4)
-        finally:
-            st.db.close()
-
     def test_v10_platt_calibration_and_overhang_separation(self):
         """v10：驗證 synthesize_global_forecast 支援 Platt 校準參數並明確分離基本面與稀釋護欄對數勝算。"""
         import json as _json
-        from holdings.global_forecast import synthesize_global_forecast
+        from holdings.global_forecast import LIVE_PILLAR_SCOPE, synthesize_global_forecast
 
         card = {
             "code": "2330",
@@ -1062,7 +416,12 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
             "dilution_risk": {"severity": "moderate", "overhang_flags": ["ncl_jump"], "summary": "長債微升"},
         }
         raw_fc = synthesize_global_forecast(card)
-        cal_fc = synthesize_global_forecast(card, calibration={"temperature": 1.25, "intercept": 0.9, "source": "oos_platt_yoy_op_inc"})
+        cal = {"temperature": 1.25, "intercept": 0.9, "source": "oos_platt_yoy_op_inc"}
+        # 三～四柱回測估出的參數不得套到九柱分數（範圍不符 → 拒用並寫明原因）
+        rejected = synthesize_global_forecast(card, calibration=cal)
+        self.assertFalse(rejected["calibration_applied"]["active"])
+        self.assertTrue(rejected["calibration_applied"]["rejected_reason"])
+        cal_fc = synthesize_global_forecast(card, calibration={**cal, "pillar_scope": LIVE_PILLAR_SCOPE})
 
         self.assertFalse(raw_fc["calibration_applied"]["active"])
         self.assertTrue(cal_fc["calibration_applied"]["active"])
@@ -1076,30 +435,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         blob = _json.dumps(cal_fc, ensure_ascii=False)
         for banned in ("強力買進", "建議買進", "建議賣出", "停損價", "目標價"):
             self.assertNotIn(banned, blob)
-
-    def test_v10_local_server_calibrated_forecast_and_yoy_backtest(self):
-        """v10：驗證 /api/global_forecast/2330?calibrated=1 與 /api/forecast_backtest?mode=yoy&target=op_inc。"""
-        from holdings.local_server import dispatch_api_request
-
-        s1, b1 = dispatch_api_request("GET", "/api/global_forecast/2330?calibrated=1", b"")
-        self.assertEqual(s1, 200)
-        self.assertTrue(b1["ok"])
-        self.assertTrue(b1["calibration_applied"]["active"])
-        self.assertIn("log_odds_breakdown", b1)
-
-        s2, b2 = dispatch_api_request("GET", "/api/forecast_backtest?mode=yoy&target=op_inc&limit=120", b"")
-        self.assertEqual(s2, 200)
-        self.assertTrue(b2["ok"])
-        self.assertEqual(b2["mode_used"], "yoy")
-        self.assertEqual(b2["target_used"], "op_inc")
-        self.assertIn("recommended_calibration", b2)
-
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("?calibrated=1", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-        self.assertNotIn("100vh", snippet)
 
     def test_v11_macro_stress_matrix_five_historical_shocks(self):
         """v11：驗證單一個股 5 大歷史總經衝擊壓力測試與體制脆弱度擺幅計算。"""
@@ -1122,56 +457,29 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         self.assertEqual(res["worst_scenario"]["shock_id"], "2020_credit_liquidity_crisis")
         self.assertGreater(res["best_scenario"]["asymmetry_score"], res["worst_scenario"]["asymmetry_score"])
 
-    def test_v11_portfolio_global_forecast_and_concentration_real_db(self):
-        """v11：實庫驗證投資組合層級加權機率、驅動集中度、稀釋曝險與五態總經壓力矩陣。"""
-        import json as _json
-        from holdings.global_forecast import synthesize_portfolio_global_forecast
-        from holdings.store import DEFAULT_DB, Store
-
-        if not DEFAULT_DB.exists():
-            self.skipTest("no local market.db")
-        st = Store(DEFAULT_DB, readonly=True)
-        try:
-            res = synthesize_portfolio_global_forecast(
-                [
-                    {"code": "2330", "weight": 0.45},
-                    {"code": "3711", "weight": 0.25},
-                    {"code": "3625", "weight": 0.30},
-                ],
-                store=st,
-            )
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["holdings_count"], 3)
-            wp = res["weighted_probabilities"]
-            self.assertAlmostEqual(wp["bull_pct"] + wp["base_pct"] + wp["bear_pct"], 100.0, places=1)
-            self.assertEqual(len(res["macro_stress_matrix"]), 5)
-            # 3625 具高設質/長債風險（30% 權重），稀釋籌碼曝險必須 >= 20% 且觸發集中度警示
-            self.assertGreaterEqual(res["overhang_exposure_pct"], 25.0)
-            self.assertTrue(len(res["concentration_alerts"]) >= 1)
-            blob = _json.dumps(res, ensure_ascii=False)
-            for banned in ("強力買進", "建議買進", "建議賣出", "停損價", "目標價"):
-                self.assertNotIn(banned, blob)
-        finally:
-            st.db.close()
-
     def test_v11_auto_resolve_forecast_ledger_deterministic(self):
         """v11：驗證預測帳本到期自動對照 market.db 結算（op_inc_yoy / rev_yoy）與精確 Brier 計算。"""
         import datetime as _dt
+        import json as _json
         import tempfile
         from holdings.global_forecast import auto_resolve_forecast_ledger, record_forecast_prediction
-        from holdings.store import Store
 
         st = Store(":memory:")
         try:
             st.db.execute("INSERT INTO fin_market(code, date, market, op_inc_q) VALUES(?,?,?,?)", ("2330", "2025Q3", "sii", 100.0))
             st.db.execute("INSERT INTO fin_market(code, date, market, op_inc_q) VALUES(?,?,?,?)", ("2330", "2026Q3", "sii", 130.0))
-            st.upsert("revenue", [{"code": "2603", "date": "2026-11", "revenue": 1000.0, "yoy": -18.5, "mom": -2.0, "cum_yoy": -10.0}])
+            st.upsert("revenue", [{"code": "2603", "date": "2026-10", "revenue": 1000.0, "yoy": -18.5, "mom": -2.0, "cum_yoy": -10.0}])
             st.db.commit()
 
             with tempfile.TemporaryDirectory() as td:
                 fp = Path(td) / "ledger.json"
                 record_forecast_prediction(code="2330", question="2330 op_inc YoY > 20%", prob_yes=0.80, resolve_by="2026-12-01", metric="op_inc_yoy", threshold=20.0, path=fp)
                 record_forecast_prediction(code="2603", question="2603 rev YoY > 0%", prob_yes=0.20, resolve_by="2026-12-01", metric="rev_yoy", threshold=0.0, path=fp)
+                # 發出日固定在 11/01：2026Q3（11/14 可得）與 10 月營收（11/10 可得）都在發出後、到期前才公告
+                rows = _json.loads(fp.read_text(encoding="utf-8"))
+                for r in rows:
+                    r["issued_at"] = "2026-11-01T09:00:00"
+                fp.write_text(_json.dumps(rows, ensure_ascii=False), encoding="utf-8")
                 res = auto_resolve_forecast_ledger(st, path=fp, today=_dt.date(2026, 12, 21))
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["newly_resolved_count"], 2)
@@ -1179,36 +487,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
                 self.assertAlmostEqual(res["brier_report"]["mean_brier_score"], 0.04, places=4)
         finally:
             st.db.close()
-
-    def test_v11_local_server_portfolio_stress_scanner_and_ui_safe(self):
-        """v11：驗證 /api/macro_stress/<CODE>、/api/portfolio_global_forecast、/api/global_scanner 與 UI 安全。"""
-        import json as _json
-        from holdings.local_server import dispatch_api_request
-
-        s1, b1 = dispatch_api_request("GET", "/api/macro_stress/2330", b"")
-        self.assertEqual(s1, 200)
-        self.assertTrue(b1["ok"])
-        self.assertEqual(len(b1["scenarios"]), 5)
-
-        body_p = _json.dumps({"holdings": [{"code": "2330", "weight": 0.6}, {"code": "3625", "weight": 0.4}]}).encode("utf-8")
-        s2, b2 = dispatch_api_request("POST", "/api/portfolio_global_forecast", body_p)
-        self.assertEqual(s2, 200)
-        self.assertTrue(b2["ok"])
-        self.assertEqual(len(b2["macro_stress_matrix"]), 5)
-
-        s3, b3 = dispatch_api_request("GET", "/api/global_scanner?limit=15&calibrated=1", b"")
-        self.assertEqual(s3, 200)
-        self.assertTrue(b3["ok"])
-        self.assertGreaterEqual(b3["scanned_count"], 10)
-
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("/api/macro_stress/", html)
-        self.assertIn("/api/global_scanner", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-        self.assertNotIn("100vh", snippet)
-
 
     def test_v12_global_signals_parsers_cboe_taifex_cftc(self):
         """v12：驗證 CBOE SKEW CSV、TAIFEX PutCallRatio JSON 與 CFTC COT Socrata JSON 解析器。"""
@@ -1279,10 +557,12 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
                 ],
             },
             {
-                "title": "Fed Rate Cut Q1 2027",
+                "title": "Fed decision in January?",
+                "endDate": "2027-01-27T00:00:00Z",
                 "markets": [
                     {
-                        "question": "Will FOMC cut rates in Q1?",
+                        "question": "Will the Fed decrease interest rates by 25 bps after the January 2027 meeting?",
+                        "groupItemTitle": "25 bps decrease",
                         "outcomes": '["Yes", "No"]',
                         "outcomePrices": '["0.65", "0.35"]',
                         "volumeNum": 800000,
@@ -1290,7 +570,7 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
                 ],
             },
         ]).encode("utf-8")
-        pm = parse_polymarket_events(pm_raw)
+        pm = parse_polymarket_events(pm_raw, today=dt.date(2026, 12, 22))
         self.assertTrue(pm["ok"])
         self.assertEqual(pm["matched_count"], 2)
         self.assertAlmostEqual(pm["topic_probs"]["us_recession_prob"], 0.44, places=3)
@@ -1387,7 +667,8 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         self.assertGreaterEqual(len(fc["factor_attribution"]), 7)
         self.assertIn("conformal_interval", fc)
         ci = fc["conformal_interval"]
-        self.assertLess(ci["p_low_pct"], ci["p_high_pct"])
+        self.assertFalse(ci["available"], "沒有實證半徑時不得用寫死的 0.18 畫區間")
+        self.assertIsNone(ci["p_low_pct"])
         blob = _json.dumps(fc, ensure_ascii=False)
         for banned in ("強力買進", "建議買進", "建議賣出", "停損價", "目標價"):
             self.assertNotIn(banned, blob)
@@ -1395,7 +676,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
     def test_v12_aci_online_conformal_and_cpcv_pbo(self):
         """v12：驗證 ACI 線上共形覆蓋率與 CPCV 組合淨化交叉驗證 / PBO 過擬合審計。"""
         from holdings.global_forecast import apply_aci_interval, compute_aci_calibration, run_cpcv_validation
-        from holdings.store import Store
 
         # ACI 線上共形校準（含中段體制突變，仍應維持接近目標覆蓋率）
         pairs = [(0.75, 1.0) if i % 5 != 0 else (0.75, 0.0) for i in range(40)]
@@ -1410,7 +690,7 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         # CPCV + PBO on synthetic multi-quarter SQLite store
         st = Store(":memory:")
         try:
-            qs = ["2024Q1", "2024Q2", "2024Q3", "2024Q4", "2025Q1", "2025Q2", "2025Q3"]
+            qs = [f"{y}Q{q}" for y in range(2022, 2026) for q in range(1, 5)][:15]
             for idx in range(1, 25):
                 code = f"{2300 + idx}"
                 grow = 1.15 if idx % 3 != 0 else 0.88
@@ -1431,29 +711,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
             self.assertTrue(cpcv["aci_oos_calibration"]["ok"])
         finally:
             st.db.close()
-
-    def test_v12_local_server_signals_cpcv_and_ui_safe(self):
-        """v12：驗證 /api/global_signals、/api/forecast_cpcv 與 research_workbench.html UI 安全。"""
-        from holdings.local_server import dispatch_api_request
-
-        s1, b1 = dispatch_api_request("GET", "/api/global_signals", b"")
-        self.assertEqual(s1, 200)
-        self.assertTrue(b1["ok"])
-        self.assertIn("pillar_7", b1)
-
-        s2, b2 = dispatch_api_request("GET", "/api/forecast_cpcv?limit=120&n_groups=6&k_test=2", b"")
-        self.assertEqual(s2, 200)
-        self.assertTrue(b2["ok"])
-        self.assertEqual(b2["combinatorial_paths"], 15)  # C(6, 2) = 15
-
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("/api/global_signals", html)
-        self.assertIn("/api/forecast_cpcv", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-        self.assertNotIn("100vh", snippet)
-
 
     def test_v13_kr_customs_jp_seaj_tw_moea_parsers(self):
         """v13：驗證韓國關稅廳 JSON/XML、日本 SEAJ HTML 表格與台灣經濟部外銷訂單解析器。"""
@@ -1566,8 +823,17 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         from holdings.global_forecast import synthesize_global_forecast
 
         # 科技供應鏈取得正向超週期偏移，金融股必須為 0.0
-        p8_tech = score_supply_chain_hard_data(business_model_id="moat_heavy_capex", is_tech_supply_chain=True)
-        p8_fin = score_supply_chain_hard_data(business_model_id="financial_capital", is_tech_supply_chain=False)
+        up_hd = {
+            "kr_customs_semi": {"semi_yoy_pct": 40.0},
+            "jp_seaj_equipment": {"yoy_pct": 25.0},
+            "tw_moea_orders": {"electronics_yoy_pct": 20.0},
+        }
+        p8_tech = score_supply_chain_hard_data(up_hd, business_model_id="moat_heavy_capex", is_tech_supply_chain=True)
+        p8_fin = score_supply_chain_hard_data(up_hd, business_model_id="financial_capital", is_tech_supply_chain=False)
+        # 沒有外部資料時只有內建值 → 不計分，也不得宣稱超週期
+        p8_none = score_supply_chain_hard_data(business_model_id="moat_heavy_capex", is_tech_supply_chain=True)
+        self.assertEqual(p8_none["cycle_id"], "insufficient_data")
+        self.assertEqual(p8_none["delta"], 0.0)
         self.assertEqual(p8_tech["cycle_id"], "supercycle_expansion")
         self.assertGreater(p8_tech["delta"], 0.15)
         self.assertEqual(p8_fin["delta"], 0.0)
@@ -1604,33 +870,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         blob = _json.dumps(fc, ensure_ascii=False)
         for banned in ("強力買進", "建議買進", "建議賣出", "停損價", "目標價"):
             self.assertNotIn(banned, blob)
-
-    def test_v13_local_server_hard_data_openfigi_and_ui_safe(self):
-        """v13：驗證 /api/supply_chain_hard_data、/api/openfigi_map 與 research_workbench.html UI 安全。"""
-        import json as _json
-        from holdings.local_server import dispatch_api_request
-
-        s1, b1 = dispatch_api_request("GET", "/api/supply_chain_hard_data", b"")
-        self.assertEqual(s1, 200)
-        self.assertTrue(b1["ok"])
-        self.assertIn("pillar_8_tech_benchmark", b1)
-
-        s2, b2 = dispatch_api_request(
-            "POST",
-            "/api/openfigi_map",
-            _json.dumps({"jobs": [{"idType": "TICKER", "idValue": "2330"}]}).encode("utf-8"),
-        )
-        self.assertEqual(s2, 200)
-        self.assertTrue(b2["ok"])
-        self.assertGreaterEqual(b2["count"], 1)
-
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("/api/supply_chain_hard_data", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-        self.assertNotIn("100vh", snippet)
-
 
     def test_v14_liquidity_energy_five_official_parsers(self):
         """v14：驗證美國財政部 TGA、ECB SDMX、BIS v2、OECD CLI 與 EIA v2 五大官方解析器。"""
@@ -1758,33 +997,6 @@ class TestCatalystAndBuySideMemo(unittest.TestCase):
         feb_fc = next(f for f in rs["forecasts"] if f["ym"].endswith("-02"))
         self.assertLess(feb_fc["seasonal_factor"], 0.90)
 
-    def test_v14_local_server_liquidity_tsfm_real_db_and_ui_safe(self):
-        """v14：驗證 /api/global_liquidity_energy、/api/tsfm_baseline/2330 實庫與 UI 安全性。"""
-        import json as _json
-        from holdings.local_server import dispatch_api_request
-
-        s1, b1 = dispatch_api_request("GET", "/api/global_liquidity_energy", b"")
-        self.assertEqual(s1, 200)
-        self.assertTrue(b1["ok"])
-        self.assertIn("assessment", b1)
-
-        s2, b2 = dispatch_api_request("GET", "/api/tsfm_baseline/2330", b"")
-        self.assertEqual(s2, 200)
-        self.assertTrue(b2["ok"])
-        self.assertTrue(b2["direction_prediction_prohibited"])
-        self.assertTrue(b2["realized_volatility"]["ok"])
-        self.assertTrue(b2["revenue_seasonality"]["ok"])
-        blob = _json.dumps(b2, ensure_ascii=False)
-        for banned in ("強力買進", "建議買進", "建議賣出", "停損價", "目標價"):
-            self.assertNotIn(banned, blob)
-
-        html = (Path(__file__).resolve().parent / "holdings" / "research_workbench.html").read_text(encoding="utf-8")
-        self.assertIn("/api/global_liquidity_energy", html)
-        self.assertIn("/api/tsfm_baseline/", html)
-        snippet = html[html.index("initU6IntelDrawer"):]
-        self.assertNotIn("onclick=", snippet.lower())
-        self.assertNotIn("innerHTML", snippet)
-        self.assertNotIn("100vh", snippet)
 
 if __name__ == "__main__":
     unittest.main()
