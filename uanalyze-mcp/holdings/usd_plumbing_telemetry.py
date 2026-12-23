@@ -212,8 +212,9 @@ def parse_nyfed_cb_swaps_json(raw_bytes: bytes) -> dict[str, Any]:
         amt_raw = _to_float(op.get("amount") if op.get("amount") is not None else op.get("usdAmount"))
         if not trade_d or amt_raw is None:
             continue
-        # NY Fed API amount 單位為百萬美元，統一換算為十億美元
-        rows.append((trade_d, str(op.get("settlementDate") or trade_d)[:10], str(op.get("maturityDate") or "")[:10], max(0.0, amt_raw / 1e3)))
+        # NY Fed API amount 單位為美元（不是百萬美元），統一換算為十億美元。官方規格沒寫單位，
+        # 以 FRED SWPT（百萬美元）核對：2026-12-16 在外的 113,000,000 + 1,000,000 = SWPT 的 114
+        rows.append((trade_d, str(op.get("settlementDate") or trade_d)[:10], str(op.get("maturityDate") or "")[:10], max(0.0, amt_raw / 1e9)))
     if not rows:
         return {"ok": False, "error": "NY Fed CB Swaps 無有效數值"}
 

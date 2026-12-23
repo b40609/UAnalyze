@@ -102,7 +102,7 @@ class TestV15UsdPlumbing(unittest.TestCase):
         self.assertAlmostEqual(srf["srf_takeup_usd_bn"], 15.0, places=3)
 
         cb_raw = json.dumps({
-            "cbls": {"operations": [{"operationDate": "2026-12-17", "amount": 25000}]}
+            "cbls": {"operations": [{"operationDate": "2026-12-17", "amount": 25000000000}]}
         }).encode("utf-8")
         cb = parse_nyfed_cb_swaps_json(cb_raw)
         self.assertTrue(cb["ok"])
@@ -170,6 +170,88 @@ class TestV15UsdPlumbing(unittest.TestCase):
             self.assertTrue(out.exists())
             self.assertEqual(snap["source"], "v15_baseline_only")  # 全部來源失敗時不得自稱已查證
             self.assertIn("sync_errors", snap)
+
+
+class TestPlumbingUnitsAgainstOfficialData(unittest.TestCase):
+    """單位回歸：輸入照官方 API 原始量級（2026-12-23 實抓），期望值用獨立官方序列或手算。
+
+    換匯 amount 曾被當成百萬美元（實為美元），放大 100 萬倍，美元管道因此誤判趨緊。
+    """
+
+    TODAY = dt.date(2026, 12, 22)
+    SWAPS_1209 = [  # 2026-12-16（週三）當天在外的全部換匯，對應 FRED SWPT 同日值
+        {"tradeDate": "2026-12-09", "settlementDate": "2026-12-10", "maturityDate": "2026-12-17", "counterparty": "European Central Bank", "amount": 113000000},
+        {"tradeDate": "2026-12-08", "settlementDate": "2026-12-10", "maturityDate": "2026-12-17", "counterparty": "Bank of Japan", "amount": 1000000.0},
+    ]
+    SWAPS_1216 = [  # 2026-12-22 當天在外的全部換匯
+        {"tradeDate": "2026-12-16", "settlementDate": "2026-12-17", "maturityDate": "2027-01-07", "counterparty": "European Central Bank", "amount": 346500000},
+        {"tradeDate": "2026-12-15", "settlementDate": "2026-12-17", "maturityDate": "2026-12-24", "counterparty": "Bank of Japan", "amount": 2000000.0},
+    ]
+    WALCL = (6747704, 6743031, 6747560, 6755639, 6753604, 6745635, 6748145, 6758867, 6741452, 6732044, 6737773, 6743107, 6749679)
+
+    def _fetcher(self, swaps: list[dict]):
+        def rate(kind: str, pct: float, p99: float) -> dict:
+            return {"refRates": [{"effectiveDate": "2026-12-21", "type": kind, "percentRate": pct, "percentPercentile99": p99}]}
+
+        last = dt.date(2026, 12, 16)
+        hy_days = [(dt.date(2026, 12, 21) - dt.timedelta(days=i)).isoformat() for i in range(20, -1, -1)]
+        fred = {
+            "WALCL": [((last - dt.timedelta(weeks=12 - i)).isoformat(), v) for i, v in enumerate(self.WALCL)],  # 百萬美元
+            "WTREGEN": [("2026-11-04", 957175), ("2026-12-16", 849676)],  # 百萬美元
+            "RRPONTSYD": [("2026-11-04", 0.225), ("2026-12-16", 9.871)],  # 十億美元
+            "WLCFLPCL": [("2026-12-16", 8921)],  # 百萬美元
+            "IORB": [("2026-12-21", 4.15)],  # 以下皆為百分比
+            "DCPF3M": [("2026-12-17", 4.32)],
+            "DTB3": [("2026-12-17", 4.29)],
+            "BAMLH0A0HYM2": [(d, 3.63 if i == 0 else 3.57) for i, d in enumerate(hy_days)],
+            "BAMLC0A0CM": [("2026-12-21", 0.96)],
+        }
+
+        def fetch(url: str, timeout: float = 8.0) -> bytes:
+            if "series_id=" in url:
+                sid = url.split("series_id=")[1].split("&")[0]
+                body: dict = {"observations": [{"date": d, "value": str(v)} for d, v in fred[sid]]}
+            elif "/sofr/" in url:
+                body = rate("SOFR", 4.17, 4.24)
+            elif "/tgcr/" in url:
+                body = rate("TGCR", 4.14, 4.2)
+            elif "/rp/" in url:
+                body = {"repo": {"operations": [{"operationDate": "2026-12-22", "totalAmtAccepted": 2000000}]}}  # 美元
+            elif "/fxs/" in url:
+                body = {"fxSwaps": {"operations": swaps}}  # 美元
+            else:
+                raise AssertionError(f"未預期的端點：{url}")
+            return json.dumps(body).encode("utf-8")
+        return fetch
+
+    def test_cb_swaps_match_fred_swpt(self) -> None:
+        raw = json.dumps({"fxSwaps": {"operations": self.SWAPS_1209}}).encode("utf-8")
+        swpt_musd = 114.0  # FRED SWPT 2026-12-16，官方單位為百萬美元
+        self.assertAlmostEqual(parse_nyfed_cb_swaps_json(raw)["cb_swap_usd_bn"], swpt_musd / 1000.0, places=4)
+
+    def test_every_scored_series_lands_in_declared_unit(self) -> None:
+        snap = sync_usd_plumbing_telemetry(out_path=None, fetcher=self._fetcher(self.SWAPS_1216))
+        self.assertEqual(snap["sync_errors"], {})
+        expected = {
+            "net_liquidity": {"walcl_usd_bn": 6749.68, "tga_usd_bn": 849.68, "rrp_usd_bn": 9.87, "net_liquidity_usd_bn": 5890.13,
+                              "change_6w_usd_bn": 99.39, "change_6w_pct": 1.716, "credit_impulse_2nd_deriv_pct": 0.016},
+            "repo_plumbing": {"sofr_iorb_bps": 2.0, "sofr_tail_bps": 7.0, "sofr_tgcr_bps": 3.0, "srf_takeup_usd_bn": 0.002,
+                              "cb_swap_usd_bn": 0.3485, "discount_window_usd_bn": 8.921},
+            "credit_collateral": {"cp_tbill_spread_bps": 3.0, "hy_oas_bps": 357.0, "hy_oas_20d_chg_bps": -6.0, "ig_oas_bps": 96.0},
+        }
+        for block, fields in expected.items():
+            for name, want in fields.items():
+                self.assertAlmostEqual(snap[block][name], want, places=4, msg=f"{block}.{name}")
+        sc = score_usd_plumbing(snap, today=self.TODAY)
+        self.assertEqual(sc["stress_score_0_100"], 0.0)
+        self.assertEqual(sc["breached_layers"], [])
+        self.assertEqual(sc["plumbing_regime"], "NORMAL")
+
+    def test_large_swap_usage_still_scores(self) -> None:
+        """修正單位後門檻仍有作用：50 億與 200 億美元（>= 5／>= 20 十億）分別加 7 與 15 分。"""
+        for usd, points in ((4_900_000_000, 0.0), (5_000_000_000, 7.0), (20_000_000_000, 15.0)):
+            snap = sync_usd_plumbing_telemetry(out_path=None, fetcher=self._fetcher([{**self.SWAPS_1216[0], "amount": usd}]))
+            self.assertEqual(score_usd_plumbing(snap, today=self.TODAY)["stress_score_0_100"], points, usd)
 
 
 class TestV15GlobalStressFxAndStablecoins(unittest.TestCase):
@@ -514,7 +596,7 @@ class TestV15MicrostructureAndFalsification(unittest.TestCase):
         self.assertTrue(srf_small["ok"])
         self.assertAlmostEqual(srf_small["srf_takeup_usd_bn"], 0.0005, places=4)
         cb_small = USD.parse_nyfed_cb_swaps_json(json.dumps({
-            "cbls": {"operations": [{"operationDate": "2026-12-18", "amount": 500}]}
+            "cbls": {"operations": [{"operationDate": "2026-12-18", "amount": 500000000}]}
         }).encode("utf-8"))
         self.assertTrue(cb_small["ok"])
         self.assertAlmostEqual(cb_small["cb_swap_usd_bn"], 0.5, places=4)
