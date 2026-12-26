@@ -86,7 +86,7 @@ const TOOLS = [
       type: "object",
       properties: {
         stock_code: { type: "string", description: "台股或 ETF 代號，例如 '2330'、'0050'、'00679B'。白話簡報也接受完整名稱" },
-        mode: { type: "string", enum: ["brief", "plain", "standard", "pro"], description: "直接輸入代號預設 brief（唯讀本機公開白話簡報，忽略 fetch）。可指定 plain、standard 或 pro。未指定模式的 JSON 或 fetch 請求沿用 standard" },
+        mode: { type: "string", enum: ["brief", "plain", "standard", "pro"], description: "直接輸入代號預設 brief（唯讀本機公開白話簡報，文字與 JSON 一致，忽略 fetch）。若要完整體檢卡可指定 plain（原本白話體檢卡）、standard 或 pro" },
         fetch: { type: "boolean", description: "是否先從公開來源補抓該股日 K、5 年本益比與季財報，預設 false（直接讀本機 market.db）" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       },
@@ -602,7 +602,7 @@ rl.on('line', async (line) => {
 
       const result = await runPythonTool(name, args);
       const isErr = Boolean(result && typeof result === 'object' && result.error);
-      const briefJson = name === 'uanalyze_stock_card' && args.mode === 'brief' && args.format === 'json';
+      const briefJson = name === 'uanalyze_stock_card' && (!args.mode || args.mode === 'brief') && args.format === 'json';
       const textOutput = typeof result === 'string' ? result : (result.text && !briefJson ? result.text : JSON.stringify(result, null, 2));
       const resp = {
         jsonrpc: "2.0",

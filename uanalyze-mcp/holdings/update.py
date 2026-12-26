@@ -400,12 +400,18 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
         research_sync = sync_research_base(store, today, src=src, log=log)
 
     revisions = {}
+    t86_errors: list[str] = []
     for iso in tdays[-20:]:
         if store.fetched("insti*", "sii", iso):
-            revisions[iso] = reconcile_t86(store, src, dt.date.fromisoformat(iso), today)
-    log(f"上市法人修訂：{sum(revisions.values())} 筆")
+            try:
+                revisions[iso] = reconcile_t86(store, src, dt.date.fromisoformat(iso), today)
+            except Exception as e:  # noqa: BLE001
+                t86_errors.append(f"{iso}：{type(e).__name__}: {e}"[:200])
+                log(f"上市法人修訂 {iso} 失敗，已保留舊資料：{e}")
+    log(f"上市法人修訂：{sum(revisions.values())} 筆"
+        + (f"（{len(t86_errors)} 日失敗，已保留舊資料）" if t86_errors else ""))
     return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes),
-            "t86_changes": revisions,
+            "t86_changes": revisions, "t86_errors": t86_errors,
             "missing": missing, "market_only": not bool(codes), "research_sync": research_sync,
             "per_history_errors": per_errors}
 

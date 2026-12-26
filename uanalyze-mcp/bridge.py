@@ -248,8 +248,8 @@ def handle_request():
             mode = _safe_str(args.get("mode"))
             fmt = str(args.get("format", "markdown")).strip()
             fetch = _parse_bool(args.get("fetch"))
-            # 直接問代號就給白話版。既有 JSON 與補抓呼叫保留完整體檢卡契約。
-            if mode == "brief" or (mode in ("", "plain") and fmt != "json" and not fetch):
+            # 未指定 mode 或明確要求 brief 時回傳白話簡報（文字與 JSON 一致）；plain 保留原本白話體檢卡。
+            if mode in ("", "brief"):
                 from holdings.executive_brief import read_brief
                 brief = read_brief(code)
                 print(_safe_json_dumps(brief) if fmt == "json" else brief["text"])
