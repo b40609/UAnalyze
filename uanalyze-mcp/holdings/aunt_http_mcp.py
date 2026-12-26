@@ -14,7 +14,8 @@
    - 使用 `hmac.compare_digest` 常數時間比對 `Authorization: Bearer <token>`；缺權杖或錯誤權杖回 `401 Unauthorized`。
    - 權杖絕不印於 stdout、stderr、HTTP 回應或稽核紀錄。
 4. **限速與稽核紀錄**：
-   - 滑動視窗限速（預設每 60 秒最多 30 次請求），超限回 `429 Too Many Requests` ＋ `Retry-After`。
+   - 滑動視窗限速（已授權請求預設每 60 秒最多 360 次，足以應付單次查詢 30 檔×每檔多支工具，仍防無限迴圈），超限回 `429 Too Many Requests` ＋ `Retry-After` 與白話提示。
+   - 錯誤通行碼另設獨立嚴格防猜上限（每 60 秒最多 20 次失敗，絕不隨正常查詢放寬），超限直接回 `429 Too Many Requests` ＋ `Retry-After`。
    - 每次請求記錄精簡 JSONL 至 `private/data/aunt_mcp_audit.log`（僅含時間、來源 IP、HTTP 狀態、method、工具名、耗時 ms 與驗證結果，嚴禁記錄權杖或 Authorization 標頭）。
 5. **集中式規則注入**：
    - 在 MCP `initialize.result.instructions` 與每支工具回傳內建白話／合規／日期／查無直說規則，
@@ -66,8 +67,11 @@ DEFAULT_PORT = 8777
 DEFAULT_AUDIT_LOG = PRIVATE / "data" / "aunt_mcp_audit.log"
 MAX_POST_BYTES = 256 * 1024  # 256 KB 上限（純查詢 JSON-RPC 綽綽有餘）
 REQUEST_TIMEOUT_S = 10
-DEFAULT_RATE_LIMIT_MAX = 30
+DEFAULT_RATE_LIMIT_MAX = 360
 DEFAULT_RATE_LIMIT_WINDOW_S = 60.0
+DEFAULT_AUTH_FAIL_MAX = 20
+DEFAULT_AUTH_FAIL_WINDOW_S = 60.0
+MAX_BATCH_QUERY_LEN = 600
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
 # 集中式入口規則：透過 MCP initialize.instructions 下發給 Codex，Kai 改入口端一次即全局生效
@@ -78,7 +82,8 @@ AUNT_SERVER_INSTRUCTIONS = (
     "3. 每次回答都必須明確寫出工具回傳的「資料基準日」；若工具回傳顯示資料庫為空、已過期或上次更新失敗，第一行就必須如實提醒她，絕不可把空白或過期資料說成正常多頭。\n"
     "4. 查不到股票、代號打錯或某項欄位（例如股利發放／入帳日）工具回傳查不到時，直接老實說「查不到」並照工具提供的相近股票或官方查詢管道回答，絕不猜測。\n"
     "5. 遇到「要不要買、要不要賣、賠了怎麼辦、目標價多少」，絕不可替她下買賣指令，也不可保證賺錢；一律整理「好的地方（正方理由）」「要注意的風險（反方提醒）」「接下來可以再看什麼」，最後提醒由她本人決定。\n"
-    "6. 她沒主動提到的持股、成本或部位不要自己猜測。ETF（如 0050、0056）不要拿一般公司的毛利率或本益比去評分。"
+    "6. 她沒主動提到的持股、成本或部位不要自己猜測。ETF（如 0050、0056）不要拿一般公司的毛利率或本益比去評分。\n"
+    "7. 若她一次傳多檔股票或整份持股清單（最多 30 檔），請優先將全部代號或股名以逗號串接（或使用 queries 陣列）透過單次 `aunt_stock_check` 批次查詢，避免逐檔重複呼叫造成等待。"
 )
 
 AUNT_TOOLS: list[dict[str, Any]] = [
@@ -96,13 +101,24 @@ AUNT_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "aunt_stock_check",
-        "description": "查詢單一台股或 ETF 的白話體檢摘要（貴不貴、賺不賺錢、外資買賣、好的地方、風險與後續觀察重點；ETF 自動切換 ETF 專用檢視，不比公司毛利率；附資料基準日與免責聲明）。",
+        "description": (
+            "查詢單一台股或 ETF 的白話體檢摘要（貴不貴、賺不賺錢、外資買賣、好的地方、風險與後續觀察重點；"
+            "ETF 自動切換 ETF 專用檢視，不比公司毛利率；附資料基準日與免責聲明）。"
+            "也支援一次查詢最多 30 檔：在 query 用逗號／頓號／換行分隔（如 '2330, 2317, 2891'）或傳 queries 陣列，一次回傳每檔精簡結論、資料日期與好壞各一點。"
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "股票中文名稱、簡稱或數字代號"}
+                "query": {
+                    "type": "string",
+                    "description": "單一股票中文名稱／代號，或以逗號／頓號／換行分隔最多 30 檔（例如 '台積電' 或 '2330, 2317, 2891'）",
+                },
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "選填：多檔股票名稱或代號清單（最多 30 檔），與 query 擇一提供即可",
+                },
             },
-            "required": ["query"],
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
     },
@@ -334,24 +350,55 @@ def process_mcp_jsonrpc(
             )
         schema = _TOOL_SCHEMA_MAP[tool_name].get("inputSchema") or {}
         required = schema.get("required") or []
-        missing = [f for f in required if args.get(f) is None or not str(args.get(f)).strip()]
-        if missing:
-            return (
-                200,
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": f"缺少必要參數：{', '.join(missing)}"}],
-                        "isError": True,
+        if tool_name == "aunt_stock_check":
+            raw_q = args.get("query")
+            raw_qs = args.get("queries")
+            has_q = isinstance(raw_q, str) and bool(raw_q.strip())
+            has_qs = isinstance(raw_qs, list) and any(isinstance(x, str) and x.strip() for x in raw_qs)
+            if not has_q and not has_qs:
+                return (
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": "缺少必要參數：query"}],
+                            "isError": True,
+                        },
                     },
-                },
-                {},
-                f"tools/call:MISSING:{tool_name}",
-            )
-        if any(not isinstance(args[k], str) or len(args[k]) > 80 for k in required):
-            return 200, {"jsonrpc": "2.0", "id": req_id, "error": {
-                "code": -32602, "message": "查詢請用 80 字以內的名稱或代號"}}, {}, "invalid_args"
+                    {},
+                    f"tools/call:MISSING:{tool_name}",
+                )
+            if raw_q is not None and (not isinstance(raw_q, str) or len(raw_q) > MAX_BATCH_QUERY_LEN):
+                return 200, {"jsonrpc": "2.0", "id": req_id, "error": {
+                    "code": -32602, "message": f"批次查詢字串不可超過 {MAX_BATCH_QUERY_LEN} 字（單次最多 30 檔）"}}, {}, "invalid_args"
+            if raw_qs is not None:
+                if (
+                    not isinstance(raw_qs, list)
+                    or len(raw_qs) > 60
+                    or any(not isinstance(x, str) or len(x) > 80 for x in raw_qs)
+                ):
+                    return 200, {"jsonrpc": "2.0", "id": req_id, "error": {
+                        "code": -32602, "message": "queries 必須為字串陣列（每檔 80 字以內，單次最多 30 檔）"}}, {}, "invalid_args"
+        else:
+            missing = [f for f in required if args.get(f) is None or not str(args.get(f)).strip()]
+            if missing:
+                return (
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": f"缺少必要參數：{', '.join(missing)}"}],
+                            "isError": True,
+                        },
+                    },
+                    {},
+                    f"tools/call:MISSING:{tool_name}",
+                )
+            if any(not isinstance(args[k], str) or len(args[k]) > 80 for k in required):
+                return 200, {"jsonrpc": "2.0", "id": req_id, "error": {
+                    "code": -32602, "message": "查詢請用 80 字以內的名稱或代號"}}, {}, "invalid_args"
         res = dispatch_aunt_tool(tool_name, args, db_path=db_path)
         is_err = bool(res.get("error"))
         text_out = str(res.get("text") or res.get("error") or "")
@@ -382,9 +429,14 @@ def make_http_handler(
     expected_token: str,
     db_path: Path | str = DEFAULT_PUBLIC_DB,
     rate_limiter: SlidingWindowRateLimiter | None = None,
+    auth_fail_limiter: SlidingWindowRateLimiter | None = None,
     audit_logger: AuditLogger | None = None,
 ):
     limiter = rate_limiter or SlidingWindowRateLimiter()
+    fail_limiter = auth_fail_limiter or SlidingWindowRateLimiter(
+        max_requests=DEFAULT_AUTH_FAIL_MAX,
+        window_seconds=DEFAULT_AUTH_FAIL_WINDOW_S,
+    )
     auditor = audit_logger if audit_logger is not None else AuditLogger()
 
     class AuntMcpHandler(http.server.BaseHTTPRequestHandler):
@@ -431,6 +483,15 @@ def make_http_handler(
                 self._send_json(403, {"error": "Forbidden Origin"})
                 return False, 403
             if not verify_bearer_token(self.headers.get("Authorization"), expected_token):
+                fail_ok, fail_retry = fail_limiter.allow(ip)
+                if not fail_ok:
+                    auditor.write({"ip": ip, "route": path_route, "status": 429, "auth": "denied", "rate_limited": True})
+                    self._send_json(
+                        429,
+                        {"error": f"驗證失敗次數過多，請等 {fail_retry} 秒再試"},
+                        extra_headers={"Retry-After": str(fail_retry)},
+                    )
+                    return False, 429
                 auditor.write({"ip": ip, "route": path_route, "status": 401, "auth": "denied"})
                 self._send_json(
                     401,
@@ -443,7 +504,7 @@ def make_http_handler(
                 auditor.write({"ip": ip, "route": path_route, "status": 429, "auth": "ok", "rate_limited": True})
                 self._send_json(
                     429,
-                    {"error": f"Too Many Requests: 請稍候 {retry_after} 秒後再試"},
+                    {"error": f"查詢太頻繁，請等 {retry_after} 秒再查"},
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return False, 429
@@ -592,16 +653,20 @@ def create_server(
     db_path: Path | str = DEFAULT_PUBLIC_DB,
     rate_limit_max: int = DEFAULT_RATE_LIMIT_MAX,
     rate_limit_window_s: float = DEFAULT_RATE_LIMIT_WINDOW_S,
+    auth_fail_max: int = DEFAULT_AUTH_FAIL_MAX,
+    auth_fail_window_s: float = DEFAULT_AUTH_FAIL_WINDOW_S,
     audit_log_path: Path | None = DEFAULT_AUDIT_LOG,
 ) -> http.server.ThreadingHTTPServer:
     if not expected_token or len(expected_token) < MIN_TOKEN_LEN:
         raise ValueError(f"必須設定環境變數 {TOKEN_ENV_VAR}（至少 {MIN_TOKEN_LEN} 字元高強度隨機權杖）")
     limiter = SlidingWindowRateLimiter(max_requests=rate_limit_max, window_seconds=rate_limit_window_s)
+    fail_limiter = SlidingWindowRateLimiter(max_requests=auth_fail_max, window_seconds=auth_fail_window_s)
     auditor = AuditLogger(audit_log_path)
     handler = make_http_handler(
         expected_token=expected_token,
         db_path=db_path,
         rate_limiter=limiter,
+        auth_fail_limiter=fail_limiter,
         audit_logger=auditor,
     )
     return BoundedAuntServer((host, int(port)), handler)

@@ -41,6 +41,8 @@ AUNT_DISCLAIMER = (
 UPDATE_STATUS_PATH = PRIVATE / "data" / "aunt_update_status.json"
 DEFAULT_PUBLIC_DB = PRIVATE / "data" / "aunt_public.db"
 MAX_STALE_BUSINESS_DAYS = 3
+MAX_BATCH_STOCKS = 30
+_BATCH_SPLIT_RE = re.compile(r"[,，、;；\r\n]+")
 
 # 集中式入口端提示尾段：隨工具回傳下發，Kai 改入口端即刻生效，不需常去改阿姨電腦
 AUNT_ENTRY_REMINDER = (
@@ -876,6 +878,175 @@ def aunt_stock_check(store: Store | _PublicOnlyStore, query: str) -> str:
     return "\n".join(L)
 
 
+def parse_batch_queries(query: Any, queries: Any = None) -> list[str]:
+    """將單一字串（含逗號／頓號／分號／換行）或字串清單拆成保序去重之查詢項目列表。"""
+    raw_items: list[str] = []
+    if isinstance(queries, (list, tuple)):
+        for x in queries:
+            if isinstance(x, str):
+                for part in _BATCH_SPLIT_RE.split(x):
+                    s = part.strip()
+                    if s:
+                        raw_items.append(s)
+    if isinstance(query, str) and query.strip():
+        parts = _BATCH_SPLIT_RE.split(query)
+        for part in parts:
+            s = part.strip()
+            if s:
+                raw_items.append(s)
+    out: list[str] = []
+    seen: set[str] = set()
+    for s in raw_items:
+        k = _normalize_query(s).lower()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(s)
+    return out
+
+
+def _batch_stock_item(store: Store | _PublicOnlyStore, raw_q: str, fresh: dict[str, Any]) -> tuple[bool, str]:
+    """為批次查詢產出單檔精簡白話摘要（結論、資料日期、好壞各一點，嚴格共用既有誠實護欄）。"""
+    res = resolve_stock_query(store, raw_q)
+    if not res.get("found"):
+        sugs = res.get("suggestions") or []
+        sug_s = "、".join(f"{s['code']} {s['name']}" for s in sugs[:2])
+        hint = f"（相近：{sug_s}）" if sug_s else ""
+        return False, f"**❌ {raw_q}**：查不到這檔股票，請確認名稱或代號{hint}。"
+
+    code, name = res["code"], res["name"]
+    if _lag_warning(store, res, fresh):
+        row = store.db.execute(
+            "SELECT date, close FROM market_quotes WHERE code=? AND close>0 AND (volume IS NULL OR volume>0) "
+            "ORDER BY date DESC LIMIT 1",
+            (code,),
+        ).fetchone()
+        removed = store.db.execute(
+            "SELECT MAX(event_date) FROM corporate_events WHERE code=? AND event_type='delisted' AND event_date<=?",
+            (code, fresh["today"]),
+        ).fetchone()[0]
+        if removed and row and removed < row["date"]:
+            removed = None
+        last_s = f"最後成交 {row['date']} 收盤 {row['close']} 元" if row else "查無成交紀錄"
+        reason = f"已於 {removed} 終止上市" if removed else "行情落後全市場，可能暫停交易、無成交或已下市"
+        return True, (
+            f"**⚠️ {code} {name}**：{reason}（{last_s}），近期動向與估值還答不準。"
+        )
+
+    dates_line = _stock_dates(store, code, fresh).lstrip("- ").strip()
+
+    if is_etf_code(code, name):
+        px = store.adjusted_prices(code, 260, include_crash_prices=False, public_quotes_only=True)
+        close_s = f"{float(px[-1]['close']):.2f} 元（{px[-1]['date']}）" if px else "查無收盤價"
+        r20, r60 = _market_returns(store, px) if px else (None, None)
+        chips = _compute_chip_summary(store, code)
+        r_bits = []
+        if r20 is not None:
+            r_bits.append(f"近 1 月含息 {r20:+.1f}%")
+        if r60 is not None:
+            r_bits.append(f"近 3 月含息 {r60:+.1f}%")
+        chip_s = f"外資近 {chips['n20']} 日{_fmt_lots(chips['foreign_20d'])}" if chips.get("has_data") else "法人資料待核實"
+        good_s = f"{'、'.join(r_bits)}；{chip_s}" if (r_bits and ((r20 or 0) >= 0 or (chips.get('foreign_20d') or 0) > 0)) else f"屬於{_etf_type(code, name)}（分散持有標的，{chip_s}）"
+        watch_s = f"近期波動：{'、'.join(r_bits)}，配息不保證且可能貼息" if r_bits else "ETF 須留意標的波動、內扣費用與配息變動"
+        return True, (
+            f"**{code} {name}**（{_etf_type(code, name)}）｜收盤 {close_s}\n"
+            f"  - 資料日期：{dates_line}\n"
+            f"  - 精簡結論：{_etf_type(code, name)}不適用公司毛利率／本益比，{('；'.join(r_bits) + '，') if r_bits else ''}{chip_s}。\n"
+            f"  - 🟢 好的一點：{good_s}。\n"
+            f"  - 🟡 注意風險：{watch_s}。"
+        )
+
+    case = _company_case(store, code)
+    chips = _compute_chip_summary(store, code)
+    if case or chips.get("guard") or chips.get("sparse"):
+        qrow = store.series("market_quotes", code, 1)
+        close_s = f"{qrow[-1]['close']} 元（{qrow[-1]['date']}）" if qrow else "查無收盤價"
+        fin_rows = store.series("fin_market", code, 4)
+        fin_last = fin_rows[-1] if fin_rows else {}
+        eps_ytd = fin_last.get("eps_ytd")
+        q_label = fin_last.get("date") or "無季報"
+        chip_s = (
+            f"外資近 {chips['n20']} 日{_fmt_lots(chips['foreign_20d'])}"
+            if chips.get("has_data")
+            else (chips.get("guard") or "法人資料待核實")
+        )
+        if case == "financial":
+            verdict = f"金融股與一般企業結構不同，{q_label} 累計每股盈餘 {f'{eps_ytd:.2f} 元' if eps_ytd is not None else '無資料'}；{chip_s}。"
+            good_s = f"{q_label} 累計每股盈餘 {eps_ytd:.2f} 元" if (eps_ytd is not None and eps_ytd > 0) else "須核對最新金融財報與配息政策"
+            watch_s = "金融業受利率、景氣與資本適足性影響，不能只看單一指標"
+        elif case == "loss":
+            eps_q = fin_last.get("eps_q")
+            verdict = f"近期獲利不穩或單季虧損（{q_label} 單季 EPS {f'{eps_q:.2f} 元' if eps_q is not None else '無資料'}），單看本益比無法判斷貴賤；{chip_s}。"
+            good_s = f"累計營收或帳面損益變化請核對最新月營收；{chip_s}" if (chips.get("has_data") and (chips.get("foreign_20d") or 0) > 0) else "目前以觀察後續單季能否穩定轉盈為主"
+            watch_s = f"{q_label} 本業或單季出現虧損，須留意獲利持續承壓風險"
+        else:
+            verdict = f"部分籌碼或歷史資料尚待補齊（{chip_s}），以下僅列可核實原值。"
+            good_s = f"{q_label} 累計每股盈餘 {eps_ytd:.2f} 元" if (eps_ytd is not None and eps_ytd > 0) else "建議再追蹤後續月營收與季報"
+            watch_s = chips.get("guard") or "部分籌碼資料較稀疏，判讀須保守"
+        return True, (
+            f"**{code} {name}**｜收盤 {close_s}\n"
+            f"  - 資料日期：{dates_line}\n"
+            f"  - 精簡結論：{verdict}\n"
+            f"  - 🟢 好的一點：{good_s}。\n"
+            f"  - 🟡 注意風險：{watch_s}。"
+        )
+
+    from .card import build_card, market_metrics
+
+    card = build_card(code, store, m=market_metrics(store, code), allow_ua=False)
+    pl = card.get("plain") or {}
+    close = card.get("close")
+    close_date = card.get("close_date") or "查無資料"
+    pe_pos = card.get("pe_pos") or {}
+    temp = "歷史資料不足（不評貴賤）" if pe_pos.get("insufficient_history") else (pl.get("valuation_temp") or "較難估算")
+    headline = pl.get("headline") or card.get("summary") or "公開資料尚不足以給出完整總結。"
+    goods = list(pl.get("good") or [])
+    watches = list(pl.get("watch") or [])
+    good_one = goods[0] if goods else "公開指標中暫無特別突出亮點，可持續追蹤月營收。"
+    watch_one = watches[0] if watches else "暫無明顯財報紅燈，仍須留意大盤波動與基本面變化。"
+    chip_s = f"外資近 {chips['n20']} 日{_fmt_lots(chips['foreign_20d'])}" if chips.get("has_data") else ""
+    verdict = f"{headline}" + (f"（{chip_s}）" if chip_s else "")
+    return True, (
+        f"**{code} {name}**｜收盤 `{close if close is not None else '查無資料'}` 元（{close_date}）｜價位：{temp}\n"
+        f"  - 資料日期：{dates_line}\n"
+        f"  - 精簡結論：{verdict}\n"
+        f"  - 🟢 好的一點：{good_one}\n"
+        f"  - 🟡 注意風險：{watch_one}"
+    )
+
+
+def aunt_stock_check_batch(store: Store | _PublicOnlyStore, items: list[str]) -> str:
+    """一次查詢多檔台股／ETF（最多 30 檔），每檔回傳精簡結論、資料日期、好壞各一點，查不到逐檔標明。"""
+    fresh = check_db_freshness(store)
+    if fresh["is_empty"]:
+        return "\n".join(["## 無法批次查詢", "", *_freshness_banner(fresh), "", AUNT_DISCLAIMER])
+
+    capped = items[:MAX_BATCH_STOCKS]
+    overflow = items[MAX_BATCH_STOCKS:]
+    blocks: list[str] = []
+    found_cnt = 0
+    miss_cnt = 0
+    for idx, q in enumerate(capped, 1):
+        ok, text = _batch_stock_item(store, q, fresh)
+        if ok:
+            found_cnt += 1
+        else:
+            miss_cnt += 1
+        blocks.append(f"{idx}. {text}")
+
+    L = [
+        f"## 批次台股白話體檢（本次共查 {len(capped)} 檔：查到 {found_cnt} 檔、查不到 {miss_cnt} 檔）",
+        "",
+        *_freshness_banner(fresh),
+    ]
+    if overflow:
+        L.append(
+            f"> ⚠️ **超過單次 {MAX_BATCH_STOCKS} 檔上限**：本次已先查前 {MAX_BATCH_STOCKS} 檔，"
+            f"以下 {len(overflow)} 檔尚未查詢，請分次再問：{'、'.join(overflow)}"
+        )
+    L += ["", *blocks, "", AUNT_DISCLAIMER]
+    return "\n".join(L)
+
+
 def aunt_chips_check(store: Store | _PublicOnlyStore, query: str) -> str:
     """專門回答「某某股票外資最近在買還是賣？」的白話工具。"""
     fresh = check_db_freshness(store)
@@ -1520,7 +1691,11 @@ def dispatch_aunt_tool(tool_name: str, args: dict[str, Any], *, db_path: Path | 
         if tool_name == "aunt_find_stock":
             out_text = aunt_find_stock(pub_store, str(args.get("query") or ""))
         elif tool_name == "aunt_stock_check":
-            out_text = aunt_stock_check(pub_store, str(args.get("query") or ""))
+            items = parse_batch_queries(args.get("query"), args.get("queries"))
+            if len(items) > 1:
+                out_text = aunt_stock_check_batch(pub_store, items)
+            else:
+                out_text = aunt_stock_check(pub_store, items[0] if items else str(args.get("query") or ""))
         elif tool_name == "aunt_chips_check":
             out_text = aunt_chips_check(pub_store, str(args.get("query") or ""))
         elif tool_name == "aunt_dividend_info":

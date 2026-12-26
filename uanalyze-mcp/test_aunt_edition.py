@@ -665,11 +665,22 @@ class TestAuntHttpMcpSecurity(unittest.TestCase):
                 self.assertIn("2317 鴻海", txt6)
                 self.assertIn("買超", txt6)
 
-                # 7. 第 5 次呼叫（達上限）與第 6 次（觸發 429 限速）
+                # 7. 第 5 次呼叫（達上限）與第 6 次（觸發 429 限速並附白話 Retry-After）
                 code7, _ = self._post_raw(url, {"jsonrpc": "2.0", "id": 7, "method": "ping"}, headers=auth_hdr)
                 self.assertEqual(code7, 200)
-                code8, _ = self._post_raw(url, {"jsonrpc": "2.0", "id": 8, "method": "ping"}, headers=auth_hdr)
-                self.assertEqual(code8, 429)
+                req8 = urllib.request.Request(
+                    url,
+                    data=json.dumps({"jsonrpc": "2.0", "id": 8, "method": "ping"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **auth_hdr},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx8:
+                    urllib.request.urlopen(req8, timeout=5)
+                self.assertEqual(ctx8.exception.code, 429)
+                self.assertTrue(int(ctx8.exception.headers.get("Retry-After", "0")) >= 1)
+                body8 = json.loads(ctx8.exception.read().decode("utf-8"))
+                self.assertIn("請等", body8["error"])
+                self.assertIn("秒再查", body8["error"])
 
                 # 8. 稽核紀錄存在且絕不包含權杖原文
                 log_txt = audit.read_text(encoding="utf-8")
@@ -678,6 +689,111 @@ class TestAuntHttpMcpSecurity(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_auth_fail_rate_limit_stays_strict_and_separate(self):
+        """正常查詢上限放寬到 360/分，但錯誤通行碼防猜限速獨立維持嚴格上限（預設 20/分）。"""
+        self.assertGreaterEqual(ahttp.DEFAULT_RATE_LIMIT_MAX, 300)
+        self.assertLessEqual(ahttp.DEFAULT_AUTH_FAIL_MAX, 30)
+        token = "test_secret_token_aunt_authfail_2026"
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "aunt_public.db"
+            _seed_sample_db(db)
+            srv = ahttp.create_server(
+                host="127.0.0.1",
+                port=0,
+                expected_token=token,
+                db_path=db,
+                rate_limit_max=360,
+                auth_fail_max=3,
+                audit_log_path=None,
+            )
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            url = f"http://127.0.0.1:{port}/mcp"
+            try:
+                bad_hdr = {"Authorization": "Bearer wrong_token_guessing_123"}
+                for i in range(3):
+                    code, _ = self._post_raw(url, {"jsonrpc": "2.0", "id": i, "method": "ping"}, headers=bad_hdr)
+                    self.assertEqual(code, 401)
+                # 第 4 次錯誤通行碼應觸發防猜 429
+                req4 = urllib.request.Request(
+                    url,
+                    data=json.dumps({"jsonrpc": "2.0", "id": 4, "method": "ping"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **bad_hdr},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx4:
+                    urllib.request.urlopen(req4, timeout=5)
+                self.assertEqual(ctx4.exception.code, 429)
+                self.assertTrue(int(ctx4.exception.headers.get("Retry-After", "0")) >= 1)
+                # 合法權杖不應被錯誤權杖 bucket 封鎖
+                ok_code, _ = self._post_raw(
+                    url,
+                    {"jsonrpc": "2.0", "id": 5, "method": "ping"},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                self.assertEqual(ok_code, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_batch_stock_check_via_query_and_queries_and_cap_30(self):
+        """aunt_stock_check 支援一次查最多 30 檔（逗號字串或 queries 陣列），並保持單檔行為不變。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "aunt_public.db"
+            _seed_sample_db(db)
+            st = Store(db)
+            try:
+                st.upsert("fin_market", [
+                    {"code": "2317", "sector_type": "fh", "date": "2026Q3", "eps_q": 1.2, "eps_ytd": 3.5},
+                ])
+            finally:
+                st.db.close()
+
+            # 1. 單檔仍走完整體檢
+            status1, body1, _, _ = ahttp.process_mcp_jsonrpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "aunt_stock_check", "arguments": {"query": "台積電"}}},
+                db_path=db,
+            )
+            self.assertEqual(status1, 200)
+            txt1 = body1["result"]["content"][0]["text"]
+            self.assertIn("2330 台積電 白話體檢", txt1)
+            self.assertNotIn("批次台股白話體檢", txt1)
+
+            # 2. 多檔（逗號分隔：正常股 + ETF + 金融 + 查不到）
+            status2, body2, _, _ = ahttp.process_mcp_jsonrpc(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "aunt_stock_check",
+                    "arguments": {"query": "台積電、0050, 2317, 99999"},
+                }},
+                db_path=db,
+            )
+            self.assertEqual(status2, 200)
+            self.assertFalse(body2["result"].get("isError"))
+            txt2 = body2["result"]["content"][0]["text"]
+            self.assertIn("批次台股白話體檢", txt2)
+            self.assertIn("2330 台積電", txt2)
+            self.assertIn("0050 元大台灣50", txt2)
+            self.assertIn("2317 鴻海", txt2)
+            self.assertIn("❌ 99999", txt2)
+            self.assertIn("好的一點", txt2)
+            self.assertIn("注意風險", txt2)
+            self.assertIn("資料日期", txt2)
+
+            # 3. queries 陣列超過 30 檔時，查前 30 檔並明確標明未查清單
+            many = [f"23{i:02d}" for i in range(10, 42)]  # 32 個不重複項目
+            status3, body3, _, _ = ahttp.process_mcp_jsonrpc(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                    "name": "aunt_stock_check",
+                    "arguments": {"queries": many},
+                }},
+                db_path=db,
+            )
+            self.assertEqual(status3, 200)
+            txt3 = body3["result"]["content"][0]["text"]
+            self.assertIn("超過單次 30 檔上限", txt3)
+            self.assertIn("2340", txt3)
+            self.assertIn("2341", txt3)
 
 
 if __name__ == "__main__":

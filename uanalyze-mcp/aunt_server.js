@@ -24,13 +24,13 @@ const TOOLS = [
   },
   {
     name: "aunt_stock_check",
-    description: "查詢單一台股或 ETF 的白話體檢摘要（貴不貴、賺不賺錢、外資買賣、正方優點、反方風險與後續觀察重點；ETF 自動切換 ETF 專用檢視，不拿公司毛利率硬比；皆附資料日期與合規免責聲明）。",
+    description: "查詢單一台股或 ETF 的白話體檢摘要（貴不貴、賺不賺錢、外資買賣、正方優點、反方風險與後續觀察重點；ETF 自動切換 ETF 專用檢視，不拿公司毛利率硬比；皆附資料日期與合規免責聲明）。也支援一次查詢最多 30 檔（query 用逗號／頓號／換行分隔，或傳 queries 陣列），一次回傳每檔精簡結論、資料日期與好壞各一點。",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "股票中文名稱、簡稱或數字代號，例如 '台積電'、'中鋼'、'0056'" }
-      },
-      required: ["query"]
+        query: { type: "string", description: "單一股票名稱或代號，或以逗號／頓號／換行分隔最多 30 檔（例如 '台積電' 或 '2330, 2317, 2891'）" },
+        queries: { type: "array", items: { type: "string" }, description: "選填：多檔股票名稱或代號清單（最多 30 檔）" }
+      }
     }
   },
   {
@@ -198,6 +198,11 @@ rl.on('line', async (line) => {
       const required = (matched.inputSchema && matched.inputSchema.required) || [];
       const provided = (args && typeof args === 'object') ? args : {};
       const missing = required.filter(f => provided[f] === undefined || provided[f] === null || String(provided[f]).trim() === '');
+      if (name === 'aunt_stock_check') {
+        const hasQ = typeof provided.query === 'string' && provided.query.trim() !== '';
+        const hasQs = Array.isArray(provided.queries) && provided.queries.some(x => typeof x === 'string' && x.trim() !== '');
+        if (!hasQ && !hasQs) missing.push('query');
+      }
       if (missing.length > 0) {
         process.stdout.write(JSON.stringify({
           jsonrpc: "2.0",
