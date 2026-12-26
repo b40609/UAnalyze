@@ -406,10 +406,9 @@ def make_http_handler(
             extra_headers: dict[str, str] | None = None,
         ) -> None:
             self.send_response(status)
-            # 拒絕時可能尚未消費本文，不能讓它留在下一次請求的串流內。
-            if status >= 400:
-                self.close_connection = True
-                self.send_header("Connection", "close")
+            # 每條連線由一個 worker 負責。回應後釋放名額，MCP 會話不依賴 TCP 連線。
+            self.close_connection = True
+            self.send_header("Connection", "close")
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -475,6 +474,38 @@ def make_http_handler(
             auditor.write({"ip": self._client_ip(), "route": route, "method": "DELETE", "status": 200, "auth": "ok"})
             self._send_json(200, {"ok": True})
 
+        def _read_body(self) -> bytes:
+            lengths = self.headers.get_all("Content-Length", [])
+            encodings = self.headers.get_all("Transfer-Encoding", [])
+            if not encodings:
+                if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+                    raise ValueError
+                size = int(lengths[0])
+                if size > MAX_POST_BYTES:
+                    raise OverflowError
+                data = self.rfile.read(size)
+                if not size or len(data) != size:
+                    raise ValueError
+                return data
+            if lengths or len(encodings) != 1 or encodings[0].lower().strip() != "chunked":
+                raise ValueError
+            # 僅接受單一分塊編碼；同時限制解碼總量與分塊數，不接受擴充與尾端欄位。
+            body = bytearray()
+            for _ in range(1024):
+                line = self.rfile.readline(24)
+                if not line.endswith(b"\r\n") or not line[:-2] or line[:-2].strip(b"0123456789abcdefABCDEF"):
+                    raise ValueError
+                size = int(line[:-2], 16)
+                if len(body) + size > MAX_POST_BYTES:
+                    raise OverflowError
+                chunk = self.rfile.read(size)
+                if len(chunk) != size or self.rfile.read(2) != b"\r\n":
+                    raise ValueError
+                if size == 0:
+                    return bytes(body)
+                body.extend(chunk)
+            raise OverflowError
+
         def do_POST(self) -> None:  # noqa: N802
             t0 = time.monotonic()
             route = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
@@ -485,13 +516,10 @@ def make_http_handler(
             if not ok:
                 return
             try:
-                length = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                length = -1
-            if length <= 0 or length > MAX_POST_BYTES:
-                self._send_json(413 if length > MAX_POST_BYTES else 400, {"error": "Invalid Content-Length"})
+                raw = self._read_body()
+            except (ValueError, OverflowError) as exc:
+                self._send_json(413 if isinstance(exc, OverflowError) else 400, {"error": "Invalid request body"})
                 return
-            raw = self.rfile.read(length)
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):

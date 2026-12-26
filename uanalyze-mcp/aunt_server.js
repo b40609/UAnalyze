@@ -113,6 +113,9 @@ function runAuntPython(toolName, argsObj) {
       UANALYZE_REMOTE_ENABLED: '0',
     };
     delete safeEnv.UANALYZE_TOKEN;
+    delete safeEnv.UANALYZE_GIDP_TOKEN;
+    delete safeEnv.UANALYZE_AUNT_MCP_TOKEN;
+    delete safeEnv.TELEGRAM_CREDENTIAL_SOURCE;
     delete safeEnv.FRED_API_KEY;
     delete safeEnv.TELEGRAM_BOT_TOKEN;
     delete safeEnv.TELEGRAM_CHAT_ID;

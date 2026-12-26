@@ -1,87 +1,247 @@
 """阿姨公開副本盤後對帳。只有重建程序可連網，查詢端不會呼叫。"""
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import json
+import math
+import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
-from .sources import PublicHttp, TWSE, parse_twse_t86, _roc_any
+from public_data import PublicDataError
+from .sources import PublicHttp, TWSE, TPEX, parse_twse_t86, parse_tpex_insti, _roc_any
+
+FH = "https://openapi.twse.com.tw/v1/opendata/t187ap06_L_fh"
+DELIST = "https://www.twse.com.tw/company/suspendListingCsvAndHtml?lang=zh&type=csv"
 
 
-def _url(day: str) -> str:
+def market_days(db, n=20):
+    # 行情表有日期索引。官方日曆補全行情整天缺漏的日期，不以個股筆數決定視窗。
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='trading_calendar'").fetchone():
+        return [r[0] for r in db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date DESC LIMIT ?", (n,))]
+    return [r[0] for r in db.execute(
+        "SELECT date FROM (SELECT DISTINCT date FROM market_quotes ORDER BY date DESC LIMIT ?) "
+        "UNION SELECT date FROM trading_calendar WHERE date <= (SELECT MAX(date) FROM market_quotes) "
+        "ORDER BY date DESC LIMIT ?", (n, n))]
+
+
+def _url(day: str, otc=False) -> str:
+    if otc:
+        return f"{TPEX}/insti/dailyTrade?type=Daily&sect=EW&date={day.replace('-', '/')}&response=json"
     return f"{TWSE}/fund/T86?date={day.replace('-', '')}&selectType=ALLBUT0999&response=json"
 
 
-def reconcile_day(db: sqlite3.Connection, day: str, raw: bytes) -> int:
-    """使用與原始同步相同的欄位口徑，逐股核對股數，僅更新公開副本。"""
+def _mark(db, kind, market, day, count):
+    db.execute("INSERT OR REPLACE INTO fetch_log(kind,market,date,rows,fetched_at) VALUES(?,?,?,?,?)",
+               (kind, market, day, count, dt.datetime.now().isoformat(timespec="seconds")))
+
+
+def reconcile_day(db: sqlite3.Connection, day: str, raw: bytes, *, otc=False) -> int:
     doc = json.loads(raw)
-    if doc.get("date") != day.replace("-", "") or doc.get("stat") != "OK":
-        raise ValueError("T86_DATE")
-    rows = parse_twse_t86(raw, day, _url(day))
-    if not rows or len({r["code"] for r in rows}) != len(rows):
-        raise ValueError("T86_INCOMPLETE")
-    old = {r[0]: tuple(r[1:]) for r in db.execute(
-        "SELECT code,foreign_net,trust,dealer,total FROM insti WHERE date=? AND src LIKE ?",
-        (day, TWSE + "/fund/T86%"))}
+    if doc.get("date") != day.replace("-", "") or doc.get("stat", "").upper() != "OK":
+        raise ValueError("INSTI_DATE")
+    url = _url(day, otc)
+    market = "otc" if otc else "sii"
+    table = doc["tables"][0] if otc else doc
+    if otc and (len(table["fields"]) != 24 or any(table["fields"][i] != "買賣超股數" for i in (10, 13, 22))):
+        raise ValueError("INSTI_FIELDS")
+    fields = table["fields"]
+    indexes = (10, 13, 22, 23) if otc else [fields.index(k) for k in (
+        "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數", "投信買賣超股數",
+        "自營商買賣超股數", "三大法人買賣超股數")]
+    for row in table["data"]:
+        for index in indexes:
+            # 共用解析器會把缺值視為零，此處先驗證交易所確實提供股數。
+            int(str(row[index]).replace(",", ""))
+    rows = (parse_tpex_insti if otc else parse_twse_t86)(raw, day, url)
     current = {r["code"]: (r["foreign"], r["trust"], r["dealer"], r["total"]) for r in rows}
-    if old.keys() - current.keys():
-        raise ValueError("T86_MISSING_CODES")
-    changes = [(code, day, *values, _url(day)) for code, values in current.items() if old.get(code) != values]
+    if not rows or len(current) != len(table["data"]) or len(rows) != len(current):
+        raise ValueError("INSTI_INCOMPLETE")
+    old = {r[0]: tuple(r[1:]) for r in db.execute(
+        "SELECT code,foreign_net,trust,dealer,total FROM insti WHERE date=? AND "
+        "(src LIKE ? OR code IN (SELECT code FROM names WHERE market=?))",
+        (day, url.split("?")[0] + "%", market))}
+    # 缺碼時保留先前數值供稽核，僅停用該檔的區間，其他代碼仍照常對帳。
+    for code in old.keys() - current.keys():
+        _mark(db, "aunt_missing_" + code, market, day, 0)
+    changes = [(code, day, *values, url) for code, values in current.items() if old.get(code) != values]
     db.executemany("INSERT OR REPLACE INTO insti(code,date,foreign_net,trust,dealer,total,src) VALUES(?,?,?,?,?,?,?)",
                    changes)
+    _mark(db, "aunt_insti", market, day, len(current))
     return len(changes)
 
 
-def _cash_events(db: sqlite3.Connection, raw: bytes, url: str) -> int:
-    """只採純除息事件的公告息值，除權及分割價差不等於配息。"""
+def _carry_forward(db, previous):
+    """重建只以已對帳的公開副本補回歷史，保留期間仍服從新副本。"""
+    if not previous or not previous.is_file():
+        return
+    start = db.execute("SELECT MIN(date) FROM market_quotes").fetchone()[0]
+    with closing(sqlite3.connect(previous.resolve().as_uri() + "?mode=ro", uri=True)) as old:
+        verified = list(old.execute(
+            "SELECT market,date,rows,fetched_at FROM fetch_log WHERE kind='aunt_insti' AND rows<>0 AND date>=?",
+            (start,)))
+        if verified:
+            valid = {(market, day) for market, day, _, _ in verified}
+            rows = old.execute("SELECT code,date,foreign_net,trust,dealer,total,src FROM insti WHERE date>=?", (start,))
+            db.executemany("INSERT OR REPLACE INTO insti(code,date,foreign_net,trust,dealer,total,src) "
+                           "VALUES(?,?,?,?,?,?,?)", (r for r in rows if r[6] and (
+                               ("sii", r[1]) in valid and r[6].startswith(TWSE + "/fund/T86?") or
+                               ("otc", r[1]) in valid and r[6].startswith(TPEX + "/insti/dailyTrade?"))))
+            db.executemany("INSERT OR REPLACE INTO fetch_log VALUES('aunt_insti',?,?,?,?)", verified)
+        db.executemany("INSERT INTO fin_market(code,date,market,sector_type,eps_ytd,src) "
+                       "VALUES(?,?,?,?,?,?) ON CONFLICT(code,date) DO UPDATE SET eps_ytd=excluded.eps_ytd",
+                       old.execute("SELECT code,date,market,sector_type,eps_ytd,src FROM fin_market "
+                                   "WHERE src=? AND date>=?", (FH, str(dt.date.today().year - 4) + "Q1")))
+
+
+def _number(value):
+    n = float(str(value).replace(",", "").split()[0])
+    if not math.isfinite(n) or not 0 <= n < 1e6:
+        raise ValueError("EVENT_VALUE")
+    return n
+
+
+def _cash_events(db, raw, url, *, otc=False, detail=None, cutoff=""):
     doc = json.loads(raw)
     if "沒有符合" in str(doc.get("stat")):
         return 0
-    fields = doc["fields"]
-    if doc.get("stat") != "OK" or not doc.get("data"):
-        raise ValueError("TWT49U_EMPTY")
+    table = doc["tables"][0] if otc else doc
+    if doc.get("stat", "").upper() != "OK" or not table.get("data"):
+        raise ValueError("EX_EMPTY")
     values = []
-    for row in doc["data"]:
-        item = dict(zip(fields, row, strict=True))
-        if item["權/息"] != "息":
+    for row in table["data"]:
+        item = dict(zip(table["fields"], row, strict=True))
+        kind = item["權/息"].removeprefix("除")
+        if kind not in ("息", "權息"):
             continue
-        amount = float(item["權值+息值"])
-        if not 0 < amount < 1e6:
+        code = item["代號" if otc else "股票代號"].strip()
+        day = _roc_any(item["除權息日期" if otc else "資料日期"])
+        if day < cutoff:
             continue
-        values.append((item["股票代號"].strip(), _roc_any(item["資料日期"]), "ex_dividend",
-                       item["股票名稱"], "證交所除息結果", f"現金股利 {amount:.6f} 元",
-                       json.dumps({"cash_dividend": amount}), url))
+        name = item["名稱" if otc else "股票名稱"].strip()
+        stock = 0
+        if otc:
+            cash = _number(item["現金股利"])
+            stock = _number(item["每仟股無償配股"]) if kind == "權息" else 0
+        elif kind == "息":
+            cash = _number(item["權值+息值"])
+        else:
+            # 總表的權值不是股票股利，也不能以參考價差反推現金。
+            try:
+                info = detail(code, day.replace("-", ""))
+                fields = dict(zip(info["fields"], info["data"][0], strict=True))
+                if info["stat"].lower() != "ok" or fields["股票代號"].strip() != code:
+                    raise ValueError("EX_DETAIL")
+                cash = _number(fields["(每股配發現金股利)除息"])
+                stock = _number(fields.get("A. 按普通股股東持股比例每千股無償配股") or
+                                fields["F. 按特別股股東持股比例每千股無償配股"])
+            except (ValueError, KeyError, TypeError, IndexError, OSError, RuntimeError, PublicDataError):
+                cash = stock = None
+        extra = {"cash_dividend": cash, "stock_per_1000": stock, "mixed": kind == "權息"}
+        values.append((code, day, "ex_dividend", name, "櫃買中心除息結果" if otc else "證交所除息結果",
+                       "現金與配股分列", json.dumps(extra), url))
     db.executemany("INSERT OR REPLACE INTO corporate_events(code,event_date,event_type,name,title,detail,extra,src) "
                    "VALUES(?,?,?,?,?,?,?,?)", values)
     return len(values)
 
 
-def reconcile_public(db: sqlite3.Connection, cache: Path) -> dict:
-    """逐日核對最近二十個交易日。新資料隔日再查，已結算日期重用獨立快取。"""
+def _financials(db, records):
+    count = 0
+    for r in records:
+        code = r["公司代號"].strip()
+        period = f"{int(r['年度']) + 1911}Q{int(r['季別'])}"
+        eps = float(r["基本每股盈餘（元）"])
+        if not math.isfinite(eps) or period[-1] not in "1234":
+            continue
+        db.execute("INSERT INTO fin_market(code,date,market,sector_type,eps_ytd,src) VALUES(?,?,'sii','fh',?,?) "
+                   "ON CONFLICT(code,date) DO UPDATE SET eps_ytd=excluded.eps_ytd", (code, period, eps, FH))
+        count += 1
+    return count
+
+
+def _delisted(db, raw):
+    for r in csv.reader(raw.decode("cp950").splitlines()):
+        if len(r) == 3 and r[0].startswith("民國") and r[2].isdigit():
+            db.execute("INSERT OR REPLACE INTO corporate_events(code,event_date,event_type,name,title,src) "
+                       "VALUES(?,?,'delisted',?,'終止上市',?)", (r[2], _roc_any(r[0]), r[1], DELIST))
+
+
+def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None) -> dict:
     http = PublicHttp(cache_dir=cache)
     today = dt.date.today()
-    days = [r[0] for r in db.execute(
-        "SELECT DISTINCT date FROM market_quotes WHERE market='sii' ORDER BY date DESC LIMIT 20")]
+    days = market_days(db)
     if not days:
         raise ValueError("NO_DATES")
-    changes = {}
+    pending = []
+    result = {"t86_changes": {}, "otc_changes": {}, "cash_events": 0, "pending": pending}
+
+    def detail(code, stamp):
+        if not re.fullmatch(r"[A-Z0-9]+", code):
+            raise ValueError("EX_CODE")
+        url = f"{TWSE}/exRight/TWT49UDetail?STK_NO={code}&T1={stamp}&response=json"
+        doc = json.loads(http.fetch(url, ttl=90 * 86400)[0])
+        if doc.get("stat", "").lower() != "ok":
+            raise ValueError("EX_DETAIL")
+        return doc
+
     with db:
-        for day in days:
-            age = (today - dt.date.fromisoformat(day)).days
-            url = _url(day)
-            # 初抓時間若在交易後三天內，滿三天再刷新一次。避免每天重抓整個月。
-            file = http._cache_file(url, None)
-            cutoff = dt.date.fromisoformat(day) + dt.timedelta(days=3)
-            refresh = age >= 3 and file.exists() and dt.date.fromtimestamp(file.stat().st_mtime) < cutoff
-            raw, _ = http.fetch(url, ttl=12 * 3600 if age < 3 else None, force_refresh=refresh)
-            changes[day] = reconcile_day(db, day, raw)
-        events = 0
-        for year in range(today.year - 2, today.year + 1):
-            end = min(today, dt.date(year, 12, 31))
-            url = f"{TWSE}/exRight/TWT49U?startDate={year}0101&endDate={end:%Y%m%d}&response=json"
-            if year == today.year and days[0][:4] != str(year):
-                continue
-            raw, _ = http.fetch(url, ttl=None, store_cache=year != today.year)
-            events += _cash_events(db, raw, url)
-    return {"t86_changes": changes, "cash_events": events}
+        _carry_forward(db, previous)
+        for market, key in (("sii", "t86_changes"), ("otc", "otc_changes")):
+            otc = market == "otc"
+            for day in days:
+                url = _url(day, otc)
+                # 最新日期每日重查，舊報表每週再驗，避免事後更正永久漏掉。
+                age = (today - dt.date.fromisoformat(day)).days
+                ttl = 12 * 3600 if age <= 3 else 7 * 86400
+                try:
+                    raw = http.fetch(url, ttl=ttl)[0]
+                    changes = reconcile_day(db, day, raw, otc=otc)
+                except sqlite3.Error:
+                    raise
+                except Exception:
+                    # 負值表示仍有先前已核對的版本，但本輪無法確認，禁止對外計算。
+                    prior = db.execute("SELECT rows FROM fetch_log WHERE kind='aunt_insti' AND market=? "
+                                       "AND date=?", (market, day)).fetchone()
+                    _mark(db, "aunt_insti", market, day, -abs(prior[0]) if prior else 0)
+                    pending.append(f"{market}:{day}")
+                    continue
+                result[key][day] = changes
+                if db.execute("SELECT 1 FROM fetch_log WHERE kind GLOB 'aunt_missing_*' AND market=? AND date=?",
+                              (market, day)).fetchone():
+                    pending.append(f"missing:{market}:{day}")
+            complete = True
+            for year in range(today.year - 2, today.year + 1):
+                end = min(today, dt.date(year, 12, 31))
+                if year == today.year and days[0][:4] != str(year):
+                    continue
+                url = (f"{TPEX}/bulletin/exDailyQ?startDate={year}/01/01&endDate={end:%Y/%m/%d}&response=json"
+                       if otc else f"{TWSE}/exRight/TWT49U?startDate={year}0101&endDate={end:%Y%m%d}&response=json")
+                try:
+                    raw = http.fetch(url, ttl=None if year < today.year else 12 * 3600)[0]
+                    metadata = json.loads(raw)
+                    expected = f"{year}0101~{end:%Y%m%d}"
+                    period = metadata.get("date") if otc else f"{metadata.get('strDate')}~{metadata.get('endDate')}"
+                    if period != expected:
+                        raise ValueError("EX_DATE")
+                    cutoff = (today - dt.timedelta(days=730)).isoformat()
+                    result["cash_events"] += _cash_events(db, raw, url, otc=otc, detail=detail, cutoff=cutoff)
+                except sqlite3.Error:
+                    raise
+                except Exception:
+                    complete = False
+                    pending.append(f"ex:{market}:{year}")
+            _mark(db, "aunt_dividends", market, days[0], int(complete))
+        for name, url in (("fh", FH), ("delisted", DELIST)):
+            try:
+                raw = http.fetch(url, ttl=12 * 3600)[0]
+                if name == "fh":
+                    result["fh"] = _financials(db, json.loads(raw))
+                else:
+                    _delisted(db, raw)
+            except sqlite3.Error:
+                raise
+            except Exception:
+                pending.append(name)
+    return result

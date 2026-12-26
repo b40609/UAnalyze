@@ -59,6 +59,9 @@ def _seed_sample_db(db_path: Path, *, latest_date: str = "2026-12-24") -> None:
         per_rows.append({"code": "0056", "date": latest_date, "pe": None, "pb": None, "yield": 6.5, "src": "test"})
         st.upsert("market_quotes", quotes)
         st.upsert("insti", insti)
+        st.db.executemany("INSERT OR REPLACE INTO fetch_log VALUES('aunt_insti','sii',?,3,'test')",
+                          [(row["date"],) for row in quotes])
+        st.db.commit()
         st.upsert("per", per_rows)
         st.upsert(
             "corporate_events",
@@ -122,6 +125,135 @@ class TestAuntCorrections(unittest.TestCase):
             self.assertIn("落後", txt.splitlines()[0])
             for x in ["買方", "賣方", "本益比", "DCF", "一般股票"]:
                 self.assertNotIn(x, txt)
+
+    def test_health_idle(self):
+        key = secrets.token_hex(20)
+        server = ahttp.create_server(port=0, expected_token=key, db_path=self.db, audit_log_path=None)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        connections = [http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=4) for _ in range(9)]
+        for c in connections:
+            self.addCleanup(c.close)
+        for c in connections[:8]:
+            c.request("GET", "/health")
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+        connections[-1].request("POST", "/mcp", json.dumps(dict(id=1, method="tools/list", jsonrpc="2.0")),
+                                {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+        r = connections[-1].getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(len(json.load(r)["result"]["tools"]), 8)
+
+    def test_market_days(self):
+        self.s.db.execute("UPDATE insti SET foreign_net=0 WHERE code='2317' AND date>='2026-12-05'")
+        self.s.db.execute("DELETE FROM insti WHERE code='2317' AND date>='2026-12-10'")
+        summary = ae._compute_chip_summary(self.pub, "2317")
+        self.assertEqual(summary["foreign_20d"], 0)
+        self.assertEqual(summary["latest_date"], "2026-12-24")
+        self.assertEqual(summary["foreign_streak_days"], 0)
+        self.assertEqual(ae._market_returns(self.pub, [
+            {"date": "2026-12-24", "adj_close": 10}, {"date": "2026-12-01", "adj_close": 9}]), (None, None))
+
+    def test_rebuild_waits_for_reader(self):
+        dest = self.db.with_name("copy.db")
+        ae.rebuild_public_db_atomic(self.db, dest)
+        with patch.object(ae.os, "replace", side_effect=[PermissionError(), PermissionError(), None]) as swap:
+            ae.rebuild_public_db_atomic(self.db, dest)
+            self.assertEqual(swap.call_count, 3)
+
+    def test_otc_and_mixed(self):
+        from holdings import aunt_reconcile as ar
+        tp = dict(stat="ok", tables=[dict(fields=["除權息日期", "代號", "名稱", "現金股利", "每仟股無償配股", "權/息"],
+                data=[["115/12/16", "00687B", "債券", "0.331", "0", "除息"]])])
+        tw = dict(stat="OK", fields=["資料日期", "股票代號", "股票名稱", "權值+息值", "權/息"],
+                  data=[["114年07月22日", "2884", "玉山金", "1.527222", "權息"]])
+        detail = dict(stat="ok", fields=["股票代號", "(每股配發現金股利)除息", "A. 按普通股股東持股比例每千股無償配股"],
+                      data=[["2884 ", "1.2 元／股", "10 股"]])
+        ar._cash_events(self.s.db, json.dumps(tp).encode(), "test", otc=True)
+        ar._cash_events(self.s.db, json.dumps(tw).encode(), "test", detail=lambda *_: detail)
+        rows = {c: json.loads(v) for c, v in self.s.db.execute(
+            "SELECT code,extra FROM corporate_events WHERE code IN ('2884','00687B')")}
+        self.assertEqual(rows["00687B"]["cash_dividend"], 0.331)
+        self.assertEqual(rows["2884"]["cash_dividend"], 1.2)
+        self.assertEqual(rows["2884"]["stock_per_1000"], 10)
+
+    def test_fh_ytd_only(self):
+        from holdings import aunt_reconcile as ar
+        row = {"年度": "115", "季別": "3", "公司代號": "2884", "基本每股盈餘（元）": "1.99"}
+        ar._financials(self.s.db, [row])
+        r = self.s.series("fin_market", "2884", 1)[0]
+        self.assertEqual((r["date"], r["eps_ytd"], r["eps_q"]), ("2026Q3", 1.99, None))
+
+    def test_removed_code_and_missing_day(self):
+        from holdings import aunt_reconcile as ar
+        src = ar._url("2026-12-24")
+        self.s.db.execute("UPDATE insti SET src=? WHERE code='2317' AND date='2026-12-24'", (src,))
+        fields = ["代號", "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數",
+                  "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數"]
+        j = dict(stat="OK", date="20261224", fields=fields, data=[["2330", "23000", "1000", "-100", "0", "23900"]])
+        ar.reconcile_day(self.s.db, "2026-12-24", json.dumps(j).encode())
+        with patch.object(ar.PublicHttp, "fetch", side_effect=TimeoutError):
+            result = ar.reconcile_public(self.s.db, self.db.parent)
+        self.assertTrue(result["pending"])
+        self.assertIn("答不準", ae.aunt_chips_check(self.pub, "2317"))
+        self.assertNotIn("買方", ae.aunt_stock_check(self.pub, "2317"))
+
+    def test_otc_rollover(self):
+        from holdings import aunt_reconcile as ar
+        day = "2026-12-01"
+        j = dict(stat="ok", date="20261201", tables=[dict(fields=["代號", "名稱"] + ["買進股數", "賣出股數",
+                 "買賣超股數"] * 7 + ["三大法人買賣超股數合計"], data=[["2317", "測試"] + ["0"] * 11 +
+                 ["49,000"] + ["0"] * 9 + ["49,000"]])])
+        ar.reconcile_day(self.s.db, day, json.dumps(j).encode(), otc=True)
+        self.s.db.commit()
+        other = self.db.with_name("next.db")
+        _seed_sample_db(other)
+        with sqlite3.connect(other) as con:
+            self.addCleanup(con.close)
+            ar._carry_forward(con, self.db)
+            self.assertEqual(con.execute("SELECT trust FROM insti WHERE code='2317' AND date=?", (day,)).fetchone()[0], 49)
+
+    def test_chunked_request(self):
+        key = secrets.token_hex(20)
+        server = ahttp.create_server(port=0, expected_token=key, db_path=self.db, audit_log_path=None)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        self.addCleanup(conn.close)
+        headers = {"Authorization": "Bearer " + key}
+        conn.request("POST", "/mcp", iter([b'{"id":1,', b'"method":"ping"}']), headers, encode_chunked=True)
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        response.read()
+        for payload, expected in [(b"40001\r\n", 413), (b"bad!\r\n", 400)]:
+            conn.putrequest("POST", "/mcp")
+            conn.putheader("Authorization", headers["Authorization"])
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders(payload)
+            response = conn.getresponse()
+            self.assertEqual(response.status, expected)
+            response.read()
+
+    def test_confirmed_illiquid_and_delisted(self):
+        self.s.upsert("corporate_events", [dict(code="2317", event_type="delisted", name="鴻海",
+                                               title="終止上市", event_date="2026-12-24")])
+        with patch.object(ae.dt, "date", wraps=dt.date) as clock:
+            clock.today.return_value = clock.fromisoformat("2026-12-26")
+            self.assertIn("終止上市", ae.aunt_find_stock(self.pub, "2317"))
+
+    def test_pending_details_never_become_cash(self):
+        from holdings import aunt_reconcile as ar
+        tw = dict(stat="OK", fields=["資料日期", "股票代號", "股票名稱", "權值+息值", "權/息"],
+                  data=[["115年07月22日", "2317", "鴻海", "1.527222", "權息"]])
+        ar._cash_events(self.s.db, json.dumps(tw).encode(), "test", detail=lambda *_: {})
+        with patch.object(ae.dt, "date", wraps=dt.date) as clock:
+            clock.today.return_value = clock.fromisoformat("2026-12-26")
+            txt = ae.aunt_dividend_info(self.pub, "2317")
+        self.assertIn("還答不準", txt)
+        self.assertNotIn("1.527222", txt)
 
     def test_only_cash_events_and_announced_value(self):
         self.s.upsert("crash_adj", [dict(code="0050", date="2025-06-18", kind="etf_split",
