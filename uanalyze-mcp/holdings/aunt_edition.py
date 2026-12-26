@@ -259,10 +259,7 @@ def check_db_freshness(
         )
     if last_update_failed and upd:
         when = upd.get("finished_at") or upd.get("started_at") or "最近一次"
-        err_msg = str(upd.get("error") or "未知原因")[:120]
-        warnings.append(
-            f"上次自動更新沒有成功（{when}：{err_msg}），資料可能不是最新的；可點桌面的「更新今日台股資料」重試，或請 Kai 協助查看更新紀錄。"
-        )
+        warnings.append(f"上次自動更新沒有成功（UPDATE_FAILED，{when}），資料可能不是最新的。")
 
     return {
         "today": today.isoformat(),
@@ -1032,6 +1029,10 @@ def aunt_compare_stocks(store: Store | _PublicOnlyStore, query_a: str, query_b: 
     return "\n".join(L)
 
 
+def _taipei_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).replace(tzinfo=None)
+
+
 def aunt_realtime_price(store: Store | _PublicOnlyStore, query: str) -> str:
     """查詢即時／最新官方收盤價（接受中文股名或代號）。"""
     fresh = check_db_freshness(store)
@@ -1040,48 +1041,30 @@ def aunt_realtime_price(store: Store | _PublicOnlyStore, query: str) -> str:
         return _format_not_found(res, fresh)
 
     code, name = res["code"], res["name"]
-    from realtime_quote_provider import get_realtime_quote
+    from realtime_quote_provider import RealtimeQuoteProvider
 
-    try:
-        q = get_realtime_quote(code)
-    except Exception as e:
-        return "\n".join([
-            f"## {code} {name} 即時股價查詢失敗",
-            "",
-            *(_freshness_banner(fresh)),
-            f"- 連線台灣證交所／櫃買即時報價失敗：{e}",
-            "- 請確認電腦網路連線正常，或先看本機資料庫收盤價。",
-            "",
-            AUNT_DISCLAIMER,
-        ])
-
-    if not isinstance(q, dict) or q.get("error"):
-        return "\n".join([
-            f"## {code} {name} 即時股價查詢失敗",
-            "",
-            *(_freshness_banner(fresh)),
-            f"- 錯誤訊息：{q.get('error') if isinstance(q, dict) else q}",
-            "",
-            AUNT_DISCLAIMER,
-        ])
-
-    price = q.get("current_price")
-    chg = q.get("change")
-    chg_pct = q.get("change_pct")
-    t_time = q.get("trade_time") or "—"
-    chg_s = f"{chg:+.2f} 元（{chg_pct:+.2f}%）" if (chg is not None and chg_pct is not None) else "—"
-
-    L = [
-        f"## {code} {q.get('stock_name') or name} 最新股價",
-        "",
-        f"- **最新成交／收盤價**：**{price} 元**",
-        f"- **漲跌**：{chg_s}",
-        f"- **報價時間**：`{t_time}`（若是盤後或週末休市，顯示的是最近一個交易日收盤價）",
-        f"- **資料來源**：`{q.get('source') or '台灣證交所／櫃買官方'}`",
-        "",
-        AUNT_DISCLAIMER,
-    ]
-    return "\n".join(L)
+    now = _taipei_now()
+    lines = [f"## {code} {name} 股價", "", *_freshness_banner(fresh)]
+    quote = None
+    if now.weekday() < 5 and now.time() >= dt.time(9):
+        quote = RealtimeQuoteProvider()._fetch_twse_tpex_mis(code, trade_only=True)
+    if quote:
+        when = dt.datetime.fromisoformat(quote["trade_time"])
+        if when.date() != now.date() or when > now or when.time() < dt.time(9):
+            quote = None
+    if quote:
+        lines += [
+            f"- 官方最新成交價 {quote['current_price']} 元（成交時間 {quote['trade_time']}）",
+            f"- 漲跌 {quote['change']:+.2f} 元（{quote['change_pct']:+.2f}%）",
+        ]
+    else:
+        lines.append("- 目前沒有成交資料。")
+        row = store.db.execute(
+            "SELECT date, close FROM market_quotes WHERE code=? AND close>0 AND date<=? ORDER BY date DESC LIMIT 1",
+            (code, now.date().isoformat()),
+        ).fetchone()
+        lines.append(f"- 最近可查交易日收盤價 {row['close']} 元（{row['date']}）" if row else "- 查不到最近收盤價。")
+    return "\n".join([*lines, "", AUNT_DISCLAIMER])
 
 
 def aunt_check_data_status(store: Store | _PublicOnlyStore) -> str:
@@ -1093,8 +1076,6 @@ def aunt_check_data_status(store: Store | _PublicOnlyStore) -> str:
     if upd:
         st_txt = "成功" if upd.get("ok") else "失敗"
         L.append(f"- **上次更新紀錄**：{st_txt}（時間 `{upd.get('finished_at') or upd.get('started_at') or '—'}`）")
-        if upd.get("error"):
-            L.append(f"- **上次錯誤原因**：`{upd['error']}`")
     else:
         L.append("- **上次自動更新紀錄**：尚未執行過自動更新（目前使用預先打包的精簡公開資料庫）。")
     L += ["", AUNT_DISCLAIMER]
@@ -1326,7 +1307,7 @@ def dispatch_aunt_tool(tool_name: str, args: dict[str, Any], *, db_path: Path | 
             return {"error": f"阿姨版未開放此工具：{tool_name}"}
         return {"text": f"{out_text}\n\n{AUNT_ENTRY_REMINDER}"}
     except Exception as e:
-        return {"error": f"查詢發生錯誤（{type(e).__name__}）：{e}"}
+        return {"error": "查詢失敗（QUERY_FAILED），請稍後再試。"}
     finally:
         raw_store.db.close()
 

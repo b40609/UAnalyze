@@ -403,6 +403,10 @@ def make_http_handler(
             extra_headers: dict[str, str] | None = None,
         ) -> None:
             self.send_response(status)
+            # 拒絕時可能尚未消費本文，不能讓它留在下一次請求的串流內。
+            if status >= 400:
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")

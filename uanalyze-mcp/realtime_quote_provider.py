@@ -142,7 +142,7 @@ class RealtimeQuoteProvider:
             f"[CRITICAL] 無法取得股票 {code} 之任何有效即時行情！TWSE/TPEX 官方與 Yahoo Finance 雙源皆不可達，已觸發風控中斷！"
         )
 
-    def _fetch_twse_tpex_mis(self, code: str) -> Optional[Dict[str, Any]]:
+    def _fetch_twse_tpex_mis(self, code: str, *, trade_only: bool = False) -> Optional[Dict[str, Any]]:
         """串接 TWSE/TPEX MIS OpenAPI (mis.twse.com.tw)"""
         headers = {
             "User-Agent": self.user_agent,
@@ -190,6 +190,14 @@ class RealtimeQuoteProvider:
 
                     prev_close = _finite_pos(raw_prev_close) if raw_prev_close and raw_prev_close != "-" else None
                     
+                    if trade_only:
+                        # 僅接受官方當盤成交欄位，報價、漲跌停界限及昨收均不可代替成交。
+                        if not _finite_pos(raw_price) or not re.fullmatch(r"[0-9]{8}", date_str or ""):
+                            continue
+                        if not re.fullmatch(r"[0-9]{2}:[0-9]{2}:[0-9]{2}", time_str or ""):
+                            continue
+                        datetime.strptime(date_str + time_str, "%Y%m%d%H:%M:%S")
+
                     # 處理當盤成交價
                     current_price = _finite_pos(raw_price) if raw_price and raw_price != "-" else None
                     

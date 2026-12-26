@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import http.client
+import io
+import secrets
+from unittest.mock import patch
 import json
 import sqlite3
 import sys
@@ -81,6 +85,69 @@ def _seed_sample_db(db_path: Path, *, latest_date: str = "2026-12-24") -> None:
 
 
 class TestAuntEditionLogic(unittest.TestCase):
+    def test_trade_requires_actual_price_and_time(self):
+        with tempfile.TemporaryDirectory() as td, self.subTest(case="MIS"):
+            db = Path(td) / "market.db"
+            _seed_sample_db(db)
+            raw, pub = ae.open_public_store(db)
+            for z, t in [("-", "10:15:00"), ("92", ""), ("92", "bad"), ("92", "10:15:00")]:
+                item = dict(c="2317", z=z, w="90", y="100", t=t, d="20261224", b="91_")
+                with self.subTest(z=z, t=t), patch("urllib.request.urlopen", side_effect=lambda *a, **k:
+                        io.BytesIO(json.dumps({"msgArray": [item]}).encode())), patch.object(
+                            ae, "_taipei_now", create=True, return_value=dt.datetime(2026, 12, 24, 10, 16)):
+                    txt = ae.aunt_realtime_price(pub, "2317")
+                    if z == "92" and t == "10:15:00":
+                        self.assertIn("92.0", txt)
+                        self.assertIn(t, txt)
+                    else:
+                        self.assertIn("目前沒有成交資料", txt)
+                        self.assertIn("225", txt)
+                        self.assertIn("2026-12-24", txt)
+                        self.assertNotIn("13:30", txt)
+            with patch.object(ae, "_taipei_now", create=True, return_value=dt.datetime(2026, 12, 26)), patch(
+                    "urllib.request.urlopen", side_effect=TimeoutError) as remote:
+                self.assertIn("目前沒有成交資料", ae.aunt_realtime_price(pub, "2317"))
+                remote.assert_not_called()
+            raw.db.close()
+
+    def test_public_update_error(self):
+        s = Store(":memory:")
+        self.addCleanup(s.db.close)
+        with patch.object(ae, "_load_update_status", return_value={
+                "ok": False, "error": "local-private-marker", "finished_at": "2026-12-24T18:31:00"}):
+            txt = ae.aunt_check_data_status(s)
+            self.assertNotIn("local-private-marker", txt)
+            self.assertIn("UPDATE_FAILED", txt)
+            self.assertIn("18:31:00", txt)
+
+    def test_refusal_closes_and_reconnects(self):
+        key = secrets.token_hex(20)
+        for status in (401, 413, 429):
+            with self.subTest(status=status):
+                server = ahttp.create_server(port=0, expected_token=key, rate_limit_max=1 if status == 429 else 2, audit_log_path=None)
+                threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+                conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+                def post(headers):
+                    conn.request("POST", "/mcp", '{"id":1,"method":"ping"}', headers)
+                    response = conn.getresponse()
+                    response.read()
+                    return response
+                valid = {"Authorization": "Bearer " + key}
+                try:
+                    if status == 429:
+                        self.assertEqual(post(valid).status, 200)
+                    headers = {} if status == 401 else dict(valid)
+                    if status == 413:
+                        headers["Content-Length"] = str(ahttp.MAX_POST_BYTES + 1)
+                    response = post(headers)
+                    self.assertEqual(response.status, status)
+                    self.assertTrue(response.will_close)
+                    self.assertEqual(post(valid).status, 429 if status == 429 else 200)
+                finally:
+                    conn.close()
+                    server.shutdown()
+                    server.server_close()
+
     def test_resolve_chinese_alias_and_bad_code(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "pub.db"
