@@ -386,7 +386,7 @@ def _blind_spot_audit(snapshot: dict[str, Any], meta: dict[str, Any], routing: d
         )
     if meta["fin_covered_codes"] < 100:
         known_gaps.append(
-            f"精細存貨與合約負債（fin 表）採兩段式按需快取，目前涵蓋 {meta['fin_covered_codes']} 檔；對候選名單深挖存銷比與現金流時可呼叫 uanalyze_stock_card(fetch=True) 或 fundamentals --enrich。"
+            f"精細存貨與合約負債（fin 表）採兩段式按需快取，目前涵蓋 {meta['fin_covered_codes']} 檔；對候選名單深挖存銷比與現金流時可呼叫 uanalyze_stock_card(fetch=True) 補抓標準體檢卡，或使用 fundamentals --enrich。只看本機白話簡報請指定 mode=brief，不補抓。"
         )
     if meta.get("fin_market_codes", 0) < 500:
         known_gaps.append(

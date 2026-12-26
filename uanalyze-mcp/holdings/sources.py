@@ -691,7 +691,7 @@ class MarketSource:
         raw, _ = self._get(url, d)
         return parse_tpex_stock_month(raw, code, url)
 
-    def day(self, kind: str, market: str, d: dt.date) -> list[dict]:
+    def day(self, kind: str, market: str, d: dt.date, *, revised: bool = False) -> list[dict]:
         iso = d.isoformat()
         if market == "sii":
             url, parser = {
@@ -715,6 +715,10 @@ class MarketSource:
                 return []
             return parser(raw_bytes, iso, url)
 
+        if revised:
+            # 對帳略過初版快取，日期與逐檔欄位檢查仍走同一個入口。
+            raw, _ = self.http.fetch(url, store_cache=False)
+            return parse(raw)
         raw, meta = self._get(url, d)
         rows = parse(raw)
         if not rows:

@@ -13,7 +13,7 @@ import sys
 
 import json
 from .portfolio import PRIVATE, load_optional, resolve_codes, universe
-from .sources import MarketSource, PublicDataError
+from .sources import MarketSource, PublicDataError, TWSE
 from .store import Store
 from .trading_calendar import TradingCalendar
 
@@ -135,6 +135,29 @@ def _recent_trading_days(store: Store, src: MarketSource, today: dt.date, last: 
     return [last.isoformat()]
 
 
+def reconcile_t86(store: Store, src: MarketSource, day: dt.date, today: dt.date) -> int:
+    """已抓過的 T86 隔日再查，滿三天後最後核對一次，防止永久快取鎖住初版。"""
+    iso = day.isoformat()
+    age = (today - day).days
+    if age < 1:
+        return 0
+    marker = "t86_final" if age >= 3 else "t86_next"
+    if store.fetched(marker, "sii", iso):
+        return 0
+    old = {r[0]: tuple(r[1:]) for r in store.db.execute(
+        "SELECT code,foreign_net,trust,dealer,total FROM insti WHERE date=? AND src LIKE ?",
+        (iso, TWSE + "/fund/T86%"))}
+    rows = src.day("insti", "sii", day, revised=True)
+    codes = {r["code"] for r in rows}
+    if not rows or len(codes) != len(rows) or old.keys() - codes or any(r["date"] != iso for r in rows):
+        raise ValueError(f"{iso} T86 對帳不完整，保留原資料")
+    changes = [r for r in rows if old.get(r["code"]) != (r["foreign"], r["trust"], r["dealer"], r["total"])]
+    if changes:
+        store.upsert("insti", changes)
+    store.mark(marker, "sii", iso, len(changes))
+    return len(changes)
+
+
 def _has_pending_factor_deadline(store: Store, today: dt.date) -> list[str]:
     """檢查已過法定公告截止日之 fin_market 季度，是否有對應公告首交易日尚未補齊 factor_prices（>=1400 檔）。
 
@@ -182,6 +205,7 @@ def sync_research_base(
     rev_months: int = 13,
     sync_factor_prices: bool = True,
     state_path=RESEARCH_SYNC_STATE,
+    t86_errors: tuple[str, ...] = (),
 ) -> dict:
     """每日盤後增量同步 UAnalyze 4.0/5.0 全市場研究底座（已結束期別永久快取、平日零重抓、單源異常容錯）。"""
     store = store or Store()
@@ -250,6 +274,7 @@ def sync_research_base(
         log(f"[5.5 增量] 董監質押與公司行事曆同步略過：{e}")
 
     summary["errors"] = merge_step_errors(summary)
+    summary["errors"].extend(f"T86 修訂 {error}" for error in t86_errors)
 
     # 寫入最近一次研究底座同步狀態（供盤後例外推播揭露同步異常；無錯誤時自動清空）
     if state_path is not None:
@@ -267,8 +292,8 @@ def sync_research_base(
                 ),
                 encoding="utf-8",
             )
-        except Exception:
-            pass
+        except OSError as exc:
+            log(f"研究同步狀態寫入失敗：{type(exc).__name__}")
 
     return summary
 
@@ -334,6 +359,9 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     # 2. 全市場籌碼與評價（每天全市場一張表，無論有無持股都抓上市＋上櫃）
     ref = next(iter(sorted(by_mkt["sii"])), None) or (next(iter(codes)) if codes else None)
     tdays = _recent_trading_days(store, src, today, last, days, ref)
+    # 大盤表有時尚未同步今日行情，避免漏掉剛收盤的交易日。
+    if days > 0 and last.isoformat() not in tdays:
+        tdays = sorted([*tdays, last.isoformat()])[-days:]
     fetched = 0
     for iso in tdays:
         d = dt.date.fromisoformat(iso)
@@ -368,12 +396,26 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
         from . import fin_update
         fin_update.run(store, holdings, log=log)
 
+    revisions = {}
+    t86_errors: list[str] = []
+    for iso in tdays[-20:]:
+        if store.fetched("insti*", "sii", iso):
+            try:
+                revisions[iso] = reconcile_t86(store, src, dt.date.fromisoformat(iso), today)
+            except Exception as e:  # noqa: BLE001
+                t86_errors.append(f"{iso}：{type(e).__name__}: {e}"[:200])
+                log(f"上市法人修訂 {iso} 失敗，已保留舊資料：{e}")
+    log(f"上市法人修訂：{sum(revisions.values())} 筆"
+        + (f"（{len(t86_errors)} 日失敗，已保留舊資料）" if t86_errors else ""))
+
     # 6. UAnalyze 4.0/5.0 全市場研究底座增量（季報彙總、多月營收、五維體制、新公告日因子）
     research_sync = None
     if include_research:
-        research_sync = sync_research_base(store, today, src=src, log=log)
+        research_sync = sync_research_base(store, today, src=src, log=log,
+                                           state_path=RESEARCH_SYNC_STATE, t86_errors=tuple(t86_errors))
 
     return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes),
+            "t86_changes": revisions, "t86_errors": t86_errors,
             "missing": missing, "market_only": not bool(codes), "research_sync": research_sync,
             "per_history_errors": per_errors}
 
@@ -385,7 +427,9 @@ def main(argv=None):
     ap.add_argument("--market-only", action="store_true", help="僅更新全市場公開底座，不讀取個人持股檔")
     ap.add_argument("--skip-research", action="store_true", help="略過 4.0/5.0 全市場季報、多月營收與五維體制增量同步")
     a = ap.parse_args(argv)
-    print(run(a.days, a.months, market_only=a.market_only, include_research=not a.skip_research))
+    result = run(a.days, a.months, market_only=a.market_only, include_research=not a.skip_research)
+    print(result)
+    return 3 if a.market_only and result.get("t86_errors") else 0
 
 
 if __name__ == "__main__":
