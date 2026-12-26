@@ -1250,6 +1250,90 @@ class TestCompleteness(unittest.TestCase):
         self.assertEqual(self.latest(), self.day)
         self.assertEqual(self.latest(self.root / "public.previous.db"), "2026-12-23")
 
+    def _market_job(self):
+        # 換排程後，舊工作停在 running，舊摘要也不再更新。
+        (self.root / "ops_status.json").write_text(json.dumps(
+            {"jobs": {"run_daily": {"running": {"started_at": "2026-12-23T18:30:00"}}}}))
+        (self.root / "last_run.json").write_text(json.dumps(
+            dict(finished_at="2026-12-17T20:36:23", build=0, invariants=0, freshness=0, exit=13)))
+        (self.root / "research_sync_state.json").write_text(json.dumps(
+            dict(date="2026-12-28", at="2026-12-28T18:31:49", errors=[])))
+        log = self.root / "market_update.log"
+        log.write_text("=== 2026-12-25 18:30:01\nmarket_update exit 0 18:31:14\n"
+                       "=== 2026-12-28 18:30:01\nprogress\nmarket_update exit 0 18:31:50\n",
+                       encoding="utf-8-sig")
+        return log
+
+    def test_market_job_ready_without_waiting_for_retired_job(self):
+        from holdings import aunt_publish as ap
+        self._market_job()
+        now = dt.datetime(2026, 12, 28, 19, 15)
+        elapsed = 0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with patch.object(ap.time, "monotonic", side_effect=lambda: elapsed), \
+                patch.object(ap.time, "sleep", side_effect=advance):
+            first = ap.wait_upstream(self.src, now, 45 * 60)
+        self.assertEqual(elapsed, 0)
+        self.assertEqual(first, ap.wait_upstream(self.src, now, 0))
+
+    def test_market_job_never_falls_back_to_an_earlier_success(self):
+        from holdings import aunt_publish as ap
+        log = self._market_job()
+        now = dt.datetime(2026, 12, 28, 19, 15)
+        (self.root / "ops_status.json").write_text('{"jobs":{"run_daily":{}}}')
+        (self.root / "last_run.json").write_text(json.dumps(
+            dict(finished_at=now.isoformat(), build=0, invariants=0, freshness=0, exit=0)))
+        text = log.read_text(encoding="utf-8-sig")
+        for bad in (text.split("=== 2026-12-28")[0], text.replace("18:30:01", "18:29:59"),
+                    text.replace("18:31:50", "19:16:00"), text.replace("exit 0", "exit 2"),
+                    text.rstrip(), text + "market_update exit 0 18:32:00\n",
+                    text + "=== 2026-12-28 19:00:00\n",
+                    text + "=== 2026-12-28 19:00:00\nmarket_update exit 3 19:01:00\n"):
+            log.write_text(bad, encoding="utf-8")
+            with self.subTest(log=bad), self.assertRaisesRegex(ValueError, "UPSTREAM"):
+                ap.wait_upstream(self.src, now, 0)
+
+    def test_market_job_rerun_during_reconciliation_keeps_old_database(self):
+        from holdings import aunt_reconcile as ar
+        log = self._market_job()
+        _seed_sample_db(self.dst, latest_date=self.day)
+        _seed_sample_db(self.src, latest_date="2026-12-28")
+        now = dt.datetime(2026, 12, 28, 19, 15)
+
+        def rerun(*args, **kwargs):
+            with log.open("a", encoding="utf-8") as f:
+                f.write("=== 2026-12-28 19:16:00\nmarket_update exit 0 19:17:00\n")
+            (self.root / "research_sync_state.json").write_text(json.dumps(
+                dict(date="2026-12-28", at="2026-12-28T19:16:59", errors=[])))
+            return {"pending": []}
+
+        with patch.object(ae, "_taipei_now", side_effect=[now] + [now + dt.timedelta(minutes=3)] * 4), \
+                patch.object(ae.gate, "check_markets"), patch.object(ar, "reconcile_public", rerun):
+            with self.assertRaisesRegex(ValueError, "UPSTREAM_CHANGED"):
+                ae.rebuild_public_db_atomic(self.src, self.dst)
+        self.assertEqual(self.latest(), self.day)
+
+    def test_market_job_requires_matching_research_and_no_live_writer(self):
+        from holdings import aunt_publish as ap
+        self._market_job()
+        now = dt.datetime(2026, 12, 28, 19, 15)
+        state = self.root / "research_sync_state.json"
+        good = json.loads(state.read_text())
+        for change in (dict(at="2026-12-28T18:29:59"), dict(date="2026-12-25"),
+                       dict(at="2026-12-28T18:32:00"), dict(errors=["failed"]), dict(errors=None)):
+            state.write_text(json.dumps({**good, **change}))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "UPSTREAM"):
+                ap.wait_upstream(self.src, now, 0)
+        state.write_text(json.dumps(good))
+        (self.root / "ops_status.json").write_text(json.dumps(
+            {"jobs": {"run_daily": {"running": {"started_at": "2026-12-28T18:30:00"}}}}))
+        with self.assertRaisesRegex(ValueError, "UPSTREAM"):
+            ap.wait_upstream(self.src, now, 0)
+
     def test_wait_and_gate(self):
         from holdings import aunt_publish as ap
         now = dt.datetime(2026, 12, 24, 19, 15)

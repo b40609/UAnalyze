@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import closing, contextmanager
@@ -47,21 +48,64 @@ def check_markets(db, day):
             raise ValueError("MARKET_INCOMPLETE " + market)
 
 
+def _market_run(log, now, running):
+    """市場排程在 Python 結束並檢查研究同步後才追加 exit。只認最後一輪。"""
+    if running:
+        # 舊 run_daily 被中止後可能永久殘留 running。仍在舊排程 72 小時上限內就保守等待。
+        started = dt.datetime.fromisoformat(running["started_at"])
+        if now - started <= dt.timedelta(hours=72):
+            return None
+    text = log.read_text(encoding="utf-8-sig")
+    if not text.endswith("\n"):
+        return None
+    lines = text.splitlines()
+    markers = [line for line in lines if line.startswith(("===", "market_update exit"))]
+    if len(markers) < 2 or markers[-1] != lines[-1]:
+        return None
+    date = now.date().isoformat()
+    begin = re.fullmatch(r"=== " + date + r" (\d{2}:\d{2}:\d{2})", markers[-2])
+    end = re.fullmatch(r"market_update exit 0 (\d{2}:\d{2}:\d{2})", markers[-1])
+    if not begin or not end:
+        return None
+    start = dt.datetime.fromisoformat(f"{date}T{begin[1]}")
+    finish = dt.datetime.fromisoformat(f"{date}T{end[1]}")
+    # update 寫狀態失敗時只記警告，不能讓上一次的空錯誤清單冒充本次成功。
+    state = json.loads(log.with_name("research_sync_state.json").read_text(encoding="utf-8-sig"))
+    synced = dt.datetime.fromisoformat(state["at"])
+    if (state["date"] == date and state["errors"] == [] and start.time() >= dt.time(18, 30)
+            and start <= synced <= finish <= now):
+        return f"market_update:{start.isoformat()}:{finish.isoformat()}"
+    return None
+
+
+def _completed_run(folder, now):
+    ops = folder / "ops_status.json"
+    jobs = json.loads(ops.read_text(encoding="utf-8-sig"))["jobs"] if ops.exists() else {"run_daily": {}}
+    running = jobs.get("run_daily", {}).get("running")
+    market = folder / "market_update.log"
+    if market.exists():
+        return _market_run(market, now, running)
+
+    # 尚未切換的安裝才使用舊排程。分享及通知的錯誤不影響市場資料。
+    run = json.loads((folder / "last_run.json").read_text(encoding="utf-8-sig"))
+    finished = dt.datetime.fromisoformat(run["finished_at"])
+    if ("run_daily" in jobs and not running and finished.date() == now.date()
+            and dt.time(18, 30) <= finished.time() <= now.time()
+            and run["build"] in (0, 3) and run["invariants"] == run["freshness"] == 0
+            and run["exit"] in (0, 13, 14, 15)):
+        return run["finished_at"]
+    return None
+
+
 def wait_upstream(src, now, seconds):
-    """沿用 run_daily 的完工紀錄。分享及通知的錯誤不影響市場資料。"""
+    """開始匯出與換檔前都必須能辨識同一輪已完工的更新。"""
     start = time.monotonic()
     end = start + seconds
-    ops = src.parent / "ops_status.json"
     while True:
         try:
-            run = json.loads((src.parent / "last_run.json").read_text(encoding="utf-8-sig"))
-            finished = dt.datetime.fromisoformat(run["finished_at"])
-            job = (json.loads(ops.read_text(encoding="utf-8-sig"))["jobs"]["run_daily"] if ops.exists() else {})
-            if (not job.get("running") and finished.date() == now.date()
-                    and dt.time(18, 30) <= finished.time() <= (now + dt.timedelta(seconds=time.monotonic() - start)).time()
-                    and run["build"] in (0, 3) and run["invariants"] == run["freshness"] == 0
-                    and run["exit"] in (0, 13, 14, 15)):
-                return run["finished_at"]
+            run = _completed_run(src.parent, now + dt.timedelta(seconds=time.monotonic() - start))
+            if run:
+                return run
         except (KeyError, AttributeError, ValueError, TypeError, OSError):
             pass
         remaining = end - time.monotonic()
