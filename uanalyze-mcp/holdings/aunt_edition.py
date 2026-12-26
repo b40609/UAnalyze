@@ -308,6 +308,46 @@ def _freshness_banner(fresh: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _uncertain(topic: str) -> str:
+    return f"這類股票的{topic}我還答不準，先不要用這個判斷。"
+
+
+def _lag_warning(store, res, fresh):
+    code = res["code"]
+    row = store.db.execute("SELECT date,close FROM market_quotes WHERE code=? AND close>0 "
+                           "AND (volume IS NULL OR volume>0) ORDER BY date DESC LIMIT 1", (code,)).fetchone()
+    latest = fresh.get("latest_quote_date")
+    if row and latest and row["date"] >= latest:
+        return None
+    kind = _etf_type(code, res["name"]) if is_etf_code(code) else "股票"
+    label = f"{code} {res['name']}（{kind}）"
+    last = f"{code} 行情 {row['date']}，當日收盤 {row['close']} 元" if row else "沒有可核實的成交紀錄"
+    return "\n".join([f"{label} 行情落後或缺漏，{last}。全市場行情至 {latest or '未知'}。",
+                      "可能沒有成交、暫停交易或已下市，請先核對交易狀態。",
+                      _uncertain("近期動向與估值"), *_freshness_banner(fresh), AUNT_DISCLAIMER])
+
+
+def _company_case(store, code):
+    rows = store.series("fin_market", code, 4)
+    if (rows and rows[-1].get("sector_type") in {"fh", "bank", "ins", "sec"}) or (
+            code.startswith("28") and len(code) == 4):
+        return "financial"
+    if rows:
+        last = rows[-1]
+        eps = [r["eps_q"] for r in rows if r.get("eps_q") is not None]
+        if any((last.get(k) or 0) < 0 for k in ("op_inc_q", "eps_q", "eps_ytd", "net_parent_q")) or (
+                len(eps) == 4 and sum(eps) <= 0):
+            return "loss"
+    return None
+
+
+def _unverified_dividend(store, res):
+    return res["market"] == "otc" or store.db.execute(
+        "SELECT 1 FROM crash_adj a WHERE code=? AND kind='ex' AND NOT EXISTS "
+        "(SELECT 1 FROM corporate_events e WHERE e.code=a.code AND e.event_date=a.date "
+        "AND e.title='證交所除息結果') LIMIT 1", (res["code"],)).fetchone() is not None
+
+
 def _stock_dates(store, code: str, fresh: dict) -> str:
     info = []
     for table, label, latest in (
@@ -472,6 +512,8 @@ def _format_not_found(res: dict[str, Any], fresh: dict[str, Any]) -> str:
 
 def _compute_chip_summary(store: Store | _PublicOnlyStore, code: str) -> dict[str, Any]:
     """整理近 1／5／20 日三大法人（外資、投信、自營商）與集保大戶白話動向。"""
+    if store.db.execute("SELECT 1 FROM names WHERE code=? AND market='otc'", (code,)).fetchone():
+        return {"has_data": False, "guard": _uncertain("三大法人合計")}
     rows = store.series("insti", code, 25)
     tdcc = store.series("tdcc", code, 4)
     if not rows:
@@ -585,7 +627,7 @@ def _etf_profile(store: Store | _PublicOnlyStore, code: str, name: str, fresh: d
             L.append(f"- **外資連續動向**：已連續 **{chips['foreign_streak_days']} 個交易日{chips['foreign_streak_dir']}**")
         L.append(f"- **投信／自營商（近 {chips['n20']} 天）**：投信 {_fmt_lots(chips['trust_20d'])} ｜ 自營商 {_fmt_lots(chips['dealer_20d'])}")
     else:
-        L.append("- 本機查無此 ETF 的三大法人進出資料。")
+        L.append(chips.get("guard") or "- 本機查無此 ETF 的三大法人進出資料。")
 
     L += ["", "### 配息與提醒"]
     if latest_yield is not None and float(latest_yield) > 0:
@@ -601,6 +643,8 @@ def aunt_find_stock(store: Store | _PublicOnlyStore, query: str) -> str:
     res = resolve_stock_query(store, query)
     if not res.get("found"):
         return _format_not_found(res, fresh)
+    if warning := _lag_warning(store, res, fresh):
+        return warning
     mkt = {"sii": "上市", "otc": "上櫃", "esb": "興櫃"}.get(res.get("market", ""), res.get("market", ""))
     kind = _etf_type(res["code"], res["name"]) if is_etf_code(res["code"], res["name"]) else "一般股票"
     L = [
@@ -623,10 +667,18 @@ def aunt_stock_check(store: Store | _PublicOnlyStore, query: str) -> str:
     res = resolve_stock_query(store, query)
     if not res.get("found"):
         return _format_not_found(res, fresh)
+    if warning := _lag_warning(store, res, fresh):
+        return warning
 
     code, name = res["code"], res["name"]
     if is_etf_code(code, name):
         return _etf_profile(store, code, name, fresh)
+
+    if res["market"] == "otc" or _company_case(store, code):
+        row = store.series("market_quotes", code, 1)[-1]
+        topic = "三大法人合計" if res["market"] == "otc" else "公司體質與同業估值"
+        return "\n".join([f"## {code} {name}", *_freshness_banner(fresh), _stock_dates(store, code, fresh),
+                          f"收盤 {row['close']} 元（{row['date']}）", _uncertain(topic), AUNT_DISCLAIMER])
 
     from .card import build_card, market_metrics
 
@@ -763,6 +815,8 @@ def aunt_chips_check(store: Store | _PublicOnlyStore, query: str) -> str:
     res = resolve_stock_query(store, query)
     if not res.get("found"):
         return _format_not_found(res, fresh)
+    if warning := _lag_warning(store, res, fresh):
+        return warning
 
     code, name = res["code"], res["name"]
     chips = _compute_chip_summary(store, code)
@@ -770,6 +824,8 @@ def aunt_chips_check(store: Store | _PublicOnlyStore, query: str) -> str:
     L.extend(_freshness_banner(fresh))
     L.append(_stock_dates(store, code, fresh))
 
+    if chips.get("guard"):
+        return "\n".join([*L, chips["guard"], AUNT_DISCLAIMER])
     if not chips.get("has_data"):
         L += ["", f"**結果**：目前資料庫查不到 `{code} {name}` 的近期外資與法人買賣超資料。", "", AUNT_DISCLAIMER]
         return "\n".join(L)
@@ -825,9 +881,13 @@ def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
     res = resolve_stock_query(store, query)
     if not res.get("found"):
         return _format_not_found(res, fresh)
+    if warning := _lag_warning(store, res, fresh):
+        return warning
 
     code, name = res["code"], res["name"]
     etf = is_etf_code(code, name)
+    if _unverified_dividend(store, res):
+        return "\n".join([f"{code} {name}", *_freshness_banner(fresh), _uncertain("配息紀錄"), AUNT_DISCLAIMER])
     today_iso = fresh["today"]
 
     # 公司已公告，但交易所短期預告尚未列出的普通股事件。交易所後續公布的金額優先。
@@ -987,6 +1047,9 @@ def aunt_compare_stocks(store: Store | _PublicOnlyStore, query_a: str, query_b: 
 
     ca, na = ra["code"], ra["name"]
     cb, nb = rb["code"], rb["name"]
+    for res in (ra, rb):
+        if warning := _lag_warning(store, res, fresh):
+            return warning
     etf_mode = is_etf_code(ca, na) or is_etf_code(cb, nb)
 
     def _stats(code: str) -> dict[str, Any]:
@@ -1028,6 +1091,10 @@ def aunt_compare_stocks(store: Store | _PublicOnlyStore, query_a: str, query_b: 
     L.extend(_freshness_banner(fresh))
 
     L.extend(_stock_dates(store, c, fresh) for c in (ca, cb))
+    if any(_company_case(store, c) for c in (ca, cb)):
+        return "\n".join([*L, _uncertain("公司體質與同業估值"), AUNT_DISCLAIMER])
+    if "otc" in (ra["market"], rb["market"]):
+        L.append(_uncertain("三大法人合計"))
     if etf_mode:
         L.append("- **提醒**：裡面包含 ETF，**不能拿一般公司的毛利率、本益比去硬比**，以下改用收盤價、近期含息表現、外資動向與參考殖利率對照。")
         L += [
@@ -1076,6 +1143,8 @@ def aunt_realtime_price(store: Store | _PublicOnlyStore, query: str) -> str:
     res = resolve_stock_query(store, query)
     if not res.get("found"):
         return _format_not_found(res, fresh)
+    if warning := _lag_warning(store, res, fresh):
+        return warning
 
     code, name = res["code"], res["name"]
     from realtime_quote_provider import RealtimeQuoteProvider

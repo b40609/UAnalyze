@@ -94,6 +94,35 @@ class TestAuntCorrections(unittest.TestCase):
         self.addCleanup(self.s.db.close)
         self.pub = ae._PublicOnlyStore(self.s)
 
+    def test_unverified_otc(self):
+        self.s.db.execute("UPDATE names SET market='otc' WHERE code='2317'")
+        for fn in [ae.aunt_dividend_info, ae.aunt_stock_check, ae.aunt_chips_check]:
+            txt = fn(self.pub, "2317")
+            self.assertIn("還答不準", txt)
+            self.assertNotIn("24,000", txt)
+        self.assertNotIn("24,000", ae.aunt_compare_stocks(self.pub, "2317", "2330"))
+
+    def test_unverified_mixed(self):
+        self.s.upsert("crash_adj", [dict(code="2317", date="2026-07-02", kind="ex", factor=1.1)])
+        self.assertIn("還答不準", ae.aunt_dividend_info(self.pub, "2317"))
+
+    def test_financial_and_loss(self):
+        for code, sector, eps in [("2317", "fh", 1), ("2330", "general", -1)]:
+            self.s.upsert("fin_market", [dict(code=code, sector_type=sector, date="2026Q2", eps_q=eps)])
+            txt = ae.aunt_stock_check(self.pub, code)
+            for x in ["毛利率", "高速成長", "本業獲利佔比", "公司負債比例", "同業本益比"]:
+                self.assertNotIn(x, txt)
+        self.assertNotIn("單季毛利率", ae.aunt_compare_stocks(self.pub, "2317", "2330"))
+
+    def test_lag_blocks_direction(self):
+        self.s.upsert("market_quotes", [dict(code="2330", date="2026-12-28", close=2125)])
+        for fn in [ae.aunt_chips_check, ae.aunt_stock_check, ae.aunt_find_stock, ae.aunt_realtime_price,
+                   ae.aunt_dividend_info, lambda s, c: ae.aunt_compare_stocks(s, "2330", c)]:
+            txt = fn(self.pub, "2317")
+            self.assertIn("落後", txt.splitlines()[0])
+            for x in ["買方", "賣方", "本益比", "DCF", "一般股票"]:
+                self.assertNotIn(x, txt)
+
     def test_only_cash_events_and_announced_value(self):
         self.s.upsert("crash_adj", [dict(code="0050", date="2025-06-18", kind="etf_split",
                                         pre_close=188.65, ref_price=47.16, factor=4)])
