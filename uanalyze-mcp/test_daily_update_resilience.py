@@ -648,6 +648,7 @@ class TestDailyDateAndBlankGuards(unittest.TestCase):
             ["2330", "台積電", "3,000,000", "0", "100,000", "50,000", "3,150,000"],
             ["9998", "測試空白", "10,000", "0", "0", "0", ""],
             ["9997", "測試橫線", "--", "0", "0", "0", "0"],
+            ["9995", "測試短列", "10,000", "0", "0", "0"],  # 缺最後一欄
         ])
         sii_rows = self._run_day(sii_raw, "insti", "sii", d)
         self.assertEqual([r["code"] for r in sii_rows], ["2330"])
@@ -656,6 +657,7 @@ class TestDailyDateAndBlankGuards(unittest.TestCase):
         otc_raw = self._mk_tpex_insti("20261224", "115/12/24", [
             self._tpex_insti_row("8299", "群聯", "200,000", "0", "0", "200,000"),
             self._tpex_insti_row("9996", "上櫃空白", "10,000", "0", "0", "--"),
+            ["9994", "上櫃短列", "0"],
         ])
         otc_rows = self._run_day(otc_raw, "insti", "otc", d)
         self.assertEqual([r["code"] for r in otc_rows], ["8299"])

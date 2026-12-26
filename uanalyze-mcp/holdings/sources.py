@@ -117,8 +117,11 @@ def parse_twse_t86(raw: bytes, date: str, src: str) -> list[dict]:
     i_trust = f.index("投信買賣超股數")
     i_dealer = f.index("自營商買賣超股數")
     i_total = f.index("三大法人買賣超股數")
+    req_len = max((*foreign_cols, i_trust, i_dealer, i_total)) + 1
     out = []
     for r in j.get("data") or []:
+        if not isinstance(r, (list, tuple)) or len(r) < req_len:
+            continue
         f_vals = [num(r[c]) for c in foreign_cols]
         t_val, d_val, tot_val = num(r[i_trust]), num(r[i_dealer]), num(r[i_total])
         if None in (*f_vals, t_val, d_val, tot_val):
@@ -209,7 +212,10 @@ def parse_tpex_insti(raw: bytes, date: str, src: str) -> list[dict]:
         i_t = f.index("投信淨買股數")
         i_d = f.index("自營淨買股數") if "自營淨買股數" in f else f.index("自營商淨買股數")
         i_tot = f.index("三大法人買賣超股數") if "三大法人買賣超股數" in f else f.index("三大法人買賣超股數合計")
+        req_len = max(i_f, i_t, i_d, i_tot) + 1
         for r in t["data"]:
+            if not isinstance(r, (list, tuple)) or len(r) < req_len:
+                continue
             vals = (num(r[i_f]), num(r[i_t]), num(r[i_d]), num(r[i_tot]))
             if None in vals:
                 continue
