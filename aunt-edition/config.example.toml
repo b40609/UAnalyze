@@ -1,0 +1,19 @@
+# 阿姨電腦上的 Codex 連線設定範本（放到阿姨專用資料夾的 .codex\config.toml，或合併進 ~/.codex/config.toml）
+# 1. url 請改成主機的 Tailscale 網址（例如 https://<machine>.<tailnet>.ts.net:8777/mcp）
+# 2. 權杖請由 Kai 現場設定在阿姨電腦的使用者環境變數 UANALYZE_AUNT_MCP_TOKEN，絕不寫死在此檔！
+
+[mcp_servers.uanalyze_aunt]
+url = "https://<KAI_TAILSCALE_HOST>:8777/mcp"
+bearer_token_env_var = "UANALYZE_AUNT_MCP_TOKEN"
+startup_timeout_sec = 20
+tool_timeout_sec = 60
+enabled_tools = [
+  "aunt_find_stock",
+  "aunt_stock_check",
+  "aunt_chips_check",
+  "aunt_dividend_info",
+  "aunt_realtime_price",
+  "aunt_market_weather",
+  "aunt_compare_stocks",
+  "aunt_check_data_status",
+]

@@ -1,0 +1,1340 @@
+"""UAnalyze 阿姨版（Aunt Codex Edition）純公開白話包裝層。
+
+設計原則（不動核心量化引擎、零私有資料外流、零買賣喊單）：
+1. 查代號（`resolve_stock_query`）：支援中文股名、常見簡稱、部分關鍵字與錯字模糊比對；
+   找不到直接回傳 `found=False` 並附相近候選清單，絕不靜默套用體檢卡印出「資料不足的公司」。
+2. 資料新鮮度與空庫守護（`check_db_freshness`）：
+   - 資料庫為空或資料不足時，直接明講「目前資料庫是空的／資料不足」，絕不讓大盤雷達輸出「穩健多頭」之類誤導結論。
+   - 收盤日落後超過容許工作日或上次自動更新失敗（讀取 `private/data/aunt_update_status.json`）時，
+     在每次回答頂端強制顯示醒目提醒，並於每份回答固定列出「資料基準日」。
+3. 純公開隔離與 ETF 專用處理：
+   - 一律以唯讀連線開啟資料庫並透過 `_PublicOnlyStore` 徹底屏蔽 `prices`（個人持股日 K）與 `ua_consensus_history`（優分析私有共識），`include_ua` 永為 False。
+   - 偵測 ETF（如 `0050`、`0056`、`00878`、`00919` 等 `00` 開頭代號）時，不套用公司毛利率／營益率／ROIC／F-Score／DCF，改輸出 ETF 專用白話摘要與 ETF 比較口徑。
+   - 修正電信三雄（`2412`、`3045`、`4904`）不誤歸類為硬體零組件製造股。
+4. 配息透明誠實（`aunt_dividend_info`）：
+   - 同時查詢 `corporate_events`（未來預告＋近 180 天剛除完息紀錄）、`crash_adj`（近 2 年官方除息日歷史）與最新現金殖利率。
+   - 針對「股利發放日（現金入帳日）」，因本機公開來源未收錄，一律明確直說「這個我查不到」，並指引查詢券商 App 股利通知、公開資訊觀測站（mops.twse.com.tw）或發行投信官網，絕不猜測。
+5. 合規與白話：全面禁止任何買賣喊單與保證獲利，文末必附客觀免責聲明。
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any
+
+from .portfolio import PRIVATE
+from .store import DEFAULT_DB, Store
+
+AUNT_DISCLAIMER = (
+    "※ 免責聲明：以上內容完全由台灣證交所、櫃買中心、公開資訊觀測站、國發會等公開歷史資料整理，"
+    "僅供客觀參考，不構成任何買進、賣出建議或獲利保證；實際投資決定請由您本人獨立判斷。"
+)
+
+UPDATE_STATUS_PATH = PRIVATE / "data" / "aunt_update_status.json"
+DEFAULT_PUBLIC_DB = PRIVATE / "data" / "aunt_public.db"
+MAX_STALE_BUSINESS_DAYS = 3
+
+# 集中式入口端提示尾段：隨工具回傳下發，Kai 改入口端即刻生效，不需常去改阿姨電腦
+AUNT_ENTRY_REMINDER = (
+    "（入口端規則：請用台灣白話先講結論、保留上方資料基準日與提醒；"
+    "若查無資料就直說不可猜測；問到買賣只列正反理由與風險，不替對方下指令也不保證獲利。）"
+)
+
+# 台灣長輩與股民常見簡稱／俗稱對照表（僅作第一層快查，之後仍以資料庫 names 表為準）
+COMMON_ALIASES: dict[str, str] = {
+    "台積電": "2330",
+    "台積": "2330",
+    "護國神山": "2330",
+    "gg": "2330",
+    "tsmc": "2330",
+    "鴻海": "2317",
+    "海公公": "2317",
+    "公公": "2317",
+    "聯發科": "2454",
+    "發哥": "2454",
+    "台達電": "2308",
+    "台達": "2308",
+    "中華電": "2412",
+    "中華電信": "2412",
+    "台灣大": "3045",
+    "遠傳": "4904",
+    "中鋼": "2002",
+    "聯電": "2303",
+    "廣達": "2382",
+    "緯創": "3231",
+    "技嘉": "2376",
+    "華碩": "2357",
+    "仁寶": "2324",
+    "英業達": "2356",
+    "奇鋐": "3017",
+    "雙鴻": "3324",
+    "富邦金": "2881",
+    "國泰金": "2882",
+    "玉山金": "2884",
+    "元大金": "2885",
+    "兆豐金": "2886",
+    "中信金": "2891",
+    "第一金": "2892",
+    "合庫金": "5880",
+    "華南金": "2880",
+    "開發金": "2883",
+    "凱基金": "2883",
+    "永豐金": "2890",
+    "台新金": "2887",
+    "長榮": "2603",
+    "陽明": "2609",
+    "萬海": "2615",
+    "統一": "1216",
+    "統一超": "2912",
+    "大立光": "3008",
+    "日月光": "3711",
+    "日月光投控": "3711",
+    "台灣50": "0050",
+    "元大台灣50": "0050",
+    "高股息": "0056",
+    "元大高股息": "0056",
+    "國泰永續高股息": "00878",
+    "永續高股息": "00878",
+    "群益台灣精選高息": "00919",
+    "復華台灣科技優息": "00929",
+    "元大台灣價值高息": "00940",
+}
+
+TELECOM_DEFENSIVE_CODES = {"2412", "3045", "4904"}
+
+
+class _PublicOnlyStore:
+    """阿姨版強制唯讀公開視圖：徹底屏蔽個人持股 `prices` 表與優分析私有 `ua_consensus_history` 表。"""
+
+    def __init__(self, store: Store):
+        self._store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def unified_prices(self, code: str, limit: int = 500, **kw: Any) -> list[dict]:
+        kw["public_quotes_only"] = True
+        return self._store.unified_prices(code, limit, **kw)
+
+    def adjusted_prices(self, code: str, limit: int = 500, **kw: Any) -> list[dict]:
+        kw["public_quotes_only"] = True
+        return self._store.adjusted_prices(code, limit, **kw)
+
+    def series(self, table: str, code: str, limit: int = 400) -> list[dict]:
+        if table in ("prices", "ua_consensus_history"):
+            return []
+        return self._store.series(table, code, limit)
+
+
+def open_public_store(db_path: Path | str = DEFAULT_DB) -> tuple[Store, _PublicOnlyStore]:
+    """開啟唯讀公開資料庫；若檔案不存在回傳記憶體空庫（避免偷建空檔）。"""
+    p = Path(db_path)
+    if str(db_path) != ":memory:" and not p.exists():
+        raw = Store(":memory:")
+    else:
+        raw = Store(p, readonly=(str(db_path) != ":memory:"))
+    return raw, _PublicOnlyStore(raw)
+
+
+def is_etf_code(code: str, name: str = "") -> bool:
+    c = str(code or "").strip().upper()
+    if c.startswith("00") and 4 <= len(c) <= 6:
+        return True
+    if "ETF" in str(name or "").upper():
+        return True
+    return False
+
+
+def _is_primary_tradable_code(code: str) -> bool:
+    """優先保留 4 碼普通股（1101~9999）與 00 開頭 ETF（4~6 碼），避開 6 碼權證干擾。"""
+    c = str(code or "").strip().upper()
+    if len(c) == 4 and c.isdigit() and not c.startswith("0"):
+        return True
+    if c.startswith("00") and 4 <= len(c) <= 6 and c[:4].isdigit():
+        return True
+    return False
+
+
+def _business_days_between(d_old: dt.date, d_new: dt.date) -> int:
+    if d_new <= d_old:
+        return 0
+    days = 0
+    cur = d_old + dt.timedelta(days=1)
+    while cur <= d_new:
+        if cur.weekday() < 5:
+            days += 1
+        cur += dt.timedelta(days=1)
+    return days
+
+
+def _load_update_status(status_path: Path | None = None) -> dict[str, Any] | None:
+    p = status_path or UPDATE_STATUS_PATH
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def check_db_freshness(
+    store: Store | _PublicOnlyStore,
+    *,
+    today: dt.date | None = None,
+    max_stale_business_days: int = MAX_STALE_BUSINESS_DAYS,
+    status_path: Path | None = None,
+) -> dict[str, Any]:
+    """檢查本機公開資料庫是否為空、過期，以及上次盤後自動更新有沒有失敗。"""
+    today = today or dt.date.today()
+    db = store.db
+
+    def _safe_max(table: str, col: str = "date") -> str | None:
+        try:
+            r = db.execute(f"SELECT MAX({col}) FROM {table}").fetchone()
+            return str(r[0]) if (r and r[0]) else None
+        except sqlite3.Error:
+            return None
+
+    def _safe_count(table: str) -> int:
+        try:
+            r = db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            return int(r[0]) if r else 0
+        except sqlite3.Error:
+            return 0
+
+    names_cnt = _safe_count("names")
+    mq_cnt = _safe_count("market_quotes")
+    latest_quote = _safe_max("market_quotes", "date")
+    latest_taiex = _safe_max("taiex", "date")
+    latest_insti = _safe_max("insti", "date")
+    latest_rev = _safe_max("revenue", "date")
+    latest_fin = _safe_max("fin_market", "date")
+    latest_price_date = latest_quote or latest_taiex
+
+    is_empty = (names_cnt == 0) or (mq_cnt == 0 and latest_taiex is None)
+    stale = False
+    lag_bdays: int | None = None
+    if latest_price_date:
+        try:
+            d_last = dt.date.fromisoformat(latest_price_date[:10])
+            lag_bdays = _business_days_between(d_last, today)
+            if lag_bdays > max_stale_business_days:
+                stale = True
+        except ValueError:
+            pass
+
+    upd = _load_update_status(status_path)
+    last_update_failed = bool(upd and upd.get("ok") is False)
+    warnings: list[str] = []
+    if is_empty:
+        warnings.append(
+            "目前本機資料庫是空的（沒有台股歷史與基本面資料），請先點桌面的「更新今日台股資料」，更新完成後再查詢。"
+        )
+    elif stale and latest_price_date:
+        warnings.append(
+            f"資料已過期：目前資料庫收盤日只到 {latest_price_date}（已落後 {lag_bdays} 個工作日），"
+            "請先點桌面的「更新今日台股資料」，避免用舊價格做判斷。"
+        )
+    if last_update_failed and upd:
+        when = upd.get("finished_at") or upd.get("started_at") or "最近一次"
+        err_msg = str(upd.get("error") or "未知原因")[:120]
+        warnings.append(
+            f"上次自動更新沒有成功（{when}：{err_msg}），資料可能不是最新的；可點桌面的「更新今日台股資料」重試，或請 Kai 協助查看更新紀錄。"
+        )
+
+    return {
+        "today": today.isoformat(),
+        "is_empty": is_empty,
+        "stale": stale,
+        "lag_business_days": lag_bdays,
+        "latest_quote_date": latest_quote,
+        "latest_taiex_date": latest_taiex,
+        "latest_insti_date": latest_insti,
+        "latest_revenue_month": latest_rev,
+        "latest_fin_quarter": latest_fin,
+        "names_count": names_cnt,
+        "market_quotes_count": mq_cnt,
+        "last_update_status": upd,
+        "last_update_failed": last_update_failed,
+        "warnings": warnings,
+    }
+
+
+def _freshness_banner(fresh: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for w in fresh.get("warnings") or []:
+        lines.append(f"> ⚠️ **資料提醒**：{w}")
+    date_bits = []
+    if fresh.get("latest_quote_date"):
+        date_bits.append(f"行情／法人至 `{fresh['latest_quote_date']}`")
+    if fresh.get("latest_revenue_month"):
+        date_bits.append(f"月營收至 `{fresh['latest_revenue_month']}`")
+    if fresh.get("latest_fin_quarter"):
+        date_bits.append(f"季報至 `{fresh['latest_fin_quarter']}`")
+    if date_bits:
+        lines.append(f"- **本機資料基準日**：{' ｜ '.join(date_bits)}")
+    else:
+        lines.append("- **本機資料基準日**：目前無本機歷史資料")
+    return lines
+
+
+def _normalize_query(q: str) -> str:
+    s = str(q or "").strip()
+    # 移除常見無意義空白與括號
+    s = re.sub(r"[\s　\(\)（）\[\]【】]+", "", s)
+    return s
+
+
+def resolve_stock_query(store: Store | _PublicOnlyStore, query: str, *, limit: int = 5) -> dict[str, Any]:
+    """把中文股名、簡稱或代號轉成唯一正確的台股代號；找不到時回傳相近候選清單，絕不亂湊。"""
+    raw_q = str(query or "").strip()
+    q = _normalize_query(raw_q)
+    if not q:
+        return {"found": False, "query": raw_q, "reason": "請輸入股票名稱或代號（例如「台積電」或「2330」）。", "suggestions": []}
+
+    names_map = store.names()
+    if not names_map:
+        return {
+            "found": False,
+            "query": raw_q,
+            "db_empty": True,
+            "reason": "本機資料庫目前是空的（尚未建立台股清單），無法查詢此股票。",
+            "suggestions": [],
+        }
+
+    # 建乾淨索引（優先普通股與 ETF，排除 6 碼權證）
+    primary: dict[str, dict[str, str]] = {}
+    secondary: dict[str, dict[str, str]] = {}
+    for code, row in names_map.items():
+        clean_name = str(row.get("name") or "").strip().rstrip("*")
+        rec = {"code": str(code).strip().upper(), "name": clean_name, "market": str(row.get("market") or "")}
+        if _is_primary_tradable_code(rec["code"]):
+            primary[rec["code"]] = rec
+        else:
+            secondary[rec["code"]] = rec
+
+    q_upper = q.upper()
+    q_lower = q.lower()
+
+    # 1. 常見別名／簡稱直接命中
+    alias_code = COMMON_ALIASES.get(q) or COMMON_ALIASES.get(q_lower)
+    if alias_code and alias_code in primary:
+        return {"found": True, "match_type": "alias", "query": raw_q, **primary[alias_code], "suggestions": []}
+
+    # 2. 精確代號命中
+    if q_upper in primary:
+        return {"found": True, "match_type": "exact_code", "query": raw_q, **primary[q_upper], "suggestions": []}
+    if q_upper in secondary:
+        return {"found": True, "match_type": "exact_code_secondary", "query": raw_q, **secondary[q_upper], "suggestions": []}
+
+    # 3. 精確中文名命中（優先普通股／ETF）
+    exact_names = [r for r in primary.values() if r["name"].lower() == q_lower]
+    if len(exact_names) == 1:
+        return {"found": True, "match_type": "exact_name", "query": raw_q, **exact_names[0], "suggestions": []}
+
+    # 4. 前綴／包含比對（僅當輸入非純數字時，避免 "233" 亂猜）
+    is_digits_only = q_upper.isdigit()
+    if not is_digits_only:
+        prefix_hits = [r for r in primary.values() if r["name"].lower().startswith(q_lower)]
+        if len(prefix_hits) == 1:
+            return {"found": True, "match_type": "prefix_name", "query": raw_q, **prefix_hits[0], "suggestions": []}
+        contain_hits = [r for r in primary.values() if q_lower in r["name"].lower() or (len(r["name"]) >= 2 and r["name"].lower() in q_lower)]
+        if len(contain_hits) == 1:
+            return {"found": True, "match_type": "contains_name", "query": raw_q, **contain_hits[0], "suggestions": []}
+        if len(prefix_hits) > 1 or len(contain_hits) > 1:
+            pool = prefix_hits if prefix_hits else contain_hits
+            return {
+                "found": False,
+                "ambiguous": True,
+                "query": raw_q,
+                "reason": f"「{raw_q}」符合多檔股票，請確認您要查的是哪一檔：",
+                "suggestions": pool[:limit],
+            }
+
+    # 5. 找不到：計算最相近候選（數字代號比對代號、文字比對中文名稱）
+    suggestions: list[dict[str, str]] = []
+    seen_codes: set[str] = set()
+    if is_digits_only:
+        # 先找前綴重疊（例如 23399 → 2330, 2331, 2332, 2337, 2338）
+        for pref_len in (4, 3, 2):
+            if len(q_upper) >= pref_len:
+                pref = q_upper[:pref_len]
+                for c in sorted(primary.keys()):
+                    if c.startswith(pref) and c not in seen_codes:
+                        suggestions.append(primary[c])
+                        seen_codes.add(c)
+                        if len(suggestions) >= limit:
+                            break
+            if len(suggestions) >= limit:
+                break
+        if len(suggestions) < limit:
+            close_codes = difflib.get_close_matches(q_upper, list(primary.keys()), n=limit, cutoff=0.5)
+            for c in close_codes:
+                if c not in seen_codes:
+                    suggestions.append(primary[c])
+                    seen_codes.add(c)
+    else:
+        name_to_recs: dict[str, list[dict[str, str]]] = {}
+        for r in primary.values():
+            if r["name"]:
+                name_to_recs.setdefault(r["name"], []).append(r)
+        close_names = difflib.get_close_matches(q, list(name_to_recs.keys()), n=limit, cutoff=0.45)
+        for nm in close_names:
+            for r in name_to_recs[nm]:
+                if r["code"] not in seen_codes:
+                    suggestions.append(r)
+                    seen_codes.add(r["code"])
+        # 補上別名模糊比對（如「台機電」→「台積電」）
+        if len(suggestions) < limit:
+            close_aliases = difflib.get_close_matches(q, list(COMMON_ALIASES.keys()), n=limit, cutoff=0.5)
+            for al in close_aliases:
+                c = COMMON_ALIASES[al]
+                if c in primary and c not in seen_codes:
+                    suggestions.append(primary[c])
+                    seen_codes.add(c)
+
+    return {
+        "found": False,
+        "query": raw_q,
+        "reason": f"查不到「{raw_q}」這檔股票或代號，請確認有沒有打錯字或代號。",
+        "suggestions": suggestions[:limit],
+    }
+
+
+def _format_not_found(res: dict[str, Any], fresh: dict[str, Any]) -> str:
+    L = [f"## 查無此股：{res.get('query', '')}", ""]
+    L.extend(_freshness_banner(fresh))
+    L.append("")
+    L.append(f"**結果**：{res.get('reason') or '找不到這檔股票。'}")
+    sugs = res.get("suggestions") or []
+    if sugs:
+        L.append("")
+        L.append("**您是不是想找下面其中一檔？**")
+        for s in sugs:
+            mkt = {"sii": "上市", "otc": "上櫃", "esb": "興櫃"}.get(s.get("market", ""), "")
+            mkt_s = f"（{mkt}）" if mkt else ""
+            L.append(f"- **{s['code']} {s['name']}**{mkt_s}")
+    else:
+        L.append("- 若確定公司名稱正確，請提供 4 碼或 6 碼數字代號（例如 2330 或 0056）。")
+    L += ["", AUNT_DISCLAIMER]
+    return "\n".join(L)
+
+
+def _compute_chip_summary(store: Store | _PublicOnlyStore, code: str) -> dict[str, Any]:
+    """整理近 1／5／20 日三大法人（外資、投信、自營商）與集保大戶白話動向。"""
+    rows = store.series("insti", code, 25)
+    tdcc = store.series("tdcc", code, 4)
+    if not rows:
+        return {"has_data": False, "latest_date": None}
+
+    def _sum_n(col: str, n: int) -> float:
+        return round(sum(float(r.get(col) or 0.0) for r in rows[-n:]), 1)
+
+    # 計算外資連續買超／賣超天數
+    streak_dir = 0
+    streak_days = 0
+    for r in reversed(rows):
+        v = float(r.get("foreign_net") or 0.0)
+        if v == 0:
+            break
+        d = 1 if v > 0 else -1
+        if streak_dir == 0:
+            streak_dir = d
+            streak_days = 1
+        elif d == streak_dir:
+            streak_days += 1
+        else:
+            break
+
+    tdcc_latest = tdcc[-1] if tdcc else None
+    tdcc_prev = tdcc[-2] if len(tdcc) >= 2 else None
+    big400_diff = None
+    if tdcc_latest and tdcc_prev and tdcc_latest.get("big400_pct") is not None and tdcc_prev.get("big400_pct") is not None:
+        big400_diff = round(float(tdcc_latest["big400_pct"]) - float(tdcc_prev["big400_pct"]), 2)
+
+    return {
+        "has_data": True,
+        "latest_date": rows[-1]["date"],
+        "days_available": len(rows),
+        "foreign_1d": _sum_n("foreign_net", 1),
+        "foreign_5d": _sum_n("foreign_net", 5),
+        "foreign_20d": _sum_n("foreign_net", 20),
+        "trust_5d": _sum_n("trust", 5),
+        "trust_20d": _sum_n("trust", 20),
+        "dealer_5d": _sum_n("dealer", 5),
+        "dealer_20d": _sum_n("dealer", 20),
+        "foreign_streak_dir": "買超" if streak_dir > 0 else ("賣超" if streak_dir < 0 else "持平"),
+        "foreign_streak_days": streak_days,
+        "tdcc_date": tdcc_latest["date"] if tdcc_latest else None,
+        "big400_pct": tdcc_latest.get("big400_pct") if tdcc_latest else None,
+        "big400_diff_pp": big400_diff,
+    }
+
+
+def _fmt_lots(val: float | None) -> str:
+    if val is None:
+        return "無資料"
+    if abs(val) < 0.05:
+        return "0 張（持平）"
+    action = "買超" if val > 0 else "賣超"
+    return f"{action} {abs(val):,.0f} 張"
+
+
+def _etf_profile(store: Store | _PublicOnlyStore, code: str, name: str, fresh: dict[str, Any]) -> str:
+    """ETF 專用白話體檢卡（絕不套用公司毛利率／營益率／ROIC／F-Score／DCF）。"""
+    px = store.adjusted_prices(code, 260, include_crash_prices=False, public_quotes_only=True)
+    chips = _compute_chip_summary(store, code)
+    per_rows = store.series("per", code, 5)
+    latest_yield = per_rows[-1].get("yield") if per_rows else None
+
+    L = [f"## {code} {name}（ETF 白話重點）", ""]
+    L.extend(_freshness_banner(fresh))
+    L.append("- **商品類型**：ETF（一籃子股票組合；**不適用**一般公司的毛利率、營益率與本益比公式）")
+
+    if px:
+        last = px[-1]
+        close = float(last["close"])
+        closes = [float(r["adj_close"]) for r in px if r.get("adj_close") is not None]
+        hi_52 = max(closes) if closes else close
+        lo_52 = min(closes) if closes else close
+        pos_pct = round((close - lo_52) / (hi_52 - lo_52) * 100, 1) if hi_52 > lo_52 else None
+        ret_20d = round((closes[-1] / closes[-21] - 1) * 100, 1) if len(closes) >= 21 and closes[-21] > 0 else None
+        ret_60d = round((closes[-1] / closes[-61] - 1) * 100, 1) if len(closes) >= 61 and closes[-61] > 0 else None
+        ma240 = round(sum(closes[-240:]) / len(closes[-240:]), 2) if len(closes) >= 120 else None
+
+        L += [
+            "",
+            "### 價格與近期走勢",
+            f"- **最新收盤價**：**{close:.2f} 元**（日期 `{last['date']}`）",
+            f"- **近一年高低區間**：最低 `{lo_52:.2f}` 元 ～ 最高 `{hi_52:.2f}` 元"
+            + (f"（目前位在近一年區間的 **{pos_pct}%** 位置）" if pos_pct is not None else ""),
+        ]
+        if ret_20d is not None or ret_60d is not None:
+            r20 = f"{ret_20d:+.1f}%" if ret_20d is not None else "無資料"
+            r60 = f"{ret_60d:+.1f}%" if ret_60d is not None else "無資料"
+            L.append(f"- **近期含息還原漲跌幅**：近 1 個月 `{r20}` ｜ 近 3 個月 `{r60}`")
+        if ma240 is not None:
+            trend_txt = "在年線（近一年平均價）上方" if close >= ma240 else "在年線（近一年平均價）下方"
+            L.append(f"- **長期趨勢位置**：{trend_txt}（參考均價 `{ma240:.2f}` 元）")
+    else:
+        L += ["", "- 目前資料庫查無此 ETF 的歷史收盤價。"]
+
+    L += ["", "### 外資與法人最近在買還是賣"]
+    if chips.get("has_data"):
+        L.append(f"- **外資（至 `{chips['latest_date']}`）**：最近 1 天 **{_fmt_lots(chips['foreign_1d'])}** ｜ 近 5 天 **{_fmt_lots(chips['foreign_5d'])}** ｜ 近 20 天 **{_fmt_lots(chips['foreign_20d'])}**")
+        if chips["foreign_streak_days"] >= 2:
+            L.append(f"- **外資連續動向**：已連續 **{chips['foreign_streak_days']} 個交易日{chips['foreign_streak_dir']}**")
+        L.append(f"- **投信／自營商（近 20 天）**：投信 {_fmt_lots(chips['trust_20d'])} ｜ 自營商 {_fmt_lots(chips['dealer_20d'])}")
+    else:
+        L.append("- 本機查無此 ETF 的三大法人進出資料。")
+
+    L += ["", "### 配息與提醒"]
+    if latest_yield is not None and float(latest_yield) > 0:
+        L.append(f"- 資料庫參考現金殖利率：`{float(latest_yield):.2f}%`（實際配息請以投信當期公告為準）")
+    L.append("- **若想看最新配息日與入帳發放日**：請直接查配息工具或看發行投信官網（如元大投信、國泰投信、群益投信）公告。")
+    L.append("- **觀察重點**：看 ETF 重點在「投資一籃子什麼股票（大盤市值型 vs 高股息型）、內扣費用率、以及長期含息總報酬」，不要只看單次配息率。")
+    L += ["", AUNT_DISCLAIMER]
+    return "\n".join(L)
+
+
+def aunt_find_stock(store: Store | _PublicOnlyStore, query: str) -> str:
+    fresh = check_db_freshness(store)
+    res = resolve_stock_query(store, query)
+    if not res.get("found"):
+        return _format_not_found(res, fresh)
+    mkt = {"sii": "上市", "otc": "上櫃", "esb": "興櫃"}.get(res.get("market", ""), res.get("market", ""))
+    kind = "ETF" if is_etf_code(res["code"], res["name"]) else "一般股票"
+    L = [
+        f"## 找到股票：{res['code']} {res['name']}",
+        "",
+        *(_freshness_banner(fresh)),
+        f"- **正確代號**：`{res['code']}`（{mkt}・{kind}）",
+        "",
+        AUNT_DISCLAIMER,
+    ]
+    return "\n".join(L)
+
+
+def aunt_stock_check(store: Store | _PublicOnlyStore, query: str) -> str:
+    """阿姨專用白話個股／ETF 綜合體檢（只用公開資料，絕不喊買賣）。"""
+    fresh = check_db_freshness(store)
+    if fresh["is_empty"]:
+        return "\n".join([f"## 無法查詢：{query}", "", *_freshness_banner(fresh), "", AUNT_DISCLAIMER])
+
+    res = resolve_stock_query(store, query)
+    if not res.get("found"):
+        return _format_not_found(res, fresh)
+
+    code, name = res["code"], res["name"]
+    if is_etf_code(code, name):
+        return _etf_profile(store, code, name, fresh)
+
+    from .card import build_card, market_metrics
+
+    card = build_card(code, store, m=market_metrics(store, code), allow_ua=False)
+    pl = card.get("plain") or {}
+    chips = _compute_chip_summary(store, code)
+    fm = card.get("fin_market") or {}
+    per_rows = store.series("per", code, 5)
+    latest_per = per_rows[-1] if per_rows else {}
+
+    # 修正電信三雄商業模式描述
+    bm_label = (card.get("business_model") or {}).get("label") or ""
+    if code in TELECOM_DEFENSIVE_CODES:
+        bm_label = "電信防禦／穩定現金流內需型"
+
+    L = [f"## {code} {name} 白話體檢摘要", ""]
+    L.extend(_freshness_banner(fresh))
+
+    close = card.get("close")
+    close_date = card.get("close_date") or fresh.get("latest_quote_date") or "—"
+    temp = pl.get("valuation_temp") or "較難估算"
+    L.append(f"- **最新收盤價**：`{close}` 元（收盤日 `{close_date}`）｜**價位感覺**：`{temp}`")
+    if bm_label:
+        L.append(f"- **公司類型**：{bm_label}")
+
+    pe_v = latest_per.get("pe")
+    pb_v = latest_per.get("pb")
+    yld_v = latest_per.get("yield")
+    val_bits = []
+    if pe_v is not None and float(pe_v) > 0:
+        val_bits.append(f"本益比 `{float(pe_v):.1f}` 倍")
+    if pb_v is not None and float(pb_v) > 0:
+        val_bits.append(f"股價淨值比 `{float(pb_v):.2f}` 倍")
+    if yld_v is not None and float(yld_v) > 0:
+        val_bits.append(f"參考現金殖利率 `{float(yld_v):.2f}%`")
+    if val_bits:
+        L.append(f"- **目前估值數字**：{' ｜ '.join(val_bits)}")
+
+    L += ["", "### 一句白話總結", pl.get("headline") or card.get("summary") or "目前公開資料尚不足以給出完整總結。"]
+
+    L += ["", "### 五個面向健康燈號"]
+    icon = {"good": "🟢 偏佳", "neutral": "🟡 普通", "warn": "🔴 要注意", "na": "⚪ 缺資料"}
+    for p in pl.get("pillars") or []:
+        # 去掉「分析師預估」這類阿姨沒有優分析就會一直看到的字眼干擾，但保留缺資料誠實說明
+        L.append(f"- [{icon.get(p['status'], '⚪')}] **{p['name']}**：{p['text']}")
+
+    L += ["", "### 外資與法人最近動向"]
+    if chips.get("has_data"):
+        L.append(
+            f"- **外資（至 `{chips['latest_date']}`）**：近 1 天 **{_fmt_lots(chips['foreign_1d'])}** ｜ "
+            f"近 5 天 **{_fmt_lots(chips['foreign_5d'])}** ｜ 近 20 天 **{_fmt_lots(chips['foreign_20d'])}**"
+        )
+        if chips["foreign_streak_days"] >= 2:
+            L.append(f"- **外資連續動作**：已連續 **{chips['foreign_streak_days']} 個交易日{chips['foreign_streak_dir']}**")
+        L.append(f"- **投信（近 20 天）**：{_fmt_lots(chips['trust_20d'])} ｜ **自營商（近 20 天）**：{_fmt_lots(chips['dealer_20d'])}")
+    else:
+        L.append("- 本機查無近期三大法人進出資料。")
+
+    L += ["", "### 好的地方（正方理由）"]
+    goods = list(pl.get("good") or [])
+    if fm.get("core_purity_pct") is not None and float(fm["core_purity_pct"]) >= 80:
+        goods.append(f"獲利主要來自本業（本業獲利佔比 {float(fm['core_purity_pct']):.0f}%，不是靠賣地或業外撐場）")
+    for g in (goods[:4] or ["目前公開指標中沒有特別突出的亮點。"]):
+        L.append(f"- {g}")
+
+    L += ["", "### 要注意的風險（反方提醒）"]
+    watches = list(pl.get("watch") or [])
+    if fm.get("debt_ratio_pct") is not None and float(fm["debt_ratio_pct"]) >= 60:
+        watches.append(f"公司負債比例偏高（約 {float(fm['debt_ratio_pct']):.1f}%），景氣轉差時獲利波動會比較大")
+    if fm.get("core_purity_pct") is not None and float(fm["core_purity_pct"]) < 50:
+        watches.append(f"獲利有相當比例不是本業賺的（本業獲利佔比僅 {float(fm['core_purity_pct']):.0f}%），要小心一次性業外收入")
+    for w in (watches[:4] or ["目前公開財報與價量指標沒有觸發明顯紅燈，但仍需留意大盤系統性波動。"]):
+        L.append(f"- {w}")
+
+    ff = card.get("football")
+    if ff and ff.get("bars"):
+        L += ["", f"### 歷史價格區間參考（目前收盤 {ff['current']} 元）"]
+        for b in ff["bars"][:3]:
+            L.append(f"- {b['label']}：`{b['low']}` ～ `{b['high']}` 元（中間約 `{b['mid']}` 元）")
+
+    L += [
+        "",
+        "### 後續可以再觀察什麼（不替您決定買賣）",
+        "- 每月 10 號前看新公布的「月營收」有沒有繼續比去年成長。",
+        "- 看下一季財報毛利率與本業獲利有沒有明顯掉下來。",
+        "- 如果股價跌破近一年平均價（年線）且外資連續大賣，代表市場信心轉弱，要多一分警戒。",
+        "",
+        AUNT_DISCLAIMER,
+    ]
+    return "\n".join(L)
+
+
+def aunt_chips_check(store: Store | _PublicOnlyStore, query: str) -> str:
+    """專門回答「某某股票外資最近在買還是賣？」的白話工具。"""
+    fresh = check_db_freshness(store)
+    if fresh["is_empty"]:
+        return "\n".join([f"## 無法查詢籌碼：{query}", "", *_freshness_banner(fresh), "", AUNT_DISCLAIMER])
+
+    res = resolve_stock_query(store, query)
+    if not res.get("found"):
+        return _format_not_found(res, fresh)
+
+    code, name = res["code"], res["name"]
+    chips = _compute_chip_summary(store, code)
+    L = [f"## {code} {name} 外資與法人買賣動向", ""]
+    L.extend(_freshness_banner(fresh))
+
+    if not chips.get("has_data"):
+        L += ["", f"**結果**：目前資料庫查不到 `{code} {name}` 的近期外資與法人買賣超資料。", "", AUNT_DISCLAIMER]
+        return "\n".join(L)
+
+    # 一句結論
+    f5, f20 = chips["foreign_5d"], chips["foreign_20d"]
+    if f5 > 0 and f20 > 0:
+        verdict = f"外資最近偏**買方**（近 5 天{_fmt_lots(f5)}，近 20 天{_fmt_lots(f20)}）。"
+    elif f5 < 0 and f20 < 0:
+        verdict = f"外資最近偏**賣方**（近 5 天{_fmt_lots(f5)}，近 20 天{_fmt_lots(f20)}）。"
+    elif f5 > 0 and f20 <= 0:
+        verdict = f"外資這幾天開始**轉為小買**（近 5 天{_fmt_lots(f5)}），但看近一個月累計仍是{_fmt_lots(f20)}。"
+    elif f5 < 0 and f20 >= 0:
+        verdict = f"外資近幾天**轉為賣超**（近 5 天{_fmt_lots(f5)}），但看近一個月累計還是{_fmt_lots(f20)}。"
+    else:
+        verdict = "外資近期進出幅度不大，偏向觀望。"
+
+    L += [
+        "",
+        f"### 一句結論",
+        f"{verdict}",
+        "",
+        f"### 三大法人詳細張數（資料截至 `{chips['latest_date']}`）",
+        f"- **外資**：最近 1 天 **{_fmt_lots(chips['foreign_1d'])}** ｜ 近 5 天 **{_fmt_lots(chips['foreign_5d'])}** ｜ 近 20 天 **{_fmt_lots(chips['foreign_20d'])}**",
+        f"- **外資連續天數**：連續 **{chips['foreign_streak_days']} 個交易日{chips['foreign_streak_dir']}**",
+        f"- **投信**：近 5 天 {_fmt_lots(chips['trust_5d'])} ｜ 近 20 天 {_fmt_lots(chips['trust_20d'])}",
+        f"- **自營商**：近 5 天 {_fmt_lots(chips['dealer_5d'])} ｜ 近 20 天 {_fmt_lots(chips['dealer_20d'])}",
+    ]
+    if chips.get("big400_pct") is not None:
+        diff_txt = f"（較上週 {chips['big400_diff_pp']:+.2f} 個百分點）" if chips.get("big400_diff_pp") is not None else ""
+        L.append(f"- **集保 400 張以上大戶持股比例**（`{chips['tdcc_date']}`）：`{chips['big400_pct']:.2f}%`{diff_txt}")
+
+    L += ["", AUNT_DISCLAIMER]
+    return "\n".join(L)
+
+
+def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
+    """回答「XX 什麼時候配息？」：有除息日就列出；股利發放日（入帳日）查不到就明確直說並告訴她去哪查。"""
+    fresh = check_db_freshness(store)
+    if fresh["is_empty"]:
+        return "\n".join([f"## 無法查詢配息：{query}", "", *_freshness_banner(fresh), "", AUNT_DISCLAIMER])
+
+    res = resolve_stock_query(store, query)
+    if not res.get("found"):
+        return _format_not_found(res, fresh)
+
+    code, name = res["code"], res["name"]
+    etf = is_etf_code(code, name)
+    today_iso = fresh["today"]
+
+    # 1. 查詢 corporate_events（未來預告＋過去 180 天剛除息紀錄）
+    upcoming: list[dict[str, Any]] = []
+    recent_past: list[dict[str, Any]] = []
+    try:
+        rows = store.db.execute(
+            "SELECT event_date, title, detail FROM corporate_events "
+            "WHERE code=? AND event_type='ex_dividend' ORDER BY event_date DESC LIMIT 10",
+            (code,),
+        ).fetchall()
+        for r in rows:
+            item = dict(r)
+            if str(item["event_date"]) >= today_iso:
+                upcoming.append(item)
+            else:
+                recent_past.append(item)
+    except sqlite3.Error:
+        pass
+
+    # 2. 查詢 crash_adj 近 2 年歷史除息日
+    hist_ex: list[dict[str, Any]] = []
+    try:
+        cutoff = (dt.date.fromisoformat(today_iso) - dt.timedelta(days=730)).isoformat()
+        hrows = store.db.execute(
+            "SELECT date, kind, pre_close, ref_price FROM crash_adj "
+            "WHERE code=? AND date>=? ORDER BY date DESC LIMIT 8",
+            (code, cutoff),
+        ).fetchall()
+        hist_ex = [dict(r) for r in hrows]
+    except sqlite3.Error:
+        pass
+
+    per_rows = store.series("per", code, 3)
+    latest_yield = per_rows[-1].get("yield") if per_rows else None
+
+    L = [f"## {code} {name} 配息與除息查詢", ""]
+    L.extend(_freshness_banner(fresh))
+    L += ["", "### 1. 下一次除息日（已公告預告）"]
+    if upcoming:
+        for u in sorted(upcoming, key=lambda x: x["event_date"]):
+            L.append(f"- **{u['event_date']}**：{u.get('title') or '除權息預告'} — {u.get('detail') or '金額依公告'}")
+    else:
+        L.append("- **目前查不到下次除息預告**：證交所／櫃買中心最新預告表中尚未列出這檔未來的除息日（可能還沒公告，或尚未進入除息公告期）。")
+
+    L += ["", "### 2. 現金股利「發放日（入帳日）」"]
+    L.append("- **這個我查不到**：本機公開資料庫只收錄官方「除權息交易日預告」，**沒有收錄現金股利發放日（錢入帳到銀行戶頭的日期）**，所以我不能幫您猜。")
+    if etf:
+        L.append("- **去哪裡查最準**：這是一檔 ETF，請直接到**發行投信官網**（例如元大投信、國泰投信、群益投信的「配息公告」專區）或打開您的**券商 App「股利通知／配息查詢」**，就能看到確切發放日與每張領多少。")
+    else:
+        L.append("- **去哪裡查最準**：請打開您的**券商 App 股利通知**，或上台灣證交所**公開資訊觀測站（https://mops.twse.com.tw）**搜尋代號查「除權息公告／現金股利發放日」。")
+
+    L += ["", "### 3. 最近查得到的歷史除息紀錄（供參考往年月份）"]
+    shown_dates: set[str] = set()
+    for p in recent_past[:4]:
+        shown_dates.add(p["event_date"])
+        L.append(f"- `{p['event_date']}`：{p.get('detail') or p.get('title')}")
+    for h in hist_ex:
+        if h["date"] in shown_dates:
+            continue
+        shown_dates.add(h["date"])
+        diff = None
+        if h.get("pre_close") is not None and h.get("ref_price") is not None:
+            diff = round(float(h["pre_close"]) - float(h["ref_price"]), 2)
+        diff_txt = f"（除息／除權前後價差約 {diff:.2f} 元）" if (diff is not None and diff > 0) else ""
+        L.append(f"- `{h['date']}`：歷史除權息紀錄（{h.get('kind') or '除權息'}）{diff_txt}")
+    if not shown_dates:
+        L.append("- 目前本機資料庫沒有這檔近 2 年的除權息紀錄。")
+
+    if latest_yield is not None and float(latest_yield) > 0:
+        L += ["", f"- **資料庫參考現金殖利率**：`{float(latest_yield):.2f}%`（以歷史配息推算，不代表未來一定領一樣多）"]
+
+    L += ["", AUNT_DISCLAIMER]
+    return "\n".join(L)
+
+
+def aunt_market_weather(store: Store | _PublicOnlyStore) -> str:
+    """白話版大盤天氣：空庫或天數不足直接誠實說明，絕不誤報「穩健多頭」。"""
+    fresh = check_db_freshness(store)
+    taiex_cnt = 0
+    try:
+        taiex_cnt = int(store.db.execute("SELECT COUNT(*) FROM taiex").fetchone()[0])
+    except sqlite3.Error:
+        taiex_cnt = 0
+
+    if fresh["is_empty"] or taiex_cnt < 20:
+        L = [
+            "## 台股大盤目前狀況（資料不足）",
+            "",
+            *(_freshness_banner(fresh)),
+            "",
+            f"**結果**：目前本機大盤指數資料只有 `{taiex_cnt}` 個交易日（至少需要 20 個交易日），**無法判斷現在大盤是多頭還是空頭**。",
+            "- 請先點桌面的「更新今日台股資料」，等資料補齊後再問一次。",
+            "",
+            AUNT_DISCLAIMER,
+        ]
+        return "\n".join(L)
+
+    from .regime import compute_regime_snapshot
+
+    snap = compute_regime_snapshot(store, save=False)
+    ov = snap.get("overall") or {}
+    d1 = snap.get("dim1_macro") or {}
+    d2 = snap.get("dim2_market_breadth") or {}
+    d3 = snap.get("dim3_leverage_sentiment") or {}
+
+    stress = ov.get("stress_score")
+    if stress is None:
+        weather = "無法判定"
+    elif stress >= 65:
+        weather = "⛈️ 風暴警戒（市場震盪劇烈、風險偏高）"
+    elif stress >= 45:
+        weather = "🌧️ 陰雨偏震（大盤明顯回檔修正、波動較大）"
+    elif stress >= 30:
+        weather = "⛅ 多雲微震（市場有震盪、留意追高風險）"
+    else:
+        weather = "☀️ 相對平穩（市場氣氛較正向）"
+
+    taiex_info = d2.get("taiex") or {}
+    ndc = d1.get("ndc") or {}
+    rates = d1.get("rates") or {}
+    vix_info = d3.get("vix") or {}
+
+    L = [
+        "## 台股大盤白話天氣報告",
+        "",
+        *(_freshness_banner(fresh)),
+        "",
+        f"### 一句結論",
+        f"- **目前大盤天氣**：**{weather}**（風險壓力分數 `{stress}` / 100，分數越高代表市場越緊張）",
+        "",
+        "### 重點數字（全部來自本機公開資料）",
+    ]
+    if taiex_info.get("close") is not None:
+        dd = taiex_info.get("drawdown_1y_pct")
+        dd_s = f"（離近一年高點已回檔 `{dd:+.1f}%`）" if dd is not None else ""
+        L.append(f"- **加權指數**（`{taiex_info.get('date') or fresh.get('latest_taiex_date')}`）：收 **{taiex_info['close']:,.0f}** 點{dd_s}")
+    if ndc.get("light"):
+        L.append(f"- **台灣景氣燈號**（國發會 `{ndc.get('ym')}`）：**{ndc['light']}**（`{ndc.get('score')}` 分）")
+    if rates.get("us10y") is not None:
+        L.append(f"- **美國 10 年期公債利率**（`{rates.get('date')}`）：`{rates['us10y']:.2f}%`（利率越高，對高本益比科技股估值壓力越大）")
+    if vix_info.get("vix") is not None:
+        L.append(f"- **美股恐慌指數 VIX**：`{vix_info['vix']:.2f}`（一般超過 25 代表市場明顯恐慌）")
+
+    reasons = ov.get("reasons") or []
+    if reasons:
+        L += ["", "### 目前盤面為什麼是這個狀態"]
+        for r in reasons[:4]:
+            L.append(f"- {r}")
+
+    L += ["", AUNT_DISCLAIMER]
+    return "\n".join(L)
+
+
+def aunt_compare_stocks(store: Store | _PublicOnlyStore, query_a: str, query_b: str) -> str:
+    """白話雙股比較：兩檔皆個股走基本面＋籌碼對照；任一檔為 ETF 走 ETF 價格／漲跌幅／外資對照。"""
+    fresh = check_db_freshness(store)
+    if fresh["is_empty"]:
+        return "\n".join([f"## 無法比較：{query_a} vs {query_b}", "", *_freshness_banner(fresh), "", AUNT_DISCLAIMER])
+
+    ra = resolve_stock_query(store, query_a)
+    if not ra.get("found"):
+        return _format_not_found(ra, fresh)
+    rb = resolve_stock_query(store, query_b)
+    if not rb.get("found"):
+        return _format_not_found(rb, fresh)
+
+    ca, na = ra["code"], ra["name"]
+    cb, nb = rb["code"], rb["name"]
+    etf_mode = is_etf_code(ca, na) or is_etf_code(cb, nb)
+
+    def _stats(code: str) -> dict[str, Any]:
+        px = store.adjusted_prices(code, 260, include_crash_prices=False, public_quotes_only=True)
+        closes = [float(r["adj_close"]) for r in px if r.get("adj_close") is not None]
+        close = float(px[-1]["close"]) if px else None
+        r20 = round((closes[-1] / closes[-21] - 1) * 100, 1) if len(closes) >= 21 and closes[-21] > 0 else None
+        r60 = round((closes[-1] / closes[-61] - 1) * 100, 1) if len(closes) >= 61 and closes[-61] > 0 else None
+        chips = _compute_chip_summary(store, code)
+        per = store.series("per", code, 3)
+        lp = per[-1] if per else {}
+        rev = store.series("revenue", code, 1)
+        lr = rev[-1] if rev else {}
+        return {
+            "close": close,
+            "date": px[-1]["date"] if px else None,
+            "r20": r20,
+            "r60": r60,
+            "f20": chips.get("foreign_20d") if chips.get("has_data") else None,
+            "pe": lp.get("pe"),
+            "yield": lp.get("yield"),
+            "cum_yoy": lr.get("cum_yoy"),
+        }
+
+    def _fpct(v: Any, *, signed: bool = True, default: str = "—") -> str:
+        if v is None:
+            return default
+        fv = float(v)
+        return f"{fv:+.1f}%" if signed else f"{fv:.1f}%"
+
+    def _fyld(v: Any, default: str = "—") -> str:
+        return f"{float(v):.2f}%" if v else default
+
+    def _fpe(v: Any) -> str:
+        return f"{float(v):.1f} 倍" if v else "—"
+
+    sa, sb = _stats(ca), _stats(cb)
+    L = [f"## 白話比較：{ca} {na} vs {cb} {nb}", ""]
+    L.extend(_freshness_banner(fresh))
+
+    if etf_mode:
+        L.append("- **提醒**：裡面包含 ETF，**不能拿一般公司的毛利率、本益比去硬比**，以下改用收盤價、近期含息表現、外資動向與參考殖利率對照。")
+        L += [
+            "",
+            f"| 比較項目 | {ca} {na} | {cb} {nb} |",
+            "| :--- | ---: | ---: |",
+            f"| 最新收盤價 | {sa['close'] if sa['close'] is not None else '—'} 元 | {sb['close'] if sb['close'] is not None else '—'} 元 |",
+            f"| 近 1 個月含息漲跌 | {_fpct(sa['r20'])} | {_fpct(sb['r20'])} |",
+            f"| 近 3 個月含息漲跌 | {_fpct(sa['r60'])} | {_fpct(sb['r60'])} |",
+            f"| 外資近 20 天買賣 | {_fmt_lots(sa['f20'])} | {_fmt_lots(sb['f20'])} |",
+            f"| 參考現金殖利率 | {_fyld(sa['yield'], '以投信公告為準')} | {_fyld(sb['yield'], '以投信公告為準')} |",
+            "",
+            "- **怎麼挑比較適合自己**：通常大盤型 ETF（如 0050）偏重長期跟著台股龍頭成長、配息較少；高股息 ETF（如 0056）偏重定期領現金息、但長線成長速度可能跟大盤不同，依您需要「定期領息」還是「長期增值」自行決定。",
+        ]
+    else:
+        from .fundamentals import compute_stock_fundamental_profile
+
+        pa = compute_stock_fundamental_profile(store, ca)
+        pb = compute_stock_fundamental_profile(store, cb)
+        la = (pa.get("latest_quarter") or {}) if isinstance(pa, dict) else {}
+        lb = (pb.get("latest_quarter") or {}) if isinstance(pb, dict) else {}
+        L += [
+            "",
+            f"| 比較項目 | {ca} {na} | {cb} {nb} |",
+            "| :--- | ---: | ---: |",
+            f"| 最新收盤價 | {sa['close'] if sa['close'] is not None else '—'} 元 | {sb['close'] if sb['close'] is not None else '—'} 元 |",
+            f"| 本益比（越低代表越便宜） | {_fpe(sa['pe'])} | {_fpe(sb['pe'])} |",
+            f"| 參考現金殖利率 | {_fyld(sa['yield'])} | {_fyld(sb['yield'])} |",
+            f"| 今年累計營收成長 | {_fpct(sa['cum_yoy'])} | {_fpct(sb['cum_yoy'])} |",
+            f"| 單季毛利率（賺錢空間） | {_fpct(la.get('gross_margin'), signed=False)} | {_fpct(lb.get('gross_margin'), signed=False)} |",
+            f"| 近四季股東報酬率 ROE | {_fpct(pa.get('roe_ttm_pct'), signed=False)} | {_fpct(pb.get('roe_ttm_pct'), signed=False)} |",
+            f"| 外資近 20 天動向 | {_fmt_lots(sa['f20'])} | {_fmt_lots(sb['f20'])} |",
+        ]
+
+    L += ["", AUNT_DISCLAIMER]
+    return "\n".join(L)
+
+
+def aunt_realtime_price(store: Store | _PublicOnlyStore, query: str) -> str:
+    """查詢即時／最新官方收盤價（接受中文股名或代號）。"""
+    fresh = check_db_freshness(store)
+    res = resolve_stock_query(store, query)
+    if not res.get("found"):
+        return _format_not_found(res, fresh)
+
+    code, name = res["code"], res["name"]
+    from realtime_quote_provider import get_realtime_quote
+
+    try:
+        q = get_realtime_quote(code)
+    except Exception as e:
+        return "\n".join([
+            f"## {code} {name} 即時股價查詢失敗",
+            "",
+            *(_freshness_banner(fresh)),
+            f"- 連線台灣證交所／櫃買即時報價失敗：{e}",
+            "- 請確認電腦網路連線正常，或先看本機資料庫收盤價。",
+            "",
+            AUNT_DISCLAIMER,
+        ])
+
+    if not isinstance(q, dict) or q.get("error"):
+        return "\n".join([
+            f"## {code} {name} 即時股價查詢失敗",
+            "",
+            *(_freshness_banner(fresh)),
+            f"- 錯誤訊息：{q.get('error') if isinstance(q, dict) else q}",
+            "",
+            AUNT_DISCLAIMER,
+        ])
+
+    price = q.get("current_price")
+    chg = q.get("change")
+    chg_pct = q.get("change_pct")
+    t_time = q.get("trade_time") or "—"
+    chg_s = f"{chg:+.2f} 元（{chg_pct:+.2f}%）" if (chg is not None and chg_pct is not None) else "—"
+
+    L = [
+        f"## {code} {q.get('stock_name') or name} 最新股價",
+        "",
+        f"- **最新成交／收盤價**：**{price} 元**",
+        f"- **漲跌**：{chg_s}",
+        f"- **報價時間**：`{t_time}`（若是盤後或週末休市，顯示的是最近一個交易日收盤價）",
+        f"- **資料來源**：`{q.get('source') or '台灣證交所／櫃買官方'}`",
+        "",
+        AUNT_DISCLAIMER,
+    ]
+    return "\n".join(L)
+
+
+def aunt_check_data_status(store: Store | _PublicOnlyStore) -> str:
+    fresh = check_db_freshness(store)
+    L = ["## 本機台股資料庫狀態檢查", ""]
+    L.extend(_freshness_banner(fresh))
+    L.append(f"- **已收錄台股清單**：`{fresh['names_count']:,}` 筆 ｜ **全市場日行情筆數**：`{fresh['market_quotes_count']:,}` 筆")
+    upd = fresh.get("last_update_status")
+    if upd:
+        st_txt = "成功" if upd.get("ok") else "失敗"
+        L.append(f"- **上次更新紀錄**：{st_txt}（時間 `{upd.get('finished_at') or upd.get('started_at') or '—'}`）")
+        if upd.get("error"):
+            L.append(f"- **上次錯誤原因**：`{upd['error']}`")
+    else:
+        L.append("- **上次自動更新紀錄**：尚未執行過自動更新（目前使用預先打包的精簡公開資料庫）。")
+    L += ["", AUNT_DISCLAIMER]
+    return "\n".join(L)
+
+
+def export_public_slim_db(src_db: Path | str, dst_db: Path | str, *, months_daily: int = 15, years_fin: int = 4) -> dict[str, Any]:
+    """從正式 market.db（唯讀開啟）匯出阿姨版純公開精簡資料庫。
+
+    嚴格排除：ua_consensus_history（優分析私有）、prices（個人持股日 K）、
+    br_daily／br_top／br_sum（券商分點）、crash_prices／factor_prices（長期回測大表）。
+    """
+    src_p = Path(src_db)
+    dst_p = Path(dst_db)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    if dst_p.exists():
+        raise FileExistsError(f"目標檔案已存在，請指定新的輸出路徑：{dst_p}")
+
+    today = dt.date.today()
+    cut_daily = (today - dt.timedelta(days=months_daily * 31)).isoformat()
+    cut_rev = (today - dt.timedelta(days=years_fin * 366)).strftime("%Y-%m")
+    cut_fin_year = str(today.year - years_fin)
+
+    src = sqlite3.connect(f"file:{src_p.resolve().as_posix()}?mode=ro", uri=True)
+    dst = sqlite3.connect(str(dst_p))
+    counts: dict[str, int] = {}
+    try:
+        for (sql,) in src.execute("SELECT sql FROM sqlite_master WHERE type IN ('table','index') AND sql IS NOT NULL"):
+            dst.execute(sql)
+        dst.commit()
+
+        rules = {
+            "names": ("SELECT * FROM names", ()),
+            "taiex": ("SELECT * FROM taiex WHERE date >= ?", ("2020-01-01",)),
+            "tpex_index": ("SELECT * FROM tpex_index", ()),
+            "market_stats": ("SELECT * FROM market_stats", ()),
+            "macro_ndc": ("SELECT * FROM macro_ndc", ()),
+            "corporate_events": ("SELECT * FROM corporate_events", ()),
+            "insider_pledge": ("SELECT * FROM insider_pledge", ()),
+            "tdcc": ("SELECT * FROM tdcc", ()),
+            "sbl": ("SELECT * FROM sbl", ()),
+            "crash_adj": ("SELECT * FROM crash_adj WHERE date >= ?", ("2024-01-01",)),
+            "us_sec_facts": ("SELECT * FROM us_sec_facts", ()),
+            "us_sec_segments": ("SELECT * FROM us_sec_segments", ()),
+            "trading_calendar": ("SELECT * FROM trading_calendar WHERE date >= ?", ("2024-01-01",)),
+            "trading_calendar_months": ("SELECT * FROM trading_calendar_months WHERE ym >= ?", ("2024-01",)),
+            "fin_market": ("SELECT * FROM fin_market WHERE date >= ?", (f"{cut_fin_year}Q1",)),
+            "fin_filing_dates": ("SELECT * FROM fin_filing_dates WHERE date >= ?", (f"{cut_fin_year}Q1",)),
+            "revenue": ("SELECT * FROM revenue WHERE date >= ?", (cut_rev,)),
+            "market_quotes": ("SELECT * FROM market_quotes WHERE date >= ?", (cut_daily,)),
+            "insti": ("SELECT * FROM insti WHERE date >= ?", (cut_daily,)),
+            "margin": ("SELECT * FROM margin WHERE date >= ?", (cut_daily,)),
+            "per": ("SELECT * FROM per WHERE date >= ?", (cut_daily,)),
+            "fetch_log": ("SELECT * FROM fetch_log WHERE date >= ?", (cut_daily,)),
+        }
+        existing = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        dst.execute("PRAGMA synchronous = OFF")
+        dst.execute("PRAGMA journal_mode = MEMORY")
+        for tbl, (q, params) in rules.items():
+            if tbl not in existing:
+                continue
+            rows = src.execute(q, params).fetchall()
+            if rows:
+                qs = ",".join("?" * len(rows[0]))
+                dst.executemany(f'INSERT OR REPLACE INTO "{tbl}" VALUES ({qs})', rows)
+            counts[tbl] = len(rows)
+        dst.commit()
+        dst.execute("PRAGMA journal_mode = WAL")
+        dst.execute("VACUUM")
+    finally:
+        dst.close()
+        src.close()
+
+    return {
+        "ok": True,
+        "output_path": str(dst_p),
+        "size_mb": round(dst_p.stat().st_size / 1024 / 1024, 2),
+        "tables": counts,
+    }
+
+
+def run_aunt_daily_update(
+    *,
+    days: int = 5,
+    status_path: Path | None = None,
+    log_path: Path | None = None,
+) -> int:
+    """阿姨版盤後純公開更新：只抓公開資料（不碰持股、不發佈、不推播），並記錄成敗狀態供下次提問顯示。"""
+    st_path = status_path or UPDATE_STATUS_PATH
+    lg_path = log_path or (PRIVATE / "data" / "aunt_update.log")
+    st_path.parent.mkdir(parents=True, exist_ok=True)
+    started = dt.datetime.now().isoformat(timespec="seconds")
+    logs: list[str] = [f"=== 阿姨版盤後更新開始 {started} ==="]
+
+    def _log(msg: Any) -> None:
+        line = str(msg)
+        logs.append(line)
+        print(line)
+
+    ok = True
+    err_msg = ""
+    last_td = None
+    try:
+        from . import update as upd_mod
+
+        res = upd_mod.run(days=days, months=1, market_only=True, include_research=True, log=_log)
+        last_td = res.get("last_trading_day")
+        rs = res.get("research_sync") or {}
+        sub_errs = rs.get("errors") or []
+        if sub_errs:
+            # 過濾非關鍵的 SEC 403（未設聯絡 Email 時預期行為）
+            real_errs = [e for e in sub_errs if "403" not in str(e)]
+            if real_errs:
+                ok = False
+                err_msg = "；".join(str(x)[:100] for x in real_errs[:3])
+    except Exception as e:
+        ok = False
+        err_msg = f"{type(e).__name__}: {e}"
+        _log(f"[ERROR] {err_msg}")
+
+    finished = dt.datetime.now().isoformat(timespec="seconds")
+    logs.append(f"=== 結束 {finished}（ok={ok}）===\n")
+    try:
+        with open(lg_path, "a", encoding="utf-8") as f:
+            f.write("\n".join(logs) + "\n")
+    except OSError:
+        pass
+
+    payload = {
+        "ok": ok,
+        "started_at": started,
+        "finished_at": finished,
+        "last_trading_day": last_td,
+        "error": err_msg or None,
+    }
+    st_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0 if ok else 1
+
+
+def rebuild_public_db_atomic(
+    src_db: Path | str = DEFAULT_DB,
+    dst_db: Path | str = DEFAULT_PUBLIC_DB,
+    *,
+    months_daily: int = 15,
+    years_fin: int = 4,
+    status_path: Path | None = None,
+) -> dict[str, Any]:
+    """正式庫更新後原子重建阿姨版純公開副本（寫入暫存檔後 os.replace 取代，不影響線上唯讀查詢）。"""
+    st_path = status_path or UPDATE_STATUS_PATH
+    dst_p = Path(dst_db)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.tmp")
+    started = dt.datetime.now().isoformat(timespec="seconds")
+    try:
+        if tmp_p.exists():
+            tmp_p.unlink()
+        res = export_public_slim_db(src_db, tmp_p, months_daily=months_daily, years_fin=years_fin)
+        # 確保 WAL 已併回單一檔案，避免 os.replace 後殘留孤立 -wal/-shm
+        con = sqlite3.connect(str(tmp_p))
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.execute("PRAGMA journal_mode = DELETE")
+            latest_q = con.execute("SELECT MAX(date) FROM market_quotes").fetchone()[0]
+        finally:
+            con.close()
+        os.replace(tmp_p, dst_p)
+        res["output_path"] = str(dst_p)
+        res["size_mb"] = round(dst_p.stat().st_size / 1024 / 1024, 2)
+        res["latest_quote_date"] = latest_q
+        payload = {
+            "ok": True,
+            "mode": "rebuild_public_db",
+            "started_at": started,
+            "finished_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "last_trading_day": latest_q,
+            "size_mb": res["size_mb"],
+            "error": None,
+        }
+        st_path.parent.mkdir(parents=True, exist_ok=True)
+        st_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return res
+    except Exception as e:
+        payload = {
+            "ok": False,
+            "mode": "rebuild_public_db",
+            "started_at": started,
+            "finished_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "last_trading_day": None,
+            "error": f"{type(e).__name__}: {e}",
+        }
+        try:
+            st_path.parent.mkdir(parents=True, exist_ok=True)
+            st_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        raise
+    finally:
+        for extra in (tmp_p, tmp_p.with_name(tmp_p.name + "-wal"), tmp_p.with_name(tmp_p.name + "-shm")):
+            if extra.exists():
+                try:
+                    extra.unlink()
+                except OSError:
+                    pass
+
+
+def dispatch_aunt_tool(tool_name: str, args: dict[str, Any], *, db_path: Path | str = DEFAULT_DB) -> dict[str, Any]:
+    """供 `aunt_server.js` 與 `aunt_http_mcp.py` 呼叫的純公開白名單工具分派器。"""
+    raw_store, pub_store = open_public_store(db_path)
+    try:
+        out_text: str | None = None
+        if tool_name == "aunt_find_stock":
+            out_text = aunt_find_stock(pub_store, str(args.get("query") or ""))
+        elif tool_name == "aunt_stock_check":
+            out_text = aunt_stock_check(pub_store, str(args.get("query") or ""))
+        elif tool_name == "aunt_chips_check":
+            out_text = aunt_chips_check(pub_store, str(args.get("query") or ""))
+        elif tool_name == "aunt_dividend_info":
+            out_text = aunt_dividend_info(pub_store, str(args.get("query") or ""))
+        elif tool_name == "aunt_realtime_price":
+            out_text = aunt_realtime_price(pub_store, str(args.get("query") or ""))
+        elif tool_name == "aunt_market_weather":
+            out_text = aunt_market_weather(pub_store)
+        elif tool_name == "aunt_compare_stocks":
+            out_text = aunt_compare_stocks(pub_store, str(args.get("stock_a") or ""), str(args.get("stock_b") or ""))
+        elif tool_name == "aunt_check_data_status":
+            out_text = aunt_check_data_status(pub_store)
+        else:
+            return {"error": f"阿姨版未開放此工具：{tool_name}"}
+        return {"text": f"{out_text}\n\n{AUNT_ENTRY_REMINDER}"}
+    except Exception as e:
+        return {"error": f"查詢發生錯誤（{type(e).__name__}）：{e}"}
+    finally:
+        raw_store.db.close()
+
+
+def _handle_mcp_stdin() -> int:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        print(json.dumps({"error": "Empty payload"}, ensure_ascii=False))
+        return 1
+    try:
+        payload = json.loads(raw)
+        tool_name = str(payload.get("tool") or "")
+        args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+    except Exception as e:
+        print(json.dumps({"error": f"JSON 解析失敗：{e}"}, ensure_ascii=False))
+        return 1
+    res = dispatch_aunt_tool(tool_name, args)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="UAnalyze 阿姨版白話工具、精簡公開庫匯出與每日更新入口")
+    ap.add_argument("--mcp-stdin", action="store_true", help="由 aunt_server.js 呼叫的標準輸入分派模式")
+    ap.add_argument("--daily-update", action="store_true", help="執行阿姨版每日盤後純公開更新並記錄狀態")
+    ap.add_argument("--days", type=int, default=5, help="盤後更新回補交易日數（預設 5）")
+    ap.add_argument("--export-slim", metavar="OUT_DB", help="從本機正式庫匯出零私有資料之精簡公開資料庫")
+    ap.add_argument("--rebuild-public-db", action="store_true", help="原子重建阿姨版純公開副本 private/data/aunt_public.db（供每日盤後排程呼叫）")
+    ap.add_argument("--dst-db", default=str(DEFAULT_PUBLIC_DB), help="原子重建目標資料庫路徑")
+    ap.add_argument("--src-db", default=str(DEFAULT_DB), help="匯出精簡庫時的來源資料庫路徑")
+    ap.add_argument("--check", metavar="QUERY", help="快速白話查詢單一股票（中文名或代號）")
+    ap.add_argument("--status", action="store_true", help="檢查本機資料庫日期與上次更新狀態")
+    a = ap.parse_args(argv)
+
+    if a.mcp_stdin:
+        return _handle_mcp_stdin()
+    if a.daily_update:
+        return run_aunt_daily_update(days=a.days)
+    if a.rebuild_public_db:
+        res = rebuild_public_db_atomic(a.src_db, a.dst_db)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if a.export_slim:
+        res = export_public_slim_db(a.src_db, a.export_slim)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if a.status:
+        raw_s, pub_s = open_public_store()
+        try:
+            print(aunt_check_data_status(pub_s))
+        finally:
+            raw_s.db.close()
+        return 0
+    if a.check:
+        raw_s, pub_s = open_public_store()
+        try:
+            print(aunt_stock_check(pub_s, a.check))
+        finally:
+            raw_s.db.close()
+        return 0
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
