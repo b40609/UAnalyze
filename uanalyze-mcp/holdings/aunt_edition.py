@@ -272,6 +272,10 @@ def check_db_freshness(
         when = upd.get("finished_at") or upd.get("started_at") or "最近一次"
         warnings.append(f"上次自動更新沒有成功（UPDATE_FAILED，{when}），資料可能不是最新的。")
 
+    pending_today_notice = None
+    if not is_empty and not stale and latest_price_date and today.weekday() < 5 and latest_price_date < today.isoformat():
+        pending_today_notice = f"今天（{today.isoformat()}）盤後資料還沒更新，以下是 {latest_price_date} 的資料。"
+
     return {
         "today": today.isoformat(),
         "is_empty": is_empty,
@@ -287,6 +291,7 @@ def check_db_freshness(
         "last_update_status": upd,
         "last_update_failed": last_update_failed,
         "warnings": warnings,
+        "pending_today_notice": pending_today_notice,
     }
 
 
@@ -294,6 +299,8 @@ def _freshness_banner(fresh: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     for w in fresh.get("warnings") or []:
         lines.append(f"> ⚠️ **資料提醒**：{w}")
+    if fresh.get("pending_today_notice"):
+        lines.append(f"> ℹ️ **尚未更新提醒**：{fresh['pending_today_notice']}")
     date_bits = []
     if fresh.get("latest_quote_date"):
         date_bits.append(f"全市場行情至 `{fresh['latest_quote_date']}`")

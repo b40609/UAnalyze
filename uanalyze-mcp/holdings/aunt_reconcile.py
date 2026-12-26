@@ -45,26 +45,44 @@ def reconcile_day(db: sqlite3.Connection, day: str, raw: bytes, *, otc=False) ->
     url = _url(day, otc)
     market = "otc" if otc else "sii"
     table = doc["tables"][0] if otc else doc
+    if otc:
+        tdate = table.get("date")
+        try:
+            if not tdate or _roc_any(str(tdate)) != day:
+                raise ValueError("INSTI_DATE")
+        except ValueError as exc:
+            raise ValueError("INSTI_DATE") from exc
     if otc and (len(table["fields"]) != 24 or any(table["fields"][i] != "買賣超股數" for i in (10, 13, 22))):
         raise ValueError("INSTI_FIELDS")
     fields = table["fields"]
     indexes = (10, 13, 22, 23) if otc else [fields.index(k) for k in (
         "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數", "投信買賣超股數",
         "自營商買賣超股數", "三大法人買賣超股數")]
+    blank_codes: set[str] = set()
+    valid_count = 0
     for row in table["data"]:
-        for index in indexes:
-            # 共用解析器會把缺值視為零，此處先驗證交易所確實提供股數。
-            int(str(row[index]).replace(",", ""))
-    rows = (parse_tpex_insti if otc else parse_twse_t86)(raw, day, url)
+        code = str(row[0]).strip() if row else ""
+        try:
+            for index in indexes:
+                # 逐列驗證交易所確實提供股數；單檔空白只隔離該檔標缺，不填零亦不拖垮全市場。
+                int(str(row[index]).replace(",", ""))
+        except (ValueError, TypeError, IndexError):
+            if code:
+                blank_codes.add(code)
+            continue
+        valid_count += 1
+    if not valid_count:
+        raise ValueError("INSTI_INCOMPLETE")
+    rows = [r for r in (parse_tpex_insti if otc else parse_twse_t86)(raw, day, url) if r["code"] not in blank_codes]
     current = {r["code"]: (r["foreign"], r["trust"], r["dealer"], r["total"]) for r in rows}
-    if not rows or len(current) != len(table["data"]) or len(rows) != len(current):
+    if not rows or len(current) != valid_count or len(rows) != len(current):
         raise ValueError("INSTI_INCOMPLETE")
     old = {r[0]: tuple(r[1:]) for r in db.execute(
         "SELECT code,foreign_net,trust,dealer,total FROM insti WHERE date=? AND "
         "(src LIKE ? OR code IN (SELECT code FROM names WHERE market=?))",
         (day, url.split("?")[0] + "%", market))}
-    # 缺碼時保留先前數值供稽核，僅停用該檔的區間，其他代碼仍照常對帳。
-    for code in old.keys() - current.keys():
+    # 缺碼或單檔空白時保留先前數值供稽核，僅停用該檔的區間，其他代碼仍照常對帳。
+    for code in (old.keys() - current.keys()) | blank_codes:
         _mark(db, "aunt_missing_" + code, market, day, 0)
     changes = [(code, day, *values, url) for code, values in current.items() if old.get(code) != values]
     db.executemany("INSERT OR REPLACE INTO insti(code,date,foreign_net,trust,dealer,total,src) VALUES(?,?,?,?,?,?,?)",

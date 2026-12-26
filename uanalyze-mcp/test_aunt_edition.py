@@ -203,7 +203,7 @@ class TestAuntCorrections(unittest.TestCase):
     def test_otc_rollover(self):
         from holdings import aunt_reconcile as ar
         day = "2026-12-01"
-        j = dict(stat="ok", date="20261201", tables=[dict(fields=["代號", "名稱"] + ["買進股數", "賣出股數",
+        j = dict(stat="ok", date="20261201", tables=[dict(date="115/12/01", fields=["代號", "名稱"] + ["買進股數", "賣出股數",
                  "買賣超股數"] * 7 + ["三大法人買賣超股數合計"], data=[["2317", "測試"] + ["0"] * 11 +
                  ["49,000"] + ["0"] * 9 + ["49,000"]])])
         ar.reconcile_day(self.s.db, day, json.dumps(j).encode(), otc=True)
@@ -794,6 +794,115 @@ class TestAuntHttpMcpSecurity(unittest.TestCase):
             self.assertIn("超過單次 30 檔上限", txt3)
             self.assertIn("2340", txt3)
             self.assertIn("2341", txt3)
+
+
+class TestAuntReconcileDateAndBlankIsolation(unittest.TestCase):
+    """PR #18：上櫃對帳補驗 table.date、單檔空白隔離不波及全市場、今日尚未更新明白提示。"""
+
+    @staticmethod
+    def _otc_fields() -> list[str]:
+        return ["代號", "名稱"] + ["買進股數", "賣出股數", "買賣超股數"] * 7 + ["三大法人買賣超股數合計"]
+
+    @staticmethod
+    def _otc_row(code: str, name: str, f_net: str, t_net: str, d_net: str, tot_net: str) -> list[str]:
+        r = [code, name] + ["0"] * 22
+        r[10], r[13], r[22], r[23] = f_net, t_net, d_net, tot_net
+        return r
+
+    def test_otc_reconcile_rejects_missing_or_mismatched_table_date(self):
+        from holdings import aunt_reconcile as ar
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "a.db"
+            _seed_sample_db(db)
+            st = Store(db)
+            try:
+                base_row = self._otc_row("8299", "群聯", "100,000", "0", "0", "100,000")
+                # 1. 頂層 date 對但 table 缺 date -> 拒收
+                j_missing = {"stat": "ok", "date": "20261224", "tables": [{"fields": self._otc_fields(), "data": [base_row]}]}
+                with self.assertRaises(ValueError):
+                    ar.reconcile_day(st.db, "2026-12-24", json.dumps(j_missing).encode(), otc=True)
+                # 2. 頂層 date 對但 table.date 為前一天 -> 拒收
+                j_stale = {"stat": "ok", "date": "20261224", "tables": [{"date": "115/12/23", "fields": self._otc_fields(), "data": [base_row]}]}
+                with self.assertRaises(ValueError):
+                    ar.reconcile_day(st.db, "2026-12-24", json.dumps(j_stale).encode(), otc=True)
+                # 3. 兩者皆對 -> 通過
+                j_ok = {"stat": "ok", "date": "20261224", "tables": [{"date": "115/12/24", "fields": self._otc_fields(), "data": [base_row]}]}
+                self.assertGreaterEqual(ar.reconcile_day(st.db, "2026-12-24", json.dumps(j_ok).encode(), otc=True), 1)
+            finally:
+                st.db.close()
+
+    def test_single_blank_row_isolated_without_blocking_other_stocks(self):
+        from holdings import aunt_reconcile as ar
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "b.db"
+            _seed_sample_db(db)
+            st = Store(db)
+            try:
+                st.upsert("names", [{"code": "9998", "market": "sii", "name": "測試空白"}])
+                fields = [
+                    "證券代號", "證券名稱",
+                    "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數",
+                    "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數",
+                ]
+                j = {
+                    "stat": "OK",
+                    "date": "20261224",
+                    "fields": fields,
+                    "data": [
+                        ["2330", "台積電", "3,000,000", "0", "100,000", "50,000", "3,150,000"],
+                        ["9998", "測試空白", "10,000", "0", "0", "0", ""],
+                    ],
+                }
+                # 不可拋 ValueError 炸掉全市場
+                ar.reconcile_day(st.db, "2026-12-24", json.dumps(j).encode(), otc=False)
+                st.db.commit()
+                # 正常股 2330 照常更新且有資料；空白股 9998 被標缺且未寫入 0
+                self.assertEqual(st.db.execute("SELECT foreign_net FROM insti WHERE code='2330' AND date='2026-12-24'").fetchone()[0], 3000.0)
+                self.assertIsNone(st.db.execute("SELECT 1 FROM insti WHERE code='9998' AND date='2026-12-24'").fetchone())
+                self.assertIsNotNone(st.db.execute("SELECT 1 FROM fetch_log WHERE kind='aunt_missing_9998' AND date='2026-12-24'").fetchone())
+
+                # 標記近 20 日均已核對（測試 2330 不受 9998 空白波及）
+                for d_row in ar.market_days(st.db):
+                    st.db.execute(
+                        "INSERT OR REPLACE INTO fetch_log(kind,market,date,rows,fetched_at) VALUES('aunt_insti','sii',?,1,'2026-12-24T19:15:00')",
+                        (d_row,),
+                    )
+                st.db.commit()
+                _, pub = ae.open_public_store(db)
+                try:
+                    txt_2330 = ae.aunt_chips_check(pub, "2330")
+                    txt_9998 = ae.aunt_chips_check(pub, "9998")
+                finally:
+                    pub._store.db.close()
+                self.assertIn("買超", txt_2330)
+                self.assertNotIn("還答不準", txt_2330)
+                self.assertIn("還答不準", txt_9998)
+
+                # 若全部列都空白則仍視為壞表並拋錯
+                j_all_bad = dict(j, data=[["9998", "測試空白", "10,000", "0", "0", "0", ""]])
+                with self.assertRaises(ValueError):
+                    ar.reconcile_day(st.db, "2026-12-24", json.dumps(j_all_bad).encode(), otc=False)
+            finally:
+                st.db.close()
+
+    def test_today_not_updated_shows_plain_notice_with_prior_date(self):
+        """週一 12/28 今日資料還沒更新時，須白話寫出今天還沒更新、以下是 2026-12-24 資料，不空白不誤標當天。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "c.db"
+            _seed_sample_db(db, latest_date="2026-12-24")
+            raw_s, pub_s = ae.open_public_store(db)
+            try:
+                with patch.object(ae.dt, "date", wraps=dt.date) as clock:
+                    clock.today.return_value = dt.date(2026, 12, 28)
+                    fresh = ae.check_db_freshness(pub_s, today=dt.date(2026, 12, 28))
+                    self.assertFalse(fresh["stale"])
+                    self.assertEqual(fresh["latest_quote_date"], "2026-12-24")
+                    txt = ae.aunt_stock_check(pub_s, "2330")
+                self.assertIn("今天（2026-12-28）盤後資料還沒更新", txt)
+                self.assertIn("2026-12-24", txt)
+                self.assertNotIn("收盤 950 元（2026-12-28）", txt)
+            finally:
+                raw_s.db.close()
 
 
 if __name__ == "__main__":
