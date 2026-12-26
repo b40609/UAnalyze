@@ -84,6 +84,134 @@ def _seed_sample_db(db_path: Path, *, latest_date: str = "2026-12-24") -> None:
         st.db.close()
 
 
+class TestAuntCorrections(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.db = Path(td.name) / "aunt_public.db"
+        _seed_sample_db(self.db)
+        self.s = Store(self.db)
+        self.addCleanup(self.s.db.close)
+        self.pub = ae._PublicOnlyStore(self.s)
+
+    def test_only_cash_events_and_announced_value(self):
+        self.s.upsert("crash_adj", [dict(code="0050", date="2025-06-18", kind="etf_split",
+                                        pre_close=188.65, ref_price=47.16, factor=4)])
+        self.assertNotIn("141.49", ae.aunt_dividend_info(self.pub, "0050"))
+        self.s.upsert("crash_adj", [dict(code="2317", date="2026-07-02", kind="ex",
+                                        pre_close=248, ref_price=240.82, factor=1.03)])
+        self.assertNotIn("7.18", ae.aunt_dividend_info(self.pub, "2317"))
+
+    def test_issuer_calendar(self):
+        with patch.object(ae.dt, "date", wraps=dt.date) as clock:
+            clock.today.return_value = clock.fromisoformat("2026-12-26")
+            txt = ae.aunt_dividend_info(self.pub, "2330")
+        for expected in ["2027-03-11", "2027-04-08", "9 元"]:
+            self.assertIn(expected, txt)
+
+    def test_official_daily_reconciliation(self):
+        from holdings.aunt_reconcile import reconcile_day
+        fields = ["代號", "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數",
+                  "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數"]
+        j = dict(stat="OK", date="20261224", fields=fields, data=[["2317", "23000", "1000", "-100", "0", "23900"]])
+        def run():
+            return reconcile_day(self.s.db, "2026-12-24", json.dumps(j).encode())
+        self.assertEqual(run(), 1)
+        self.assertEqual(run(), 0)
+        self.assertEqual(self.s.series("insti", "2317", 1)[0]["foreign_net"], 24)
+        j["date"] = "20261223"
+        with self.assertRaises(ValueError):
+            run()
+
+    def test_keep_shares_until_display(self):
+        self.s.upsert("insti", [dict(code="2330", date="2026-12-24", trust=49574.504)])
+        summary = ae._compute_chip_summary(self.pub, "2330")
+        self.assertIn("49,575", ae._fmt_lots(summary["trust_20d"]))
+
+    def test_lock_and_recovery(self):
+        p = self.db.with_name("locked.db")
+        con = sqlite3.connect(p)
+        self.addCleanup(con.close)
+        con.execute("BEGIN EXCLUSIVE")
+        try:
+            result = ae.dispatch_aunt_tool("aunt_check_data_status", {}, db_path=p)
+            self.assertIn("忙線", result["error"])
+        finally:
+            con.rollback()
+        self.assertIn("text", ae.dispatch_aunt_tool("aunt_check_data_status", {}, db_path=p))
+
+    def test_regime_fields(self):
+        self.s.upsert("taiex", [dict(date=f"2026-12-{i:02d}", close=38040.02) for i in range(1, 22)])
+        snap = {"synthesis": {"stress_score": 60.0}, "dimensions": {
+            "2_breadth_regime": {"taiex": {"last_date": "2026-12-21", "last_close": 38040.02}}}}
+        with patch("holdings.regime.compute_regime_snapshot", return_value=snap):
+            txt = ae.aunt_market_weather(self.pub)
+        self.assertIn("38,040.02", txt)
+        self.assertIn("60.0", txt)
+        self.assertNotIn("None", txt)
+
+    def test_comparison_metrics(self):
+        with patch("holdings.fundamentals.compute_stock_fundamental_profile", return_value={
+                "fundamental_metrics": {"gross_margin_q": 66.4, "roe_ttm_pct": 42.5}}):
+            txt = ae.aunt_compare_stocks(self.pub, "2330", "2317")
+        self.assertIn("66.4%", txt)
+        self.assertIn("42.5%", txt)
+        self.assertNotIn("越低代表越便宜", txt)
+
+    def test_months_in_all_views(self):
+        from holdings import card
+        sp = card._format_per_span("2022-12-24", "2026-12-24")[1]
+        self.assertIn("48 個月", sp)
+        pe = dict(zone="歷史下緣", pct=10, pe=10, p10=8, p25=9, median=11, p75=13,
+                  p90=15, span_label=sp, span_months=48)
+        c = dict(code="2330", close=2120, pe_pos=pe, lynch={"class": "景氣循環"},
+                 dcf={"consensus_cagr": 12}, forward={"eps": 50, "how": "測試"})
+        for view in (card.checklist(c, {}), card.kill_switches(c), card.valuation_football_field(c, self.pub)):
+            self.assertNotIn("近 5 年", str(view))
+            self.assertIn("48 個月", str(view))
+        pe["insufficient_history"] = True
+        self.assertIsNone(next(i for i in card.checklist(c, {}) if i["name"] == "本益比位置")["ok"])
+
+    def test_bond_and_individual_dates(self):
+        self.s.upsert("names", [dict(code="00679B", name="元大美債20年", market="sii")])
+        txt = ae.aunt_stock_check(self.pub, "00679B")
+        self.assertIn("債券 ETF", txt)
+        self.assertNotIn("一籃子股票", txt)
+        self.s.upsert("market_quotes", [dict(code="2330", date="2026-12-28", close=2125)])
+        txt = ae.aunt_compare_stocks(self.pub, "2317", "2330")
+        self.assertIn("2317 行情 2026-12-24", txt)
+        self.assertIn("落後", txt)
+        self.assertNotIn("代表市場信心轉弱", ae.aunt_stock_check(self.pub, "2317"))
+
+    def test_no_local_override_or_snapshot(self):
+        with patch("holdings.card.OVERRIDE_F") as path, patch("holdings.card._load_regime_context") as context:
+            path.exists.return_value = False
+            ae.aunt_stock_check(self.pub, "2317")
+            path.exists.assert_not_called()
+            context.assert_not_called()
+
+    def test_daily_update_default(self):
+        with patch.object(ae, "DEFAULT_PUBLIC_DB", self.db), patch("holdings.update.run", return_value={}) as run:
+            self.assertEqual(ae.run_aunt_daily_update(log_path=self.db.with_suffix(".log")), 0)
+            self.assertEqual(run.call_args.kwargs["store"].path, self.db)
+        self.assertTrue((self.db.parent / "aunt_update_status.json").exists())
+
+    def test_busy_is_not_empty(self):
+        with patch.object(ae, "open_public_store", side_effect=sqlite3.OperationalError("database is locked")):
+            r = ae.dispatch_aunt_tool("aunt_check_data_status", {}, db_path=self.db)
+        self.assertIn("忙線", r["error"])
+        raw, _ = ae.open_public_store(self.db)
+        self.addCleanup(raw.db.close)
+        self.assertLessEqual(raw.db.execute("pragma busy_timeout").fetchone()[0], 2000)
+
+    def test_bounded_server(self):
+        server = ahttp.create_server(port=0, expected_token=secrets.token_hex(20), audit_log_path=None)
+        self.addCleanup(server.server_close)
+        self.assertLessEqual(server.max_workers, 12)
+        self.assertTrue(all(server.slots.acquire(False) for _ in range(server.max_workers)))
+        self.assertFalse(server.slots.acquire(False))
+
+
 class TestAuntEditionLogic(unittest.TestCase):
     def test_trade_requires_actual_price_and_time(self):
         with tempfile.TemporaryDirectory() as td, self.subTest(case="MIS"):

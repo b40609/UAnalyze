@@ -65,7 +65,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8777
 DEFAULT_AUDIT_LOG = PRIVATE / "data" / "aunt_mcp_audit.log"
 MAX_POST_BYTES = 256 * 1024  # 256 KB 上限（純查詢 JSON-RPC 綽綽有餘）
-REQUEST_TIMEOUT_S = 30
+REQUEST_TIMEOUT_S = 10
 DEFAULT_RATE_LIMIT_MAX = 30
 DEFAULT_RATE_LIMIT_WINDOW_S = 60.0
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -120,7 +120,7 @@ AUNT_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "aunt_dividend_info",
-        "description": "查詢股票或 ETF 的除息日預告、近兩年歷史除息紀錄與參考殖利率；若本機查不到股利發放日（入帳日）會明確回報查不到並附官方查詢處。",
+        "description": "查詢股票或 ETF 的除息日預告、近兩年歷史除息紀錄與參考殖利率；若本機查不到股利發放日（實際入帳以券商為準）會明確回報查不到並附官方查詢處。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -291,7 +291,7 @@ def process_mcp_jsonrpc(
 
     # JSON-RPC Notification（無 id）→ 依 MCP Streamable HTTP 規範回 202 Accepted
     if req_id is None and method.startswith("notifications/"):
-        return 202, None, {}, method
+        return 202, None, {}, "notification"
 
     if method == "initialize":
         new_sid = session_id or secrets.token_hex(16)
@@ -330,7 +330,7 @@ def process_mcp_jsonrpc(
                     },
                 },
                 {},
-                f"tools/call:DENIED:{tool_name}",
+                f"tools/call:DENIED:{tool_name[:64]}",
             )
         schema = _TOOL_SCHEMA_MAP[tool_name].get("inputSchema") or {}
         required = schema.get("required") or []
@@ -349,6 +349,9 @@ def process_mcp_jsonrpc(
                 {},
                 f"tools/call:MISSING:{tool_name}",
             )
+        if any(not isinstance(args[k], str) or len(args[k]) > 80 for k in required):
+            return 200, {"jsonrpc": "2.0", "id": req_id, "error": {
+                "code": -32602, "message": "查詢請用 80 字以內的名稱或代號"}}, {}, "invalid_args"
         res = dispatch_aunt_tool(tool_name, args, db_path=db_path)
         is_err = bool(res.get("error"))
         text_out = str(res.get("text") or res.get("error") or "")
@@ -370,7 +373,7 @@ def process_mcp_jsonrpc(
         200,
         {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}},
         {},
-        f"unknown:{method}",
+        "unknown",
     )
 
 
@@ -518,6 +521,41 @@ def make_http_handler(
     return AuntMcpHandler
 
 
+class BoundedAuntServer(http.server.ThreadingHTTPServer):
+    """滿載時在建立執行緒前回應，避免堆積等鎖的查詢。"""
+
+    max_workers = 8
+
+    def __init__(self, *args, **kwargs):
+        self.slots = threading.BoundedSemaphore(self.max_workers)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                body = "服務忙線，請稍後再試。".encode()
+                request.settimeout(0.5)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n"
+                                b"Content-Type: text/plain; charset=utf-8\r\nRetry-After: 2\r\n"
+                                + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 def create_server(
     *,
     host: str = DEFAULT_HOST,
@@ -538,7 +576,7 @@ def create_server(
         rate_limiter=limiter,
         audit_logger=auditor,
     )
-    return http.server.ThreadingHTTPServer((host, int(port)), handler)
+    return BoundedAuntServer((host, int(port)), handler)
 
 
 def main(argv: list[str] | None = None) -> int:
