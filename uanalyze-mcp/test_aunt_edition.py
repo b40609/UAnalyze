@@ -97,6 +97,117 @@ class TestAuntCorrections(unittest.TestCase):
         self.addCleanup(self.s.db.close)
         self.pub = ae._PublicOnlyStore(self.s)
 
+    def test_evidence_gaps(self):
+        answer = ae.aunt_stock_check(self.pub, "2317")
+        self.assertNotIn("融資平穩", answer)
+        self.assertNotIn("明顯紅燈", answer)
+        self.assertNotIn("外資與大戶動向分歧", answer)
+        self.assertIn("沒檢查融資、年線", answer)
+        self.assertIn("共 25 筆", ae.aunt_stock_check(self.pub, "0050"))
+        self.assertNotIn("現金殖利率", ae.aunt_dividend_info(self.pub, "2412"))
+
+    def test_separate_rights_do_not_count_as_cash(self):
+        from holdings import aunt_reconcile as ar
+        doc = dict(stat="OK", tables=[dict(
+            fields=["除權息日期", "代號", "名稱", "權/息", "現金股利", "每仟股無償配股"],
+            data=[["115/12/10", "2317", "鴻海", "除息", "2", "0"],
+                  ["115/12/15", "2317", "鴻海", "除權", "0", "30"]])])
+        self.assertEqual(ar._cash_events(self.s.db, json.dumps(doc).encode(), "test", otc=True), 1)
+        self.s.mark("aunt_dividends", "sii", "2026-12-24", 1)
+        with patch.object(ae.dt, "date", wraps=dt.date) as clock:
+            clock.today.return_value = clock.fromisoformat("2026-12-27")
+            answer = ae.aunt_dividend_info(self.pub, "2317")
+        self.assertIn("查到 1 次除息", answer)
+        self.assertIn("2026-12-15 單獨除權，每千股無償配 30 股", answer)
+        px = self.pub.series("market_quotes", "2317", 21)
+        self.assertEqual(ae._market_returns(self.pub, px, "2317"), (None, None))
+
+    def test_normalize_and_deduplicate(self):
+        result = ae.aunt_stock_check_batch(self.pub, ["２３３０", "台積電", "鴻海"])
+        self.assertIn("共查 2 檔", result)
+        self.assertIn("重複只算一次", result)
+        self.assertIn("0050 元大台灣50", ae.aunt_find_stock(self.pub, "50"))
+        self.assertIn("跨日", ae._etf_type("00001L", "測試正2"))
+        self.assertIn("反向", ae._etf_type("00001R", "測試反1"))
+
+    def test_delisted_name_before_substring(self):
+        self.s.upsert("corporate_events", [dict(code="7777", event_type="delisted",
+                       event_date="2024-01-01", name="積電", title="終止上市")])
+        for term in ("7777", "積電"):
+            result = ae.aunt_find_stock(self.pub, term)
+            self.assertIn("7777", result)
+            self.assertIn("終止上市", result)
+            self.assertNotIn("2330", result)
+
+    def test_lag_keeps_audited_cash(self):
+        self.s.upsert("market_quotes", [dict(code="2330", date="2026-12-28", close=2125)])
+        self.assertIn("歷史配息也未核實", ae.aunt_dividend_info(self.pub, "2317"))
+        self.s.mark("aunt_dividends", "sii", "2026-12-28", 1)
+        self.s.upsert("corporate_events", [dict(code="2317", event_date="2026-07-01",
+                      event_type="ex_dividend", title="證交所除息結果", extra=json.dumps({"cash_dividend": 3.5}))])
+        with patch.object(ae.dt, "date", wraps=dt.date) as clock:
+            clock.today.return_value = clock.fromisoformat("2026-12-29")
+            result = ae.aunt_dividend_info(self.pub, "2317")
+        self.assertIn("3.5 元", result)
+        self.assertIn("行情落後", result)
+        self.assertNotIn("交易所殖利率", result)
+
+    def test_suspension_requires_same_day_and_no_signal_from_missing_rows(self):
+        from holdings import aunt_reconcile as ar
+        data = json.dumps([dict(Date="1151224", SecuritiesCompanyCode="2002", CompanyName="中鋼",
+                                SuspensionOfTrading="Ｙ")]).encode()
+        with self.assertRaises(ValueError):
+            list(ar._supplement_rows("otc_status", data, "2026-12-23"))
+        code, day, name, status, _ = next(ar._supplement_rows("otc_status", data, "2026-12-24"))
+        self.s.upsert("corporate_events", [dict(code=code, event_date=day, name=name, detail=status,
+                                               event_type="otc_status", title="otc_status")])
+        answer = ae.aunt_chips_check(self.pub, code)
+        self.assertIn("停止交易", answer)
+        self.assertIn("5 天日報未列", answer)
+        self.assertNotIn("持平", answer)
+        self.s.mark("aunt_insti", "sii", day, 0)
+        self.assertIn("沒檢查法人進出", ae.aunt_chips_check(self.pub, code))
+
+    def test_payment_contract(self):
+        from holdings import aunt_reconcile as ar
+        page = ("<th>證券代號</th><th>證券簡稱</th><th>除息交易日</th><th>收益分配基準日</th>"
+                "<th>收益分配發放日</th><th>收益分配金額</th><tr><td>0050</td><td>基金</td><td>115年01月10日</td>"
+                "<td>115年01月15日</td><td>115年02月02日</td><td>1.5</td></tr>")
+        self.assertEqual(list(ar._payment_rows(page.encode()))[0][3], "2026-02-02")
+        self.assertFalse(list(ar._payment_rows(page.replace("115年02", "114年02").encode())))
+        with self.assertRaises(ValueError):
+            list(ar._payment_rows(page.replace("發放日", "其他").encode()))
+
+    def test_official_delta_and_zero_trade(self):
+        from holdings import aunt_reconcile as ar
+        fields = ["證券代號", "證券名稱", "成交股數", "漲跌(+/-)", "漲跌價差"]
+        data = [["2317", "鴻海", "10", "<p>-</p>", "5.00"], ["2002", "中鋼", "0", "", "--"]]
+        ar._quote_facts(self.s.db, json.dumps({"tables": [dict(fields=fields, data=data)]}).encode(),
+                        "2026-12-24", "sii")
+        with patch.object(ae, "_taipei_now", return_value=dt.datetime(2026, 12, 27)):
+            self.assertIn("-2.17%", ae.aunt_realtime_price(self.pub, "2317"))
+        self.assertIn("成交 0 股", ae.aunt_find_stock(self.pub, "2002"))
+        data = [["2002", "中鋼", "42", "", "0.00", "--"]]
+        ar._quote_facts(self.s.db, json.dumps({"tables": [dict(fields=fields + ["收盤價"], data=data)]}).encode(),
+                        "2026-12-24", "sii")
+        self.assertIn("成交 42 股，日報未列收盤價", ae.aunt_find_stock(self.pub, "2002"))
+
+    def test_windows_and_revenue(self):
+        self.s.upsert("revenue", [dict(code="2317", date="2026-11", yoy=10, cum_yoy=-2)])
+        result = ae.aunt_stock_check(self.pub, "2317")
+        self.assertIn("單月營收年增+10.00%", result)
+        self.assertIn("累計營收年增-2.00%", result)
+        self.assertIn("最近一天投信買超 300 張、自營商賣超 50 張", ae.aunt_chips_check(self.pub, "2317"))
+        self.assertIn("外資近 5 個交易日", ae.aunt_compare_stocks(self.pub, "0050", "0056"))
+        px = self.pub.series("market_quotes", "0050", 21)
+        self.assertEqual(ae._market_returns(self.pub, px, "0050"), (None, None))
+        self.s.mark("aunt_dividends", "sii", "2026-12-24", 1)
+        self.assertEqual(ae._market_returns(self.pub, px, "0050"), (0, None))
+        self.s.upsert("corporate_events", [dict(code="0050", event_type="ex_dividend",
+                      title="證交所除息結果", event_date="2026-12-20", extra=json.dumps({"cash_dividend": 1}))])
+        self.assertEqual(ae._market_returns(self.pub, px, "0050"), (1.12, None))
+        self.assertEqual(ae._market_returns(self.pub, px[1:], "0050"), (None, None))
+
     def test_unverified_otc(self):
         self.s.db.execute("UPDATE names SET market='otc' WHERE code='2317'")
         for fn in [ae.aunt_dividend_info, ae.aunt_stock_check, ae.aunt_chips_check]:
@@ -154,7 +265,7 @@ class TestAuntCorrections(unittest.TestCase):
         self.assertEqual(summary["latest_date"], "2026-12-24")
         self.assertEqual(summary["foreign_streak_days"], 0)
         self.assertEqual(ae._market_returns(self.pub, [
-            {"date": "2026-12-24", "adj_close": 10}, {"date": "2026-12-01", "adj_close": 9}]), (None, None))
+            {"date": "2026-12-24", "close": 10}, {"date": "2026-12-01", "close": 9}], "2317"), (None, None))
 
     def test_rebuild_waits_for_reader(self):
         dest = self.db.with_name("copy.db")
@@ -1016,6 +1127,9 @@ class TestCompleteness(unittest.TestCase):
             elif "startDate" in q:
                 start, end = [q[k][0].replace("/", "") for k in ("startDate", "endDate")]
                 doc = dict(stat="沒有符合條件", strDate=start, endDate=end, date=start + "~" + end)
+            elif url in ar.SUPPLEMENTS.values():
+                # 新增資料源獨立失敗時仍須完整跑完原有核心對帳。
+                return b"<html>maintenance</html>"
             elif url == ar.FH:
                 doc = [{"公司代號": "2880", "年度": "115", "季別": "3", "基本每股盈餘（元）": "2"}]
             elif url == ar.DELIST:

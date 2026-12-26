@@ -901,8 +901,8 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
         p4 = ("good", "近一個月外資與主要大戶偏向買進")
     elif c_f.get("ok") is False and c_m.get("ok") is False:
         p4 = ("warn", "近一個月外資與主要大戶偏向賣出")
-    elif c_f.get("ok") is None and c_m.get("ok") is None:
-        p4 = ("na", "沒有法人與大戶進出資料")
+    elif c_f.get("ok") is None or c_m.get("ok") is None:
+        p4 = ("na", "法人或分點資料不齊，沒檢查外資和大戶方向是否一致")
     else:
         p4 = ("neutral", "外資與大戶動向分歧，沒有明顯一致方向")
 
@@ -913,13 +913,21 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
     if c_mg.get("ok") is False:
         warns.append("近期借錢買股（融資）暴增")
     if fcf and fcf["fcf"] <= 0:
-        warns.append("近四季本業現金呈現流出")
+        warns.append("近四季自由現金流為零或負數")
     if c_ma.get("ok") is False:
         warns.append("股價目前在近一年平均價（年線）下方")
     if unc["level"] in ("高", "極高"):
         warns.append(f"估值不確定性{unc['level']}")
-    if not warns:
-        p5 = ("good", "融資平穩、股價在年線上，無明顯紅燈")
+    missing = [label for label, check in (("融資", c_mg), ("年線（需 240 日股價）", c_ma))
+               if check.get("ok") is None]
+    if not fcf:
+        missing.append("自由現金流")
+    if p4[0] == "na":
+        missing.append("外資與大戶方向")
+    if missing:
+        p5 = ("warn" if warns else "na", "；".join(warns + ["缺資料，沒檢查" + "、".join(missing)]))
+    elif not warns:
+        p5 = ("good", "融資近 5 日增幅未達 20%，股價在年線上。這兩項不能代表整體安全。")
     elif len(warns) >= 2:
         p5 = ("warn", "；".join(warns[:2]))
     else:
@@ -967,7 +975,7 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
 
     headline = f"屬於{cls_plain}，目前價位在「{temp}」，資料不確定性「{unc['level']}」。"
     if good:
-        headline += f"亮點是{good[0]}；"
+        headline += f"亮點是{good[0]}。"
     if watch:
         headline += f"主要需留意{watch[0]}。"
     return {

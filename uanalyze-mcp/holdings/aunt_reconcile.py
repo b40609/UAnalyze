@@ -144,16 +144,25 @@ def _cash_events(db, raw, url, *, otc=False, detail=None, cutoff=""):
     if doc.get("stat", "").upper() != "OK" or not table.get("data"):
         raise ValueError("EX_EMPTY")
     values = []
+    rights = []
     for row in checked_rows(doc, table):
         item = dict(zip(table["fields"], row, strict=True))
         kind = item["權/息"].removeprefix("除")
-        if kind not in ("息", "權息"):
+        if kind not in ("息", "權息", "權"):
             continue
         code = item["代號" if otc else "股票代號"].strip()
         day = _roc_any(item["除權息日期" if otc else "資料日期"])
         if day < cutoff:
             continue
         name = item["名稱" if otc else "股票名稱"].strip()
+        # 單獨除權的權值不能當成現金，也不能直接用前後收盤價算含息報酬。
+        if kind == "權":
+            try:
+                shares = _number(item.get("每仟股無償配股", ""))
+            except ValueError:
+                shares = None
+            rights.append((code, day, name, json.dumps({"stock_per_1000": shares}), url))
+            continue
         stock = 0
         if otc or kind == "息":
             try:
@@ -176,6 +185,8 @@ def _cash_events(db, raw, url, *, otc=False, detail=None, cutoff=""):
         extra = {"cash_dividend": cash, "stock_per_1000": stock, "mixed": kind == "權息"}
         values.append((code, day, "ex_dividend", name, "櫃買中心除息結果" if otc else "證交所除息結果",
                        "現金與配股分列", json.dumps(extra), url))
+    db.executemany("INSERT OR REPLACE INTO corporate_events(code,event_date,name,extra,src,event_type,title) "
+                   "VALUES(?,?,?,?,?,'ex_right','單獨除權')", rights)
     db.executemany("INSERT OR REPLACE INTO corporate_events(code,event_date,event_type,name,title,detail,extra,src) "
                    "VALUES(?,?,?,?,?,?,?,?)", values)
     return len(values)
@@ -219,6 +230,114 @@ def _check_totals(raw):
             checked_rows(doc, table)
 
 
+SUPPLEMENTS = {
+    "sii_names": "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
+    "otc_names": "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O",
+    "otc_status": "https://www.tpex.org.tw/openapi/v1/tpex_cmode",
+    "etf_pay": "https://www.twse.com.tw/zh/ETFortune/dividendList",
+}
+
+
+def _payment_rows(raw):
+    """只接受證交所表頭、欄序和日期能核對的現金配發公告。"""
+    page = raw.decode("utf-8")
+    fields = re.findall(r"<th\b[^>]*>([^<]*)</th>", page)
+    if len(fields) < 6 or not fields[5].strip().startswith("收益分配金額") or [x.strip() for x in fields[:5]] != [
+            "證券代號", "證券簡稱", "除息交易日", "收益分配基準日", "收益分配發放日"]:
+        raise ValueError("PAY_HEADER")
+    payments = {}
+    for row in page.split("</tr>"):
+        cells = [re.sub("<[^>]*>", "", cell).strip() for cell in
+                 re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)[:6]]
+        if len(cells) < 6 or not re.fullmatch(r"00[A-Z0-9]{2,4}", cells[0]):
+            continue
+        code, name, ex, _, paid, cash = cells[:6]
+        if not all(re.fullmatch(r"\d{3}年\d{1,2}月\d{1,2}日", x) for x in (ex, paid)):
+            continue
+        ex, paid = (dt.date.fromisoformat(_roc_any(x)).isoformat() for x in (ex, paid))
+        if ex <= paid and re.fullmatch(r"\d+(?:\.\d+)?", cash) and 0 < float(cash) < 1e6:
+            key = (code, ex)
+            value = (name, paid, float(cash))
+            if payments.setdefault(key, value) != value:
+                raise ValueError("PAY_CONFLICT")
+    for (code, ex), (name, paid, cash) in payments.items():
+        yield code, ex, name, paid, json.dumps({"cash": cash})
+
+
+def _supplement_rows(kind, raw, day):
+    if kind == "etf_pay":
+        yield from _payment_rows(raw)
+        return
+    for row in json.loads(raw):
+        listed = kind == "sii_names"
+        code = row["公司代號" if listed else "SecuritiesCompanyCode"].strip()
+        if not re.fullmatch(r"[0-9]{4}", code):
+            continue
+        if kind == "otc_status":
+            if _roc_any(row["Date"]) != day:
+                raise ValueError("STATUS_DATE")
+            if row["SuspensionOfTrading"] in ("Ｙ", "Y"):
+                yield code, day, row["CompanyName"], "停止交易", None
+        else:
+            full = row["公司名稱" if listed else "CompanyName"].strip()
+            short = row["公司簡稱" if listed else "CompanyAbbreviation"].strip()
+            if full and short:
+                yield code, day, full, short, None
+
+
+def _supplements(db, http, day):
+    """補充資料獨立驗證。官網缺頁不影響核心日報對帳，查詢端只採已寫入的事實。"""
+    counts = {}
+    for kind, url in SUPPLEMENTS.items():
+        try:
+            raw = http.fetch(url, ttl=6 * 3600)[0]
+            with invalidate_bad_report(http, url):
+                rows = list(_supplement_rows(kind, raw, day))
+                if not rows and kind != "otc_status":
+                    raise ValueError("EMPTY_SUPPLEMENT")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError, PublicDataError, OSError):
+            counts[kind] = None
+            continue
+        db.executemany("INSERT OR REPLACE INTO corporate_events"
+                       "(code,event_date,name,detail,extra,event_type,title,src) VALUES(?,?,?,?,?,?,?,?)",
+                       ((*row, kind, kind, url) for row in rows))
+        counts[kind] = len(rows)
+    return counts
+
+
+def _quote_facts(db, raw, day, market):
+    """保留零成交及官方漲跌價差，避免除權息日直接用昨天收盤算漲跌。"""
+    events = []
+    for table in json.loads(raw)["tables"]:
+        fields = table.get("fields", [])
+        if fields[:2] not in (["證券代號", "證券名稱"], ["代號", "名稱"]):
+            continue
+        for row in table["data"]:
+            r = dict(zip(fields, row))
+            code = row[0].strip()
+            if not re.fullmatch(r"(?:\d{4}|00[A-Z0-9]{2,4})", code):
+                continue
+            delta = str(r.get("漲跌", "")).strip()
+            if market == "sii":
+                sign = re.sub("<[^>]+>", "", r.get("漲跌(+/-)", "")).strip()
+                amount = str(r.get("漲跌價差", "")).replace(",", "")
+                delta = sign + amount if sign in ("+", "-") or amount in ("0", "0.00") else ""
+            volume = str(r.get("成交股數", "")).strip().replace(",", "")
+            close = str(r.get("收盤價" if market == "sii" else "收盤", "")).strip()
+            if volume == "0":
+                fact = "零成交"
+            elif volume.isdigit() and close in {"--", "---", ""} and ("收盤價" in r or "收盤" in r):
+                fact = f"成交 {int(volume):,} 股，日報未列收盤價"
+            elif re.fullmatch(r"[+-]?\d+(?:\.\d+)?", delta.replace(",", "")):
+                fact = delta.replace(",", "")
+            else:
+                continue
+            events.append((code, day, row[1].strip(), fact, market))
+    db.executemany("INSERT OR REPLACE INTO corporate_events"
+                   "(code,event_date,name,detail,src,event_type,title) VALUES(?,?,?,?,?,'quote_fact','行情日報')",
+                   events)
+
+
 def verify_market_reports(db, http, days):
     from .sources import MarketSource
     from .update import _is_stock_or_etf_code
@@ -229,13 +348,31 @@ def verify_market_reports(db, http, days):
         raise ValueError("CALENDAR_INCOMPLETE")
     # 個人補抓會覆寫同日 per 列。只沿用全市場報表日期，各市場每月取最後一份官方整表。
     for market in ("sii", "otc"):
-        quotes = source.day("quotes", market, current, revised=True, validate_report=_check_totals)
+        def check_quotes(raw):
+            _check_totals(raw)
+            _quote_facts(db, raw, days[0], market)
+
+        quotes = source.day("quotes", market, current, revised=True, validate_report=check_quotes)
         expected = {r["code"]: r["close"] for r in quotes
                     if _is_stock_or_etf_code(r["code"]) and r["close"] is not None}
         actual = dict(db.execute("SELECT code,close FROM market_quotes WHERE market=? AND date=?",
                                  (market, days[0])))
         if not expected or expected != actual:
             raise ValueError("QUOTE_MISMATCH " + market)
+        # 20 日報酬需要 21 個收盤；日曆有基期但暖機庫沒有時只補該日整表。
+        window = market_days(db, 21)
+        if len(window) == 21 and not db.execute(
+                "SELECT 1 FROM market_quotes WHERE date=? AND market=?", (window[-1], market)).fetchone():
+            base = dt.date.fromisoformat(window[-1])
+            try:
+                prior = source.day("quotes", market, base, validate_report=_check_totals)
+            except (PublicDataError, OSError, ValueError, KeyError, TypeError, IndexError):
+                prior = []
+            db.executemany("INSERT OR IGNORE INTO market_quotes"
+                           "(code,date,market,open,high,low,close,volume,src) VALUES(?,?,?,?,?,?,?,?,?)",
+                           ((r["code"], window[-1], market, r["open"], r["high"], r["low"], r["close"],
+                             r["volume"], r["src"]) for r in prior
+                            if r.get("date") == window[-1] and _is_stock_or_etf_code(r["code"]) and r["close"]))
         dates = [row[0] for row in db.execute(
             "SELECT MAX(date) FROM fetch_log WHERE market=? AND kind='per*' AND rows>0 AND date BETWEEN ? AND ? "
             "GROUP BY substr(date,1,7) ORDER BY 1", (market, (current-dt.timedelta(days=1825)).isoformat(), days[0]))]
@@ -273,6 +410,7 @@ def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None, *, veri
     with db:
         if verify_market:
             verify_market_reports(db, http, days)
+            result["supplements"] = _supplements(db, http, days[0])
         _carry_forward(db, previous)
         for market, key in (("sii", "t86_changes"), ("otc", "otc_changes")):
             otc = market == "otc"
