@@ -35,7 +35,7 @@ const TOOLS = [
   },
   {
     name: "aunt_chips_check",
-    description: "查詢個股或 ETF 最近外資、投信、自營商（近 1／5／20 日）買賣超張數、外資連續買賣天數與大戶持股比例。",
+    description: "查詢個股或 ETF 最近外資、投信、自營商（最近 1／5／20 個交易日，缺報或停牌時限制顯示）買賣超張數、外資連續買賣天數與大戶持股比例。",
     inputSchema: {
       type: "object",
       properties: {
@@ -57,7 +57,7 @@ const TOOLS = [
   },
   {
     name: "aunt_realtime_price",
-    description: "即時連線台灣證交所／櫃買官方查詢最新成交價或最近一個交易日收盤價與漲跌幅。",
+    description: "即時連線台灣證交所／櫃買官方查詢最新成交價或最近一個交易日收盤價與漲跌幅（收盤需已核對官方日報價差）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -76,7 +76,7 @@ const TOOLS = [
   },
   {
     name: "aunt_compare_stocks",
-    description: "兩檔股票或兩檔 ETF 白話並排比較（例如「0050 跟 0056」「奇鋐跟雙鴻」；ETF 自動用含息漲跌與外資動向對照，絕不拿公司毛利率亂比）。",
+    description: "兩檔並排比較，含近 5、20 交易日外資，普通公司列單月與累計營收年增，ETF 含息需有基期及權息資料（例如「0050 跟 0056」「奇鋐跟雙鴻」；ETF 自動用含息漲跌與外資動向對照，絕不拿公司毛利率亂比）。",
     inputSchema: {
       type: "object",
       properties: {
