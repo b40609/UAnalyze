@@ -1,7 +1,7 @@
 # 單檔白話簡報實測　2026-12-26
 
 工作檯選「白話簡報」，輸入完整名稱或代號。也可在「個股互動 7 圖」按「查看白話簡報」。
-MCP 沿用 uanalyze_stock_card，未指定 mode 或指定 mode 為 brief 時皆回傳本機公開白話簡報（文字與 JSON 一致，忽略 fetch）。輸入保留開頭的零，例如 0050。要保留原本白話體檢卡或完整體檢卡請指定 plain、standard 或 pro。
+MCP 沿用 uanalyze_stock_card，只有指定 mode 為 brief 時才回傳本機公開白話簡報（文字與 JSON 一致，忽略 fetch）。輸入保留開頭的零，例如 0050。省略 mode 仍是 standard 體檢卡，fetch=True 會補抓一次。plain 是原白話重點卡，pro 是專業版。
 離線網頁只查得到製作當時內嵌的標的。日期是當時的資料日期，重新開檔不會更新。
 
 ## 核對方式

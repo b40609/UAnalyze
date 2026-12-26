@@ -11,11 +11,10 @@ from unittest.mock import MagicMock, patch
 import bridge
 import realtime_quote_provider as quotes
 from holdings import build as build_mod
-from holdings import card, sources, update
+from holdings import sources, update
 from holdings.debate import assert_clean_debate
 from holdings.executive_brief import build_executive_brief, read_brief
 from holdings.local_server import dispatch_api_request
-from holdings.stock_brief import compute_valuation
 from holdings.store import Store
 from holdings.trading_calendar import TradingCalendar
 
@@ -210,57 +209,48 @@ class TestBrief(unittest.TestCase):
             code, reply = dispatch_api_request("GET", "/api/executive_brief/2330", db_path=db)
             self.assertEqual(code, 200)
             self.assertEqual(dispatch_api_request("GET", "/api/executive_brief/23399", db_path=db)[0], 404)
-            # mode 未指定或 mode="brief"：文字與 JSON 一致皆走白話簡報
-            for options in ({}, {"mode": "brief", "fetch": True}):
-                req_md = json.dumps({"tool": "uanalyze_stock_card", "args": dict(stock_code="2330", **options)})
-                req_js = json.dumps({"tool": "uanalyze_stock_card", "args": dict(stock_code="2330", format="json", **options)})
-                with patch("sys.stdin", io.StringIO(req_md)), redirect_stdout(io.StringIO()) as out_md, \
-                     patch("holdings.executive_brief.read_brief", lambda q: read_brief(q, db)):
-                    bridge.handle_request()
-                with patch("sys.stdin", io.StringIO(req_js)), redirect_stdout(io.StringIO()) as out_js, \
-                     patch("holdings.executive_brief.read_brief", lambda q: read_brief(q, db)):
-                    bridge.handle_request()
-                self.assertEqual(out_md.getvalue().strip(), reply["text"])
-                parsed = json.loads(out_js.getvalue())
-                self.assertEqual(parsed["text"], reply["text"])
-                self.assertEqual(parsed["code"], "2330")
-
-            # mode="plain"：回到原本白話體檢卡，文字與 JSON 均走 card.py 且一致
-            fake_card = {"code": "2330", "name": "測試公司", "plain": {"headline": "白話體檢卡測試"}}
             for fmt in ("markdown", "json"):
-                req = json.dumps({"tool": "uanalyze_stock_card", "args": {"stock_code": "2330", "mode": "plain", "format": fmt}})
-                mem = Store(":memory:")
-                try:
-                    with patch("sys.stdin", io.StringIO(req)), redirect_stdout(io.StringIO()) as out, \
-                         patch("holdings.store.Store", return_value=mem), \
-                         patch("holdings.card.market_metrics", return_value={}), \
-                         patch("holdings.card.build_card", return_value=fake_card) as m_build, \
-                         patch("holdings.card.to_markdown", return_value="# 白話體檢卡\n測試") as m_md:
-                        bridge.handle_request()
-                finally:
-                    mem.db.close()
-                m_build.assert_called_once()
-                if fmt == "markdown":
-                    m_md.assert_called_once_with(fake_card, mode="plain")
-                    self.assertEqual(out.getvalue().strip(), "# 白話體檢卡\n測試")
-                else:
-                    m_md.assert_not_called()
-                    self.assertEqual(json.loads(out.getvalue()), fake_card)
+                args = {"stock_code": "2330", "mode": "brief", "fetch": True, "format": fmt}
+                with patch("holdings.executive_brief.read_brief", lambda q: read_brief(q, db)), \
+                     patch("holdings.card.fetch_for") as fetch:
+                    output = self.call_card(args)
+                fetch.assert_not_called()
+                self.assertEqual(json.loads(output)["text"] if fmt == "json" else output, reply["text"])
 
-    def test_short_history_not_five_years(self):
-        end = dt.date.today()
-        self.s.upsert("per", [{"code": "2317", "date": (end-dt.timedelta(days=i)).isoformat(),
-                                   "pe": i+1, "pb": i+1} for i in range(150)])
-        pe = card.pe_position(self.s, "2317")
-        for pos in (pe, card.pb_position(self.s, "2317")):
-            self.assertTrue(pos["insufficient_history"])
-            self.assertIn("不足 3 年", pos["span_label"])
-        for cls in ("景氣循環", "快速成長"):
-            c = {"pe_pos": pe, "lynch": {"class": cls}}
-            self.assertIn("不評貴賤", card.plain_view(c)["valuation_temp"])
-            self.assertIsNone(compute_valuation(c)["conditions"][0]["ok"])
-        self.assertEqual(card._format_per_span("2023-01-01", "2026-01-01")[::2], (36, False))
-        self.assertIn("48 個月", card._format_per_span("2022-01-01", "2026-01-01")[1])
+    @staticmethod
+    def call_card(args):
+        req = json.dumps({"tool": "uanalyze_stock_card", "args": args})
+        with patch("sys.stdin", io.StringIO(req)), redirect_stdout(io.StringIO()) as out:
+            bridge.handle_request()
+        return out.getvalue().strip()
+
+    def test_original_card_modes_and_fetch(self):
+        fake = {"code": "2330", "name": "測試公司", "plain": {"headline": "原體檢卡"}}
+        for mode in (None, "plain", "standard", "pro"):
+            for fmt in ("markdown", "json"):
+                for hydrate in (False, True):
+                    args = {"stock_code": "2330", "format": fmt, "fetch": hydrate}
+                    if mode:
+                        args["mode"] = mode
+                    with self.subTest(**args), patch("holdings.store.Store", return_value=self.s), \
+                         patch("holdings.card.market_metrics", return_value={}), \
+                         patch("holdings.card.build_card", return_value=fake) as build, \
+                         patch("holdings.card.to_markdown", return_value="原體檢卡") as md, \
+                         patch("holdings.card.fetch_for") as fetch, \
+                         patch("holdings.executive_brief.read_brief") as brief:
+                        output = self.call_card(args)
+                        brief.assert_not_called()
+                        if hydrate:
+                            fetch.assert_called_once_with(["2330"], self.s, ua=False)
+                        else:
+                            fetch.assert_not_called()
+                        build.assert_called_once_with("2330", self.s, m={})
+                        if fmt == "markdown":
+                            md.assert_called_once_with(fake, mode=mode or "standard")
+                            self.assertEqual(output, "原體檢卡")
+                        else:
+                            md.assert_not_called()
+                            self.assertEqual(json.loads(output), fake)
 
     def test_no_invented_trade_or_time(self):
         provider = quotes.RealtimeQuoteProvider()
@@ -321,8 +311,7 @@ class TestBrief(unittest.TestCase):
             return sources.parse_tpex_insti(raw, ISO, "test")
         self.assertEqual(parse()[0]["total"], 0)
         row[-1] = ""
-        with self.assertRaises(ValueError):
-            parse()
+        self.assertEqual(parse(), [])
 
     def test_bad_t86_keeps_old_values(self):
         http = MagicMock()
@@ -364,7 +353,7 @@ class TestBrief(unittest.TestCase):
 
         logs = []
         with patch.object(update, "refresh_names", return_value=DAY), \
-             patch.object(update, "_recent_trading_days", return_value=[d_ok, d_bad]):
+             patch.object(update, "_recent_trading_days", return_value=[d_bad, d_ok]):
             res = update.run(days=5, months=1, today=DAY, store=self.s, src=_FakeSrc(),
                              log=logs.append, market_only=True, include_research=False)
 
@@ -390,6 +379,28 @@ class TestBrief(unittest.TestCase):
         self.assertEqual(rc, build_mod.EXIT_SOFT_FAILURE)
         self.assertIn("BUILD PARTIAL", err.getvalue())
         self.assertIn(d_bad, err.getvalue())
+
+    def test_market_only_exit_and_state(self):
+        # 經過正式 CLI → run → 對帳 → 研究同步 → 狀態檔，隔離外網與檔案。
+        self.s.mark("insti*", "sii", ISO, 1)
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), \
+             patch.object(update, "RESEARCH_SYNC_STATE", Path(tmp) / "state.json"), \
+             patch.object(update, "Store", return_value=self.s), \
+             patch.object(update, "MarketSource"), \
+             patch.object(update, "refresh_names", return_value=DAY), \
+             patch.object(update, "_recent_trading_days", return_value=[ISO]), \
+             patch.object(update, "reconcile_t86", side_effect=[TimeoutError("T86"), 0]), \
+             patch("holdings.fundamentals.sync_market_financials", return_value={"errors": ["季報未完成"]}), \
+             patch("holdings.fundamentals.sync_market_revenue_history"), \
+             patch("holdings.regime.sync_regime_data"), \
+             patch("holdings.us_supply_chain.sync_us_sec_customers"), \
+             patch("holdings.deep_events.sync_governance_and_events") as events:
+            for rc in (3, 0):
+                self.assertEqual(update.main(["--market-only"]), rc)
+                state = json.loads(update.RESEARCH_SYNC_STATE.read_text(encoding="utf-8"))
+                self.assertIn("季報未完成", str(state["errors"]))
+                self.assertEqual(f"{ISO}：TimeoutError" in str(state["errors"]), rc == 3)
+            self.assertEqual(events.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -205,6 +205,7 @@ def sync_research_base(
     rev_months: int = 13,
     sync_factor_prices: bool = True,
     state_path=RESEARCH_SYNC_STATE,
+    t86_errors: tuple[str, ...] = (),
 ) -> dict:
     """每日盤後增量同步 UAnalyze 4.0/5.0 全市場研究底座（已結束期別永久快取、平日零重抓、單源異常容錯）。"""
     store = store or Store()
@@ -273,6 +274,7 @@ def sync_research_base(
         log(f"[5.5 增量] 董監質押與公司行事曆同步略過：{e}")
 
     summary["errors"] = merge_step_errors(summary)
+    summary["errors"].extend(f"T86 修訂 {error}" for error in t86_errors)
 
     # 寫入最近一次研究底座同步狀態（供盤後例外推播揭露同步異常；無錯誤時自動清空）
     if state_path is not None:
@@ -290,8 +292,8 @@ def sync_research_base(
                 ),
                 encoding="utf-8",
             )
-        except Exception:
-            pass
+        except OSError as exc:
+            log(f"研究同步狀態寫入失敗：{type(exc).__name__}")
 
     return summary
 
@@ -394,11 +396,6 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
         from . import fin_update
         fin_update.run(store, holdings, log=log)
 
-    # 6. UAnalyze 4.0/5.0 全市場研究底座增量（季報彙總、多月營收、五維體制、新公告日因子）
-    research_sync = None
-    if include_research:
-        research_sync = sync_research_base(store, today, src=src, log=log)
-
     revisions = {}
     t86_errors: list[str] = []
     for iso in tdays[-20:]:
@@ -410,6 +407,13 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
                 log(f"上市法人修訂 {iso} 失敗，已保留舊資料：{e}")
     log(f"上市法人修訂：{sum(revisions.values())} 筆"
         + (f"（{len(t86_errors)} 日失敗，已保留舊資料）" if t86_errors else ""))
+
+    # 6. UAnalyze 4.0/5.0 全市場研究底座增量（季報彙總、多月營收、五維體制、新公告日因子）
+    research_sync = None
+    if include_research:
+        research_sync = sync_research_base(store, today, src=src, log=log,
+                                           state_path=RESEARCH_SYNC_STATE, t86_errors=tuple(t86_errors))
+
     return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes),
             "t86_changes": revisions, "t86_errors": t86_errors,
             "missing": missing, "market_only": not bool(codes), "research_sync": research_sync,
@@ -423,7 +427,9 @@ def main(argv=None):
     ap.add_argument("--market-only", action="store_true", help="僅更新全市場公開底座，不讀取個人持股檔")
     ap.add_argument("--skip-research", action="store_true", help="略過 4.0/5.0 全市場季報、多月營收與五維體制增量同步")
     a = ap.parse_args(argv)
-    print(run(a.days, a.months, market_only=a.market_only, include_research=not a.skip_research))
+    result = run(a.days, a.months, market_only=a.market_only, include_research=not a.skip_research)
+    print(result)
+    return 3 if a.market_only and result.get("t86_errors") else 0
 
 
 if __name__ == "__main__":

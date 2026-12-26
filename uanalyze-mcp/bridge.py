@@ -198,15 +198,9 @@ def handle_request():
             print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_get_realtime_quote":
-            from realtime_quote_provider import get_realtime_quote, RealtimePriceGuardError
-            stock_code = _safe_str(args.get("stock_code")).upper()
-            try:
-                res = get_realtime_quote(stock_code)
-            except RealtimePriceGuardError:
-                from holdings.executive_brief import read_brief
-                brief = read_brief(stock_code)
-                res = {"current_price": None, "trade_time": None, "message": "目前沒有成交資料。",
-                       "reference": brief["text"]}
+            from realtime_quote_provider import get_realtime_quote
+            stock_code = str(args.get("stock_code", "")).strip()
+            res = get_realtime_quote(stock_code)
             print(_safe_json_dumps(res, ensure_ascii=False))
 
         elif tool_name == "uanalyze_generate_decision_report":
@@ -245,19 +239,17 @@ def handle_request():
             from holdings.card import build_card, fetch_for, market_metrics, to_markdown
             from holdings.store import Store
             code = str(args.get("stock_code", "")).strip()
-            mode = _safe_str(args.get("mode"))
-            fmt = str(args.get("format", "markdown")).strip()
-            fetch = _parse_bool(args.get("fetch"))
-            # 未指定 mode 或明確要求 brief 時回傳白話簡報（文字與 JSON 一致）；plain 保留原本白話體檢卡。
-            if mode in ("", "brief"):
+            mode = str(args.get("mode", "standard")).strip()
+            if mode == "brief":
                 from holdings.executive_brief import read_brief
                 brief = read_brief(code)
-                print(_safe_json_dumps(brief) if fmt == "json" else brief["text"])
+                print(_safe_json_dumps(brief) if args.get("format") == "json" else brief["text"])
                 return
             if mode not in ("plain", "standard", "pro"):
                 mode = "standard"
+            fmt = str(args.get("format", "markdown")).strip()
             store = Store()
-            if fetch:
+            if _parse_bool(args.get("fetch"), False):
                 fetch_for([code], store, ua=False)
             card = build_card(code, store, m=market_metrics(store, code))
             if fmt == "json":

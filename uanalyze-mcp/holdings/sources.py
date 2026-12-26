@@ -117,22 +117,17 @@ def parse_twse_t86(raw: bytes, date: str, src: str) -> list[dict]:
     i_trust = f.index("投信買賣超股數")
     i_dealer = f.index("自營商買賣超股數")
     i_total = f.index("三大法人買賣超股數")
+    req_len = max((*foreign_cols, i_trust, i_dealer, i_total)) + 1
     out = []
     for r in j.get("data") or []:
-        foreign = [num(r[c]) for c in foreign_cols]
-        trust, dealer, total = (num(r[c]) for c in (i_trust, i_dealer, i_total))
-        if None in foreign or None in (trust, dealer, total):
-            raise ValueError("TWSE T86 法人股數欄位缺漏")
-        f_net = sum(foreign) / 1000
-        out.append({
-            "code": r[0].strip(),
-            "date": date,
-            "foreign": f_net,
-            "trust": trust / 1000,
-            "dealer": dealer / 1000,
-            "total": total / 1000,
-            "src": src,
-        })
+        if not isinstance(r, (list, tuple)) or len(r) < req_len:
+            continue
+        f_vals = [num(r[c]) for c in foreign_cols]
+        t_val, d_val, tot_val = num(r[i_trust]), num(r[i_dealer]), num(r[i_total])
+        if None in (*f_vals, t_val, d_val, tot_val):
+            continue
+        out.append({"code": r[0].strip(), "date": date, "foreign": sum(f_vals) / 1000,
+                    "trust": t_val / 1000, "dealer": d_val / 1000, "total": tot_val / 1000, "src": src})
     return out
 
 
@@ -217,18 +212,27 @@ def parse_tpex_insti(raw: bytes, date: str, src: str) -> list[dict]:
         i_t = f.index("投信淨買股數")
         i_d = f.index("自營淨買股數") if "自營淨買股數" in f else f.index("自營商淨買股數")
         i_tot = f.index("三大法人買賣超股數") if "三大法人買賣超股數" in f else f.index("三大法人買賣超股數合計")
-    elif len(f) >= 24 or (t["data"] and len(t["data"][0]) >= 24):
-        i_f, i_t, i_d, i_tot = 10, 13, 22, 23
-    else:
-        raise ValueError(f"TPEx 三大法人欄位契約不相符（{len(f)} 欄）：{f}")
-    for r in t["data"]:
-        values = [num(r[i]) if i < len(r) else None for i in (i_f, i_t, i_d, i_tot)]
-        if None in values:
-            raise ValueError("TPEx 法人股數欄位缺漏")
-        foreign, trust, dealer, total = (n / 1000 for n in values)
-        out.append({"code": r[0].strip(), "date": date, "foreign": foreign, "trust": trust,
-                    "dealer": dealer, "total": total, "src": src})
-    return out
+        req_len = max(i_f, i_t, i_d, i_tot) + 1
+        for r in t["data"]:
+            if not isinstance(r, (list, tuple)) or len(r) < req_len:
+                continue
+            vals = (num(r[i_f]), num(r[i_t]), num(r[i_d]), num(r[i_tot]))
+            if None in vals:
+                continue
+            out.append({"code": r[0].strip(), "date": date, "foreign": vals[0] / 1000,
+                        "trust": vals[1] / 1000, "dealer": vals[2] / 1000, "total": vals[3] / 1000, "src": src})
+        return out
+    if len(f) >= 24 or (t["data"] and len(t["data"][0]) >= 24):
+        for r in t["data"]:
+            if len(r) < 24:
+                continue
+            vals = (num(r[10]), num(r[13]), num(r[22]), num(r[23]))
+            if None in vals:
+                continue
+            out.append({"code": r[0].strip(), "date": date, "foreign": vals[0] / 1000,
+                        "trust": vals[1] / 1000, "dealer": vals[2] / 1000, "total": vals[3] / 1000, "src": src})
+        return out
+    raise ValueError(f"TPEx 三大法人欄位契約不相符（{len(f)} 欄）：{f}")
 
 
 def parse_tpex_margin(raw: bytes, date: str, src: str) -> list[dict]:
@@ -646,29 +650,35 @@ class MarketSource:
         return self._get(url, d, force_refresh=True)
 
     @staticmethod
-    def _tpex_date_matches(raw: bytes, iso: str) -> bool:
-        """TPEx 對還沒出爐或非交易日的查詢會回「最近一個交易日」的整張表；用回應裡的日期核對。"""
+    def _day_date_matches(raw: bytes, market: str, iso: str) -> bool:
+        """入口日期總閘：上市／上櫃回應內日期必須與查詢日相符，缺日期或對不上整批拒收。"""
         try:
             j = _json(raw)
         except (ValueError, UnicodeDecodeError, TypeError):
             return False
+
+        def _eq(val: Any) -> bool:
+            try:
+                return bool(val) and _date_any(str(val)) == iso
+            except ValueError:
+                return False
+
+        if market == "sii":
+            return isinstance(j, dict) and _eq(j.get("date"))
         if isinstance(j, list):
-            for r in j:
-                if isinstance(r, dict) and r.get("Date"):
-                    try:
-                        return _date_any(str(r["Date"])) == iso
-                    except ValueError:
-                        return True
-            return True
+            dates = [r["Date"] for r in j if isinstance(r, dict) and r.get("Date")]
+            return bool(dates) and _eq(dates[0])
         if not isinstance(j, dict):
-            return True
+            return False
+        top = j.get("date")
+        if top and not _eq(top):
+            return False
         t = next((tab for tab in (j.get("tables") or []) if isinstance(tab, dict) and tab.get("data")), None)
-        if not (t and t.get("date")):
-            return True
-        try:
-            return _date_any(str(t["date"])) == iso
-        except ValueError:
-            return True
+        return _eq(t.get("date")) if t is not None else bool(top)
+
+    @staticmethod
+    def _tpex_date_matches(raw: bytes, iso: str) -> bool:
+        return MarketSource._day_date_matches(raw, "otc", iso)
 
     def stock_month(self, code: str, market: str, month_first: dt.date) -> list[dict]:
         done = (month_first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) <= self.today
@@ -700,17 +710,14 @@ class MarketSource:
                 "per": (f"{TPEX}/afterTrading/peQryDate?date={slash(d)}&response=json", parse_tpex_per),
             }[kind]
         def parse(raw_bytes: bytes) -> list[dict]:
-            # 上櫃回的表日期對不上就當沒資料（和 0 列走同一條「不得永久快取」的路）
-            if market == "otc" and not self._tpex_date_matches(raw_bytes, iso):
+            # 上市／上櫃回的表日期對不上或缺少日期欄就整批不收（走同一條「不得永久快取」的路）
+            if not self._day_date_matches(raw_bytes, market, iso):
                 return []
             return parser(raw_bytes, iso, url)
 
         if revised:
-            if (kind, market) != ("insti", "sii"):
-                raise ValueError("僅支援上市 T86 對帳")
+            # 對帳略過初版快取，日期與逐檔欄位檢查仍走同一個入口。
             raw, _ = self.http.fetch(url, store_cache=False)
-            if _json(raw).get("date") != ymd(d):
-                raise ValueError("T86 對帳日期不符")
             return parse(raw)
         raw, meta = self._get(url, d)
         rows = parse(raw)

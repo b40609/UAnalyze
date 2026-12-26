@@ -281,16 +281,15 @@ def compute_valuation(card: dict[str, Any] | None) -> dict[str, Any]:
     pe = card.get("pe_pos") or {}
     dcf = card.get("dcf") or {}
     rev = card.get("revenue") or {}
-    span = pe.get("span_label") or "可用歷史期間"
-    pe_pct = _f(pe.get("pct")) if pe.get("zone") and not pe.get("insufficient_history") else None
+    pe_pct = _f(pe.get("pct")) if pe.get("zone") else None
     implied = _f(dcf.get("implied"))
     past = _f(dcf.get("past_cagr"))
     yoy, cum = _f(rev.get("yoy")), _f(rev.get("cum_yoy"))
     conds = [
-        _cond("pe_lower_half", f"本益比位於{span}分位下半部（<= 50%）",
+        _cond("pe_lower_half", "本益比位於近 5 年歷史分位下半部（<= 50%）",
               None if pe_pct is None else pe_pct <= 50.0,
-              (f"本益比 {pe.get('pe')} 倍，{span}第 {pe_pct:.0f} 百分位（{pe.get('zone')}；P25 {pe.get('p25')}／中位 {pe.get('median')}／P75 {pe.get('p75')}）"
-               if pe_pct is not None else (f"{span}，不判斷高低" if pe.get("insufficient_history") else pe.get("note") or "無本益比歷史資料"))),
+              (f"本益比 {pe.get('pe')} 倍，近 5 年第 {pe_pct:.0f} 百分位（{pe.get('zone')}；P25 {pe.get('p25')}／中位 {pe.get('median')}／P75 {pe.get('p75')}）"
+               if pe_pct is not None else (pe.get("note") or "無本益比歷史資料"))),
         _cond("implied_le_past", "反推 DCF 隱含成長率 <= 近年實績年化成長",
               None if (implied is None or past is None) else implied <= past,
               (f"市價隱含未來 5 年成長 {implied}%／近年實績 {past if past is not None else '無資料'}%"
@@ -306,7 +305,7 @@ def compute_valuation(card: dict[str, Any] | None) -> dict[str, Any]:
     passed = sum(1 for c in known if c["ok"])
     parts = []
     if pe_pct is not None:
-        parts.append(f"本益比 {pe.get('pe')} 倍（{span} {pe_pct:.0f}% 分位，{pe.get('zone')}）")
+        parts.append(f"本益比 {pe.get('pe')} 倍（近 5 年 {pe_pct:.0f}% 分位，{pe.get('zone')}）")
     if implied is not None:
         parts.append(f"反推 DCF 隱含成長 {implied}%")
     if yoy is not None:
@@ -323,7 +322,7 @@ def compute_valuation(card: dict[str, Any] | None) -> dict[str, Any]:
     q.update({
         "ready": bool(known), "as_of": pe.get("to") or rev.get("month"), "passed": passed, "total": len(known),
         "status": status, "falsify": falsify, "conditions": conds,
-        "metrics": {"pe": _f(pe.get("pe")), "pe_pct": pe_pct, "pe_zone": pe.get("zone") if pe_pct is not None else None,
+        "metrics": {"pe": _f(pe.get("pe")), "pe_pct": pe_pct, "pe_zone": pe.get("zone"),
                     "pe_p25": _f(pe.get("p25")), "pe_median": _f(pe.get("median")), "pe_p75": _f(pe.get("p75")),
                     "pe_from": pe.get("from"), "pe_to": pe.get("to"), "pe_src": pe.get("src"),
                     "implied_g_pct": implied, "past_cagr_pct": past, "dcf_base": dcf.get("base_how"),
@@ -465,8 +464,6 @@ class _PublicStoreView:
     分享頁就能從「哪些代號有盤中高低價」反推持股（F-01 側通道）。
     """
 
-    public_only = True
-
     def __init__(self, store: Any):
         self._store = store
 
@@ -509,7 +506,7 @@ def build_stock_brief(store: Any, code: str, *, public_only: bool = False, name:
     except sqlite3.Error:
         tdcc = []
     try:
-        card = None if code.startswith("00") else _card(code, store, allow_ua=False)
+        card = _card(code, store, allow_ua=False)
     except (sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
         card = None
     nm = name or (card or {}).get("name") or code
