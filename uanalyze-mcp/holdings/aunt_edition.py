@@ -174,6 +174,20 @@ def _business_days_between(d_old: dt.date, d_new: dt.date) -> int:
     return days
 
 
+def _resolve_status_path(store: Store | _PublicOnlyStore, status_path: Path | None = None) -> Path:
+    if status_path is not None:
+        return status_path
+    env_p = os.environ.get("UANALYZE_AUNT_STATUS_PATH", "").strip()
+    if env_p:
+        return Path(env_p)
+    db_p = getattr(store, "path", None)
+    if db_p and str(db_p) != ":memory:":
+        sibling = Path(db_p).parent / "aunt_update_status.json"
+        if sibling.exists():
+            return sibling
+    return UPDATE_STATUS_PATH
+
+
 def _load_update_status(status_path: Path | None = None) -> dict[str, Any] | None:
     p = status_path or UPDATE_STATUS_PATH
     if not p.exists():
@@ -231,7 +245,7 @@ def check_db_freshness(
         except ValueError:
             pass
 
-    upd = _load_update_status(status_path)
+    upd = _load_update_status(_resolve_status_path(store, status_path))
     last_update_failed = bool(upd and upd.get("ok") is False)
     warnings: list[str] = []
     if is_empty:
@@ -460,17 +474,23 @@ def _compute_chip_summary(store: Store | _PublicOnlyStore, code: str) -> dict[st
     if tdcc_latest and tdcc_prev and tdcc_latest.get("big400_pct") is not None and tdcc_prev.get("big400_pct") is not None:
         big400_diff = round(float(tdcc_latest["big400_pct"]) - float(tdcc_prev["big400_pct"]), 2)
 
+    n_avail = len(rows)
+    n5 = min(5, n_avail)
+    n20 = min(20, n_avail)
     return {
         "has_data": True,
         "latest_date": rows[-1]["date"],
-        "days_available": len(rows),
+        "oldest_date": rows[0]["date"],
+        "days_available": n_avail,
+        "n5": n5,
+        "n20": n20,
         "foreign_1d": _sum_n("foreign_net", 1),
-        "foreign_5d": _sum_n("foreign_net", 5),
-        "foreign_20d": _sum_n("foreign_net", 20),
-        "trust_5d": _sum_n("trust", 5),
-        "trust_20d": _sum_n("trust", 20),
-        "dealer_5d": _sum_n("dealer", 5),
-        "dealer_20d": _sum_n("dealer", 20),
+        "foreign_5d": _sum_n("foreign_net", n5),
+        "foreign_20d": _sum_n("foreign_net", n20),
+        "trust_5d": _sum_n("trust", n5),
+        "trust_20d": _sum_n("trust", n20),
+        "dealer_5d": _sum_n("dealer", n5),
+        "dealer_20d": _sum_n("dealer", n20),
         "foreign_streak_dir": "買超" if streak_dir > 0 else ("賣超" if streak_dir < 0 else "持平"),
         "foreign_streak_days": streak_days,
         "tdcc_date": tdcc_latest["date"] if tdcc_latest else None,
@@ -614,6 +634,39 @@ def aunt_stock_check(store: Store | _PublicOnlyStore, query: str) -> str:
     if val_bits:
         L.append(f"- **目前估值數字**：{' ｜ '.join(val_bits)}")
 
+    # 明確呈現本益比歷史實際區間與天數／月數（防止不足 3～5 年被誤當成 5 年）
+    pe_pos = card.get("pe_pos") or {}
+    if pe_pos.get("zone"):
+        unit = "個月月底" if pe_pos.get("sampling") == "monthly" else "個交易日"
+        sp = pe_pos.get("span_label") or f"{pe_pos.get('from', '')}～{pe_pos.get('to', '')}"
+        if pe_pos.get("insufficient_history"):
+            L.append(
+                f"- **歷史本益比對照（資料不足 3 年，不評貴賤）**：僅涵蓋 `{pe_pos.get('from')}` ～ `{pe_pos.get('to')}` "
+                f"（共 `{pe_pos.get('days')}` {unit}，{sp}），不足以判斷長期貴或便宜。"
+            )
+        else:
+            L.append(
+                f"- **歷史本益比對照（{sp}，共 `{pe_pos.get('days')}` {unit}）**：現時 `{pe_pos.get('pe')}` 倍，"
+                f"落在第 `{pe_pos.get('pct')}` 百分位（`{pe_pos.get('zone')}`；中位數 `{pe_pos.get('median')}` 倍，10～90 分位 `{pe_pos.get('p10')}`～`{pe_pos.get('p90')}` 倍）。"
+            )
+    elif pe_pos.get("note"):
+        L.append(f"- **歷史本益比對照**：{pe_pos['note']}")
+
+    # 明確標示最近四季 EPS 實際涵蓋季別
+    try:
+        q4_rows = store.db.execute(
+            "SELECT date, eps_q FROM fin_market WHERE code=? AND eps_q IS NOT NULL ORDER BY date DESC LIMIT 4",
+            (code,),
+        ).fetchall()
+        if len(q4_rows) == 4:
+            q_from, q_to = q4_rows[-1]["date"], q4_rows[0]["date"]
+            q_sum = round(sum(float(r["eps_q"]) for r in q4_rows), 2)
+            L.append(f"- **最近四季實際每股盈餘（{q_from}～{q_to} 共 4 季合計）**：`{q_sum:.2f}` 元")
+        elif q4_rows:
+            L.append(f"- **財報每股盈餘（目前僅查到 {len(q4_rows)} 季，不足 4 季）**：最新 `{q4_rows[0]['date']}` 單季 `{float(q4_rows[0]['eps_q']):.2f}` 元")
+    except sqlite3.Error:
+        pass
+
     L += ["", "### 一句白話總結", pl.get("headline") or card.get("summary") or "目前公開資料尚不足以給出完整總結。"]
 
     L += ["", "### 五個面向健康燈號"]
@@ -624,13 +677,14 @@ def aunt_stock_check(store: Store | _PublicOnlyStore, query: str) -> str:
 
     L += ["", "### 外資與法人最近動向"]
     if chips.get("has_data"):
+        n5, n20 = chips.get("n5", 5), chips.get("n20", 20)
         L.append(
-            f"- **外資（至 `{chips['latest_date']}`）**：近 1 天 **{_fmt_lots(chips['foreign_1d'])}** ｜ "
-            f"近 5 天 **{_fmt_lots(chips['foreign_5d'])}** ｜ 近 20 天 **{_fmt_lots(chips['foreign_20d'])}**"
+            f"- **外資（至 `{chips['latest_date']}`，庫內近 {chips['days_available']} 交易日）**：近 1 天 **{_fmt_lots(chips['foreign_1d'])}** ｜ "
+            f"近 {n5} 天 **{_fmt_lots(chips['foreign_5d'])}** ｜ 近 {n20} 天 **{_fmt_lots(chips['foreign_20d'])}**"
         )
         if chips["foreign_streak_days"] >= 2:
             L.append(f"- **外資連續動作**：已連續 **{chips['foreign_streak_days']} 個交易日{chips['foreign_streak_dir']}**")
-        L.append(f"- **投信（近 20 天）**：{_fmt_lots(chips['trust_20d'])} ｜ **自營商（近 20 天）**：{_fmt_lots(chips['dealer_20d'])}")
+        L.append(f"- **投信（近 {n20} 天）**：{_fmt_lots(chips['trust_20d'])} ｜ **自營商（近 {n20} 天）**：{_fmt_lots(chips['dealer_20d'])}")
     else:
         L.append("- 本機查無近期三大法人進出資料。")
 
@@ -1093,7 +1147,8 @@ def export_public_slim_db(src_db: Path | str, dst_db: Path | str, *, months_dail
             "market_quotes": ("SELECT * FROM market_quotes WHERE date >= ?", (cut_daily,)),
             "insti": ("SELECT * FROM insti WHERE date >= ?", (cut_daily,)),
             "margin": ("SELECT * FROM margin WHERE date >= ?", (cut_daily,)),
-            "per": ("SELECT * FROM per WHERE date >= ?", (cut_daily,)),
+            # 完整保留全市場 5 年本益比／淨值比／殖利率歷史（約 24 萬列 ~18 MB），禁止截短成 15 個月以免扭曲 5 年分位
+            "per": ("SELECT * FROM per", ()),
             "fetch_log": ("SELECT * FROM fetch_log WHERE date >= ?", (cut_daily,)),
         }
         existing = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -1129,7 +1184,7 @@ def run_aunt_daily_update(
     log_path: Path | None = None,
 ) -> int:
     """阿姨版盤後純公開更新：只抓公開資料（不碰持股、不發佈、不推播），並記錄成敗狀態供下次提問顯示。"""
-    st_path = status_path or UPDATE_STATUS_PATH
+    st_path = status_path or (Path(dst_db).parent / "aunt_update_status.json")
     lg_path = log_path or (PRIVATE / "data" / "aunt_update.log")
     st_path.parent.mkdir(parents=True, exist_ok=True)
     started = dt.datetime.now().isoformat(timespec="seconds")
@@ -1189,7 +1244,7 @@ def rebuild_public_db_atomic(
     status_path: Path | None = None,
 ) -> dict[str, Any]:
     """正式庫更新後原子重建阿姨版純公開副本（寫入暫存檔後 os.replace 取代，不影響線上唯讀查詢）。"""
-    st_path = status_path or UPDATE_STATUS_PATH
+    st_path = status_path or (Path(dst_db).parent / "aunt_update_status.json")
     dst_p = Path(dst_db)
     dst_p.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.tmp")

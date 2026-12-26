@@ -156,12 +156,55 @@ class TestAuntEditionLogic(unittest.TestCase):
             finally:
                 raw.db.close()
 
+    def test_short_pe_history_never_claims_5y_or_cheap(self):
+        """只有 15 個月日頻 PE（>=120 筆但 < 36 個月）時，不可硬寫「過去 5 年」也不可判「偏便宜／偏貴」。"""
+        from holdings import card as cd
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "short_pe.db"
+            st = Store(db)
+            try:
+                st.upsert("names", [{"code": "2330", "market": "sii", "name": "台積電"}])
+                start = dt.date(2025, 9, 17)
+                per_rows = []
+                mq_rows = []
+                for i in range(160):
+                    d = (start + dt.timedelta(days=i * 2)).isoformat()
+                    pe_v = 21.5 if i == 159 else 25.0 + (i % 8)
+                    per_rows.append({"code": "2330", "date": d, "pe": pe_v, "pb": 7.5, "yield": 1.2, "src": "test"})
+                    mq_rows.append({"code": "2330", "date": d, "market": "sii", "open": 2100, "high": 2130, "low": 2090, "close": 2120, "volume": 20000, "src": "test"})
+                st.upsert("per", per_rows)
+                st.upsert("market_quotes", mq_rows)
+            finally:
+                st.db.close()
+
+            raw, pub = ae.open_public_store(db)
+            try:
+                pe = cd.pe_position(pub, "2330")
+                self.assertIsNotNone(pe)
+                self.assertTrue(pe["insufficient_history"])
+                self.assertIn("不足 3 年", pe["span_label"])
+                self.assertNotIn("近 5 年", pe["span_label"])
+                txt = ae.aunt_stock_check(pub, "台積電")
+                self.assertIn("不足 3 年", txt)
+                self.assertIn("歷史資料不足（不評貴賤）", txt)
+                self.assertNotIn("比過去 5 年多數時候便宜", txt)
+                self.assertNotIn("歷史偏低區", txt)
+            finally:
+                raw.db.close()
+
     def test_rebuild_public_db_atomic_strips_private_tables(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "src.db"
             dst = Path(td) / "aunt_public.db"
             st_f = Path(td) / "status.json"
             _seed_sample_db(src)
+            # 額外寫入一筆 2022 年的 per，確認精簡重建完整保留 5 年 per 不被截斷
+            st_src = Store(src)
+            try:
+                st_src.upsert("per", [{"code": "2330", "date": "2022-10-31", "pe": 13.27, "pb": 4.05, "yield": 2.82, "src": "test"}])
+            finally:
+                st_src.db.close()
             res = ae.rebuild_public_db_atomic(src, dst, status_path=st_f)
             self.assertTrue(res["ok"])
             self.assertTrue(dst.exists())
@@ -170,6 +213,9 @@ class TestAuntEditionLogic(unittest.TestCase):
                 self.assertEqual(con.execute("SELECT COUNT(*) FROM prices").fetchone()[0], 0)
                 self.assertEqual(con.execute("SELECT COUNT(*) FROM ua_consensus_history").fetchone()[0], 0)
                 self.assertGreater(con.execute("SELECT COUNT(*) FROM market_quotes").fetchone()[0], 0)
+                old_per = con.execute("SELECT pe FROM per WHERE code='2330' AND date='2022-10-31'").fetchone()
+                self.assertIsNotNone(old_per)
+                self.assertAlmostEqual(old_per[0], 13.27, places=2)
             finally:
                 con.close()
             st_obj = json.loads(st_f.read_text(encoding="utf-8"))

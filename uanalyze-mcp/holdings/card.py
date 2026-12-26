@@ -197,6 +197,19 @@ def _resolve_per_samples(rows: list, field: str) -> tuple[list[float], str, str,
     return None
 
 
+def _format_per_span(d_from: str, d_to: str) -> tuple[int, str, bool]:
+    """依起迄日期計算實際歷史月數、白話期間標籤，以及是否不足 36 個月（不足 3 年不得稱 5 年或下貴賤結論）。"""
+    d1 = dt.date.fromisoformat(d_from)
+    d2 = dt.date.fromisoformat(d_to)
+    span_months = max(1, (d2.year - d1.year) * 12 + (d2.month - d1.month))
+    if span_months >= 48:
+        return span_months, f"近 5 年（{d_from[:7]}～{d_to[:7]}）", False
+    if span_months >= 36:
+        yrs = round(span_months / 12.0, 1)
+        return span_months, f"近 {yrs} 年（{d_from[:7]}～{d_to[:7]}）", False
+    return span_months, f"{d_from[:7]}～{d_to[:7]}（僅約 {span_months} 個月，不足 3 年）", True
+
+
 def pe_position(store: Store, code: str, years: int = 5) -> dict | None:
     rows = store.db.execute("SELECT date, pe, src FROM per WHERE code=? AND date>=? ORDER BY date",
                             (code, (dt.date.today() - dt.timedelta(days=365 * years)).isoformat())).fetchall()
@@ -207,6 +220,7 @@ def pe_position(store: Store, code: str, years: int = 5) -> dict | None:
         pes_cnt = sum(1 for r in rows if r["pe"] and r["pe"] > 0)
         return {"note": f"本益比歷史不足（{pes_cnt} 筆）或目前虧損，沒有河流圖位置"}
     pes, d_from, d_to, sampling = resolved
+    span_months, span_label, insufficient_history = _format_per_span(d_from, d_to)
     cur = float(rows[-1]["pe"])
     pct = round(sum(1 for p in pes if p <= cur) / len(pes) * 100)
     qs = statistics.quantiles(pes, n=10)
@@ -220,7 +234,8 @@ def pe_position(store: Store, code: str, years: int = 5) -> dict | None:
     return {"pe": cur, "pct": pct, "zone": zone, "p10": round(qs[0], 1), "p25": round(q4[0], 1),
             "median": round(statistics.median(pes), 1), "p75": round(q4[2], 1), "p90": round(qs[-1], 1),
             "from": d_from, "to": d_to, "days": len(pes), "sampling": sampling,
-            "src": src_label}
+            "span_months": span_months, "span_label": span_label,
+            "insufficient_history": insufficient_history, "src": src_label}
 
 
 def pb_position(store: Store, code: str, years: int = 5) -> dict | None:
@@ -231,6 +246,7 @@ def pb_position(store: Store, code: str, years: int = 5) -> dict | None:
     if resolved is None:
         return None
     pbs, d_from, d_to, sampling = resolved
+    span_months, span_label, insufficient_history = _format_per_span(d_from, d_to)
     cur = float(rows[-1]["pb"])
     pct = round(sum(1 for p in pbs if p <= cur) / len(pbs) * 100)
     qs = statistics.quantiles(pbs, n=10)
@@ -244,7 +260,8 @@ def pb_position(store: Store, code: str, years: int = 5) -> dict | None:
     return {"pb": cur, "pct": pct, "zone": zone, "p10": round(qs[0], 2), "p25": round(q4[0], 2),
             "median": round(statistics.median(pbs), 2), "p75": round(q4[2], 2), "p90": round(qs[-1], 2),
             "from": d_from, "to": d_to, "days": len(pbs), "sampling": sampling,
-            "src": src_label}
+            "span_months": span_months, "span_label": span_label,
+            "insufficient_history": insufficient_history, "src": src_label}
 
 
 def industry_benchmark(store: Store, industry: str | None) -> dict | None:
@@ -355,7 +372,11 @@ def judge(cls: str, implied: float | None, cons: float | None, past: float | Non
         v = "低估" if peg <= 0.8 else "高估" if peg > 1.2 else "合理"
         out.append(f"PEG {peg}（<= 0.8 低估、約 1 合理、> 1.2 高估）→ {v}")
     if pe and pe.get("zone") and cls not in ("景氣循環", "轉機"):
-        out.append(f"本益比 {pe['pe']} 倍，在近 5 年第 {pe['pct']} 百分位（{pe['zone']}；中位數 {pe['median']} 倍）")
+        sp = pe.get("span_label") or f"{pe.get('from', '')}～{pe.get('to', '')}"
+        if pe.get("insufficient_history"):
+            out.append(f"本益比 {pe['pe']} 倍；現有歷史僅 {sp}，資料跨度不足 3 年，不做 5 年貴賤判定（期間中位數 {pe['median']} 倍）")
+        else:
+            out.append(f"本益比 {pe['pe']} 倍，在{sp}第 {pe['pct']} 百分位（{pe['zone']}；中位數 {pe['median']} 倍）")
     return out
 
 
@@ -613,17 +634,21 @@ def valuation_football_field(c: dict, store: Store, m: dict | None = None) -> di
     # 推算與交易所本益比一致的現時 EPS
     eps_cur = (close / p["pe"]) if (p.get("pe") and p["pe"] > 0) else (c.get("ttm_eps") if (c.get("ttm_eps") or 0) > 0 else None)
 
-    # 2. 近 5 年本益比區間換算價
+    # 2. 歷史本益比區間換算價（依實際跨度標示，不將不足 3～5 年硬寫為 5 年）
     if p.get("zone") and eps_cur and eps_cur > 0:
-        note = (f"景氣循環股反看（下緣常在獲利高峰）；近 5 年 PE 10～90 分位 {p['p10']}～{p['p90']} 倍"
-                if cls == "景氣循環" else f"近 5 年 PE 10～90 分位（{p['p10']}～{p['p90']} 倍，中位 {p['median']} 倍）× 現時 EPS {eps_cur:.2f}")
-        add_bar("pe5y", "近 5 年本益比區間", p["p10"] * eps_cur, p["median"] * eps_cur, p["p90"] * eps_cur, note, "hist")
+        sp = p.get("span_label") or f"{p.get('from', '')}～{p.get('to', '')}"
+        bar_lbl = "近 5 年本益比區間" if not p.get("insufficient_history") and (p.get("span_months") or 0) >= 48 else f"歷史本益比區間（{sp}）"
+        note = (f"景氣循環股反看（下緣常在獲利高峰）；{sp} PE 10～90 分位 {p['p10']}～{p['p90']} 倍"
+                if cls == "景氣循環" else f"{sp} PE 10～90 分位（{p['p10']}～{p['p90']} 倍，中位 {p['median']} 倍）× 現時 EPS {eps_cur:.2f}")
+        add_bar("pe5y", bar_lbl, p["p10"] * eps_cur, p["median"] * eps_cur, p["p90"] * eps_cur, note, "hist")
 
-    # 3. 近 5 年股價淨值比區間換算價
+    # 3. 歷史股價淨值比區間換算價
     if pb.get("zone") and pb.get("pb") and pb["pb"] > 0:
         bvps = close / pb["pb"]
-        add_bar("pb5y", "近 5 年淨值比區間", pb["p10"] * bvps, pb["median"] * bvps, pb["p90"] * bvps,
-                f"近 5 年 PB 10～90 分位（{pb['p10']}～{pb['p90']} 倍，中位 {pb['median']} 倍）× 淨值 {bvps:.1f} 元", "hist")
+        sp_pb = pb.get("span_label") or f"{pb.get('from', '')}～{pb.get('to', '')}"
+        pb_lbl = "近 5 年淨值比區間" if not pb.get("insufficient_history") and (pb.get("span_months") or 0) >= 48 else f"歷史淨值比區間（{sp_pb}）"
+        add_bar("pb5y", pb_lbl, pb["p10"] * bvps, pb["median"] * bvps, pb["p90"] * bvps,
+                f"{sp_pb} PB 10～90 分位（{pb['p10']}～{pb['p90']} 倍，中位 {pb['median']} 倍）× 淨值 {bvps:.1f} 元", "hist")
 
     # 4. 同產業本益比中位數對照
     if ind.get("pe_median") and eps_cur and eps_cur > 0:
@@ -800,12 +825,16 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
     if cls == "轉機":
         temp, temp_why = "難以用本益比估", "公司近兩年曾虧損，要看能不能穩定轉賺錢"
     elif cls == "景氣循環":
-        if p.get("zone") == "歷史下緣":
+        if p.get("insufficient_history"):
+            sp = p.get("span_label") or f"{p.get('from', '')}～{p.get('to', '')}"
+            temp, temp_why = "歷史資料不足（不評貴賤）", f"循環股本益比歷史僅 {sp}，不足 3 年，無法判斷高低循環位階"
+        elif p.get("zone") == "歷史下緣":
             temp, temp_why = "循環高檔警戒", "循環股本益比很低時，常代表景氣在高峰附近"
         elif p.get("zone") == "歷史上緣":
             temp, temp_why = "循環谷底區", "循環股本益比偏高時，常在獲利低谷附近，需搭配庫存與報價看"
         else:
-            temp, temp_why = "循環中間區", "本益比在近 5 年中間，配合存貨循環與報價觀察"
+            sp = p.get("span_label") or "歷史區間"
+            temp, temp_why = "循環中間區", f"本益比在{sp}中間，配合存貨循環與報價觀察"
     elif imp is not None and cons is not None:
         gap = cons - imp
         if gap >= 10:
@@ -815,10 +844,15 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
         else:
             temp, temp_why = "合理中間區", f"股價隱含成長 {imp}%，和分析師預期 {cons}% 接近"
     elif p.get("zone"):
-        mp = {"歷史下緣": ("歷史偏低區", f"本益比比過去 5 年多數時候便宜（第 {p['pct']} 百分位），但缺分析師預估"),
-              "歷史上緣": ("歷史偏貴區", f"本益比比過去 5 年多數時候貴（第 {p['pct']} 百分位），且缺分析師預估"),
-              "中間區間": ("歷史中間區", f"本益比落在過去 5 年中間（第 {p['pct']} 百分位），缺分析師預估")}
-        temp, temp_why = mp[p["zone"]]
+        sp = p.get("span_label") or f"{p.get('from', '')}～{p.get('to', '')}"
+        if p.get("insufficient_history"):
+            temp = "歷史資料不足（不評貴賤）"
+            temp_why = f"本益比歷史資料只有 {sp}，不足 3 年，無法據此判斷目前偏便宜或偏貴"
+        else:
+            mp = {"歷史下緣": ("歷史偏低區", f"本益比在{sp}相對偏低（第 {p['pct']} 百分位），但缺分析師預估"),
+                  "歷史上緣": ("歷史偏貴區", f"本益比在{sp}相對偏高（第 {p['pct']} 百分位），且缺分析師預估"),
+                  "中間區間": ("歷史中間區", f"本益比落在{sp}中間（第 {p['pct']} 百分位），缺分析師預估")}
+            temp, temp_why = mp[p["zone"]]
     else:
         temp, temp_why = "較難估算", "缺少近期分析師預估與足夠的歷史本益比"
 
@@ -1482,13 +1516,15 @@ def to_markdown(c: dict, mode: str = "standard") -> str:
         L.append(f"- 預估本益比 {f['fpe']} 倍（{f['how']} {f['eps']}）" + (f"，PEG {f['peg']}" if f.get("peg") else ""))
     p = c.get("pe_pos")
     if p and p.get("zone"):
-        L.append(f"- 本益比河流圖：{p['pe']} 倍，近 5 年第 {p['pct']} 百分位（10 百分位 {p['p10']}、中位數 {p['median']}、"
+        sp_pe = p.get("span_label") or f"{p.get('from', '')}～{p.get('to', '')}"
+        L.append(f"- 本益比河流圖：{p['pe']} 倍，{sp_pe}第 {p['pct']} 百分位（10 百分位 {p['p10']}、中位數 {p['median']}、"
                  f"90 百分位 {p['p90']}；{p['from']}～{p['to']}，{p['src']}）")
     elif p:
         L.append(f"- 本益比河流圖：{p['note']}")
     pb = c.get("pb_pos")
     if pb and pb.get("zone"):
-        L.append(f"- 股價淨值比位置：{pb['pb']} 倍，近 5 年第 {pb['pct']} 百分位（10 百分位 {pb['p10']}、中位數 {pb['median']}、90 百分位 {pb['p90']}）")
+        sp_pb = pb.get("span_label") or f"{pb.get('from', '')}～{pb.get('to', '')}"
+        L.append(f"- 股價淨值比位置：{pb['pb']} 倍，{sp_pb}第 {pb['pct']} 百分位（10 百分位 {pb['p10']}、中位數 {pb['median']}、90 百分位 {pb['p90']}）")
     u = c.get("ua")
     if u:
         L.append(f"- 法人共識：{u['src']}；最近法人預估日 {u.get('est_date') or '無'}")
