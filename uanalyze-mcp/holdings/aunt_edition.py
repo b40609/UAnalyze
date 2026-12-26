@@ -273,8 +273,10 @@ def check_db_freshness(
         warnings.append(f"上次自動更新沒有成功（UPDATE_FAILED，{when}），資料可能不是最新的。")
 
     pending_today_notice = None
-    if not is_empty and not stale and latest_price_date and today.weekday() < 5 and latest_price_date < today.isoformat():
-        pending_today_notice = f"今天（{today.isoformat()}）盤後資料還沒更新，以下是 {latest_price_date} 的資料。"
+    if not is_empty and not stale and latest_price_date and latest_price_date < today.isoformat():
+        from .trading_calendar import TradingCalendar
+        if TradingCalendar.from_store(store).is_trading_day_or_weekday(today):
+            pending_today_notice = f"今天（{today.isoformat()}）盤後資料還沒更新，以下是 {latest_price_date} 的資料。"
 
     return {
         "today": today.isoformat(),

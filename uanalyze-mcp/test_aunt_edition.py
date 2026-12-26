@@ -825,9 +825,11 @@ class TestAuntReconcileDateAndBlankIsolation(unittest.TestCase):
                 j_stale = {"stat": "ok", "date": "20261224", "tables": [{"date": "115/12/23", "fields": self._otc_fields(), "data": [base_row]}]}
                 with self.assertRaises(ValueError):
                     ar.reconcile_day(st.db, "2026-12-24", json.dumps(j_stale).encode(), otc=True)
-                # 3. 兩者皆對 -> 通過
+                # 3. 兩者皆對（民國斜線與西元斜線均與主程式 _date_any 一致）-> 通過
                 j_ok = {"stat": "ok", "date": "20261224", "tables": [{"date": "115/12/24", "fields": self._otc_fields(), "data": [base_row]}]}
                 self.assertGreaterEqual(ar.reconcile_day(st.db, "2026-12-24", json.dumps(j_ok).encode(), otc=True), 1)
+                j_ok_ce = {"stat": "ok", "date": "20261224", "tables": [{"date": "2026/12/24", "fields": self._otc_fields(), "data": [base_row]}]}
+                self.assertEqual(ar.reconcile_day(st.db, "2026-12-24", json.dumps(j_ok_ce).encode(), otc=True), 0)
             finally:
                 st.db.close()
 
@@ -838,7 +840,13 @@ class TestAuntReconcileDateAndBlankIsolation(unittest.TestCase):
             _seed_sample_db(db)
             st = Store(db)
             try:
-                st.upsert("names", [{"code": "9998", "market": "sii", "name": "測試空白"}])
+                st.upsert("names", [
+                    {"code": "9998", "market": "sii", "name": "測試空白"},
+                    {"code": "9995", "market": "sii", "name": "測試短列"},
+                ])
+                st.upsert("market_quotes", [
+                    {"code": "9998", "date": "2026-12-24", "market": "sii", "open": 50, "high": 50, "low": 50, "close": 50.0, "volume": 100, "src": "seed"},
+                ])
                 fields = [
                     "證券代號", "證券名稱",
                     "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數",
@@ -851,17 +859,20 @@ class TestAuntReconcileDateAndBlankIsolation(unittest.TestCase):
                     "data": [
                         ["2330", "台積電", "3,000,000", "0", "100,000", "50,000", "3,150,000"],
                         ["9998", "測試空白", "10,000", "0", "0", "0", ""],
+                        ["9995", "測試短列", "10,000", "0", "0", "0"],  # 缺最後一欄
                     ],
                 }
-                # 不可拋 ValueError 炸掉全市場
+                # 不可拋 ValueError 或 IndexError 炸掉全市場
                 ar.reconcile_day(st.db, "2026-12-24", json.dumps(j).encode(), otc=False)
                 st.db.commit()
-                # 正常股 2330 照常更新且有資料；空白股 9998 被標缺且未寫入 0
+                # 正常股 2330 照常更新；空白股 9998 與短列 9995 皆標缺且未寫入 0
                 self.assertEqual(st.db.execute("SELECT foreign_net FROM insti WHERE code='2330' AND date='2026-12-24'").fetchone()[0], 3000.0)
                 self.assertIsNone(st.db.execute("SELECT 1 FROM insti WHERE code='9998' AND date='2026-12-24'").fetchone())
+                self.assertIsNone(st.db.execute("SELECT 1 FROM insti WHERE code='9995' AND date='2026-12-24'").fetchone())
                 self.assertIsNotNone(st.db.execute("SELECT 1 FROM fetch_log WHERE kind='aunt_missing_9998' AND date='2026-12-24'").fetchone())
+                self.assertIsNotNone(st.db.execute("SELECT 1 FROM fetch_log WHERE kind='aunt_missing_9995' AND date='2026-12-24'").fetchone())
 
-                # 標記近 20 日均已核對（測試 2330 不受 9998 空白波及）
+                # 標記近 20 日均已核對（測試 2330 不受 9998/9995 波及）
                 for d_row in ar.market_days(st.db):
                     st.db.execute(
                         "INSERT OR REPLACE INTO fetch_log(kind,market,date,rows,fetched_at) VALUES('aunt_insti','sii',?,1,'2026-12-24T19:15:00')",
@@ -877,6 +888,22 @@ class TestAuntReconcileDateAndBlankIsolation(unittest.TestCase):
                 self.assertIn("買超", txt_2330)
                 self.assertNotIn("還答不準", txt_2330)
                 self.assertIn("還答不準", txt_9998)
+
+                # 同一資料庫補正後：9998 補回正常數值，缺值標記必須清除且可正常查詢
+                j_fixed = dict(j, data=[
+                    ["2330", "台積電", "3,000,000", "0", "100,000", "50,000", "3,150,000"],
+                    ["9998", "測試空白", "500,000", "0", "0", "0", "500,000"],
+                ])
+                ar.reconcile_day(st.db, "2026-12-24", json.dumps(j_fixed).encode(), otc=False)
+                st.db.commit()
+                self.assertIsNone(st.db.execute("SELECT 1 FROM fetch_log WHERE kind='aunt_missing_9998' AND date='2026-12-24'").fetchone())
+                _, pub2 = ae.open_public_store(db)
+                try:
+                    txt_9998_ok = ae.aunt_chips_check(pub2, "9998")
+                finally:
+                    pub2._store.db.close()
+                self.assertIn("買超", txt_9998_ok)
+                self.assertNotIn("還答不準", txt_9998_ok)
 
                 # 若全部列都空白則仍視為壞表並拋錯
                 j_all_bad = dict(j, data=[["9998", "測試空白", "10,000", "0", "0", "0", ""]])
@@ -903,6 +930,24 @@ class TestAuntReconcileDateAndBlankIsolation(unittest.TestCase):
                 self.assertNotIn("收盤 950 元（2026-12-28）", txt)
             finally:
                 raw_s.db.close()
+
+            # 平日已確認休市（例如 2026-12-25 行憲紀念日，日曆於 12-26 抓過且未列 12-25）不得誤報今天還沒更新
+            from holdings.trading_calendar import save_month
+            st_cal = Store(db)
+            try:
+                save_month(st_cal, dt.date(2026, 12, 1), ["2026-12-24"], "test://cal", "2026-12-26T09:00:00")
+            finally:
+                st_cal.db.close()
+            raw_h, pub_h = ae.open_public_store(db)
+            try:
+                with patch.object(ae.dt, "date", wraps=dt.date) as clock:
+                    clock.today.return_value = dt.date(2026, 12, 25)
+                    fresh_h = ae.check_db_freshness(pub_h, today=dt.date(2026, 12, 25))
+                    self.assertIsNone(fresh_h["pending_today_notice"])
+                    txt_h = ae.aunt_stock_check(pub_h, "2330")
+                self.assertNotIn("尚未更新提醒", txt_h)
+            finally:
+                raw_h.db.close()
 
 
 if __name__ == "__main__":

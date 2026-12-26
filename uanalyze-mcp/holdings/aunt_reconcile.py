@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from public_data import PublicDataError
-from .sources import PublicHttp, TWSE, TPEX, parse_twse_t86, parse_tpex_insti, _roc_any
+from .sources import PublicHttp, TWSE, TPEX, parse_twse_t86, parse_tpex_insti, _roc_any, _date_any
 
 FH = "https://openapi.twse.com.tw/v1/opendata/t187ap06_L_fh"
 DELIST = "https://www.twse.com.tw/company/suspendListingCsvAndHtml?lang=zh&type=csv"
@@ -40,15 +40,18 @@ def _mark(db, kind, market, day, count):
 
 def reconcile_day(db: sqlite3.Connection, day: str, raw: bytes, *, otc=False) -> int:
     doc = json.loads(raw)
-    if doc.get("date") != day.replace("-", "") or doc.get("stat", "").upper() != "OK":
+    try:
+        top_ok = bool(doc.get("date")) and _date_any(str(doc["date"])) == day
+    except ValueError:
+        top_ok = False
+    if not top_ok or doc.get("stat", "").upper() != "OK":
         raise ValueError("INSTI_DATE")
     url = _url(day, otc)
     market = "otc" if otc else "sii"
     table = doc["tables"][0] if otc else doc
     if otc:
-        tdate = table.get("date")
         try:
-            if not tdate or _roc_any(str(tdate)) != day:
+            if not table.get("date") or _date_any(str(table["date"])) != day:
                 raise ValueError("INSTI_DATE")
         except ValueError as exc:
             raise ValueError("INSTI_DATE") from exc
@@ -59,23 +62,26 @@ def reconcile_day(db: sqlite3.Connection, day: str, raw: bytes, *, otc=False) ->
         "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數", "投信買賣超股數",
         "自營商買賣超股數", "三大法人買賣超股數")]
     blank_codes: set[str] = set()
-    valid_count = 0
+    valid_rows = []
     for row in table["data"]:
-        code = str(row[0]).strip() if row else ""
+        code = str(row[0]).strip() if isinstance(row, (list, tuple)) and row else ""
         try:
             for index in indexes:
-                # 逐列驗證交易所確實提供股數；單檔空白只隔離該檔標缺，不填零亦不拖垮全市場。
+                # 逐列驗證交易所確實提供股數；單檔空白或短列只隔離該檔標缺，不填零亦不拖垮全市場。
                 int(str(row[index]).replace(",", ""))
         except (ValueError, TypeError, IndexError):
             if code:
                 blank_codes.add(code)
             continue
-        valid_count += 1
-    if not valid_count:
+        valid_rows.append(row)
+    if not valid_rows:
         raise ValueError("INSTI_INCOMPLETE")
+    if len(valid_rows) != len(table["data"]):
+        table["data"] = valid_rows
+        raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
     rows = [r for r in (parse_tpex_insti if otc else parse_twse_t86)(raw, day, url) if r["code"] not in blank_codes]
     current = {r["code"]: (r["foreign"], r["trust"], r["dealer"], r["total"]) for r in rows}
-    if not rows or len(current) != valid_count or len(rows) != len(current):
+    if not rows or len(current) != len(valid_rows) or len(rows) != len(current):
         raise ValueError("INSTI_INCOMPLETE")
     old = {r[0]: tuple(r[1:]) for r in db.execute(
         "SELECT code,foreign_net,trust,dealer,total FROM insti WHERE date=? AND "
@@ -87,6 +93,8 @@ def reconcile_day(db: sqlite3.Connection, day: str, raw: bytes, *, otc=False) ->
     changes = [(code, day, *values, url) for code, values in current.items() if old.get(code) != values]
     db.executemany("INSERT OR REPLACE INTO insti(code,date,foreign_net,trust,dealer,total,src) VALUES(?,?,?,?,?,?,?)",
                    changes)
+    db.executemany("DELETE FROM fetch_log WHERE kind=? AND market=? AND date=?",
+                   [("aunt_missing_" + code, market, day) for code in current])
     _mark(db, "aunt_insti", market, day, len(current))
     return len(changes)
 
