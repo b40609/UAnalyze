@@ -604,13 +604,16 @@ def parse_revenue(rows: list[dict], src: str) -> list[dict]:
 # ── 抓取 ─────────────────────────────────────────────────────────────
 
 @contextmanager
-def invalidate_bad_report(http, url):
+def invalidate_bad_report(http, url, *, data=None):
     """解析或驗證失敗只清掉這個請求，避免維護頁變成永久快取。"""
     try:
         yield
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, PublicDataError):
         if hasattr(http, "invalidate"):
-            http.invalidate(url)
+            if data is None:
+                http.invalidate(url)
+            else:
+                http.invalidate(url, data=data)
         raise
 
 

@@ -235,38 +235,60 @@ SUPPLEMENTS = {
     "otc_names": "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O",
     "otc_status": "https://www.tpex.org.tw/openapi/v1/tpex_cmode",
     "etf_pay": "https://www.twse.com.tw/zh/ETFortune/dividendList",
+    "otc_etf_pay": "https://info.tpex.org.tw/api/etfExDiv",
 }
 
 
-def _payment_rows(raw):
-    """只接受證交所表頭、欄序和日期能核對的現金配發公告。"""
+def _payment_cells(raw, otc):
+    if otc:
+        records = json.loads(raw)
+        if not isinstance(records, list):
+            raise ValueError("PAY_HEADER")
+        for row in records:
+            yield (row["stockNo"].strip(), row["stockName"].strip(), row["divDate"].strip(),
+                   row["inDate"].strip(), row["amount"].strip())
+        return
     page = raw.decode("utf-8")
     fields = re.findall(r"<th\b[^>]*>([^<]*)</th>", page)
     if len(fields) < 6 or not fields[5].strip().startswith("收益分配金額") or [x.strip() for x in fields[:5]] != [
             "證券代號", "證券簡稱", "除息交易日", "收益分配基準日", "收益分配發放日"]:
         raise ValueError("PAY_HEADER")
-    payments = {}
     for row in page.split("</tr>"):
         cells = [re.sub("<[^>]*>", "", cell).strip() for cell in
                  re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)[:6]]
-        if len(cells) < 6 or not re.fullmatch(r"00[A-Z0-9]{2,4}", cells[0]):
+        if len(cells) == 6:
+            code, name, ex, _, paid, cash = cells
+            yield code, name, ex, paid, cash
+
+
+def _payment_rows(raw, *, otc=False):
+    """兩市皆可能先公告日期再補金額。同一期僅採用一致的日期與已公布的金額。"""
+    payments = {}
+    for code, name, ex, paid, cash in _payment_cells(raw, otc):
+        if not re.fullmatch(r"00[A-Z0-9]{2,4}", code):
             continue
-        code, name, ex, _, paid, cash = cells[:6]
         if not all(re.fullmatch(r"\d{3}年\d{1,2}月\d{1,2}日", x) for x in (ex, paid)):
             continue
         ex, paid = (dt.date.fromisoformat(_roc_any(x)).isoformat() for x in (ex, paid))
-        if ex <= paid and re.fullmatch(r"\d+(?:\.\d+)?", cash) and 0 < float(cash) < 1e6:
-            key = (code, ex)
-            value = (name, paid, float(cash))
-            if payments.setdefault(key, value) != value:
+        if ex > paid or (cash and not (re.fullmatch(r"\d+(?:\.\d+)?", cash) and 0 < float(cash) < 1e6)):
+            continue
+        amount = float(cash) if cash else None
+        key = (code, ex)
+        if key in payments:
+            old_name, old_paid, old_amount = payments[key]
+            if (old_name, old_paid) != (name, paid) or (
+                    old_amount is not None and amount is not None and old_amount != amount):
                 raise ValueError("PAY_CONFLICT")
+            if amount is None:
+                continue
+        payments[key] = (name, paid, amount)
     for (code, ex), (name, paid, cash) in payments.items():
         yield code, ex, name, paid, json.dumps({"cash": cash})
 
 
 def _supplement_rows(kind, raw, day):
-    if kind == "etf_pay":
-        yield from _payment_rows(raw)
+    if kind in ("etf_pay", "otc_etf_pay"):
+        yield from _payment_rows(raw, otc=kind == "otc_etf_pay")
         return
     for row in json.loads(raw):
         listed = kind == "sii_names"
@@ -288,10 +310,17 @@ def _supplement_rows(kind, raw, day):
 def _supplements(db, http, day):
     """補充資料獨立驗證。官網缺頁不影響核心日報對帳，查詢端只採已寫入的事實。"""
     counts = {}
+    # 兩市按公告年度查詢，年底可能已列出隔年除息及發放日。各取一次全市場。
+    year = dt.date.today().year
     for kind, url in SUPPLEMENTS.items():
+        data = None
+        if kind == "etf_pay":
+            url += f"?stkNo=&startDate={year - 2}&endDate={year}"
+        elif kind == "otc_etf_pay":
+            data = dict(stkNo="", startDate=f"{year - 2}0101", endDate=f"{year}1231", lang="zh-tw")
         try:
-            raw = http.fetch(url, ttl=6 * 3600)[0]
-            with invalidate_bad_report(http, url):
+            raw = http.fetch(url, data=data, ttl=6 * 3600)[0]
+            with invalidate_bad_report(http, url, data=data):
                 rows = list(_supplement_rows(kind, raw, day))
                 if not rows and kind != "otc_status":
                     raise ValueError("EMPTY_SUPPLEMENT")
