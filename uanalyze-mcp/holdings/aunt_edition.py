@@ -276,7 +276,20 @@ def check_db_freshness(
             f"資料已過期：目前資料庫收盤日只到 {latest_price_date}（已落後 {lag_bdays} 個工作日），"
             "請等候伺服器更新，避免用舊價格做判斷。"
         )
-    if last_update_failed and upd and upd.get("error") == "PUBLISHING":
+    quote_notice = None
+    if last_update_failed and upd.get("error") == "QUOTE_DATE" and latest_quote and not (is_empty or stale):
+        from .trading_calendar import TradingCalendar
+        calendar = TradingCalendar.from_store(store)
+        gap = (today - dt.date.fromisoformat(latest_quote)).days
+        if gap > 0 and not any(calendar.is_trading_day_or_weekday(today - dt.timedelta(days=i))
+                               for i in range(gap)):
+            upd = dict(upd, market_closed=True)
+            last_update_failed = False
+        elif not calendar.is_trading_day_or_weekday(today):
+            quote_notice = f"上次重建未取得當日行情，沿用 {latest_quote} 的資料。"
+    if quote_notice:
+        warnings.append(quote_notice)
+    elif last_update_failed and upd and upd.get("error") == "PUBLISHING":
         warnings.append("新資料尚未確認發布完成，以下日期以目前讀取的資料庫為準。")
     elif last_update_failed and upd:
         when = upd.get("finished_at") or upd.get("started_at") or "最近一次"
@@ -311,6 +324,8 @@ def _freshness_banner(fresh: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     for w in fresh.get("warnings") or []:
         lines.append(f"> ⚠️ **資料提醒**：{w}")
+    if (fresh.get("last_update_status") or {}).get("market_closed"):
+        lines.append(f"> ℹ️ **休市提醒**：行情已是最近交易日（{fresh['latest_quote_date']}）的最新資料。")
     if fresh.get("pending_today_notice"):
         lines.append(f"> ℹ️ **尚未更新提醒**：{fresh['pending_today_notice']}")
     date_bits = []
@@ -1464,6 +1479,8 @@ def aunt_check_data_status(store: Store | _PublicOnlyStore) -> str:
     upd = fresh.get("last_update_status")
     if upd:
         st_txt = "成功" if upd.get("ok") else "失敗"
+        if upd.get("market_closed"):
+            st_txt = "休市，沿用最近交易日資料"
         if upd.get("error") == "PUBLISHING":
             st_txt = "尚未確認發布完成"
         result = upd.get("reconciliation") or {}

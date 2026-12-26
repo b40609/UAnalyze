@@ -972,6 +972,112 @@ class TestCompleteness(unittest.TestCase):
         self.pub = ae._PublicOnlyStore(self.s)
         self.day = "2026-12-24"
 
+    def test_bad_report_retries_without_expiry(self):
+        from collections import Counter
+        from urllib.parse import parse_qs, urlsplit
+        from holdings import aunt_reconcile as ar
+        from holdings.sources import MarketSource
+
+        now = dt.datetime(2026, 12, 24, 19, 15)
+        (self.root / "last_run.json").write_text(json.dumps(
+            dict(finished_at=now.isoformat(), build=0, invariants=0, freshness=0, exit=0)))
+        self.s.upsert("market_quotes", [dict(code="6101", date=self.day, market="otc", close=15)])
+        for market in ("sii", "otc"):
+            self.s.mark("per*", market, self.day, 1)
+        self.s.mark("per*", "sii", "2026-06-30", 1)
+        real_day = MarketSource.day
+
+        def market_day(source, kind, market, date, **kwargs):
+            if kind == "quotes":
+                return [dict(code=c, close=p) for c, p in self.s.db.execute(
+                    "SELECT code,close FROM market_quotes WHERE market=? AND date=?", (market, self.day))]
+            if date.isoformat() == self.day:
+                return [dict(code="2317" if market == "sii" else "6101", pe=15, pb=2, **{"yield": 3})]
+            return real_day(source, kind, market, date, **kwargs)
+
+        def request(url, *args, **kwargs):
+            q = parse_qs(urlsplit(url).query)
+            stamp = q.get("date", [""])[0].replace("/", "")
+            key = (urlsplit(url).path.split("/")[-1], stamp or q.get("startDate", [""])[0])
+            hits[key] += 1
+            if key == target and hits[key] == 1:
+                return bad
+            if key[0] == "BWIBBU_d":
+                doc = dict(stat="OK", date=stamp, total=1, fields=["代號", "本益比", "股價淨值比", "殖利率(%)"],
+                           data=[["2317", "15", "2", "3"]])
+            elif key[0] == "T86":
+                fields = ["代號", "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數",
+                          "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數"]
+                doc = dict(stat="OK", date=stamp, fields=fields, data=[["2317", "1000", "0", "0", "0", "1000"]])
+            elif key[0] == "dailyTrade":
+                helper = TestAuntReconcileDateAndBlankIsolation
+                doc = dict(stat="ok", date=stamp, tables=[dict(date=stamp, fields=helper._otc_fields(),
+                           data=[helper._otc_row("6101", "測試", "1000", "0", "0", "1000")])])
+            elif "startDate" in q:
+                start, end = [q[k][0].replace("/", "") for k in ("startDate", "endDate")]
+                doc = dict(stat="沒有符合條件", strDate=start, endDate=end, date=start + "~" + end)
+            elif url == ar.FH:
+                doc = [{"公司代號": "2880", "年度": "115", "季別": "3", "基本每股盈餘（元）": "2"}]
+            elif url == ar.DELIST:
+                return '民國115年11月18日,測試,1589'.encode("cp950")
+            else:
+                raise AssertionError(url)
+            return json.dumps(doc).encode()
+
+        cases = [(("BWIBBU_d", "20260630"), b"<html>maintenance</html>"),
+                 (("TWT49U", "20250101"), b'{"strDate":"20240101","endDate":"20241231"}'),
+                 (("dailyTrade", "20261210"), b'{"date":"20261210","stat":"ok","tables":[]}'),
+                 (("T86", "20261224"), b'{"date":"20261224","stat":"OK","fields":[]}'),
+                 (("BWIBBU_d", "20260630"), b'{"date":"20260630","total":2,"data":[[]]}'),
+                 (("BWIBBU_d", "20260630"), b'{"date":"20260629","stat":"OK","data":[[]]}')]
+        class ReportDate(dt.date):
+            @classmethod
+            def today(cls):
+                return cls.fromisoformat("2026-12-24")
+
+        with patch.object(dt, "date", ReportDate), patch.object(ae, "_taipei_now", return_value=now), \
+                patch.object(ae.gate, "check_markets"), patch.object(MarketSource, "day", market_day), \
+                patch.object(ar.PublicHttp, "_request", side_effect=request):
+            for i, (target, bad) in enumerate(cases):
+                with self.subTest(target=target, bad=bad):
+                    hits = Counter()
+                    folder = self.root / str(i)
+                    folder.mkdir()
+                    self.dst = folder / "public.db"
+                    _seed_sample_db(self.dst, latest_date="2026-12-23")
+                    with self.assertRaises(ValueError):
+                        ae.rebuild_public_db_atomic(self.src, self.dst)
+                    self.assertEqual(self.latest(), "2026-12-23")
+                    self.assertFalse(json.loads((folder / "aunt_update_status.json").read_text())["ok"])
+                    ae.rebuild_public_db_atomic(self.src, self.dst)
+                    self.assertEqual(self.latest(), self.day)
+                    self.assertEqual(hits[target], 2)
+                    self.assertEqual(hits["TWT49U", "20240101"], 1)
+                    self.assertEqual(hits["dailyTrade", "20261211"], 1)
+
+    def test_release_rejects_legacy_sources(self):
+        from holdings.sources import MarketSource
+        ahttp.check_runtime()
+        with patch.object(MarketSource, "day", lambda self, kind, market, d: []):
+            with self.assertRaisesRegex(RuntimeError, "sources.py"):
+                ahttp.check_runtime()
+
+    def test_confirmed_holiday_only(self):
+        from holdings.trading_calendar import save_month
+        path = self.root / "aunt_update_status.json"
+        path.write_text(json.dumps(dict(ok=False, error="QUOTE_DATE", last_trading_day=self.day)))
+        def banner(day):
+            return "\n".join(ae._freshness_banner(ae.check_db_freshness(
+                self.pub, today=dt.date(2026, 12, day), status_path=path)))
+        self.assertIn("未取得當日行情", banner(26))
+        self.assertNotIn("最新", banner(26))
+        save_month(self.s, dt.date(2026, 12, 1), [self.day], "test", "2026-12-26T09:00:00")
+        self.assertIn("最近交易日（2026-12-24）的最新資料", banner(26))
+        self.assertNotIn("上次自動更新沒有成功", banner(26))
+        self.assertIn("上次自動更新沒有成功", banner(28))
+        path.write_text(json.dumps(dict(ok=False, error="RECONCILE_FAILED")))
+        self.assertIn("上次自動更新沒有成功", banner(26))
+
     def test_split_post_refusal(self):
         # Windows 的 header 和 body 可能分次抵達，拒絕回應必須仍然可讀。
         import time

@@ -661,6 +661,18 @@ class BoundedAuntServer(http.server.ThreadingHTTPServer):
             self.slots.release()
 
 
+def check_runtime() -> None:
+    """換版後可獨立執行，不讀取權杖、開埠或開啟資料庫。"""
+    from inspect import signature
+    from .sources import MarketSource
+
+    try:
+        signature(MarketSource.day).bind(None, "per", "sii", None, revised=True, validate_report=None)
+    except TypeError as exc:
+        raise RuntimeError("sources.py 版本不相容，請確認六個檔案皆來自同一版 PR") from exc
+    from . import aunt_reconcile, card  # noqa: F401  同時確認延遲載入的模組可用
+
+
 def create_server(
     *,
     host: str = DEFAULT_HOST,
@@ -675,6 +687,7 @@ def create_server(
 ) -> http.server.ThreadingHTTPServer:
     if not expected_token or len(expected_token) < MIN_TOKEN_LEN:
         raise ValueError(f"必須設定環境變數 {TOKEN_ENV_VAR}（至少 {MIN_TOKEN_LEN} 字元高強度隨機權杖）")
+    check_runtime()
     limiter = SlidingWindowRateLimiter(max_requests=rate_limit_max, window_seconds=rate_limit_window_s)
     fail_limiter = SlidingWindowRateLimiter(max_requests=auth_fail_max, window_seconds=auth_fail_window_s)
     auditor = AuditLogger(audit_log_path)

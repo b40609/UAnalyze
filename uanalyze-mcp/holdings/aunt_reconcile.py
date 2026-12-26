@@ -12,7 +12,8 @@ from pathlib import Path
 
 from public_data import PublicDataError
 from .aunt_publish import checked_rows
-from .sources import PublicHttp, TWSE, TPEX, parse_twse_t86, parse_tpex_insti, _roc_any, _date_any
+from .sources import (PublicHttp, TWSE, TPEX, invalidate_bad_report, parse_twse_t86,
+                      parse_tpex_insti, _roc_any, _date_any)
 
 FH = "https://openapi.twse.com.tw/v1/opendata/t187ap06_L_fh"
 DELIST = "https://www.twse.com.tw/company/suspendListingCsvAndHtml?lang=zh&type=csv"
@@ -210,32 +211,25 @@ def _delisted(db, raw):
         raise ValueError("DELIST_EMPTY")
 
 
-class _MarketReports:
+def _check_totals(raw):
     """MarketSource 解析前，先比對交易所宣告的原始筆數。"""
-
-    def __init__(self, http):
-        self.http = http
-
-    def fetch(self, url, **kwargs):
-        raw, meta = self.http.fetch(url, **kwargs)
-        doc = json.loads(raw)
-        for table in doc.get("tables", [doc]):
-            if table.get("data") or table.get("totalCount"):
-                checked_rows(doc, table)
-        return raw, meta
+    doc = json.loads(raw)
+    for table in doc.get("tables", [doc]):
+        if table.get("data") or table.get("totalCount"):
+            checked_rows(doc, table)
 
 
 def verify_market_reports(db, http, days):
     from .sources import MarketSource
     from .update import _is_stock_or_etf_code
 
-    source = MarketSource(http=_MarketReports(http))
+    source = MarketSource(http=http)
     current = dt.date.fromisoformat(days[0])
     if len(days) != 20:
         raise ValueError("CALENDAR_INCOMPLETE")
     # 個人補抓會覆寫同日 per 列。只沿用全市場報表日期，各市場每月取最後一份官方整表。
     for market in ("sii", "otc"):
-        quotes = source.day("quotes", market, current, revised=True)
+        quotes = source.day("quotes", market, current, revised=True, validate_report=_check_totals)
         expected = {r["code"]: r["close"] for r in quotes
                     if _is_stock_or_etf_code(r["code"]) and r["close"] is not None}
         actual = dict(db.execute("SELECT code,close FROM market_quotes WHERE market=? AND date=?",
@@ -248,7 +242,8 @@ def verify_market_reports(db, http, days):
         if not dates or dates[-1] != days[0]:
             raise ValueError("PER_INCOMPLETE " + market)
         for day in dates:
-            rows = source.day("per", market, dt.date.fromisoformat(day), revised=day == days[0])
+            rows = source.day("per", market, dt.date.fromisoformat(day), revised=day == days[0],
+                              validate_report=_check_totals)
             if not rows:
                 raise ValueError("PER_EMPTY " + market + " " + day)
             db.executemany("INSERT OR REPLACE INTO per(code,date,pe,pb,yield,src) VALUES(?,?,?,?,?,?)",
@@ -268,10 +263,12 @@ def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None, *, veri
         if not re.fullmatch(r"[A-Z0-9]+", code):
             raise ValueError("EX_CODE")
         url = f"{TWSE}/exRight/TWT49UDetail?STK_NO={code}&T1={stamp}&response=json"
-        doc = json.loads(http.fetch(url, ttl=90 * 86400)[0])
-        if doc.get("stat", "").lower() != "ok":
-            raise ValueError("EX_DETAIL")
-        return doc
+        raw = http.fetch(url, ttl=90 * 86400)[0]
+        with invalidate_bad_report(http, url):
+            doc = json.loads(raw)
+            if doc.get("stat", "").lower() != "ok":
+                raise ValueError("EX_DETAIL")
+            return doc
 
     with db:
         if verify_market:
@@ -286,7 +283,8 @@ def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None, *, veri
                 ttl = 12 * 3600 if age <= 3 else 7 * 86400
                 try:
                     raw = http.fetch(url, ttl=ttl)[0]
-                    changes = reconcile_day(db, day, raw, otc=otc)
+                    with invalidate_bad_report(http, url):
+                        changes = reconcile_day(db, day, raw, otc=otc)
                 except sqlite3.Error:
                     raise
                 except Exception:
@@ -309,13 +307,14 @@ def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None, *, veri
                        if otc else f"{TWSE}/exRight/TWT49U?startDate={year}0101&endDate={end:%Y%m%d}&response=json")
                 try:
                     raw = http.fetch(url, ttl=None if year < today.year else 12 * 3600)[0]
-                    metadata = json.loads(raw)
-                    expected = f"{year}0101~{end:%Y%m%d}"
-                    period = metadata.get("date") if otc else f"{metadata.get('strDate')}~{metadata.get('endDate')}"
-                    if period != expected:
-                        raise ValueError("EX_DATE")
-                    cutoff = (today - dt.timedelta(days=730)).isoformat()
-                    result["cash_events"] += _cash_events(db, raw, url, otc=otc, detail=detail, cutoff=cutoff)
+                    with invalidate_bad_report(http, url):
+                        metadata = json.loads(raw)
+                        expected = f"{year}0101~{end:%Y%m%d}"
+                        period = metadata.get("date") if otc else f"{metadata.get('strDate')}~{metadata.get('endDate')}"
+                        if period != expected:
+                            raise ValueError("EX_DATE")
+                        cutoff = (today - dt.timedelta(days=730)).isoformat()
+                        result["cash_events"] += _cash_events(db, raw, url, otc=otc, detail=detail, cutoff=cutoff)
                 except sqlite3.Error:
                     raise
                 except Exception:
@@ -325,12 +324,13 @@ def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None, *, veri
         for name, url in (("fh", FH), ("delisted", DELIST)):
             try:
                 raw = http.fetch(url, ttl=12 * 3600)[0]
-                if name == "fh":
-                    result["fh"] = _financials(db, json.loads(raw))
-                    if not result["fh"]:
-                        raise ValueError("FH_EMPTY")
-                else:
-                    _delisted(db, raw)
+                with invalidate_bad_report(http, url):
+                    if name == "fh":
+                        result["fh"] = _financials(db, json.loads(raw))
+                        if not result["fh"]:
+                            raise ValueError("FH_EMPTY")
+                    else:
+                        _delisted(db, raw)
             except sqlite3.Error:
                 raise
             except Exception:
