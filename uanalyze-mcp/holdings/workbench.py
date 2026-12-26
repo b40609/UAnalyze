@@ -496,6 +496,12 @@ def build_research_payload(
         include_ua=not public_only,
         public_only=public_only,
     )
+    from .executive_brief import build_executive_brief
+    from .trading_calendar import TradingCalendar
+    calendar = TradingCalendar.from_store(store)
+    for code, pack in chart_packs.items():
+        pack["executive_brief"] = build_executive_brief(store, code, today=today, calendar=calendar)
+
     freshness = _build_freshness_summary(
         store,
         private_dir=private_dir,

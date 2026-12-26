@@ -81,7 +81,9 @@ def test_reporter_no_fabricated_defaults():
         out = rep.generate_scorecard("6187")
     assert "資料不足" in out, out[:200]
     # 無法人預估時，不給買賣評級，顯示「無法人預估，看體檢卡」
-    with mock.patch.object(ur, "get_realtime_quote", lambda code: quote):
+    # DCF 在另一個模組獨立查價，兩層都要隔離，才不會真的向報價站發請求。
+    with mock.patch.object(ur, "get_realtime_quote", lambda code: quote), \
+         mock.patch("uanalyze_client.get_realtime_quote", return_value=quote):
         card_no_cons = rep.generate_scorecard("6187")
         memo_no_cons = rep.generate_institutional_report("6187")
         card_custom = rep.generate_scorecard("6187", custom_growth_1_5=15.0)

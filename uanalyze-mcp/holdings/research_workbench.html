@@ -2453,6 +2453,45 @@ function _evKindLabel(k) {
   return m[k] || k;
 }
 
+function renderBriefTab() {
+  const prompt = state.localLive ? '輸入股票或 ETF 代號、完整名稱' : '輸入已收錄的股票代號、完整名稱';
+  return `<div class="panel">
+    <h2>白話簡報</h2>
+    <form id="briefForm" class="filters">
+      <div class="field"><label for="briefQuery">${prompt}</label>
+        <input type="search" id="briefQuery" required maxlength="40" placeholder="例如 2330、台積電、0050"
+          value="${esc(state.briefQuery || '')}"></div>
+      <button class="btn" type="submit">查詢</button>
+    </form>
+    ${state.localLive ? '' : '<p class="muted">這是離線快照，日期以各項標示為準。完整查詢請開啟本機工作檯。</p>'}
+    <div role="status" style="white-space:pre-line;line-height:1.9;overflow-wrap:anywhere">${esc(state.briefText || '')}</div>
+  </div>`;
+}
+
+async function showBrief(query) {
+  const q = /^[a-z0-9]+$/i.test(query.trim()) ? query.trim().toUpperCase() : query.trim();
+  const request = state.briefRequest = (state.briefRequest || 0) + 1;
+  state.briefQuery = q;
+  state.tab = 'brief';
+  if (!state.localLive) {
+    const hits = Object.entries(D.chart_packs || {}).filter(([code,p]) => p.executive_brief && (code === q || p.name === q));
+    state.briefText = hits.length === 1 ? hits[0][1].executive_brief.text : '離線快照查無唯一相符項目，請核對代號。';
+  } else {
+    state.briefText = '正在讀取本機公開資料…';
+    render();
+    try {
+      const reply = await fetch('/api/executive_brief/' + encodeURIComponent(q), {cache:'no-store'});
+      const data = await reply.json();
+      if (request !== state.briefRequest) return;
+      state.briefText = data.text || '查無資料，請核對代號。';
+    } catch {
+      if (request !== state.briefRequest) return;
+      state.briefText = '無法讀取本機公開資料，請稍後再試。';
+    }
+  }
+  render();
+}
+
 function renderChartsTab() {
   const packs = D.chart_packs || {};
   const codes = Object.keys(packs);
@@ -2477,6 +2516,9 @@ function renderChartsTab() {
         <div class="field" style="min-width:160px">
           <label for="chartCodeInput">或輸入代號切換</label>
           <input id="chartCodeInput" type="search" value="${esc(curCode)}" placeholder="如 3017、2330" onchange="selectChart(this.value.trim())">
+        </div>
+        <div class="field">
+          <button class="btn" data-act="brief" data-arg="${esc(curCode)}">查看白話簡報</button>
         </div>
         <div class="field">
           <label>河流圖模式</label>
@@ -3122,6 +3164,7 @@ function render() {
   const cpCnt = Object.keys(D.chart_packs || {}).length + ' 檔';
   const tabs = [
     ['screen', '全市場選股與遺珠', D.meta.universe_size],
+    ['brief', '白話簡報', state.localLive ? '單檔查詢' : cpCnt],
     ['charts', '個股互動 7 圖', cpCnt],
     ['pk_dcf', '供應鏈 PK × 估值滑桿', (D.chains || []).length + ' 鏈'],
     ['debate', '反討好思辨 × 論點時光機', ((D.ledger && D.ledger.total) || 0) + state.localLedger.length],
@@ -3134,6 +3177,7 @@ function render() {
   ).join('');
 
   const body = state.tab === 'screen' ? renderScreenTab()
+    : state.tab === 'brief' ? renderBriefTab()
     : state.tab === 'charts' ? renderChartsTab()
     : state.tab === 'pk_dcf' ? renderPkDcfTab()
     : state.tab === 'debate' ? renderDebateTab()
@@ -3805,12 +3849,18 @@ window.addEventListener('resize', () => {
 });
 
 // 統一事件委派（消除所有動態 onclick 字串插值 XSS 風險）
+document.getElementById('root').addEventListener('submit', ev => {
+  if (ev.target.id !== 'briefForm') return;
+  ev.preventDefault();
+  showBrief(document.getElementById('briefQuery').value);
+});
 document.getElementById('root').addEventListener('click', (ev) => {
   const el = ev.target && ev.target.closest ? ev.target.closest('[data-act]') : null;
   if (!el) return;
   const act = el.getAttribute('data-act');
   const arg = el.getAttribute('data-arg') || '';
-  if (act === 'tab') setTab(arg);
+  if (act === 'brief') showBrief(arg);
+  else if (act === 'tab') setTab(arg);
   else if (act === 'openCmd') openCmdPalette();
   else if (act === 'togglePrivacy') togglePrivacy();
   else if (act === 'strategy') setStrategy(arg);

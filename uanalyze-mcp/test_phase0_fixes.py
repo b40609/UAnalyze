@@ -51,6 +51,7 @@ class TestPhase0Fixes(unittest.TestCase):
                 "empty": json.dumps({"stat": "很抱歉，沒有符合條件的資料"}).encode("utf-8"),
                 "full": json.dumps({
                     "stat": "OK",
+                    "date": "20261125",
                     "tables": [{
                         "fields": ["代號", "名稱", "買進", "賣出", "現金償還", "前日餘額", "今日餘額",
                                    "買進", "賣出", "現券償還", "前日餘額", "今日餘額"],

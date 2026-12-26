@@ -240,6 +240,11 @@ def handle_request():
             from holdings.store import Store
             code = str(args.get("stock_code", "")).strip()
             mode = str(args.get("mode", "standard")).strip()
+            if mode == "brief":
+                from holdings.executive_brief import read_brief
+                brief = read_brief(code)
+                print(_safe_json_dumps(brief) if args.get("format") == "json" else brief["text"])
+                return
             if mode not in ("plain", "standard", "pro"):
                 mode = "standard"
             fmt = str(args.get("format", "markdown")).strip()

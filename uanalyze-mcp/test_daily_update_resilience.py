@@ -536,5 +536,187 @@ class TestBadResponsesDoNotStayInThePermanentCache(unittest.TestCase):
                 self.assertEqual(list(Path(td).iterdir()), [])
 
 
+class TestDailyDateAndBlankGuards(unittest.TestCase):
+    """日期入口總閘與法人空白不填零防呆（覆蓋上市/上櫃收盤與法人）。"""
+
+    @staticmethod
+    def _mk_twse_quotes(date_val: str | None, close: str = "2120.00") -> bytes:
+        doc = {
+            "stat": "OK",
+            "tables": [{
+                "title": "每日收盤行情",
+                "fields": ["證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額", "開盤價", "最高價", "最低價", "收盤價"],
+                "data": [["2330", "台積電", "10,000,000", "5000", "20000000000", close, close, close, close]],
+            }],
+        }
+        if date_val is not None:
+            doc["date"] = date_val
+        return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _mk_twse_t86(date_val: str | None, rows: list[list[str]]) -> bytes:
+        doc = {
+            "stat": "OK",
+            "fields": [
+                "證券代號", "證券名稱",
+                "外陸資買賣超股數(不含外資自營商)", "外資自營商買賣超股數",
+                "投信買賣超股數", "自營商買賣超股數", "三大法人買賣超股數",
+            ],
+            "data": rows,
+        }
+        if date_val is not None:
+            doc["date"] = date_val
+        return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _mk_tpex_quotes(top_date: str | None, table_date: str | None, close: str = "1610.00") -> bytes:
+        tab = {
+            "title": "上櫃股票行情",
+            "fields": ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "均價", "成交股數"],
+            "data": [["8299", "群聯", close, "0", close, close, close, close, "500,000"]],
+        }
+        if table_date is not None:
+            tab["date"] = table_date
+        doc = {"stat": "ok", "tables": [tab]}
+        if top_date is not None:
+            doc["date"] = top_date
+        return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _mk_tpex_insti(top_date: str | None, table_date: str | None, rows: list[list[str]]) -> bytes:
+        fields = ["代號", "名稱"] + ["買進", "賣出", "買賣超股數"] * 7 + ["三大法人買賣超股數合計"]
+        tab = {"title": "三大法人買賣明細資訊", "fields": fields, "data": rows}
+        if table_date is not None:
+            tab["date"] = table_date
+        doc = {"stat": "ok", "tables": [tab]}
+        if top_date is not None:
+            doc["date"] = top_date
+        return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _tpex_insti_row(code: str, name: str, f_net: str, t_net: str, d_net: str, tot_net: str) -> list[str]:
+        r = [code, name] + ["0"] * 22
+        r[10], r[13], r[22], r[23] = f_net, t_net, d_net, tot_net
+        return r
+
+    def _run_day(self, raw: bytes, kind: str, market: str, d: dt.date) -> list[dict]:
+        with tempfile.TemporaryDirectory() as td:
+            http = public_data.PublicHttp(cache_dir=Path(td), opener=lambda req, **_kw: _Resp(raw))
+            http.retry_delays = ()
+            with mock.patch.dict(public_data.HOST_MIN_INTERVAL, {"www.twse.com.tw": 0.0, "www.tpex.org.tw": 0.0}), \
+                    mock.patch.object(public_data, "DEFAULT_MIN_INTERVAL", 0.0):
+                return MarketSource(http=http, today=d).day(kind, market, d)
+
+    def test_previous_day_payload_rejected_for_all_four_sources(self):
+        d = dt.date(2026, 12, 24)
+        self.assertEqual(self._run_day(self._mk_twse_quotes("20261223"), "quotes", "sii", d), [])
+        self.assertEqual(
+            self._run_day(self._mk_twse_t86("20261223", [["2330", "台積電", "1,000", "0", "0", "0", "1,000"]]), "insti", "sii", d),
+            [],
+        )
+        self.assertEqual(self._run_day(self._mk_tpex_quotes("20261223", "115/12/23"), "quotes", "otc", d), [])
+        self.assertEqual(
+            self._run_day(
+                self._mk_tpex_insti("20261223", "115/12/23", [self._tpex_insti_row("8299", "群聯", "1,000", "0", "0", "1,000")]),
+                "insti", "otc", d,
+            ),
+            [],
+        )
+
+    def test_missing_date_field_rejected_for_sii_and_otc(self):
+        d = dt.date(2026, 12, 24)
+        self.assertEqual(self._run_day(self._mk_twse_quotes(None), "quotes", "sii", d), [])
+        self.assertEqual(
+            self._run_day(self._mk_twse_t86(None, [["2330", "台積電", "1,000", "0", "0", "0", "1,000"]]), "insti", "sii", d),
+            [],
+        )
+        # 上櫃缺 table["date"]（就算頂層有 date）或兩者皆缺，一律拒收
+        self.assertEqual(self._run_day(self._mk_tpex_quotes("20261223", None), "quotes", "otc", d), [])
+        self.assertEqual(self._run_day(self._mk_tpex_quotes("20261224", None), "quotes", "otc", d), [])
+        self.assertEqual(self._run_day(self._mk_tpex_quotes(None, None), "quotes", "otc", d), [])
+        self.assertEqual(
+            self._run_day(
+                self._mk_tpex_insti("20261224", None, [self._tpex_insti_row("8299", "群聯", "1,000", "0", "0", "1,000")]),
+                "insti", "otc", d,
+            ),
+            [],
+        )
+
+    def test_single_stock_blank_insti_skipped_not_zero_filled(self):
+        d = dt.date(2026, 12, 24)
+        sii_raw = self._mk_twse_t86("20261224", [
+            ["2330", "台積電", "3,000,000", "0", "100,000", "50,000", "3,150,000"],
+            ["9998", "測試空白", "10,000", "0", "0", "0", ""],
+            ["9997", "測試橫線", "--", "0", "0", "0", "0"],
+            ["9995", "測試短列", "10,000", "0", "0", "0"],  # 缺最後一欄
+        ])
+        sii_rows = self._run_day(sii_raw, "insti", "sii", d)
+        self.assertEqual([r["code"] for r in sii_rows], ["2330"])
+        self.assertAlmostEqual(sii_rows[0]["foreign"], 3000.0)
+
+        otc_raw = self._mk_tpex_insti("20261224", "115/12/24", [
+            self._tpex_insti_row("8299", "群聯", "200,000", "0", "0", "200,000"),
+            self._tpex_insti_row("9996", "上櫃空白", "10,000", "0", "0", "--"),
+            ["9994", "上櫃短列", "0"],
+        ])
+        otc_rows = self._run_day(otc_raw, "insti", "otc", d)
+        self.assertEqual([r["code"] for r in otc_rows], ["8299"])
+        self.assertAlmostEqual(otc_rows[0]["foreign"], 200.0)
+
+    def test_normal_trading_day_and_holiday_or_preopen_responses(self):
+        d = dt.date(2026, 12, 24)
+        self.assertEqual(len(self._run_day(self._mk_twse_quotes("20261224"), "quotes", "sii", d)), 1)
+        self.assertEqual(
+            len(self._run_day(self._mk_twse_t86("20261224", [["2330", "台積電", "3,000,000", "0", "0", "0", "3,000,000"]]), "insti", "sii", d)),
+            1,
+        )
+        self.assertEqual(len(self._run_day(self._mk_tpex_quotes("20261224", "115/12/24"), "quotes", "otc", d)), 1)
+        self.assertEqual(
+            len(self._run_day(self._mk_tpex_insti("20261224", "115/12/24", [self._tpex_insti_row("8299", "群聯", "100,000", "0", "0", "100,000")]), "insti", "otc", d)),
+            1,
+        )
+        # 休市與尚未開盤回應皆安全回空清單
+        for holiday_raw, mkt, kind in [
+            (json.dumps({"stat": "很抱歉，沒有符合條件的資料!", "type": "ALLBUT0999"}, ensure_ascii=False).encode(), "sii", "quotes"),
+            (json.dumps({"stat": "查詢日期大於今日，請重新查詢!"}, ensure_ascii=False).encode(), "sii", "quotes"),
+            (json.dumps({"stat": "很抱歉，沒有符合條件的資料!", "total": 0}, ensure_ascii=False).encode(), "sii", "insti"),
+            (json.dumps({"stat": "查詢日期大於可查詢最大日期，請重新查詢!", "total": 0}, ensure_ascii=False).encode(), "sii", "insti"),
+            (json.dumps({"stat": "ok", "date": "20261225", "tables": [{"date": "115/12/25", "fields": [], "data": []}]}, ensure_ascii=False).encode(), "otc", "quotes"),
+            (json.dumps({"stat": "ok", "date": "20261228", "tables": [{"date": "115/12/28", "fields": [], "data": []}]}, ensure_ascii=False).encode(), "otc", "insti"),
+        ]:
+            self.assertEqual(self._run_day(holiday_raw, kind, mkt, dt.date(2026, 12, 28)), [])
+
+    def test_refresh_names_keeps_prior_day_when_today_returns_stale_date(self):
+        """12/28 還沒更新時來源回 12/24：refresh_names 不得寫成 12/28，應回退保留 12/24。"""
+        responses = {
+            "MI_INDEX?date=20261228": self._mk_twse_quotes("20261224", "2120.00"),
+            "dailyQuotes?date=2026/12/28": self._mk_tpex_quotes("20261228", "115/12/28", "1615.00"),
+            "MI_INDEX?date=20261225": json.dumps({"stat": "很抱歉，沒有符合條件的資料!"}).encode(),
+            "dailyQuotes?date=2026/12/25": json.dumps({"stat": "ok", "date": "20261225", "tables": [{"date": "115/12/25", "data": []}]}).encode(),
+            "MI_INDEX?date=20261224": self._mk_twse_quotes("20261224", "2120.00"),
+            "dailyQuotes?date=2026/12/24": self._mk_tpex_quotes("20261224", "115/12/24", "1610.00"),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            def fake_open(req, **_kw):
+                for pat, body in responses.items():
+                    if pat in req.full_url:
+                        return _Resp(body)
+                raise AssertionError(f"unexpected url: {req.full_url}")
+
+            http = public_data.PublicHttp(cache_dir=Path(td), opener=fake_open)
+            http.retry_delays = ()
+            st = Store(Path(td) / "t.db")
+            try:
+                with mock.patch.dict(public_data.HOST_MIN_INTERVAL, {"www.twse.com.tw": 0.0, "www.tpex.org.tw": 0.0}), \
+                        mock.patch.object(public_data, "DEFAULT_MIN_INTERVAL", 0.0):
+                    src = MarketSource(http=http, today=dt.date(2026, 12, 28))
+                    last = update_mod.refresh_names(src, st, dt.date(2026, 12, 28), log=lambda _m: None)
+                self.assertEqual(last, dt.date(2026, 12, 24))
+                dates = [r[0] for r in st.db.execute("SELECT DISTINCT date FROM market_quotes ORDER BY date")]
+                self.assertEqual(dates, ["2026-12-24"])
+            finally:
+                st.db.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

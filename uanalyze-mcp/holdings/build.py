@@ -294,6 +294,9 @@ def main(argv=None) -> int:
         per_errors = (updated or {}).get("per_history_errors") or []
         if per_errors:  # 河流圖歷史缺幾個月不擋總表，但要讓排程知道來源格式可能變了
             soft.append(f"本益比歷史有 {len(per_errors)} 個月份解析失敗（第一筆：{per_errors[0]}）")
+        t86_errors = (updated or {}).get("t86_errors") or []
+        if t86_errors:  # 單日 T86 修訂失敗保留舊資料不擋總表，但狀態必須可見不可默默吞掉
+            soft.append(f"上市法人修訂有 {len(t86_errors)} 個交易日失敗、已保留舊資料（第一筆：{t86_errors[0]}）")
         if has_holdings_csv():
             if a.with_ua:
                 try:

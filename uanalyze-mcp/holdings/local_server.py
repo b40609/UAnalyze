@@ -120,6 +120,13 @@ def dispatch_api_request(
             st.db.close()
         return 200, {"ok": True, "mode": "local_live", "version": "6.0.0", "coverage": cov}
 
+    if method == "GET" and route.startswith("/api/executive_brief/"):
+        from .executive_brief import read_brief
+        query = urllib.parse.unquote(route.split("/api/executive_brief/", 1)[1])
+        brief = read_brief(query, db_path)
+        status = {"invalid": 400, "unknown": 404, "ambiguous": 409, "unavailable": 503}.get(brief["status"], 200)
+        return status, {"ok": status == 200, **brief}
+
     if method == "GET" and route.startswith("/api/stock/"):
         code = route.split("/api/stock/", 1)[1].strip()
         if not _SAFE_CODE_RE.fullmatch(code):
