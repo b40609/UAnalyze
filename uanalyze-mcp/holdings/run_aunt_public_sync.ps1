@@ -1,5 +1,5 @@
 ﻿# 供 Kai 端每日正式庫更新完成後，原子重建阿姨版純公開唯讀副本（private\data\aunt_public.db）。
-# 注意：本腳本尚未掛入 Windows 工作排程器；待 Kai 確認啟用遠端連線後，再手動掛在 run_daily.ps1 之後或獨立排程（平日 19:00）。
+# 19:15 啟動後最多等候 45 分鐘，未確認當日正式更新完成則保留舊庫並回傳非零。
 # 本腳本唯讀來源 market.db，嚴格排除優分析私有共識、個人持股日 K 與分點資料，不碰 .env 或任何對外發佈設定。
 
 $ErrorActionPreference = 'Continue'

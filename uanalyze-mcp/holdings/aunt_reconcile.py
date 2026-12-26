@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from public_data import PublicDataError
+from .aunt_publish import checked_rows
 from .sources import PublicHttp, TWSE, TPEX, parse_twse_t86, parse_tpex_insti, _roc_any, _date_any
 
 FH = "https://openapi.twse.com.tw/v1/opendata/t187ap06_L_fh"
@@ -63,7 +64,7 @@ def reconcile_day(db: sqlite3.Connection, day: str, raw: bytes, *, otc=False) ->
         "自營商買賣超股數", "三大法人買賣超股數")]
     blank_codes: set[str] = set()
     valid_rows = []
-    for row in table["data"]:
+    for row in checked_rows(doc, table):
         code = str(row[0]).strip() if isinstance(row, (list, tuple)) and row else ""
         try:
             for index in indexes:
@@ -73,6 +74,8 @@ def reconcile_day(db: sqlite3.Connection, day: str, raw: bytes, *, otc=False) ->
             if code:
                 blank_codes.add(code)
             continue
+        if not code:
+            raise ValueError("INSTI_CODE")
         valid_rows.append(row)
     if not valid_rows:
         raise ValueError("INSTI_INCOMPLETE")
@@ -117,13 +120,16 @@ def _carry_forward(db, previous):
                                ("otc", r[1]) in valid and r[6].startswith(TPEX + "/insti/dailyTrade?"))))
             db.executemany("INSERT OR REPLACE INTO fetch_log VALUES('aunt_insti',?,?,?,?)", verified)
         db.executemany("INSERT INTO fin_market(code,date,market,sector_type,eps_ytd,src) "
-                       "VALUES(?,?,?,?,?,?) ON CONFLICT(code,date) DO UPDATE SET eps_ytd=excluded.eps_ytd",
+                       "VALUES(?,?,?,?,?,?) ON CONFLICT(code,date) DO NOTHING",
                        old.execute("SELECT code,date,market,sector_type,eps_ytd,src FROM fin_market "
                                    "WHERE src=? AND date>=?", (FH, str(dt.date.today().year - 4) + "Q1")))
 
 
 def _number(value):
-    n = float(str(value).replace(",", "").split()[0])
+    parts = str(value).replace(",", "").split()
+    if not parts:
+        raise ValueError("EVENT_VALUE")
+    n = float(parts[0])
     if not math.isfinite(n) or not 0 <= n < 1e6:
         raise ValueError("EVENT_VALUE")
     return n
@@ -137,7 +143,7 @@ def _cash_events(db, raw, url, *, otc=False, detail=None, cutoff=""):
     if doc.get("stat", "").upper() != "OK" or not table.get("data"):
         raise ValueError("EX_EMPTY")
     values = []
-    for row in table["data"]:
+    for row in checked_rows(doc, table):
         item = dict(zip(table["fields"], row, strict=True))
         kind = item["權/息"].removeprefix("除")
         if kind not in ("息", "權息"):
@@ -148,13 +154,14 @@ def _cash_events(db, raw, url, *, otc=False, detail=None, cutoff=""):
             continue
         name = item["名稱" if otc else "股票名稱"].strip()
         stock = 0
-        if otc:
-            cash = _number(item["現金股利"])
-            stock = _number(item["每仟股無償配股"]) if kind == "權息" else 0
-        elif kind == "息":
-            cash = _number(item["權值+息值"])
+        if otc or kind == "息":
+            try:
+                cash = _number(item["現金股利" if otc else "權值+息值"])
+                if kind == "權息":
+                    stock = _number(item["每仟股無償配股"])
+            except ValueError:
+                cash = stock = None
         else:
-            # 總表的權值不是股票股利，也不能以參考價差反推現金。
             try:
                 info = detail(code, day.replace("-", ""))
                 fields = dict(zip(info["fields"], info["data"][0], strict=True))
@@ -178,23 +185,77 @@ def _financials(db, records):
     for r in records:
         code = r["公司代號"].strip()
         period = f"{int(r['年度']) + 1911}Q{int(r['季別'])}"
-        eps = float(r["基本每股盈餘（元）"])
-        if not math.isfinite(eps) or period[-1] not in "1234":
-            continue
+        if int(r["季別"]) not in range(1, 5):
+            raise ValueError("FH_PERIOD")
+        try:
+            eps = float(r["基本每股盈餘（元）"])
+            if not math.isfinite(eps):
+                eps = None
+        except (TypeError, ValueError):
+            eps = None
         db.execute("INSERT INTO fin_market(code,date,market,sector_type,eps_ytd,src) VALUES(?,?,'sii','fh',?,?) "
                    "ON CONFLICT(code,date) DO UPDATE SET eps_ytd=excluded.eps_ytd", (code, period, eps, FH))
-        count += 1
+        count += int(eps is not None)
     return count
 
 
 def _delisted(db, raw):
+    count = 0
     for r in csv.reader(raw.decode("cp950").splitlines()):
         if len(r) == 3 and r[0].startswith("民國") and r[2].isdigit():
             db.execute("INSERT OR REPLACE INTO corporate_events(code,event_date,event_type,name,title,src) "
                        "VALUES(?,?,'delisted',?,'終止上市',?)", (r[2], _roc_any(r[0]), r[1], DELIST))
+            count += 1
+    if not count:
+        raise ValueError("DELIST_EMPTY")
 
 
-def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None) -> dict:
+class _MarketReports:
+    """MarketSource 解析前，先比對交易所宣告的原始筆數。"""
+
+    def __init__(self, http):
+        self.http = http
+
+    def fetch(self, url, **kwargs):
+        raw, meta = self.http.fetch(url, **kwargs)
+        doc = json.loads(raw)
+        for table in doc.get("tables", [doc]):
+            if table.get("data") or table.get("totalCount"):
+                checked_rows(doc, table)
+        return raw, meta
+
+
+def verify_market_reports(db, http, days):
+    from .sources import MarketSource
+    from .update import _is_stock_or_etf_code
+
+    source = MarketSource(http=_MarketReports(http))
+    current = dt.date.fromisoformat(days[0])
+    if len(days) != 20:
+        raise ValueError("CALENDAR_INCOMPLETE")
+    # 個人補抓會覆寫同日 per 列。只沿用全市場報表日期，各市場每月取最後一份官方整表。
+    for market in ("sii", "otc"):
+        quotes = source.day("quotes", market, current, revised=True)
+        expected = {r["code"]: r["close"] for r in quotes
+                    if _is_stock_or_etf_code(r["code"]) and r["close"] is not None}
+        actual = dict(db.execute("SELECT code,close FROM market_quotes WHERE market=? AND date=?",
+                                 (market, days[0])))
+        if not expected or expected != actual:
+            raise ValueError("QUOTE_MISMATCH " + market)
+        dates = [row[0] for row in db.execute(
+            "SELECT MAX(date) FROM fetch_log WHERE market=? AND kind='per*' AND rows>0 AND date BETWEEN ? AND ? "
+            "GROUP BY substr(date,1,7) ORDER BY 1", (market, (current-dt.timedelta(days=1825)).isoformat(), days[0]))]
+        if not dates or dates[-1] != days[0]:
+            raise ValueError("PER_INCOMPLETE " + market)
+        for day in dates:
+            rows = source.day("per", market, dt.date.fromisoformat(day), revised=day == days[0])
+            if not rows:
+                raise ValueError("PER_EMPTY " + market + " " + day)
+            db.executemany("INSERT OR REPLACE INTO per(code,date,pe,pb,yield,src) VALUES(?,?,?,?,?,?)",
+                           ((r["code"], day, r["pe"], r["pb"], r["yield"], "market_monthly") for r in rows))
+
+
+def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None, *, verify_market=False) -> dict:
     http = PublicHttp(cache_dir=cache)
     today = dt.date.today()
     days = market_days(db)
@@ -213,6 +274,8 @@ def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None) -> dict
         return doc
 
     with db:
+        if verify_market:
+            verify_market_reports(db, http, days)
         _carry_forward(db, previous)
         for market, key in (("sii", "t86_changes"), ("otc", "otc_changes")):
             otc = market == "otc"
@@ -264,6 +327,8 @@ def reconcile_public(db: sqlite3.Connection, cache: Path, previous=None) -> dict
                 raw = http.fetch(url, ttl=12 * 3600)[0]
                 if name == "fh":
                     result["fh"] = _financials(db, json.loads(raw))
+                    if not result["fh"]:
+                        raise ValueError("FH_EMPTY")
                 else:
                     _delisted(db, raw)
             except sqlite3.Error:

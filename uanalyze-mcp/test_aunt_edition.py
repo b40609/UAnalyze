@@ -158,10 +158,18 @@ class TestAuntCorrections(unittest.TestCase):
 
     def test_rebuild_waits_for_reader(self):
         dest = self.db.with_name("copy.db")
-        ae.rebuild_public_db_atomic(self.db, dest)
-        with patch.object(ae.os, "replace", side_effect=[PermissionError(), PermissionError(), None]) as swap:
-            ae.rebuild_public_db_atomic(self.db, dest)
-            self.assertEqual(swap.call_count, 3)
+        ae.rebuild_public_db_atomic(self.db, dest, reconcile=False)
+        original = ae.os.replace
+        attempts = []
+        def retry(src, dst):
+            if dst == dest.resolve():
+                attempts.append(src)
+                if len(attempts) < 3:
+                    raise PermissionError
+            return original(src, dst)
+        with patch.object(ae.os, "replace", side_effect=retry):
+            ae.rebuild_public_db_atomic(self.db, dest, reconcile=False)
+        self.assertEqual(len(attempts), 3)
 
     def test_otc_and_mixed(self):
         from holdings import aunt_reconcile as ar
@@ -558,10 +566,10 @@ class TestAuntEditionLogic(unittest.TestCase):
             # 額外寫入一筆 2022 年的 per，確認精簡重建完整保留 5 年 per 不被截斷
             st_src = Store(src)
             try:
-                st_src.upsert("per", [{"code": "2330", "date": "2022-10-31", "pe": 13.27, "pb": 4.05, "yield": 2.82, "src": "test"}])
+                st_src.upsert("per", [{"code": "2330", "date": "2022-10-31", "pe": 13.27, "pb": 4.05, "yield": 2.82, "src": "https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d?date=20221031"}])
             finally:
                 st_src.db.close()
-            res = ae.rebuild_public_db_atomic(src, dst, status_path=st_f)
+            res = ae.rebuild_public_db_atomic(src, dst, status_path=st_f, reconcile=False)
             self.assertTrue(res["ok"])
             self.assertTrue(dst.exists())
             con = sqlite3.connect(str(dst))
@@ -948,6 +956,222 @@ class TestAuntReconcileDateAndBlankIsolation(unittest.TestCase):
                 self.assertNotIn("尚未更新提醒", txt_h)
             finally:
                 raw_h.db.close()
+
+
+class TestCompleteness(unittest.TestCase):
+    """共用規則：整份資料不完整就保留舊庫，單檔或單一期間缺值只停用相依數字。"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.src, self.dst = self.root / "src.db", self.root / "public.db"
+        _seed_sample_db(self.src)
+        self.s = Store(self.src)
+        self.addCleanup(self.s.db.close)
+        self.pub = ae._PublicOnlyStore(self.s)
+        self.day = "2026-12-24"
+
+    def test_split_post_refusal(self):
+        # Windows 的 header 和 body 可能分次抵達，拒絕回應必須仍然可讀。
+        import time
+        server = ahttp.create_server(port=0, expected_token=secrets.token_hex(20), audit_log_path=None)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        from contextlib import closing
+        with closing(http.client.HTTPConnection(*server.server_address, timeout=2)) as conn:
+            conn.putrequest("POST", "/mcp")
+            conn.putheader("Content-Length", "2")
+            conn.endheaders()
+            time.sleep(0.003)
+            conn.send(b"{}")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 401)
+            self.assertTrue(response.will_close)
+            response.read()
+
+    def test_incomplete_eps_not_inferred_from_pe(self):
+        self.s.upsert("per", [dict(code="2317", date=self.day, pe=25, src="market_monthly")])
+        out = ae.aunt_stock_check(self.pub, "2317")
+        self.assertNotIn("近四季 EPS 9", out)
+        self.assertNotIn("最近四季有賺錢", out)
+        self.assertIn("資料不足", out)
+
+    def test_final_status_failure_rolls_back(self):
+        from holdings import aunt_publish as ap
+        _seed_sample_db(self.dst, latest_date="2026-12-23")
+        original = ap.replace_file
+        def fail_success(src, dst):
+            if dst.name == "aunt_update_status.json" and json.loads(src.read_text(encoding="utf8"))["ok"]:
+                raise OSError("status")
+            return original(src, dst)
+        with patch.object(ap, "replace_file", side_effect=fail_success), self.assertRaises(OSError):
+            ae.rebuild_public_db_atomic(self.src, self.dst, reconcile=False)
+        self.assertEqual(self.latest(), "2026-12-23")
+        report = json.loads((self.root / "aunt_update_status.json").read_text(encoding="utf8"))
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["last_trading_day"], self.latest())
+
+    def test_single_missing_does_not_poison_market(self):
+        from holdings import aunt_reconcile as ar
+        records = [{"公司代號": code, "年度": "115", "季別": "3", "基本每股盈餘（元）": eps}
+                   for code, eps in [("2880", ""), ("2881", "2")]]
+        self.assertEqual(ar._financials(self.s.db, records), 1)
+        self.assertIsNone(self.s.series("fin_market", "2880")[0]["eps_ytd"])
+        events = dict(stat="ok", tables=[dict(totalCount=2, fields=[
+            "除權息日期", "代號", "名稱", "現金股利", "每仟股無償配股", "權/息"],
+            data=[["115/12/16", "2317", "測試", "", "0", "除息"],
+                  ["115/12/16", "2412", "測試", "2", "0", "除息"]])])
+        ar._cash_events(self.s.db, json.dumps(events).encode(), "test", otc=True)
+        self.assertIn("資料不足", ae.aunt_dividend_info(self.pub, "2317"))
+        self.assertIn("每股現金股利 2 元", ae.aunt_dividend_info(self.pub, "2412"))
+
+    def test_reconcile_failure_never_published(self):
+        from holdings import aunt_reconcile as ar
+        _seed_sample_db(self.dst, latest_date="2026-12-23")
+        now = dt.datetime(2026, 12, 24, 19, 15)
+        (self.root / "last_run.json").write_text(json.dumps(
+            dict(finished_at=now.isoformat(), build=0, invariants=0, freshness=0, exit=0)))
+        with patch.object(ae, "_taipei_now", return_value=now), patch.object(ae.gate, "check_markets"), \
+                patch.object(ar, "reconcile_public") as reconcile:
+            reconcile.return_value = {"pending": ["otc:2026-12-24"]}
+            with self.assertRaisesRegex(ValueError, "RECONCILE"):
+                ae.rebuild_public_db_atomic(self.src, self.dst)
+            self.assertEqual(self.latest(), "2026-12-23")
+            answer = ae.dispatch_aunt_tool("aunt_stock_check", {"query": "2317"}, db_path=self.dst)["text"]
+            self.assertIn("UPDATE_FAILED", answer)
+            self.assertIn("2026-12-23", answer)
+            reconcile.return_value = {"pending": ["missing:otc:2026-12-24"]}
+            ae.rebuild_public_db_atomic(self.src, self.dst)
+            self.assertEqual(self.latest(), self.day)
+            self.assertEqual(self.latest(self.root / "public.previous.db"), "2026-12-23")
+
+    def test_market_only_sampling(self):
+        from holdings import aunt_reconcile as ar
+        from holdings.sources import MarketSource
+        before = "2026-11-30"
+        for market in ("sii", "otc"):
+            for day in [before, "2026-12-01", self.day]:
+                self.s.mark("per*", market, day, 1)
+        self.s.upsert("market_quotes", [dict(code="2063", date=self.day, close=15, market="otc")])
+        def official(kind, market, day, **kwargs):
+            if kind == "quotes":
+                return [dict(code=x[0], close=x[1]) for x in self.s.db.execute(
+                    "SELECT code,close FROM market_quotes WHERE market=? AND date=?", (market, self.day))]
+            return [dict(code=code, pe=13, pb=1, **{"yield": 3}) for code in
+                    (["2317", "2330"] if market == "sii" else ["2063"])]
+        with patch.object(MarketSource, "day", side_effect=official):
+            ar.verify_market_reports(self.s.db, object(), ar.market_days(self.s.db))
+        for code in ("2317", "2330", "2063"):
+            self.assertEqual([(x["date"], x["src"]) for x in self.s.series("per", code)],
+                             [(before, "market_monthly"), (self.day, "market_monthly")])
+
+    def test_raw_counts_before_filter(self):
+        from holdings import aunt_reconcile as ar
+        helper = TestAuntReconcileDateAndBlankIsolation
+        table = dict(date="115/12/24", fields=helper._otc_fields(), totalCount=2,
+                     data=[helper._otc_row("2063", "測試", "18000", "0", "0", "18000")])
+        doc = dict(date="20261224", stat="ok", tables=[table])
+        with self.assertRaises(ValueError):
+            ar.reconcile_day(self.s.db, self.day, json.dumps(doc).encode(), otc=True)
+        table["data"].append(helper._otc_row("9999", "測試", "", "0", "0", "0"))
+        self.assertEqual(ar.reconcile_day(self.s.db, self.day, json.dumps(doc).encode(), otc=True), 1)
+        self.assertEqual(self.s.series("insti", "2063")[0]["foreign_net"], 18)
+        table.update(fields=["除權息日期", "代號", "名稱", "現金股利", "每仟股無償配股", "權/息"],
+                     data=[["115/12/16", "2063", "測試", "1", "0", "除息"]])
+        with self.assertRaises(ValueError):
+            ar._cash_events(self.s.db, json.dumps(doc).encode(), "test", otc=True)
+        table["totalCount"] = 1
+        self.assertEqual(ar._cash_events(self.s.db, json.dumps(doc).encode(), "test", otc=True), 1)
+
+    def test_periods(self):
+        self.s.upsert("fin_market", [dict(code="2317", date=q, eps_q=v) for q, v in
+                      [("2025Q3", 5), ("2025Q4", 1), ("2026Q1", 2), ("2026Q2", None), ("2026Q3", 3)]])
+        result = ae.aunt_stock_check(self.pub, "2317")
+        self.assertNotIn("11.00", result)
+        self.assertIn("近四季資料不足", result)
+        self.s.upsert("fin_market", [dict(code="2317", date="2026Q2", eps_q=4)])
+        self.assertIn("10.00", ae.aunt_stock_check(self.pub, "2317"))
+        self.s.upsert("fin_market", [dict(code="2317", date="2026Q3", eps_q=1, eps_ytd=-1,
+                                          op_inc_q=100, net_parent_q=50)])
+        out = ae.aunt_stock_check_batch(self.pub, ["2317", "0050"])
+        self.assertNotIn("本業或單季出現虧損", out)
+        for phrase in ("單季 EPS 1.00", "累計 EPS -1.00", "近四季 EPS 8.00", "89.25"):
+            self.assertIn(phrase, out)
+
+    def test_missing_growth(self):
+        for growth, expected in [(None, "營收年增資料不足"), (0, "持平"), (-3, "減少 3.0%")]:
+            self.s.upsert("revenue", [dict(code="2317", date="2026-11", cum_yoy=growth)])
+            out = ae.aunt_stock_check(self.pub, "2317")
+            self.assertNotIn("減少 0.0%", out)
+            self.assertIn(expected, out)
+
+    def test_no_tracking(self):
+        self.s.upsert("per", [dict(code="2317", date="2026-12-01", pe=12, src="BWIBBU?stockNo=2317"),
+                              dict(code="2317", date="2026-12-02", pe=13, src="peQryStock?code=2317")])
+        ae.export_public_slim_db(self.src, self.dst)
+        raw, pub = ae.open_public_store(self.dst)
+        self.addCleanup(raw.db.close)
+        self.assertFalse(pub.series("per", "2317"))
+
+    def test_reject_older_and_incomplete(self):
+        from holdings import aunt_reconcile as ar
+        _seed_sample_db(self.dst, latest_date="2026-12-25")
+        with self.assertRaisesRegex(ValueError, "REGRESSION"):
+            ae.rebuild_public_db_atomic(self.src, self.dst, reconcile=False)
+        self.assertEqual(self.latest(), "2026-12-25")
+        with patch.object(ar.PublicHttp, "fetch", side_effect=TimeoutError):
+            with self.assertRaisesRegex(ValueError, "UPSTREAM"):
+                ae.rebuild_public_db_atomic(self.src, self.dst, reconcile=True)
+        self.assertEqual(self.latest(), "2026-12-25")
+        self.assertFalse(json.loads((self.root / "aunt_update_status.json").read_text(encoding="utf8"))["ok"])
+
+    def latest(self, path=None):
+        from contextlib import closing
+        with closing(sqlite3.connect(path or self.dst)) as db:
+            return db.execute("SELECT MAX(date) FROM market_quotes").fetchone()[0]
+
+    def test_lock_backup_and_status(self):
+        from holdings import aunt_publish as ap
+        _seed_sample_db(self.dst, latest_date="2026-12-23")
+        with ap.exclusive(self.dst), self.assertRaisesRegex(RuntimeError, "BUSY"):
+            ae.rebuild_public_db_atomic(self.src, self.dst, reconcile=False)
+        with patch.object(ap, "stage_status", side_effect=OSError), self.assertRaises(OSError):
+            ae.rebuild_public_db_atomic(self.src, self.dst, reconcile=False)
+        self.assertEqual(self.latest(), "2026-12-23")
+        ae.rebuild_public_db_atomic(self.src, self.dst, reconcile=False)
+        self.assertEqual(self.latest(), self.day)
+        self.assertEqual(self.latest(self.root / "public.previous.db"), "2026-12-23")
+
+    def test_wait_and_gate(self):
+        from holdings import aunt_publish as ap
+        now = dt.datetime(2026, 12, 24, 19, 15)
+        def finish(_):
+            (self.root / "last_run.json").write_text(json.dumps(
+                dict(finished_at=now.isoformat(), build=0, invariants=0, freshness=0, exit=0)))
+        with patch.object(ap.time, "sleep", side_effect=finish) as sleep:
+            ap.wait_upstream(self.src, now, 60)
+            sleep.assert_called_once()
+        (self.root / "ops_status.json").write_text(json.dumps({"jobs":{"run_daily":{"running":{"started_at":now.isoformat()}}}}))
+        with self.assertRaisesRegex(ValueError, "UPSTREAM"):
+            ap.wait_upstream(self.src, now, 0)
+        with self.assertRaisesRegex(ValueError, "MARKET"):
+            ap.check_markets(self.s.db, self.day)
+        for m in ("sii", "otc"):
+            self.s.upsert("market_quotes", [dict(code=str(i + (4000 if m=="sii" else 6000)),
+                           date=self.day, market=m, close=30, volume=10) for i in range(310)])
+            n = self.s.db.execute("SELECT count(*) FROM market_quotes WHERE market=? AND date=?", (m,self.day)).fetchone()[0]
+            self.s.upsert("names", [dict(code=x[0], name="測試", market=m) for x in self.s.db.execute(
+                "SELECT code FROM market_quotes WHERE date=? AND market=?", (self.day,m))])
+            self.s.mark("mquotes", m, self.day, n)
+        ap.check_markets(self.s.db, self.day)
+        self.s.mark("mquotes", "otc", self.day, 311)
+        with self.assertRaisesRegex(ValueError, "MARKET"):
+            ap.check_markets(self.s.db, self.day)
+        ap.check_pending({"pending":["missing:otc:2026-12-24"]})
+        with self.assertRaisesRegex(ValueError, "RECONCILE"):
+            ap.check_pending({"pending":["otc:2026-12-24"]})
 
 
 if __name__ == "__main__":

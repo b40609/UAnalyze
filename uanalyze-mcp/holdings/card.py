@@ -412,7 +412,7 @@ def checklist(c: dict, m: dict | None) -> list[dict]:
     pe_now = _mv(m, "pe")
     if ttm is not None:
         add("近四季獲利為正", ttm > 0, f"近四季 EPS {ttm}", "近四季 EPS > 0")
-    elif pe_now is not None or (m and "pe" in m):
+    elif not c.get("public_only") and (pe_now is not None or (m and "pe" in m)):
         add("近四季獲利為正", bool(pe_now and pe_now > 0), f"本益比 {pe_now if pe_now else '虧損無本益比'}", "近四季 EPS > 0")
     else:
         add("近四季獲利為正", None, "沒有資料", "近四季 EPS > 0")
@@ -878,10 +878,12 @@ def plain_view(c: dict, m: dict | None = None) -> dict:
         p2 = ("good", f"今年累計營收成長 {cy:+}%，分析師也預估能成長 {cons}%")
     elif cy is not None and cy > 0:
         p2 = ("neutral", f"今年累計營收比去年增加 {cy:+}%" + ("，但沒有近期分析師預估" if cons is None else ""))
-    elif cy is not None and cy <= 0:
+    elif cy == 0:
+        p2 = ("neutral", "今年累計營收與去年持平")
+    elif cy is not None and cy < 0:
         p2 = ("warn", f"今年累計營收比去年減少 {abs(cy):.1f}%")
     else:
-        p2 = ("na", "缺月營收資料")
+        p2 = ("na", "累計營收年增資料不足")
 
     # 3. 價位高低
     if temp in ("相對偏低區", "歷史偏低區"):
@@ -1093,6 +1095,8 @@ def build_card(
 ) -> dict:
     store = store or Store()
     c = _card(code, store, ua, allow_ua=allow_ua)
+    if getattr(store, "public_only", False):
+        c["public_only"] = True
     ind = c.get("industry")
     if ind:
         if ind_cache is not None:
@@ -1200,7 +1204,7 @@ def build_card(
     base_how = d.get("base_how") or ""
     g2_pct = d.get("g6_10") or (5.0 if cls == "快速成長" else 2.0)
     # 若無優分析共識但有交易所正本益比，以現時隱含近四季 EPS 進行公開透明試算
-    if base_eps is None and c.get("close"):
+    if base_eps is None and c.get("close") and not c.get("public_only"):
         p_now = (c.get("pe_pos") or {}).get("pe") or _mv(m, "pe")
         if p_now and p_now > 0:
             base_eps = round(c["close"] / p_now, 2)
@@ -1272,7 +1276,7 @@ def _derive_public_eps_and_lynch(
                 if r["date"].endswith("Q4") and r.get("eps_ytd") is not None:
                     synth_eps[r["date"][:4]] = round(float(r["eps_ytd"]), 2)
 
-    if ttm_eps is None and close and pe_now and pe_now > 0:
+    if ttm_eps is None and close and pe_now and pe_now > 0 and not getattr(store, "public_only", False):
         ttm_eps = round(close / pe_now, 2)
         base_how = f"最新收盤÷交易所本益比（{pe_now} 倍）推算近四季 EPS"
 
@@ -1345,7 +1349,8 @@ def _card(code: str, store: Store | None = None, ua: dict | None = None, *, allo
             "industry": rev["industry"] if rev else None, "generated": dt.date.today().isoformat(),
             "params": {"discount": R * 100, "terminal": GT * 100}}
     if rev:
-        card["revenue"] = {"month": rev["date"], "yoy": round(rev["yoy"] or 0, 1), "cum_yoy": round(rev["cum_yoy"] or 0, 1),
+        card["revenue"] = {"month": rev["date"], "yoy": round(rev["yoy"], 1) if rev["yoy"] is not None else None,
+                           "cum_yoy": round(rev["cum_yoy"], 1) if rev["cum_yoy"] is not None else None,
                            "src": rev["src"]}
     if not ua:
         card["ua"] = None

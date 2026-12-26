@@ -35,6 +35,7 @@ import http.server
 import json
 import os
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -471,6 +472,21 @@ def make_http_handler(
             self.end_headers()
             if body:
                 self.wfile.write(body)
+            if self.command == "POST" and status >= 400:
+                # Windows 若帶著未讀本文關閉 socket，已送出的 401/429 可能變成 10053。
+                # 先送 FIN，再限時丟棄尾端資料。拒絕路徑不解析本文，也不等待下一個請求。
+                try:
+                    self.connection.shutdown(socket.SHUT_WR)
+                    deadline = time.monotonic() + 0.15
+                    budget = MAX_POST_BYTES
+                    while budget and (remaining := deadline - time.monotonic()) > 0:
+                        self.connection.settimeout(remaining)
+                        chunk = self.connection.recv(min(8192, budget))
+                        if not chunk:
+                            break
+                        budget -= len(chunk)
+                except OSError:
+                    pass
 
         def _send_json(self, status: int, obj: dict[str, Any], *, extra_headers: dict[str, str] | None = None) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")

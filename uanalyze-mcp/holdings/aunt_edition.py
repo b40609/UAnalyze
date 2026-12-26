@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .portfolio import PRIVATE
+from . import aunt_publish as gate
 from .store import DEFAULT_DB, Store
 
 AUNT_DISCLAIMER = (
@@ -257,6 +258,13 @@ def check_db_freshness(
             pass
 
     upd = _load_update_status(_resolve_status_path(store, status_path))
+    if upd and upd.get("error") == "PUBLISHING":
+        upd = dict(upd, last_trading_day=latest_quote)
+    if upd and upd.get("generation"):
+        marker = db.execute("SELECT fetched_at FROM fetch_log WHERE kind='aunt_publish' AND date=?",
+                            (latest_quote,)).fetchone()
+        if not marker or marker[0] != upd["generation"]:
+            upd = {"ok": False, "error": "STATUS_MISMATCH"}
     last_update_failed = bool(upd and upd.get("ok") is False)
     warnings: list[str] = []
     if is_empty:
@@ -268,7 +276,9 @@ def check_db_freshness(
             f"資料已過期：目前資料庫收盤日只到 {latest_price_date}（已落後 {lag_bdays} 個工作日），"
             "請等候伺服器更新，避免用舊價格做判斷。"
         )
-    if last_update_failed and upd:
+    if last_update_failed and upd and upd.get("error") == "PUBLISHING":
+        warnings.append("新資料尚未確認發布完成，以下日期以目前讀取的資料庫為準。")
+    elif last_update_failed and upd:
         when = upd.get("finished_at") or upd.get("started_at") or "最近一次"
         warnings.append(f"上次自動更新沒有成功（UPDATE_FAILED，{when}），資料可能不是最新的。")
 
@@ -320,7 +330,7 @@ def _freshness_banner(fresh: dict[str, Any]) -> list[str]:
 
 
 def _uncertain(topic: str) -> str:
-    return f"這類股票的{topic}我還答不準，先不要用這個判斷。"
+    return f"這類股票的{topic}資料不足，我還答不準，先不要用這個判斷。"
 
 
 def _lag_warning(store, res, fresh):
@@ -350,9 +360,9 @@ def _company_case(store, code):
         return "financial"
     if rows:
         last = rows[-1]
-        eps = [r["eps_q"] for r in rows if r.get("eps_q") is not None]
+        _, _, ttm = gate.earnings(rows)
         if any((last.get(k) or 0) < 0 for k in ("op_inc_q", "eps_q", "eps_ytd", "net_parent_q")) or (
-                len(eps) == 4 and sum(eps) <= 0):
+                ttm is not None and ttm <= 0):
             return "loss"
     return None
 
@@ -697,6 +707,16 @@ def aunt_find_stock(store: Store | _PublicOnlyStore, query: str) -> str:
     return "\n".join(L)
 
 
+def _periods(rows):
+    if not rows:
+        return "近四季資料不足，無法確認每股盈餘"
+    quarter, ytd, ttm = gate.earnings(rows)
+    def value(label, number):
+        return f"{label} EPS {number:.2f} 元" if number is not None else f"{label}資料不足"
+    return f"{rows[-1]['date']} " + "、".join((
+        value("單季", quarter), value("累計", ytd), value("近四季", ttm)))
+
+
 def _factual_profile(store, code, name, fresh, case, chips):
     quote = store.series("market_quotes", code, 1)[-1]
     lines = [f"## {code} {name} 白話體檢", *_freshness_banner(fresh), _stock_dates(store, code, fresh),
@@ -710,8 +730,7 @@ def _factual_profile(store, code, name, fresh, case, chips):
         quarter = last["date"]
         if fresh.get("latest_fin_quarter") and quarter < fresh["latest_fin_quarter"]:
             lines.append(f"這家公司的財報只到 {quarter}，之後的獲利還答不準。")
-        if last.get("eps_ytd") is not None:
-            lines.append(f"{quarter} 年初至該季累計每股盈餘 {last['eps_ytd']:.2f} 元。")
+        lines.append(_periods(rows))
         if case == "financial":
             lines.append("金融業的資金來源和一般企業不同，請分開看各項業務損益與資本適足性。")
         elif case == "loss":
@@ -719,12 +738,12 @@ def _factual_profile(store, code, name, fresh, case, chips):
                 lines.append(f"{quarter} 單季本業虧損，稅後損益還會受業外項目影響。")
             if (last.get("eps_q") or 0) < 0:
                 lines.append(f"{quarter} 單季每股虧損 {abs(last['eps_q']):.2f} 元。")
-            if len(rows) == 4 and all(r.get("eps_q") is not None for r in rows):
-                serial = [int(r["date"][:4]) * 4 + int(r["date"][-1]) for r in rows]
-                if serial[-1] - serial[0] == 3:
-                    total = sum(r["eps_q"] for r in rows)
-                    lines.append(f"{rows[0]['date']}～{quarter} 四季每股盈餘加總 {total:.2f} 元。")
             lines.append("獲利不穩時，單看本益比無法判斷價格高低。")
+    else:
+        lines.append(_periods(rows))
+    revenue = store.series("revenue", code, 1)
+    if revenue and revenue[-1].get("cum_yoy") is None:
+        lines.append("累計營收年增資料不足。")
     if not case:
         if code in TELECOM_DEFENSIVE_CODES:
             lines.append("電信防禦／穩定現金流內需型")
@@ -782,6 +801,8 @@ def aunt_stock_check(store: Store | _PublicOnlyStore, query: str) -> str:
     close = card.get("close")
     close_date = card.get("close_date") or "查無資料"
     temp = pl.get("valuation_temp") or "較難估算"
+    if latest_per.get("date") != close_date:
+        temp = "當日估值資料不足"
     L.append(f"- **最新收盤價**：`{close if close is not None else '查無資料'}` 元（收盤日 `{close_date}`）｜**價位感覺**：`{temp}`")
     if bm_label:
         L.append(f"- **公司類型**：{bm_label}")
@@ -801,7 +822,9 @@ def aunt_stock_check(store: Store | _PublicOnlyStore, query: str) -> str:
 
     # 明確呈現本益比歷史實際區間與天數／月數（防止不足 3～5 年被誤當成 5 年）
     pe_pos = card.get("pe_pos") or {}
-    if pe_pos.get("zone"):
+    if latest_per.get("date") != close_date:
+        L.append("- 當日估值資料不足，暫不比較歷史位置。")
+    elif pe_pos.get("zone"):
         unit = "個月份樣本" if pe_pos.get("sampling") == "monthly" else "個交易日"
         sp = pe_pos.get("span_label") or f"{pe_pos.get('from', '')}～{pe_pos.get('to', '')}"
         if pe_pos.get("insufficient_history"):
@@ -817,20 +840,8 @@ def aunt_stock_check(store: Store | _PublicOnlyStore, query: str) -> str:
     elif pe_pos.get("note"):
         L.append(f"- **歷史本益比對照**：{pe_pos['note']}")
 
-    # 明確標示最近四季 EPS 實際涵蓋季別
-    try:
-        q4_rows = store.db.execute(
-            "SELECT date, eps_q FROM fin_market WHERE code=? AND eps_q IS NOT NULL ORDER BY date DESC LIMIT 4",
-            (code,),
-        ).fetchall()
-        if len(q4_rows) == 4:
-            q_from, q_to = q4_rows[-1]["date"], q4_rows[0]["date"]
-            q_sum = round(sum(float(r["eps_q"]) for r in q4_rows), 2)
-            L.append(f"- **最近四季實際每股盈餘（{q_from}～{q_to} 共 4 季合計）**：`{q_sum:.2f}` 元")
-        elif q4_rows:
-            L.append(f"- **財報每股盈餘（目前僅查到 {len(q4_rows)} 季，不足 4 季）**：最新 `{q4_rows[0]['date']}` 單季 `{float(q4_rows[0]['eps_q']):.2f}` 元")
-    except sqlite3.Error:
-        pass
+    rows = store.series("fin_market", code, 4)
+    L.append("- " + _periods(rows))
 
     L += ["", "### 一句白話總結", pl.get("headline") or card.get("summary") or "目前公開資料尚不足以給出完整總結。"]
 
@@ -983,10 +994,9 @@ def _batch_stock_item(store: Store | _PublicOnlyStore, raw_q: str, fresh: dict[s
             good_s = f"{q_label} 累計每股盈餘 {eps_ytd:.2f} 元" if (eps_ytd is not None and eps_ytd > 0) else "須核對最新金融財報與配息政策"
             watch_s = "金融業受利率、景氣與資本適足性影響，不能只看單一指標"
         elif case == "loss":
-            eps_q = fin_last.get("eps_q")
-            verdict = f"近期獲利不穩或單季虧損（{q_label} 單季 EPS {f'{eps_q:.2f} 元' if eps_q is not None else '無資料'}），單看本益比無法判斷貴賤；{chip_s}。"
-            good_s = f"累計營收或帳面損益變化請核對最新月營收；{chip_s}" if (chips.get("has_data") and (chips.get("foreign_20d") or 0) > 0) else "目前以觀察後續單季能否穩定轉盈為主"
-            watch_s = f"{q_label} 本業或單季出現虧損，須留意獲利持續承壓風險"
+            verdict = f"{_periods(fin_rows)}；{chip_s}。"
+            good_s = "各期損益分開看，不能用累計值判定單季賺賠"
+            watch_s = "獲利不穩，單看本益比無法判斷貴賤"
         else:
             verdict = f"部分籌碼或歷史資料尚待補齊（{chip_s}），以下僅列可核實原值。"
             good_s = f"{q_label} 累計每股盈餘 {eps_ytd:.2f} 元" if (eps_ytd is not None and eps_ytd > 0) else "建議再追蹤後續月營收與季報"
@@ -1164,6 +1174,9 @@ def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
             continue
         if info.get("mixed") and not amount:
             events[row["event_date"]] = "同日除權息，" + _uncertain("現金與配股明細")
+            continue
+        if "cash_dividend" in info and info["cash_dividend"] is None:
+            events[row["event_date"]] = _uncertain("現金股利")
             continue
         if 0 < amount < 1e6:
             unit = "每單位配息" if etf else "每股現金股利"
@@ -1451,6 +1464,8 @@ def aunt_check_data_status(store: Store | _PublicOnlyStore) -> str:
     upd = fresh.get("last_update_status")
     if upd:
         st_txt = "成功" if upd.get("ok") else "失敗"
+        if upd.get("error") == "PUBLISHING":
+            st_txt = "尚未確認發布完成"
         result = upd.get("reconciliation") or {}
         if result.get("pending"):
             st_txt = "部分資料待核對"
@@ -1467,7 +1482,8 @@ def aunt_check_data_status(store: Store | _PublicOnlyStore) -> str:
     return "\n".join(L)
 
 
-def export_public_slim_db(src_db: Path | str, dst_db: Path | str, *, months_daily: int = 15, years_fin: int = 4) -> dict[str, Any]:
+def export_public_slim_db(src_db: Path | str, dst_db: Path | str, *, months_daily: int = 15, years_fin: int = 4,
+                          include_per: bool = True) -> dict[str, Any]:
     """從正式 market.db（唯讀開啟）匯出阿姨版純公開精簡資料庫。
 
     嚴格排除：ua_consensus_history（優分析私有）、prices（個人持股日 K）、
@@ -1486,10 +1502,11 @@ def export_public_slim_db(src_db: Path | str, dst_db: Path | str, *, months_dail
     cut_rev = (today - dt.timedelta(days=years_fin * 366)).strftime("%Y-%m")
     cut_fin_year = str(today.year - years_fin)
 
-    src = sqlite3.connect(f"file:{src_p.resolve().as_posix()}?mode=ro", uri=True)
+    src = sqlite3.connect(src_p.resolve().as_uri() + "?mode=ro", uri=True)
     dst = sqlite3.connect(str(dst_p))
     counts: dict[str, int] = {}
     try:
+        src.execute("BEGIN")  # 全部表來自同一份唯讀快照
         for (sql,) in src.execute("SELECT sql FROM sqlite_master WHERE type IN ('table','index') AND sql IS NOT NULL"):
             dst.execute(sql)
         dst.commit()
@@ -1515,10 +1532,21 @@ def export_public_slim_db(src_db: Path | str, dst_db: Path | str, *, months_dail
             "market_quotes": ("SELECT * FROM market_quotes WHERE date >= ?", (cut_daily,)),
             "insti": ("SELECT * FROM insti WHERE date >= ?", (cut_daily,)),
             "margin": ("SELECT * FROM margin WHERE date >= ?", (cut_daily,)),
-            # 完整保留全市場 5 年本益比／淨值比／殖利率歷史（約 24 萬列 ~18 MB），禁止截短成 15 個月以免扭曲 5 年分位
-            "per": ("SELECT * FROM per", ()),
-            "fetch_log": ("SELECT * FROM fetch_log WHERE date >= ?", (cut_daily,)),
+            "fetch_log": ("SELECT * FROM fetch_log WHERE market IN ('sii','otc') AND "
+                          "((kind='mquotes' AND date>=?) OR (kind='per*' AND date>=?))",
+                          (cut_daily, str(today.year - 5))),
         }
+        if include_per:
+            # 離線匯出只收全市場報表。排程另從交易所整張月末表重建，避免個人補抓覆寫全市場列。
+            rules["per"] = ("""
+                WITH reports AS (
+                    SELECT *, CASE WHEN src GLOB '*/BWIBBU_d[?]*' THEN 'sii' ELSE 'otc' END AS market
+                    FROM per WHERE src GLOB 'https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d[?]*'
+                    OR src GLOB 'https://www.tpex.org.tw/www/zh-tw/afterTrading/peQryDate[?]*'
+                )
+                SELECT code,date,pe,pb,yield,'market_monthly' FROM reports
+                WHERE (market,date) IN (SELECT market,max(date) FROM reports GROUP BY market,substr(date,1,7))
+            """, ())
         existing = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         dst.execute("PRAGMA synchronous = OFF")
         dst.execute("PRAGMA journal_mode = MEMORY")
@@ -1613,82 +1641,88 @@ def rebuild_public_db_atomic(
     src_db: Path | str = DEFAULT_DB,
     dst_db: Path | str = DEFAULT_PUBLIC_DB,
     *,
-    reconcile: bool = False,
+    reconcile: bool = True,
     months_daily: int = 15,
     years_fin: int = 4,
     status_path: Path | None = None,
+    wait_seconds: int = 0,
 ) -> dict[str, Any]:
-    """正式庫更新後原子重建阿姨版純公開副本（寫入暫存檔後 os.replace 取代，不影響線上唯讀查詢）。"""
-    st_path = status_path or (Path(dst_db).parent / "aunt_update_status.json")
-    dst_p = Path(dst_db)
-    if dst_p.resolve() in (Path(src_db).resolve(), DEFAULT_DB.resolve()):
-        raise ValueError("公開庫不可指向來源或正式庫")
-    dst_p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_p = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.tmp")
-    started = dt.datetime.now().isoformat(timespec="seconds")
-    try:
-        if tmp_p.exists():
-            tmp_p.unlink()
-        res = export_public_slim_db(src_db, tmp_p, months_daily=months_daily, years_fin=years_fin)
-        # 確保 WAL 已併回單一檔案，避免 os.replace 後殘留孤立 -wal/-shm
-        con = sqlite3.connect(str(tmp_p))
+    """排程必須對帳。離線匯出測試只能指定獨立目標。"""
+    from contextlib import closing
+    from tempfile import TemporaryDirectory
+    from uuid import uuid4
+    from .aunt_reconcile import reconcile_public
+
+    src, dst = Path(src_db).resolve(), Path(dst_db).resolve()
+    status = (status_path or dst.with_name("aunt_update_status.json")).resolve()
+    if dst in (src, DEFAULT_DB.resolve()) or (not reconcile and dst == DEFAULT_PUBLIC_DB.resolve()):
+        raise ValueError("公開庫路徑或模式不允許")
+    if len({src, dst, status, dst.with_suffix(".previous.db")}) != 4 or status == DEFAULT_DB.resolve():
+        raise ValueError("資料庫與狀態路徑不可重疊")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    status.parent.mkdir(parents=True, exist_ok=True)
+    with gate.exclusive(dst), TemporaryDirectory(dir=dst.parent, ignore_cleanup_errors=True) as folder:
+        tmp = Path(folder) / "next.db"
+        staged = status.with_name(f".{status.name}.{uuid4().hex}.tmp")
+        start = _taipei_now()
+        previous = gate.previous_day(dst)
+        record = dict(mode="rebuild_public_db", started_at=start.isoformat(timespec="seconds"),
+                      ok=False, last_trading_day=previous, error="UPDATE_FAILED")
         try:
-            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            con.execute("PRAGMA journal_mode = DELETE")
             if reconcile:
-                from .aunt_reconcile import reconcile_public
-                res["reconciliation"] = reconcile_public(con, dst_p.parent / "aunt_reconcile_cache", dst_p)
-            latest_q = con.execute("SELECT MAX(date) FROM market_quotes").fetchone()[0]
-        finally:
-            con.close()
-        # Windows 的唯讀 SQLite 連線也可能拒絕替換。等待短查詢結束，逾時保留舊庫。
-        deadline = time.monotonic() + 30
-        while True:
+                run = gate.wait_upstream(src, start, wait_seconds)
+            result = export_public_slim_db(src, tmp, months_daily=months_daily, years_fin=years_fin,
+                                           include_per=not reconcile)
+            with closing(sqlite3.connect(tmp)) as db:
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                db.execute("PRAGMA journal_mode=DELETE")
+                day = db.execute("SELECT MAX(date) FROM market_quotes").fetchone()[0]
+                if not day or (previous and day < previous):
+                    raise ValueError("DATE_REGRESSION")
+                if reconcile:
+                    if day != start.date().isoformat():
+                        raise ValueError("QUOTE_DATE")
+                    gate.check_markets(db, day)
+                    report = reconcile_public(db, dst.parent / "aunt_reconcile_cache", dst, verify_market=True)
+                    gate.check_pending(report)
+                    result["reconciliation"] = report
+                    result["tables"]["per"] = db.execute("SELECT count(*) FROM per").fetchone()[0]
+                if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise ValueError("INTEGRITY_FAILED")
+                generation = uuid4().hex
+                db.execute("INSERT OR REPLACE INTO fetch_log VALUES('aunt_publish','all',?,1,?)", (day, generation))
+                db.commit()
+            size = round(tmp.stat().st_size / 1024 / 1024, 2)
+            result.update(output_path=str(dst), size_mb=size, latest_quote_date=day)
+            success = dict(record, ok=True, error=None, last_trading_day=day, generation=generation,
+                           finished_at=_taipei_now().isoformat(timespec="seconds"),
+                           reconciliation=result.get("reconciliation"), size_mb=size)
+            gate.stage_status(staged, success)
+            if dst.exists():
+                gate.save_previous(dst, Path(folder) / "previous.db")
+            if reconcile and gate.wait_upstream(src, _taipei_now(), 0) != run:
+                raise ValueError("UPSTREAM_CHANGED")
+            # 換檔前先撤下舊成功狀態。若兩次更名間斷電，讀端只信任符合當前庫的發布識別碼。
+            gate.write_status(status, dict(record, error="PUBLISHING", last_trading_day=None))
+            gate.replace_file(tmp, dst)
             try:
-                os.replace(tmp_p, dst_p)
-                break
-            except PermissionError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.05)
-        res["output_path"] = str(dst_p)
-        res["size_mb"] = round(dst_p.stat().st_size / 1024 / 1024, 2)
-        res["latest_quote_date"] = latest_q
-        payload = {
-            "ok": True,
-            "mode": "rebuild_public_db",
-            "started_at": started,
-            "finished_at": dt.datetime.now().isoformat(timespec="seconds"),
-            "last_trading_day": latest_q,
-            "reconciliation": res.get("reconciliation"),
-            "size_mb": res["size_mb"],
-            "error": None,
-        }
-        st_path.parent.mkdir(parents=True, exist_ok=True)
-        st_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        return res
-    except Exception as e:
-        payload = {
-            "ok": False,
-            "mode": "rebuild_public_db",
-            "started_at": started,
-            "finished_at": dt.datetime.now().isoformat(timespec="seconds"),
-            "last_trading_day": None,
-            "error": "UPDATE_FAILED",
-        }
-        try:
-            st_path.parent.mkdir(parents=True, exist_ok=True)
-            st_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        except OSError:
-            pass
-        raise
-    finally:
-        for extra in (tmp_p, tmp_p.with_name(tmp_p.name + "-wal"), tmp_p.with_name(tmp_p.name + "-shm")):
-            if extra.exists():
-                try:
-                    extra.unlink()
-                except OSError:
-                    pass
+                gate.replace_file(staged, status)
+            except OSError:
+                if previous:
+                    gate.replace_file(dst.with_suffix(".previous.db"), dst)
+                else:
+                    gate.replace_file(dst, tmp)
+                raise
+            return result
+        except Exception as exc:
+            record.update(finished_at=_taipei_now().isoformat(timespec="seconds"),
+                          last_trading_day=gate.previous_day(dst))
+            if isinstance(exc, ValueError) and re.fullmatch("[A-Z_]+", str(exc).split(" ")[0]):
+                record["error"] = str(exc).split(" ")[0]
+            gate.write_status(status, record)
+            raise
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 def dispatch_aunt_tool(tool_name: str, args: dict[str, Any], *, db_path: Path | str = DEFAULT_PUBLIC_DB) -> dict[str, Any]:
@@ -1764,7 +1798,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.daily_update:
         return run_aunt_daily_update(days=a.days)
     if a.rebuild_public_db:
-        res = rebuild_public_db_atomic(a.src_db, a.dst_db, reconcile=True)
+        res = rebuild_public_db_atomic(a.src_db, a.dst_db, reconcile=True, wait_seconds=45 * 60)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if a.export_slim:
