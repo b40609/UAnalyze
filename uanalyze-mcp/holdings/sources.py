@@ -16,8 +16,9 @@ import json
 import math
 import sys
 import zipfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from public_data import PublicHttp, PublicDataError  # noqa: E402
@@ -602,6 +603,17 @@ def parse_revenue(rows: list[dict], src: str) -> list[dict]:
 
 # ── 抓取 ─────────────────────────────────────────────────────────────
 
+@contextmanager
+def invalidate_bad_report(http, url):
+    """解析或驗證失敗只清掉這個請求，避免維護頁變成永久快取。"""
+    try:
+        yield
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, PublicDataError):
+        if hasattr(http, "invalidate"):
+            http.invalidate(url)
+        raise
+
+
 class MarketSource:
     """包一層 PublicHttp：已過去的日期與月份永久快取，今天的資料快取 12 小時。"""
 
@@ -691,7 +703,8 @@ class MarketSource:
         raw, _ = self._get(url, d)
         return parse_tpex_stock_month(raw, code, url)
 
-    def day(self, kind: str, market: str, d: dt.date, *, revised: bool = False) -> list[dict]:
+    def day(self, kind: str, market: str, d: dt.date, *, revised: bool = False,
+            validate_report: Callable[[bytes], None] | None = None) -> list[dict]:
         iso = d.isoformat()
         if market == "sii":
             url, parser = {
@@ -715,13 +728,18 @@ class MarketSource:
                 return []
             return parser(raw_bytes, iso, url)
 
-        if revised:
-            # 對帳略過初版快取，日期與逐檔欄位檢查仍走同一個入口。
-            raw, _ = self.http.fetch(url, store_cache=False)
-            return parse(raw)
-        raw, meta = self._get(url, d)
+        # 當日重查不讀寫快取，也不能因重查失敗清掉先前的有效版本。
+        raw, meta = self.http.fetch(url, store_cache=False) if revised else self._get(url, d)
+        if validate_report is not None:
+            # 已確認有交易的對帳日不能接受空表。
+            with nullcontext() if revised else invalidate_bad_report(self.http, url):
+                validate_report(raw)
+                rows = parse(raw)
+                if not rows:
+                    raise ValueError("EMPTY_REPORT")
+                return rows
         rows = parse(raw)
-        if not rows:
+        if not rows and not revised:
             refreshed = self._refresh_empty_cache_if_stale(url, d, meta)
             if refreshed is not None:
                 rows = parse(refreshed[0])
@@ -736,14 +754,8 @@ class MarketSource:
         else:
             url = f"{TPEX}/afterTrading/peQryStock?code={code}&date={slash(month_first)}&response=json"
         raw, _ = self._get(url, d)
-        try:
+        with invalidate_bad_report(self.http, url):
             return parse_stock_per_month(raw, code, url)
-        except ValueError:
-            # 看不懂的回應（維護頁、截斷的 JSON、欄位對不上）不能留在快取裡：過去月份是永久快取，
-            # 留著的話來源恢復後這個月也永遠補不回來，而且每天都告警。清掉，下一輪重抓。
-            if hasattr(self.http, "invalidate"):
-                self.http.invalidate(url)
-            raise
 
     def esb(self) -> list[dict]:
         raw, _ = self.http.fetch(TPEX_ESB, ttl=6 * 3600)
