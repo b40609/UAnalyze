@@ -13,7 +13,7 @@ import sys
 
 import json
 from .portfolio import PRIVATE, load_optional, resolve_codes, universe
-from .sources import MarketSource, PublicDataError
+from .sources import MarketSource, PublicDataError, TWSE
 from .store import Store
 from .trading_calendar import TradingCalendar
 
@@ -133,6 +133,29 @@ def _recent_trading_days(store: Store, src: MarketSource, today: dt.date, last: 
     if tdays:
         return tdays
     return [last.isoformat()]
+
+
+def reconcile_t86(store: Store, src: MarketSource, day: dt.date, today: dt.date) -> int:
+    """已抓過的 T86 隔日再查，滿三天後最後核對一次，防止永久快取鎖住初版。"""
+    iso = day.isoformat()
+    age = (today - day).days
+    if age < 1:
+        return 0
+    marker = "t86_final" if age >= 3 else "t86_next"
+    if store.fetched(marker, "sii", iso):
+        return 0
+    old = {r[0]: tuple(r[1:]) for r in store.db.execute(
+        "SELECT code,foreign_net,trust,dealer,total FROM insti WHERE date=? AND src LIKE ?",
+        (iso, TWSE + "/fund/T86%"))}
+    rows = src.day("insti", "sii", day, revised=True)
+    codes = {r["code"] for r in rows}
+    if not rows or len(codes) != len(rows) or old.keys() - codes or any(r["date"] != iso for r in rows):
+        raise ValueError(f"{iso} T86 對帳不完整，保留原資料")
+    changes = [r for r in rows if old.get(r["code"]) != (r["foreign"], r["trust"], r["dealer"], r["total"])]
+    if changes:
+        store.upsert("insti", changes)
+    store.mark(marker, "sii", iso, len(changes))
+    return len(changes)
 
 
 def _has_pending_factor_deadline(store: Store, today: dt.date) -> list[str]:
@@ -334,6 +357,9 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     # 2. 全市場籌碼與評價（每天全市場一張表，無論有無持股都抓上市＋上櫃）
     ref = next(iter(sorted(by_mkt["sii"])), None) or (next(iter(codes)) if codes else None)
     tdays = _recent_trading_days(store, src, today, last, days, ref)
+    # 大盤表有時尚未同步今日行情，避免漏掉剛收盤的交易日。
+    if days > 0 and last.isoformat() not in tdays:
+        tdays = sorted([*tdays, last.isoformat()])[-days:]
     fetched = 0
     for iso in tdays:
         d = dt.date.fromisoformat(iso)
@@ -373,7 +399,13 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     if include_research:
         research_sync = sync_research_base(store, today, src=src, log=log)
 
+    revisions = {}
+    for iso in tdays[-20:]:
+        if store.fetched("insti*", "sii", iso):
+            revisions[iso] = reconcile_t86(store, src, dt.date.fromisoformat(iso), today)
+    log(f"上市法人修訂：{sum(revisions.values())} 筆")
     return {"last_trading_day": last.isoformat(), "holdings_asof": asof, "codes": len(codes),
+            "t86_changes": revisions,
             "missing": missing, "market_only": not bool(codes), "research_sync": research_sync,
             "per_history_errors": per_errors}
 

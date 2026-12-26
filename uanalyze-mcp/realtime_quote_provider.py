@@ -17,7 +17,7 @@ import ssl
 import urllib.parse
 import urllib.request
 import urllib.error
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional
 
 from public_data import USER_AGENT
@@ -61,6 +61,25 @@ def _parse_bool_flag(val) -> bool:
     if isinstance(val, str):
         return val.strip().lower() in ("true", "1", "yes", "y")
     return False
+
+
+_TAIPEI = timezone(timedelta(hours=8))
+
+
+def _trade_time(value) -> Optional[str]:
+    """備援來源缺成交時間時，不可拿查詢時間代替。"""
+    try:
+        if isinstance(value, str) and "T" in value:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                return None
+        elif _finite_pos(value):
+            stamp = datetime.fromtimestamp(float(value), _TAIPEI)
+        else:
+            return None
+        return stamp.astimezone(_TAIPEI).strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 class RealtimePriceGuardError(RuntimeError):
@@ -112,37 +131,38 @@ class RealtimeQuoteProvider:
         if not _STOCK_CODE_RE.fullmatch(code):
             raise RealtimePriceGuardError(f"[INVALID CODE] 股票代碼格式不合法: {code!r}")
         now = time.time()
+        today = datetime.now(_TAIPEI).date().isoformat()
         
         # 1. 檢查 60 秒本地記憶體快取
         if not force_refresh and code in self._cache:
             entry = self._cache[code]
-            if now - entry["cached_at"] < self.cache_ttl:
+            if now - entry["cached_at"] < self.cache_ttl and entry["data"]["trade_time"][:10] == today:
                 return dict(entry["data"])
 
         # 2. 首選：TWSE/TPEX 官方 MIS 即時行情
-        quote = self._fetch_twse_tpex_mis(code)
-        if quote:
+        quote = self._fetch_twse_tpex_mis(code, trade_only=True)
+        if quote and quote["trade_time"][:10] == today:
             self._cache[code] = {"data": dict(quote), "cached_at": now}
             return dict(quote)
 
         # 3. 備援 1：Yahoo Finance TW 專用即時 API
         quote = self._fetch_yahoo_tw_stocklist(code)
-        if quote:
+        if quote and quote["trade_time"][:10] == today:
             self._cache[code] = {"data": dict(quote), "cached_at": now}
             return dict(quote)
 
         # 4. 備援 2：Yahoo Finance Query Chart API
         quote = self._fetch_yahoo_chart(code)
-        if quote:
+        if quote and quote["trade_time"][:10] == today:
             self._cache[code] = {"data": dict(quote), "cached_at": now}
             return dict(quote)
 
         # 5. 全部失敗：拋出重大防禦警報
         raise RealtimePriceGuardError(
-            f"[CRITICAL] 無法取得股票 {code} 之任何有效即時行情！TWSE/TPEX 官方與 Yahoo Finance 雙源皆不可達，已觸發風控中斷！"
+            f"{code} 目前沒有成交資料，無法確認當日成交價和時間。"
         )
 
-    def _fetch_twse_tpex_mis(self, code: str) -> Optional[Dict[str, Any]]:
+    def _fetch_twse_tpex_mis(self, code: str, *, trade_only: bool = False) -> Optional[Dict[str, Any]]:
         """串接 TWSE/TPEX MIS OpenAPI (mis.twse.com.tw)"""
         headers = {
             "User-Agent": self.user_agent,
@@ -171,7 +191,7 @@ class RealtimeQuoteProvider:
                 if not isinstance(msg_array, list) or not msg_array:
                     return None
 
-                # 優先匹配代碼吻合且有成交價或昨收價的項目
+                # 只接受代碼吻合且有實際成交紀錄的項目
                 for item in msg_array:
                     if not isinstance(item, dict):
                         continue
@@ -190,29 +210,21 @@ class RealtimeQuoteProvider:
 
                     prev_close = _finite_pos(raw_prev_close) if raw_prev_close and raw_prev_close != "-" else None
                     
+                    if trade_only:
+                        # 僅接受官方當盤成交欄位，報價、漲跌停界限及昨收均不可代替成交。
+                        if not _finite_pos(raw_price) or not re.fullmatch(r"[0-9]{8}", date_str or ""):
+                            continue
+                        if not re.fullmatch(r"[0-9]{2}:[0-9]{2}:[0-9]{2}", time_str or ""):
+                            continue
+                        datetime.strptime(date_str + time_str, "%Y%m%d%H:%M:%S")
+
                     # 處理當盤成交價
                     current_price = _finite_pos(raw_price) if raw_price and raw_price != "-" else None
                     
-                    # 若成交價暫無（例如跌停鎖死無撮合），從買賣盤、最近成交或昨收推導
-                    if current_price is None:
-                        trade_obj = item.get('trade', {})
-                        if isinstance(trade_obj, dict) and trade_obj.get('z'):
-                            current_price = _finite_pos(trade_obj['z'])
-                        if current_price is None:
-                            bids = [p for p in str(item.get('b') or '').split('_') if p and p != '-']
-                            asks = [p for p in str(item.get('a') or '').split('_') if p and p != '-']
-                            for cand in bids + asks:
-                                val = _finite_pos(cand)
-                                if val is not None:
-                                    current_price = val
-                                    break
-                        if current_price is None and limit_down_str and limit_down_str != '-':
-                            current_price = _finite_pos(limit_down_str)
-                        if current_price is None and prev_close is not None:
-                            current_price = prev_close
-
                     if current_price is None or prev_close is None:
                         continue
+                    if not trade_only:
+                        datetime.strptime(date_str + time_str, "%Y%m%d%H:%M:%S")
 
                     # 計算漲跌與幅度
                     change = round(current_price - prev_close, 2)
@@ -226,10 +238,7 @@ class RealtimeQuoteProvider:
                     elif change_pct <= -9.85:
                         is_limit_down = True
 
-                    # 格式化交易時間
-                    trade_time = f"{datetime.now().strftime('%Y-%m-%d')} 13:30:00"
-                    if len(date_str) == 8 and len(time_str) >= 6:
-                        trade_time = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]} {time_str}"
+                    trade_time = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]} {time_str}"
 
                     source = "TPEX_OFFICIAL_REALTIME" if ex_type == "otc" or exch == "TPEX" else "TWSE_OFFICIAL_REALTIME"
 
@@ -301,19 +310,9 @@ class RealtimeQuoteProvider:
 
                     symbol_name = item.get("symbolName") or code
                     
-                    # 交易時間
-                    reg_time = item.get("regularMarketTime")
-                    if isinstance(reg_time, str) and "T" in reg_time:
-                        trade_time = reg_time.replace("T", " ").replace("Z", "").split(".")[0]
-                    elif isinstance(reg_time, (int, float)) and not isinstance(reg_time, bool) and math.isfinite(reg_time):
-                        try:
-                            trade_time = datetime.fromtimestamp(reg_time).strftime("%Y-%m-%d %H:%M:%S")
-                        except (ValueError, OverflowError, OSError):
-                            trade_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    else:
-                        trade_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-                    exch = item.get("exchange", "")
+                    trade_time = _trade_time(item.get("regularMarketTime"))
+                    if not trade_time:
+                        continue
                     source = "YAHOO_FINANCE_REALTIME"
 
                     return {
@@ -360,15 +359,9 @@ class RealtimeQuoteProvider:
                     change_pct = round((change / prev_close) * 100, 2)
                     is_limit_down = (change_pct <= -9.85)
 
-                    ts = meta.get("regularMarketTime")
-                    trade_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
-                        try:
-                            trade_time = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-                        except (ValueError, OverflowError, OSError):
-                            pass
-                    elif isinstance(ts, str) and "T" in ts:
-                        trade_time = ts.replace("T", " ").replace("Z", "").split(".")[0]
+                    trade_time = _trade_time(meta.get("regularMarketTime"))
+                    if not trade_time:
+                        continue
 
                     return {
                         "stock_code": code,

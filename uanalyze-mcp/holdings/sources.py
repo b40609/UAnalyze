@@ -119,14 +119,18 @@ def parse_twse_t86(raw: bytes, date: str, src: str) -> list[dict]:
     i_total = f.index("三大法人買賣超股數")
     out = []
     for r in j.get("data") or []:
-        f_net = sum((num(r[c]) or 0) for c in foreign_cols) / 1000
+        foreign = [num(r[c]) for c in foreign_cols]
+        trust, dealer, total = (num(r[c]) for c in (i_trust, i_dealer, i_total))
+        if None in foreign or None in (trust, dealer, total):
+            raise ValueError("TWSE T86 法人股數欄位缺漏")
+        f_net = sum(foreign) / 1000
         out.append({
             "code": r[0].strip(),
             "date": date,
             "foreign": f_net,
-            "trust": (num(r[i_trust]) or 0) / 1000,
-            "dealer": (num(r[i_dealer]) or 0) / 1000,
-            "total": (num(r[i_total]) or 0) / 1000,
+            "trust": trust / 1000,
+            "dealer": dealer / 1000,
+            "total": total / 1000,
             "src": src,
         })
     return out
@@ -213,32 +217,18 @@ def parse_tpex_insti(raw: bytes, date: str, src: str) -> list[dict]:
         i_t = f.index("投信淨買股數")
         i_d = f.index("自營淨買股數") if "自營淨買股數" in f else f.index("自營商淨買股數")
         i_tot = f.index("三大法人買賣超股數") if "三大法人買賣超股數" in f else f.index("三大法人買賣超股數合計")
-        for r in t["data"]:
-            out.append({
-                "code": r[0].strip(),
-                "date": date,
-                "foreign": (num(r[i_f]) or 0) / 1000,
-                "trust": (num(r[i_t]) or 0) / 1000,
-                "dealer": (num(r[i_d]) or 0) / 1000,
-                "total": (num(r[i_tot]) or 0) / 1000,
-                "src": src,
-            })
-        return out
-    if len(f) >= 24 or (t["data"] and len(t["data"][0]) >= 24):
-        for r in t["data"]:
-            if len(r) < 24:
-                continue
-            out.append({
-                "code": r[0].strip(),
-                "date": date,
-                "foreign": (num(r[10]) or 0) / 1000,
-                "trust": (num(r[13]) or 0) / 1000,
-                "dealer": (num(r[22]) or 0) / 1000,
-                "total": (num(r[23]) or 0) / 1000,
-                "src": src,
-            })
-        return out
-    raise ValueError(f"TPEx 三大法人欄位契約不相符（{len(f)} 欄）：{f}")
+    elif len(f) >= 24 or (t["data"] and len(t["data"][0]) >= 24):
+        i_f, i_t, i_d, i_tot = 10, 13, 22, 23
+    else:
+        raise ValueError(f"TPEx 三大法人欄位契約不相符（{len(f)} 欄）：{f}")
+    for r in t["data"]:
+        values = [num(r[i]) if i < len(r) else None for i in (i_f, i_t, i_d, i_tot)]
+        if None in values:
+            raise ValueError("TPEx 法人股數欄位缺漏")
+        foreign, trust, dealer, total = (n / 1000 for n in values)
+        out.append({"code": r[0].strip(), "date": date, "foreign": foreign, "trust": trust,
+                    "dealer": dealer, "total": total, "src": src})
+    return out
 
 
 def parse_tpex_margin(raw: bytes, date: str, src: str) -> list[dict]:
@@ -691,7 +681,7 @@ class MarketSource:
         raw, _ = self._get(url, d)
         return parse_tpex_stock_month(raw, code, url)
 
-    def day(self, kind: str, market: str, d: dt.date) -> list[dict]:
+    def day(self, kind: str, market: str, d: dt.date, *, revised: bool = False) -> list[dict]:
         iso = d.isoformat()
         if market == "sii":
             url, parser = {
@@ -715,6 +705,13 @@ class MarketSource:
                 return []
             return parser(raw_bytes, iso, url)
 
+        if revised:
+            if (kind, market) != ("insti", "sii"):
+                raise ValueError("僅支援上市 T86 對帳")
+            raw, _ = self.http.fetch(url, store_cache=False)
+            if _json(raw).get("date") != ymd(d):
+                raise ValueError("T86 對帳日期不符")
+            return parse(raw)
         raw, meta = self._get(url, d)
         rows = parse(raw)
         if not rows:

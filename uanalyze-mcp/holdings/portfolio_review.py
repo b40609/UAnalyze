@@ -238,7 +238,8 @@ def score_six_pillars(row: dict, store: Store | None = None) -> dict[str, Any]:
         elif peg > 1.5:
             v_neg += 1
             v_notes.append(f"PEG {peg:.2f} 偏高")
-    pe_zone = pe_pos.get("zone")
+    pe_zone = None if pe_pos.get("insufficient_history") else pe_pos.get("zone")
+    span = pe_pos.get("span_label") or "可用期間"
     if pe_zone:
         if cls == "景氣循環":
             if pe_zone == "歷史下緣":
@@ -248,19 +249,19 @@ def score_six_pillars(row: dict, store: Store | None = None) -> dict[str, Any]:
                 v_pos += 1
                 v_notes.append("循環股 PE 在歷史上緣（谷底區）")
             else:
-                v_notes.append(f"PE 近 5 年第 {pe_pos['pct']} 百分位")
+                v_notes.append(f"PE {span}第 {pe_pos['pct']} 百分位")
         elif cls != "轉機":
             if pe_zone == "歷史下緣":
                 v_pos += 1
-                v_notes.append(f"PE 在 5 年低檔（第 {pe_pos['pct']} 百分位）")
+                v_notes.append(f"PE 在{span}低檔（第 {pe_pos['pct']} 百分位）")
             elif pe_zone == "歷史上緣":
                 v_neg += 1
-                v_notes.append(f"PE 在 5 年高檔（第 {pe_pos['pct']} 百分位）")
+                v_notes.append(f"PE 在{span}高檔（第 {pe_pos['pct']} 百分位）")
             else:
-                v_notes.append(f"PE 近 5 年第 {pe_pos['pct']} 百分位")
-    if pb_pos.get("zone") == "歷史下緣" and cls != "轉機":
+                v_notes.append(f"PE {span}第 {pe_pos['pct']} 百分位")
+    if not pb_pos.get("insufficient_history") and pb_pos.get("zone") == "歷史下緣" and cls != "轉機":
         v_pos += 1
-        v_notes.append(f"PB {pb_pos['pb']:.2f} 倍處 5 年低檔")
+        v_notes.append(f"PB {pb_pos['pb']:.2f} 倍處{pb_pos.get('span_label') or '可用期間'}低檔")
     yld = _mv(m, "yield")
     if yld is not None and yld >= 4.0:
         v_pos += 1
@@ -479,7 +480,8 @@ def build_if_then(row: dict, scored: dict, bucket: str) -> tuple[str, str]:
             warn_conds.append("融資續增而股價跌破月線")
         else:
             warn_conds.append("外資與主力持續撤出、股價再創波段新低")
-    if cls == "景氣循環" and (c.get("pe_pos") or {}).get("zone") == "歷史下緣":
+    pe = c.get("pe_pos") or {}
+    if cls == "景氣循環" and not pe.get("insufficient_history") and pe.get("zone") == "歷史下緣":
         warn_conds.append("營收年增由正轉負（循環高峰反轉訊號）")
 
     if not keep_conds:

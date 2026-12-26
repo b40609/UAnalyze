@@ -81,12 +81,12 @@ const TOOLS = [
   },
   {
     name: "uanalyze_stock_card",
-    description: "（新版主力）產出單一專家底層 × 三版本個股體檢卡（林區分類、反推 DCF 四基準、估值足球場、不確定性等級、存貨循環、證偽條件；零買賣推介禁語）",
+    description: "問單檔台股或 ETF 時優先用 brief，保留各項日期與缺漏提醒。另提供個股體檢卡（林區分類、反推 DCF 四基準、估值足球場、不確定性等級、存貨循環、證偽條件；零買賣推介禁語）",
     inputSchema: {
       type: "object",
       properties: {
-        stock_code: { type: "string", description: "台股股票代號，例如 '2330'、'2308'、'6187'" },
-        mode: { type: "string", enum: ["plain", "standard", "pro"], description: "呈現版本：plain（白話重點）、standard（標準散戶）、pro（專業操盤），預設 standard" },
+        stock_code: { type: "string", description: "台股或 ETF 代號，例如 '2330'、'0050'、'00679B'。白話簡報也接受完整名稱" },
+        mode: { type: "string", enum: ["brief", "plain", "standard", "pro"], description: "直接輸入代號預設 brief（唯讀本機公開白話簡報，忽略 fetch）。可指定 plain、standard 或 pro。未指定模式的 JSON 或 fetch 請求沿用 standard" },
         fetch: { type: "boolean", description: "是否先從公開來源補抓該股日 K、5 年本益比與季財報，預設 false（直接讀本機 market.db）" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       },
@@ -602,7 +602,8 @@ rl.on('line', async (line) => {
 
       const result = await runPythonTool(name, args);
       const isErr = Boolean(result && typeof result === 'object' && result.error);
-      const textOutput = typeof result === 'string' ? result : (result.text ? result.text : JSON.stringify(result, null, 2));
+      const briefJson = name === 'uanalyze_stock_card' && args.mode === 'brief' && args.format === 'json';
+      const textOutput = typeof result === 'string' ? result : (result.text && !briefJson ? result.text : JSON.stringify(result, null, 2));
       const resp = {
         jsonrpc: "2.0",
         id,
