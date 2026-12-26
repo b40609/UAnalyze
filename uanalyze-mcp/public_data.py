@@ -40,7 +40,7 @@ USER_AGENT = (
     if _SEC_CONTACT
     else "UAnalyze-Research/5.5 (personal open-source research; github.com/b40609/UAnalyze)"
 )
-ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
+ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "info.tpex.org.tw", "mopsov.twse.com.tw",
                  "www.twse.com.tw", "doc.twse.com.tw", "opendata.tdcc.com.tw", "fubon-ebrokerdj.fbs.com.tw",
                  "data.gov.tw", "ws.ndc.gov.tw", "openapi.taifex.com.tw", "www.taifex.com.tw",
                  "home.treasury.gov", "cdn.cboe.com", "data.sec.gov",
@@ -54,6 +54,7 @@ ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
 # 富邦 e01（MoneyDJ）分點頁：個人低頻讀取，3 秒一次。
 # data.sec.gov：SEC Fair Access Policy 上限 10 req/s，這裡取保守 0.25 秒一次。
 HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "doc.twse.com.tw": 6.0,
+                     "info.tpex.org.tw": 6.0,
                      "fubon-ebrokerdj.fbs.com.tw": 3.0,
                      "data.gov.tw": 1.0, "ws.ndc.gov.tw": 1.0,
                      "openapi.taifex.com.tw": 1.5, "www.taifex.com.tw": 1.5,

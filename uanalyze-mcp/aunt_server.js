@@ -24,7 +24,7 @@ const TOOLS = [
   },
   {
     name: "aunt_stock_check",
-    description: "查詢單一台股或 ETF 的白話體檢摘要（貴不貴、賺不賺錢、外資買賣、正方優點、反方風險與後續觀察重點；ETF 自動切換 ETF 專用檢視，不拿公司毛利率硬比；皆附資料日期與合規免責聲明）。也支援一次查詢最多 30 檔（query 用逗號／頓號／換行分隔，或傳 queries 陣列），一次回傳每檔精簡結論、資料日期與好壞各一點。",
+    description: "查詢單一台股或 ETF 的白話體檢摘要（貴不貴、賺不賺錢、外資買賣、正方優點、反方風險與後續觀察重點。也可問金融股能否看毛利率、ETF 能否看公司月營收。附資料日期與免責聲明）。也支援一次查詢最多 30 檔（query 用逗號／頓號／換行分隔，或傳 queries 陣列），一次回傳每檔精簡結論、資料日期與好壞各一點。",
     inputSchema: {
       type: "object",
       properties: {
@@ -46,7 +46,7 @@ const TOOLS = [
   },
   {
     name: "aunt_dividend_info",
-    description: "查詢股票或 ETF 的除息日預告、近兩年歷史除息紀錄與參考殖利率；若本機查不到股利發放日（入帳日）會明確直說查不到並告訴使用者去哪裡查。",
+    description: "查詢股票及上市、上櫃 ETF 的除息預告、近兩年除息紀錄、金額、公告發放日與參考殖利率。實際入帳依銀行或券商作業。",
     inputSchema: {
       type: "object",
       properties: {

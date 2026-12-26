@@ -174,9 +174,95 @@ class TestAuntCorrections(unittest.TestCase):
                 "<th>收益分配發放日</th><th>收益分配金額</th><tr><td>0050</td><td>基金</td><td>115年01月10日</td>"
                 "<td>115年01月15日</td><td>115年02月02日</td><td>1.5</td></tr>")
         self.assertEqual(list(ar._payment_rows(page.encode()))[0][3], "2026-02-02")
+        blank = next(ar._payment_rows(page.replace(">1.5<", "><").encode()))
+        self.assertEqual((blank[3], json.loads(blank[4])["cash"]), ("2026-02-02", None))
         self.assertFalse(list(ar._payment_rows(page.replace("115年02", "114年02").encode())))
         with self.assertRaises(ValueError):
             list(ar._payment_rows(page.replace("發放日", "其他").encode()))
+
+    def test_otc_payments_use_actual_pay_date_and_merge_announcements(self):
+        from holdings import aunt_reconcile as ar
+        row = dict(stockNo="0050", stockName="測試基金", divDate="115年12月18日",
+                   inBaseDate="115年12月24日", inDate="116年01月15日", amount="0.213")
+        empty = dict(row, amount="")
+        for records in ([row, empty], [empty, row]):
+            result = list(ar._payment_rows(json.dumps(records).encode(), otc=True))
+            self.assertEqual(len(result), 1)
+            self.assertEqual(result[0][:4], ("0050", "2026-12-18", "測試基金", "2027-01-15"))
+            self.assertEqual(json.loads(result[0][4]), {"cash": 0.213})
+        for change in (dict(amount="0.32"), dict(inDate="116年01月16日")):
+            with self.assertRaisesRegex(ValueError, "PAY_CONFLICT"):
+                list(ar._payment_rows(json.dumps([row, dict(row, **change)]).encode(), otc=True))
+        for change in (dict(inDate="115年12月17日"), dict(amount="0"), dict(amount="NaN"), dict(stockNo="2317")):
+            self.assertFalse(list(ar._payment_rows(json.dumps([dict(row, **change)]).encode(), otc=True)))
+
+    def test_otc_supplement_to_answer(self):
+        from holdings import aunt_reconcile as ar
+        http = ar.PublicHttp(cache_dir=self.db.parent / "cache")
+        row = dict(stockNo="0050", stockName="測試基金", divDate="115年12月18日",
+                   inDate="116年01月15日", amount="0.213")
+        url = ar.SUPPLEMENTS["otc_etf_pay"]
+        self.s.db.execute("UPDATE names SET market='otc' WHERE code='0050'")
+        self.s.mark("aunt_dividends", "otc", "2026-12-24", 1)
+        with patch.object(ae.dt, "date", wraps=dt.date) as clock, patch.object(http, "_request") as request:
+            clock.today.return_value = clock.fromisoformat("2026-12-27")
+            request.side_effect = lambda u, *a, **kw: json.dumps([row]).encode() if u == url else b"[]"
+            self.assertEqual(ar._supplements(self.s.db, http, "2026-12-24")["otc_etf_pay"], 1)
+            bodies = [call.args[2] for call in request.call_args_list if call.args[0] == url]
+            self.assertEqual(bodies, [b"stkNo=&startDate=20240101&endDate=20261231&lang=zh-tw"])
+            self.assertIn(ar.SUPPLEMENTS["etf_pay"] + "?stkNo=&startDate=2024&endDate=2026",
+                          [call.args[0] for call in request.call_args_list])
+            answer = ae.aunt_dividend_info(self.pub, "0050")
+            lead = answer.splitlines()[2]
+            for word in ("不同天", "2026-12-18", "每單位配息 0.213 元", "2027-01-15", "實際入帳"):
+                self.assertIn(word, lead)
+            self.assertNotIn("查不到", answer)
+            self.s.upsert("corporate_events", [dict(code="0050", event_type="ex_dividend",
+                          title="櫃買中心除息結果", event_date="2026-12-18", extra=json.dumps({"cash_dividend": 0.2}))])
+            conflict = ae.aunt_dividend_info(self.pub, "0050")
+            self.assertIn("0.2 元", conflict)
+            self.assertNotIn("2027-01-15", conflict)
+
+    def test_bad_otc_payment_post_is_not_cached(self):
+        from holdings import aunt_reconcile as ar
+        http = ar.PublicHttp(cache_dir=self.db.parent / "cache")
+        url = ar.SUPPLEMENTS["otc_etf_pay"]
+        row = dict(stockNo="00999D", stockName="測試基金", divDate="115年12月18日",
+                   inDate="116年01月15日", amount="0.213")
+        replies = iter([b"<html>maintenance</html>", json.dumps([row]).encode()])
+        with patch.object(http, "_request", side_effect=lambda u, *a, **kw: next(replies) if u == url else b"[]"):
+            self.assertIsNone(ar._supplements(self.s.db, http, "2026-12-24")["otc_etf_pay"])
+            self.assertEqual(ar._supplements(self.s.db, http, "2026-12-24")["otc_etf_pay"], 1)
+
+    def test_blank_amount_is_not_zero_or_a_historical_distribution(self):
+        self.s.mark("aunt_dividends", "sii", "2026-12-24", 1)
+        self.s.upsert("corporate_events", [dict(code="0056", event_type="etf_pay", title="etf_pay",
+                      event_date=day, detail=paid, extra='{"cash":null}')
+                      for day, paid in [("2026-12-10", "2026-12-20"), ("2027-01-04", "2027-01-28")]])
+        with patch.object(ae.dt, "date", wraps=dt.date) as clock:
+            clock.today.return_value = clock.fromisoformat("2026-12-27")
+            answer = ae.aunt_dividend_info(self.pub, "0056")
+        for word in ("2027-01-04", "2027-01-28", "金額待確認"):
+            self.assertIn(word, answer)
+        for word in ("配息 0 元", "2026-12-10", "這個我查不到"):
+            self.assertNotIn(word, answer)
+
+    def test_old_etf_announcements_only_for_exact_dividend_lookup(self):
+        self.s.mark("aunt_dividends", "otc", "2026-12-24", 1)
+        self.s.upsert("corporate_events", [dict(code="00888B", event_type="otc_etf_pay", title="otc_etf_pay",
+                      name="", event_date=day, detail=paid, extra='{"cash":0.52}')
+                      for day, paid in [("2026-06-10", "2026-07-02"), ("2027-01-04", "2027-01-28")]])
+        with patch.object(ae.dt, "date", wraps=dt.date) as clock:
+            clock.today.return_value = clock.fromisoformat("2026-12-27")
+            answer = ae.aunt_dividend_info(self.pub, "００８８８ｂ")
+            for word in ("公告未列簡稱", "現行名冊未列", "2026-06-10", "0.52 元", "2026-07-02", "未核實除息結果"):
+                self.assertIn(word, answer)
+            self.assertNotIn("2027-01-28", answer)
+            self.assertNotIn("2026-07-02", ae.aunt_dividend_info(self.pub, "888B"))
+            self.assertIn("查無此股", ae.aunt_find_stock(self.pub, "00888B"))
+            self.s.upsert("corporate_events", [dict(code="00888B", event_type="etf_pay", title="etf_pay",
+                          name="另一檔", event_date="2026-01-10", detail="2026-02-02", extra='{"cash":0.71}')])
+            self.assertIn("查無此股", ae.aunt_dividend_info(self.pub, "00888B"))
 
     def test_official_delta_and_zero_trade(self):
         from holdings import aunt_reconcile as ar
@@ -224,9 +310,33 @@ class TestAuntCorrections(unittest.TestCase):
         for code, sector, eps in [("2317", "fh", 1), ("2330", "general", -1)]:
             self.s.upsert("fin_market", [dict(code=code, sector_type=sector, date="2026Q2", eps_q=eps)])
             txt = ae.aunt_stock_check(self.pub, code)
-            for x in ["毛利率", "高速成長", "本業獲利佔比", "公司負債比例", "同業本益比"]:
+            if sector == "fh":
+                self.assertIn("毛利率不適合套在金控", txt.splitlines()[1])
+                self.assertIn("資本適足性", txt.splitlines()[1])
+                self.assertEqual(txt.count("毛利率"), 1)
+            else:
+                self.assertNotIn("毛利率", txt)
+            for x in ["單季毛利率", "高速成長", "本業獲利佔比", "公司負債比例", "同業本益比"]:
                 self.assertNotIn(x, txt)
         self.assertNotIn("單季毛利率", ae.aunt_compare_stocks(self.pub, "2317", "2330"))
+
+    def test_financial_and_etf_scope_before_quotes(self):
+        self.s.upsert("fin_market", [dict(code="2317", sector_type="ins", date="2026Q3", eps_q=1)])
+        lead = ae.aunt_stock_check(self.pub, "2317").splitlines()[1]
+        for word in ("毛利率不適合套在保險業", "保險服務損益", "資本適足性"):
+            self.assertIn(word, lead)
+        for suffix in ("B", "D", "R", "L", "A"):
+            code = "00999" + suffix
+            self.s.upsert("names", [dict(code=code, market="sii", name="測試基金")])
+            self.s.upsert("market_quotes", [dict(code=code, date="2026-12-24", close=20, volume=100)])
+            lead = ae.aunt_stock_check(self.pub, code).splitlines()[2]
+            self.assertIn("不能用單一公司的月營收評量整檔基金", lead)
+            if suffix in ("B", "D"):
+                self.assertIn("發債公司的營收和基金配息", lead)
+        for result in (ae.aunt_compare_stocks(self.pub, "0050", "2317"),
+                       ae.aunt_stock_check_batch(self.pub, ["0050", "2317"])):
+            self.assertIn("毛利率不適合套在保險業", result)
+            self.assertIn("不能用單一公司的月營收評量整檔基金", result)
 
     def test_lag_blocks_direction(self):
         self.s.upsert("market_quotes", [dict(code="2330", date="2026-12-28", close=2125)])
@@ -1124,12 +1234,12 @@ class TestCompleteness(unittest.TestCase):
                 helper = TestAuntReconcileDateAndBlankIsolation
                 doc = dict(stat="ok", date=stamp, tables=[dict(date=stamp, fields=helper._otc_fields(),
                            data=[helper._otc_row("6101", "測試", "1000", "0", "0", "1000")])])
+            elif url.split("?")[0] in ar.SUPPLEMENTS.values():
+                # 新增資料源獨立失敗時仍須完整跑完原有核心對帳。
+                return b"<html>maintenance</html>"
             elif "startDate" in q:
                 start, end = [q[k][0].replace("/", "") for k in ("startDate", "endDate")]
                 doc = dict(stat="沒有符合條件", strDate=start, endDate=end, date=start + "~" + end)
-            elif url in ar.SUPPLEMENTS.values():
-                # 新增資料源獨立失敗時仍須完整跑完原有核心對帳。
-                return b"<html>maintenance</html>"
             elif url == ar.FH:
                 doc = [{"公司代號": "2880", "年度": "115", "季別": "3", "基本每股盈餘（元）": "2"}]
             elif url == ar.DELIST:

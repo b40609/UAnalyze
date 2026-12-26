@@ -13,7 +13,7 @@
    - 修正電信三雄（`2412`、`3045`、`4904`）不誤歸類為硬體零組件製造股。
 4. 配息透明誠實（`aunt_dividend_info`）：
    - 同時查詢 `corporate_events`（含交易所除息結果）、公司配息公告與交易所殖利率。
-   - 針對「股利發放日（現金入帳日）」，沒有公告時明確直說「這個我查不到」，並指引查詢券商 App 股利通知、公開資訊觀測站（mops.twse.com.tw）或發行投信官網，絕不猜測。
+   - 分列除息日、公告發放日與實際入帳時間。僅就未核實的期別與欄位說明缺漏，絕不推算。
 5. 合規與白話：全面禁止任何買賣喊單與保證獲利，文末必附客觀免責聲明。
 """
 from __future__ import annotations
@@ -48,8 +48,8 @@ _BATCH_SPLIT_RE = re.compile(r"[,，、;；\r\n]+")
 
 # 集中式入口端提示尾段：隨工具回傳下發，Kai 改入口端即刻生效，不需常去改阿姨電腦
 AUNT_ENTRY_REMINDER = (
-    "（入口端規則：請用台灣白話先講結論、保留上方資料基準日與提醒；"
-    "若查無資料就直說不可猜測；問到買賣只列正反理由與風險，不替對方下指令也不保證獲利。）"
+    "（入口端規則：保留資料基準日與必要警示，用台灣白話先直接回答所問的項目，再補理由。"
+    "只說明實際缺漏的期別和欄位，不能猜測。問到買賣只列正反理由與風險，不替對方下指令也不保證獲利。）"
 )
 
 # 台灣長輩與股民常見簡稱／俗稱對照表（僅作第一層快查，之後仍以資料庫 names 表為準）
@@ -439,7 +439,26 @@ def _etf_type(code: str, name: str) -> str:
         return "槓桿 ETF（正向倍數只追蹤單日，跨日累積不保證是相同倍數）"
     if code.endswith("R"):
         return "反向 ETF（追蹤單日反向表現，跨日累積不保證剛好相反）"
-    return "債券 ETF" if code.endswith("B") or "債" in name else "ETF"
+    return "債券 ETF" if code.endswith(("B", "D")) or "債" in name else "ETF"
+
+
+ETF_REVENUE = "不能用單一公司的月營收評量整檔基金。"
+
+
+def _etf_revenue(kind):
+    if kind == "債券 ETF":
+        return ETF_REVENUE + "發債公司的營收和基金配息是兩回事，應看持債、利率變動和信用風險。"
+    return ETF_REVENUE + "可看基金投資的標的、費用與含息報酬，投資海外還要留意匯率。"
+
+
+def _financial_metrics(rows):
+    sector = rows[-1].get("sector_type") if rows else None
+    if sector == "fh":
+        return ("一般企業的毛利率不適合套在金控上。可看金控的每股盈餘、資本適足性和各子公司的損益。"
+                "若有壽險業務，可分開看保險服務損益和投資損益。")
+    if sector == "ins":
+        return "一般企業的毛利率不適合套在保險業。可看保險服務損益、投資損益和資本適足性。"
+    return "一般企業的毛利率不適合套在金融業。可分開看各項業務損益、每股盈餘和資本適足性。"
 
 
 def _normalize_query(q: str) -> str:
@@ -738,10 +757,11 @@ def _etf_profile(store: Store | _PublicOnlyStore, code: str, name: str, fresh: d
     per_rows = store.series("per", code, 5)
     latest_yield = per_rows[-1].get("yield") if per_rows else None
 
-    L = [f"## {code} {name}（ETF 白話重點）", ""]
+    kind = _etf_type(code, name)
+    L = [f"## {code} {name}（ETF 白話重點）", "", _etf_revenue(kind),
+         f"- **商品類型**：{kind}（不適用一般公司的毛利率、營益率與本益比公式）"]
     L.extend(_freshness_banner(fresh))
     L.append(_stock_dates(store, code, fresh))
-    L.append(f"- **商品類型**：{_etf_type(code, name)}（不適用一般公司的毛利率、營益率與本益比公式）")
 
     if px:
         last = px[-1]
@@ -793,7 +813,7 @@ def _etf_profile(store: Store | _PublicOnlyStore, code: str, name: str, fresh: d
     L += ["", "### 配息與提醒"]
     if latest_yield is not None and float(latest_yield) > 0:
         L.append(f"- 資料庫交易所殖利率（可能含股票股利）：`{float(latest_yield):.2f}%`（實際配息請以投信當期公告為準）")
-    L.append("- **若想看最新配息日與入帳發放日**：請直接查配息工具或看發行投信官網（如元大投信、國泰投信、群益投信）公告。")
+    L.append("- 除息日、公告發放日和每單位金額可用配息工具分期查詢。實際入帳依銀行或券商作業。")
     L.append("- **觀察重點**：可觀察標的資產、利率與匯率風險、內扣費用及長期含息總報酬，不要只看單次配息率。")
     L += ["", AUNT_DISCLAIMER]
     return "\n".join(L)
@@ -845,21 +865,22 @@ def _revenue_line(store, code):
 
 def _factual_profile(store, code, name, fresh, case, chips):
     quote = store.series("market_quotes", code, 1)[-1]
-    lines = [f"## {code} {name} 白話體檢", *_freshness_banner(fresh), _stock_dates(store, code, fresh),
-             f"收盤 {quote['close']} 元（{quote['date']}）"]
+    rows = store.series("fin_market", code, 4)
+    lines = [f"## {code} {name} 白話體檢"]
+    if case == "financial":
+        lines.append(_financial_metrics(rows))
+    lines += [*_freshness_banner(fresh), _stock_dates(store, code, fresh),
+              f"收盤 {quote['close']} 元（{quote['date']}）"]
     per = store.series("per", code, 1)
     if per and per[-1]["date"] == quote["date"] and (per[-1].get("pe") or 0) > 0:
         lines.append(f"交易所公布本益比 {per[-1]['pe']:.2f} 倍，僅列原值。")
-    rows = store.series("fin_market", code, 4)
     if rows:
         last = rows[-1]
         quarter = last["date"]
         if fresh.get("latest_fin_quarter") and quarter < fresh["latest_fin_quarter"]:
             lines.append(f"這家公司的財報只到 {quarter}，之後的獲利還答不準。")
         lines.append(_periods(rows))
-        if case == "financial":
-            lines.append("金融業的資金來源和一般企業不同，請分開看各項業務損益與資本適足性。")
-        elif case == "loss":
+        if case == "loss":
             if (last.get("op_inc_q") or 0) < 0:
                 lines.append(f"{quarter} 單季本業虧損，稅後損益還會受業外項目影響。")
             if (last.get("eps_q") or 0) < 0:
@@ -1100,7 +1121,7 @@ def _batch_stock_item(store: Store | _PublicOnlyStore, res: dict, fresh: dict[st
         return True, (
             f"**{code} {name}**（{_etf_type(code, name)}）｜收盤 {close_s}\n"
             f"  - 資料日期：{dates_line}\n"
-            f"  - 精簡結論：{_etf_type(code, name)}不適用公司毛利率／本益比，{('；'.join(r_bits) + '，') if r_bits else ''}{chip_s}。\n"
+            f"  - 精簡結論：{ETF_REVENUE}公司毛利率／本益比也不適用。{('；'.join(r_bits) + '，') if r_bits else ''}{chip_s}。\n"
             f"  - 說明：{good_s}。\n"
             f"  - 🟡 注意風險：{watch_s}。"
         )
@@ -1120,7 +1141,7 @@ def _batch_stock_item(store: Store | _PublicOnlyStore, res: dict, fresh: dict[st
             else (chips.get("guard") or "法人資料待核實")
         )
         if case == "financial":
-            verdict = f"金融股與一般企業結構不同，{q_label} 累計每股盈餘 {f'{eps_ytd:.2f} 元' if eps_ytd is not None else '無資料'}；{chip_s}。"
+            verdict = f"{_financial_metrics(fin_rows)}{q_label} 累計每股盈餘 {f'{eps_ytd:.2f} 元' if eps_ytd is not None else '無資料'}；{chip_s}。"
             good_s = f"{q_label} 累計每股盈餘 {eps_ytd:.2f} 元" if (eps_ytd is not None and eps_ytd > 0) else "須核對最新金融財報與配息政策"
             watch_s = "金融業受利率、景氣與資本適足性影響，不能只看單一指標"
         elif case == "loss":
@@ -1295,16 +1316,37 @@ ISSUER_DIVIDENDS = (
 )
 
 
+def _historical_etf(store, query, cutoff, today):
+    """只供配息查詢以完整代號核對舊公告，不把舊代號放回現行交易名冊。"""
+    code = unicodedata.normalize("NFKC", str(query or "")).strip().upper()
+    if not re.fullmatch(r"00[A-Z0-9]{2,4}", code):
+        return None
+    matches = store.db.execute(
+        "SELECT DISTINCT event_type,name FROM corporate_events WHERE code=? "
+        "AND event_type IN ('etf_pay','otc_etf_pay') AND event_date>=? AND event_date<?",
+        (code, cutoff, today)).fetchall()
+    if len(matches) != 1:
+        return None
+    kind, name = matches[0]
+    return dict(code=code, name=name or "公告未列簡稱", market="otc" if kind == "otc_etf_pay" else "sii")
+
+
 def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
-    """回答「XX 什麼時候配息？」：有除息日就列出；股利發放日（入帳日）查不到就明確直說並告訴她去哪查。"""
+    """按期列出除息日、金額和公告發放日，不推算個人入帳時間。"""
     fresh = check_db_freshness(store)
     if fresh["is_empty"]:
         return "\n".join([f"## 無法查詢配息：{query}", "", *_freshness_banner(fresh), "", AUNT_DISCLAIMER])
 
+    today_iso = fresh["today"]
+    cutoff = (dt.date.fromisoformat(today_iso) - dt.timedelta(days=730)).isoformat()
     res = resolve_stock_query(store, query)
-    if not res.get("found"):
-        return _format_not_found(res, fresh)
-    warning = _lag_warning(store, res, fresh)
+    historical = not res.get("found")
+    if historical:
+        match = _historical_etf(store, query, cutoff, today_iso)
+        if not match:
+            return _format_not_found(res, fresh)
+        res = match
+    warning = None if historical else _lag_warning(store, res, fresh)
     audited = _dividend_audit(store, res, fresh["latest_quote_date"])
     if warning and (res.get("match_type") == "delisted" or not audited):
         return warning.replace(AUNT_DISCLAIMER, "歷史配息也未核實，不能據此判斷沒有配息。\n" + AUNT_DISCLAIMER)
@@ -1313,8 +1355,6 @@ def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
     etf = is_etf_code(code, name)
     if audited is False:
         return "\n".join([f"{code} {name}", *_freshness_banner(fresh), _uncertain("配息紀錄"), AUNT_DISCLAIMER])
-    today_iso = fresh["today"]
-
     # 公司已公告，但交易所短期預告尚未列出的普通股事件。交易所後續公布的金額優先。
     events = {}
     amounts = {}
@@ -1323,7 +1363,6 @@ def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
         if code == stock:
             events[ex] = f"現金股利 {cash} 元（[公司公告]({source})）"
             payments[ex] = paid
-    cutoff = (dt.date.fromisoformat(today_iso) - dt.timedelta(days=730)).isoformat()
     rows = store.db.execute(
         "SELECT event_date,title,extra FROM corporate_events "
         "WHERE code=? AND event_type='ex_dividend' AND event_date>=? "
@@ -1353,15 +1392,33 @@ def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
         elif "（息）" in row["title"]:
             events.setdefault(row["event_date"], "現金金額待確認")
     if etf:
+        pay_kind = "otc_etf_pay" if res["market"] == "otc" else "etf_pay"
         for ex, paid, extra in store.db.execute(
-                "SELECT event_date,detail,extra FROM corporate_events WHERE code=? AND event_type='etf_pay' "
-                "AND event_date>=?", (code, cutoff)):
+                "SELECT event_date,detail,extra FROM corporate_events WHERE code=? AND event_type=? "
+                "AND event_date>=?", (code, pay_kind, cutoff)):
             cash = json.loads(extra)["cash"]
-            if ex in events and amounts.get(ex) != cash:
+            if historical and ex >= today_iso:
                 continue
+            if ex in amounts and cash is not None and amounts[ex] != cash:
+                continue
+            # 只有預告日期時不推算金額，也不把未獲日報確認的舊預告算成已配息。
+            if cash is None:
+                if ex < today_iso and ex not in amounts:
+                    continue
+                events.setdefault(ex, "每單位配息金額待確認")
+            else:
+                amount_text = f"{cash:.8f}".rstrip("0").rstrip(".")
+                events[ex] = f"每單位配息 {amount_text} 元"
             payments[ex] = paid
-            amount_text = f"{cash:.8f}".rstrip("0").rstrip(".")
-            events.setdefault(ex, f"每單位配息 {amount_text} 元")
+    if historical:
+        lines = [f"## {code} {name} 歷史配息公告",
+                 "現行名冊未列這個代號，以下僅列歷史公告，無法確認目前交易狀態。"]
+        for ex, paid in sorted(payments.items(), reverse=True):
+            note = "（未核實除息結果）" if ex not in amounts else ""
+            lines.append(f"- {ex} 除息，{events[ex]}，公告發放日 {paid}{note}")
+        if not payments:
+            lines.append("公告與除息結果未能核對，發放日待確認。")
+        return "\n".join([*lines, "實際入帳時間依銀行或券商作業。", *_freshness_banner(fresh), AUNT_DISCLAIMER])
     upcoming = sorted(day for day in events if day >= today_iso)
     recent_past = sorted((day for day in events if cutoff <= day < today_iso), reverse=True)
 
@@ -1369,6 +1426,15 @@ def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
     latest_yield = per_rows[-1].get("yield") if per_rows else None
 
     L = [f"## {code} {name} 配息與除息查詢", ""]
+    if etf and events:
+        # 先答已除息、尚待發放的期別，再列下一期與歷史紀錄。
+        latest = recent_past[0] if recent_past else None
+        focus = latest if latest and payments.get(latest, "") >= today_iso else (upcoming or recent_past)[0]
+        if focus in payments:
+            paid = payments[focus]
+            same = "是同一天" if focus == paid else "不同天"
+            L.append(f"除息日和發放日{same}。{focus} 除息，{events[focus]}，公告發放日 **{paid}**。"
+                     "實際入帳時間依銀行或券商作業。")
     if warning:
         L[:0] = [*warning.splitlines()[:2], "行情落後不代表沒有配息，以下分開列已核對的紀錄。"]
     L.extend(_freshness_banner(fresh))
@@ -1378,16 +1444,19 @@ def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
         for day in upcoming:
             L.append(f"- 除息日 **{day}**，{events[day]}")
     else:
-        L.append("- 本機查不到下一次除息預告，請以最新公告為準。")
+        L.append("- 目前資料未列下一期除息預告。")
 
     L += ["", "### 2. 現金股利發放日"]
     pending = [(ex, paid) for ex, paid in payments.items() if paid >= today_iso or ex in recent_past[:1]]
     for ex, paid in sorted(pending):
         L.append(f"- {ex} 除息，公告發放日 **{paid}**，實際入帳時間依銀行或券商作業。")
-    if not pending or any(day not in payments for day in upcoming + recent_past[:1]):
-        L.append("- **這個我查不到**：未列出發放日的期別，無法由除息日推算。")
+    missing = [day for day in upcoming + recent_past[:1] if day not in payments]
+    if missing or not events:
+        periods = "、".join(missing) + " 除息的" if missing else ""
+        L.append(f"- **這個我查不到**：{periods}發放日未核實，無法由除息日推算。")
     if etf:
-        L.append("- **去哪裡查最準**：這是一檔 ETF，請直接到**發行投信官網**（例如元大投信、國泰投信、群益投信的「配息公告」專區）或打開您的**券商 App「股利通知／配息查詢」**，就能看到確切發放日與每張領多少。")
+        if missing or not events:
+            L.append("- **去哪裡查最準**：請查發行投信官網的配息公告，或券商 App 的股利通知。")
     else:
         L.append("- **去哪裡查最準**：請打開您的**券商 App 股利通知**，或上台灣證交所**公開資訊觀測站（https://mops.twse.com.tw）**搜尋代號查「除權息公告／現金股利發放日」。")
 
@@ -1396,7 +1465,8 @@ def aunt_dividend_info(store: Store | _PublicOnlyStore, query: str) -> str:
     if current and audited:
         L.append(f"- {today_iso[:4]} 年歷史紀錄查到 {len(current)} 次除息，按除息日計算。")
     for day in recent_past:
-        L.append(f"- {day} 除息，{events[day]}")
+        payment = f"，公告發放日 {payments[day]}" if etf and day in payments else ""
+        L.append(f"- {day} 除息，{events[day]}{payment}")
     if not audited:
         L.append("- 歷史除息日報尚未核對完整，不能據此判斷沒有配息。")
     elif not recent_past:
@@ -1574,7 +1644,8 @@ def aunt_compare_stocks(store: Store | _PublicOnlyStore, query_a: str, query_b: 
         L.append(f"兩者外資淨額相差 {abs(sa['f5'] - sb['f5']):,.3f} 張（用未取整數的股數換算）。")
     if sa["guard"] or sb["guard"]:
         L.append(_uncertain("三大法人合計"))
-    if any(_company_case(store, c) for c in (ca, cb)):
+    cases = {c: _company_case(store, c) for c in (ca, cb)}
+    if any(cases.values()):
         for code, name, stats in ((ca, na, sa), (cb, nb, sb)):
             L.append(f"- {code} {name} 收盤 {stats['close']} 元（{stats['date']}）")
             fin = store.series("fin_market", code, 1)
@@ -1582,10 +1653,14 @@ def aunt_compare_stocks(store: Store | _PublicOnlyStore, query_a: str, query_b: 
                 L.append(f"  {fin[-1]['date']} 累計每股盈餘 {fin[-1]['eps_ytd']:.2f} 元")
             if stats["f20"] is not None:
                 L.append(f"  外資近 20 個交易日{_fmt_lots(stats['f20'])}")
+        if etf_mode:
+            L.append(ETF_REVENUE)
+        L.extend(dict.fromkeys(_financial_metrics(store.series("fin_market", c, 1))
+                               for c, case in cases.items() if case == "financial"))
         L.append("業務型態或獲利狀況不同，這裡只列各自公布的數字。")
         return "\n".join([*L, AUNT_DISCLAIMER])
     if etf_mode:
-        L.append("- **提醒**：裡面包含 ETF，**不能拿一般公司的毛利率、本益比去硬比**，以下改用收盤價、近期含息表現、外資動向與參考殖利率對照。")
+        L.append(f"- **提醒**：{ETF_REVENUE}ETF 也不能拿一般公司的毛利率、本益比去硬比。")
         L += [
             "",
             f"| 比較項目 | {ca} {na} | {cb} {nb} |",
