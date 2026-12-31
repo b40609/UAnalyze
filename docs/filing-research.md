@@ -15,6 +15,23 @@ python -X utf8 -m holdings.dossier stock 6187 --style full --no-ua
 - 月營收基線使用待驗月以前最多 36 個連續月份，最少 12 個月。依目前資料重建的估計可能含事後修訂。年度法人共識、單月模型偏差與市場隱含成長差距各自列示。
 - 資產負債檢查使用權益總額。現金流以仟元為單位，營業現金流加上帶符號的資本支出，允許 1 仟元差額。它只檢查儲存一致性。缺前期資料時不推算單季現金流。敏感度表的中心格對應本次設定的軌道 A 情境。
 
+## 即時 SEC 下載與三表預測
+
+以下第一條指令直接向 [SEC Company Facts](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) 下載追蹤中的 10 家美股原件，更新每家最近 12 季並產生年度三表。可用 --tickers MSFT,NVDA 限定下載與推演名單。供應鏈摘要仍列整體追蹤名單，只有 receipts 內的公司是本次完成驗證的下載。第二條直接抓取單家公司，後兩條使用本機資料。
+
+~~~powershell
+python -X utf8 -m holdings.us_supply_chain --live --forecasts --format json
+python -X utf8 -m holdings.statements --ticker MSFT --live --json
+python -X utf8 -m holdings.statements --code 6187
+python -X utf8 -m holdings.statements --code 2330 --years 5 --growth 5 --margin-shift -2 --capex-pct 25 --payout-pct 40 --tax-pct 18
+~~~
+
+- SEC 直連沿用 UANALYZE_SEC_CONTACT 聯絡識別與既有限流。--live 每次重新請求，核對公司識別碼、最新季及申報日，留下時間、來源、位元組數與 SHA-256。失敗時不以舊摘要冒充新資料，已成功的公司會保留更新。--sync 維持原本的 12 小時快取。選用 --segments 另抓部門資料，缺件或期末不一致時不納入同期比較。
+- MCP 的 uanalyze_us_customers 支援 live、forecasts、tickers、format。前兩者預設關閉，分別控制直連和三年推演。台股 uanalyze_full_dossier 的 stock 完整版自動附三表，精簡版保持原樣。台股已有季別但缺原件時，可在 holdings.statements 加 --hydrate 補抓該公司公開資訊觀測站原件。
+- 台股一般業以最新財報季末為起點，存量採期末，流量用本年累計加上前一整年再扣去年同期，單位為新台幣仟元。金融與租賃公司不套用。美股以同一份最新 10-K 的年度流量及期末存量為基期，單位為百萬美元。即時更新季度摘要不會把最新一季當成年度數據。年度更正待核、關鍵科目不足或基期無法勾稽時列出原因。
+- 預設每年營收成長 0%，各年沿用基期毛利率、扣除折舊的費用占比、營運資金週轉、資本支出占比與有效稅率。折舊以期初固定資產乘基期折舊率，差額反映在營業費用。原有業外損益固定，未推演額外併購、庫藏股、匯率及其他權益變動。缺少歷史配息率時預設不分配並註明。基期稅前損益非正時須指定稅率。
+- --years 可用 1 到 5。--growth 以百分比表示，--margin-shift 為相對基期的百分點變化。--borrowing 為每年淨借款金額，負值為償還，需有可分列借款並指定 --rate-pct 年利率百分比，按年中發生計息。負現金代表未融資缺口，不會自動補借款。--json 列出基期來源、假設與逐年勾稽差額。所有推演皆為條件式情境，不回寫評分。
+
 ## 美國申報與台股事件
 
 ```powershell
@@ -44,4 +61,4 @@ python -X utf8 -m holdings.rolling_lab --run
 
 輸出比較一般及雙倍成本。p 值是各組相對基準的原始值，不能用來宣稱兩組差異顯著。資料或程式指紋變更須另行登記，相同登記重跑沿用既有結果。結果不寫入正式評分與排程。
 
-以上為離線研究與資料品質檢查，歷史模擬不保證未來表現，不構成投資建議。
+以上為公開財報情境研究與資料品質檢查，歷史模擬不保證未來表現，不構成投資建議。

@@ -36,7 +36,7 @@ from typing import Any
 import numpy as np
 
 from . import build as build_mod
-from . import filing_review
+from . import filing_review, statements
 from .card import build_card, ensure_stock_daily_k, market_metrics
 from .charts import render_standalone_chart_html
 from .data_integrity import adjusted_daily_returns, load_ev_factors
@@ -644,6 +644,7 @@ def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None 
         + ("；".join(f"**【已觸發】{k['name']}**（{k['current']}）" for k in ks_hits) if ks_hits else "目前零項目觸發") + "。",
         "",
         filing_review.render(d.get("filing_review"), brief=False),
+        statements.render(d["statements"]) if "statements" in d else "",
         "",
         "※ 客觀免責聲明：本檔案由確定性程式依官方公開財報、除權息還原行情與選配本機訂閱資料自動彙整，旨在提供客觀風險結構與假設檢驗參考，絕不構成任何個別證券之買進、賣出、部位增減指示或單一價位預測。",
     ]
@@ -747,6 +748,8 @@ def compile_stock_dossier(
         dossier["filing_review"] = filing_review.review(
             store, code, include_ua=include_ua and not is_isolated_db and ua_tables_dir is None
         )
+        if style == "full" and not is_isolated_db:
+            dossier["statements"] = statements.report(statements.for_tw, store, code, hydrate=hydrate)
         final_chart_path: Path | None = None
         staged_chart_path: Path | None = None
         persist_html = False
