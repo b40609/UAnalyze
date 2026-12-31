@@ -1352,7 +1352,8 @@ def _build_rebalance_schedule(dates: list[str], start_idx: int, end_idx: int, mo
     return sched
 
 
-def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec, *, nav_mult: float = 1.0) -> dict[int, float]:
+def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec, *, nav_mult: float = 1.0,
+                                 research_scores: np.ndarray | None = None) -> dict[int, float]:
     """在訊號日 `t_sig` 嚴格僅使用 `<= t_sig` 資料選出標的並計算目標權重。"""
     N = len(panel.codes)
     elig = np.isfinite(panel.close[t_sig]) & (panel.close[t_sig] > 0) & np.isfinite(panel.tri[t_sig])
@@ -1398,13 +1399,17 @@ def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec, 
     if spec.require_above_ma240:
         elig &= panel.above_ma240[t_sig]
 
+    if research_scores is not None:
+        elig &= np.isfinite(research_scores)
     cand_idx = np.flatnonzero(elig)
     if len(cand_idx) == 0:
         return {}
 
     # 排序打分
     rk = (spec.rank_by or "rev_yoy").lower()
-    if rk == "rev_cum_yoy":
+    if research_scores is not None:
+        scores = research_scores[cand_idx]
+    elif rk == "rev_cum_yoy":
         scores = np.nan_to_num(panel.rev_cum_yoy[t_sig, cand_idx], nan=-999.0)
     elif rk == "roic":
         scores = np.nan_to_num(panel.roic_q[t_sig, cand_idx], nan=-999.0)
@@ -1542,7 +1547,8 @@ def _select_and_weight_at_signal(panel: MarketPanel, t_sig: int, spec: SimSpec, 
     return {picked[i]: float(w_arr[i]) for i in range(k) if w_arr[i] > 1e-5}
 
 
-def _simulate_core(panel: MarketPanel, spec: SimSpec, *, cost_mult: float = 1.0) -> dict[str, Any]:
+def _simulate_core(panel: MarketPanel, spec: SimSpec, *, cost_mult: float = 1.0,
+                   research_scores: dict[int, np.ndarray] | None = None) -> dict[str, Any]:
     """核心逐日模擬迴圈（含漲跌停鎖死順延、移動停利與逐筆交易帳本）。"""
     start_i = bisect.bisect_left(panel.dates, spec.start_date)
     end_i = (bisect.bisect_right(panel.dates, spec.end_date) - 1) if spec.end_date else (len(panel.dates) - 1)
@@ -1784,7 +1790,11 @@ def _simulate_core(panel: MarketPanel, spec: SimSpec, *, cost_mult: float = 1.0)
 
         # 4. 收盤後檢查是否為定期換倉訊號日（強制延遲至少 1 個交易日收盤執行）
         if t in sig_days:
-            tw = _select_and_weight_at_signal(panel, t, spec, nav_mult=equity)
+            if research_scores is None:
+                tw = _select_and_weight_at_signal(panel, t, spec, nav_mult=equity)
+            else:
+                tw = _select_and_weight_at_signal(panel, t, spec, nav_mult=equity,
+                                                  research_scores=research_scores[t])
             pending_target = (t + max(1, spec.exec_delay_days), tw)
 
         eq_curve[step] = equity

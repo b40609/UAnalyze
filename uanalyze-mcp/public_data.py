@@ -874,6 +874,10 @@ class PublicData:
             if (dep_ttm is not None or amort_ttm is not None)
             else None
         )
+        if any(part.get("capex_note") for part in parts):
+            period += "｜資本支出含推定零"
+        elif capex == 0:
+            period += "｜資本支出明列零"
         return {"value": ocf + capex, "ocf": ocf, "capex": capex,
                 "depreciation_ttm": dep_ttm, "amortization_ttm": amort_ttm, "dep_amort_ttm": dep_amort_ttm,
                 "unit": "仟元", "period": period,
