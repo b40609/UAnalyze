@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from holdings import statement_inputs as data, statements as model, us_supply_chain as sec
 from holdings.store import Store
-from holdings import tifrs, sec_segments as segments
+from holdings import tifrs, sec_segments as segments, statement_scenarios as scenarios
 
 
 def annual():
@@ -276,6 +276,81 @@ class BulkReports(unittest.TestCase):
         company = sec.compute_us_customer_snapshot(st)["companies"]["GOOGL"]
         self.assertEqual(len(company["comparable_segments"]),3)
         self.assertEqual(company["noncontract_revenue_usd_m"],1)
+
+
+class SupplementalTests(unittest.TestCase):
+    def setUp(self):
+        self.row = {"1XXX":100, "2XXX":60, "3XXX":40, "8200":6, "7900":8, "4000":55,
+                    "5000":25, "1100":18, "E00210":18, "E00100":10, "E00200":18,
+                    "AAAA":11, "BBBB":-2, "CCCC":-1, "EEEE":8, "A20100":2,
+                    "1170":10, "2170":5, "1600":7, "C04500":-1}
+        self.summary = dict(code="1234",date="2026Q3",sector_type="general",pretax_ytd=8)
+        self.here = dict(current=self.row, prior=self.row.copy(), file="test.html", kind="ci", group="cr")
+        self.fy = dict(current=dict(self.row,E00100=10,E00200=10,AAAA=3,EEEE=0),kind="ci",group="cr",file="fy.html")
+        self.source = dict(url="mock",sha256="mock",fetched_at="test")
+
+    def run_model(self, **params):
+        def lookup(period):
+            record = self.here if period=="2026Q3" else self.fy
+            return dict(companies={"1234":record}, source=self.source)
+        with patch.object(tifrs,"index",side_effect=lookup):
+            return scenarios.special(self.summary,params)
+
+    def test_current_basis_and_missing_disclosure(self):
+        r = self.run_model(growth=10)
+        self.assertEqual(r["model"],"current_ci")
+        self.assertIsNone(r["base"]["capex"])
+        self.assertEqual(r["assumptions"]["investment_policy"],"maintenance")
+        first = r["years"][0]
+        self.assertAlmostEqual(first["income"]["core"],55*4/3*1.1)
+        self.assertAlmostEqual(first["balance"]["core_asset"],11)
+        self.assertIn("當期年化",model.render(r))
+        first["cash_flow"]["capex"] += 1
+        with self.assertRaises(data.Missing):
+            scenarios.check_links(r["base"],first)
+        for kw in (dict(years=0),dict(tax_pct=101),dict(capex_pct=10),dict(growth=float("nan"))):
+            with self.assertRaises(data.Missing):
+                self.run_model(**kw)
+
+    def test_bad_totals_never_rerouted(self):
+        self.row["E00200"] += 1
+        with self.assertRaises(data.Missing):
+            self.run_model()
+        self.row["E00200"] -= 1
+        self.row["E00210"] -= 1
+        with self.assertRaises(data.Missing):
+            self.run_model()
+
+    def test_scope_change_no_splicing(self):
+        self.fy["group"]="ir"
+        self.fy["current"]["4000"]=50000
+        r=self.run_model()
+        self.assertEqual(r["base"]["core"],55)
+        self.assertIn("合併範圍",r["notes"][0])
+
+    def test_bank_links(self):
+        self.summary["sector_type"]="bank"
+        self.here["kind"]="basi"
+        self.row.update({"49010":11, "61001":8, "13500":55, "23500":40})
+        r = self.run_model(growth=10)
+        self.assertEqual(r["model"],"current_basi")
+        y = r["years"][0]
+        self.assertAlmostEqual(y["balance"]["liabilities"],64)
+        self.assertAlmostEqual(y["cash_flow"]["cfo"],y["income"]["net"]+2*4/3-5.5+4)
+        self.assertNotIn("gross",y["income"])
+        self.row["49010"]=None
+        with self.assertRaises(data.Missing):
+            self.run_model()
+
+    def test_depreciation_denominator(self):
+        b=dict(parse(annual()), ppe=3)
+        with self.assertRaises(data.Missing):
+            model.forecast(b)
+        r=scenarios._broader(b,{"1600":3,"1755":4,"1760":1},{})
+        self.assertEqual(r["assumptions"]["depreciation_pct"],50)
+        self.assertEqual(r["base"]["asset_components"]["1600"],3)
+        self.assertIn("廣義長期資產",model.render(r))
+        self.assertIsNone(scenarios._broader(b,{"1600":3},{}))
 
 
 if __name__ == "__main__":
