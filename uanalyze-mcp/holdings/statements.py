@@ -1,4 +1,4 @@
-"""非金融業三表聯動。預測以完整年度或近四季為基期，不回寫評分。"""
+"""台美股三表聯動。分列近四季、廣義資產與當期年化情境，不回寫評分。"""
 from __future__ import annotations
 
 import argparse
@@ -173,11 +173,16 @@ def forecast(base, *, years=3, growth=0., margin_shift=0., capex_pct=None,
                 years=projections, notes=notes)
 
 
-def for_tw(store, code, *, hydrate=False, **params):
+def for_tw(store, code, *, hydrate=False, standard_only=False, **params):
     rows = store.series("fin_market", code, 1)
     if not rows:
         raise inputs.Missing("查無當期公開財報")
     bs = rows[0]
+    if not standard_only and str(store.path) != ":memory:":
+        from .statement_scenarios import special
+        matched = special(bs, params)
+        if matched is not None:
+            return matched
     if bs["sector_type"] in ("bank", "fh", "ins", "sec") or _is_financial_model(code, None, None):
         raise inputs.Missing("金融業不套用一般業三表模型")
     from . import tifrs
@@ -207,6 +212,9 @@ TABLES = {
 def render(result):
     if not result.get("ok"):
         return "## 三表預測\n\n" + result["reason"]
+    if result.get("model","").startswith("current_"):
+        from .statement_scenarios import render_current
+        return render_current(result)
     b, a, years = result["base"], result["assumptions"], result["years"]
     def fmt(x):
         return "—" if x is None else f"{x:,.2f}"
@@ -247,7 +255,10 @@ def render(result):
         lines.append("來源為公開資訊觀測站 t203sb02 整批 iXBRL，" + "、".join(x["file"] for x in b["sources"]) + "。")
     else:
         lines.append("來源為公開資訊觀測站 t164sb03、04、05。")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    if result.get("model") == "broad_assets":
+        text = text.replace("固定資產","廣義長期資產").replace("三表預測｜","三表預測｜廣義資產情境｜")
+    return text
 
 
 DISCLAIMER = "本資料僅供公開財報研究及情境檢驗，假設不代表實際結果，亦不構成投資建議。"
@@ -282,11 +293,12 @@ def for_us(ticker, *, live=False, receipt=None, **params):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--code", help="一般業台股代號")
+    group.add_argument("--code", help="台股代號")
     group.add_argument("--ticker", type=str.upper, choices=sorted(inputs.US_CUSTOMERS))
     parser.add_argument("--live", action="store_true", help="先即時下載指定美股 SEC 原件")
     parser.add_argument("--hydrate", action="store_true", help="補抓台股缺少的 MOPS 原件")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--standard-only", action="store_true", help="僅套用原一般業模型，停用補充情境")
     parser.add_argument("--years", type=int, default=3)
     parser.add_argument("--growth", type=float, default=0., help="年營收成長率，單位 %%")
     parser.add_argument("--margin-shift", type=float, default=0., help="相對基期毛利率調整，單位百分點")
@@ -296,7 +308,7 @@ def main(argv=None):
     parser.add_argument("--borrowing", type=float, default=0., help="年度淨借款，台幣仟元或百萬美元")
     parser.add_argument("--rate-pct", type=float, help="淨借款利率百分比")
     a = parser.parse_args(argv)
-    params = {k:v for k,v in vars(a).items() if k not in ("ticker", "code", "live", "hydrate", "json")}
+    params = {k:v for k,v in vars(a).items() if k not in ("ticker", "code", "live", "hydrate", "json", "standard_only")}
     if a.ticker:
         if a.hydrate:
             parser.error("--hydrate 僅用於台股")
@@ -306,7 +318,7 @@ def main(argv=None):
             parser.error("--live 僅用於美股")
         store = Store(readonly=True)
         try:
-            result = report(for_tw, store, a.code, hydrate=a.hydrate, **params)
+            result = report(for_tw, store, a.code, hydrate=a.hydrate, standard_only=a.standard_only, **params)
         finally:
             store.db.close()
     if a.json:

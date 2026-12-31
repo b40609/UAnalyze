@@ -23,6 +23,17 @@ BS = "1100 1170 1180 130X 1600 1755 1760 1XXX 2100 2110 2170 2180 2320 2530 2540
 FLOW = "4000 5000 6900 7900 8200 A20100 A20200 AAAA B02700 BBBB C04500 CCCC DDDD EEEE".split()
 FIELDS = set(BS + FLOW)
 
+# 相同的數字代碼在各產業表別意義不同，保留該表的原始代碼。
+# 左邊是期末存量，右邊是年初至今流量。
+INDUSTRY = {
+    "basi": ({"13500", "23500", "12000", "22500"}, {"49010", "61001"}),
+    "fh": ({"13500", "23500"}, {"49600", "61000"}),
+    "bd": ({"112000", "211100"}, {"401000", "902001"}),
+    "ins": ({"14110", "24101"}, {"61100", "41500", "62000"}),
+    "mim": ({"1200", "2110"}, {"6100"}),
+    "ci": (set(), {"4300"}),
+}
+
 
 def url(period):
     if not re.fullmatch(r"20\d{2}Q[1-4]", period):
@@ -64,20 +75,22 @@ def parse(raw, code, period, kind="ci"):
             continue
         contexts[c.get("id")] = (ends[date], bool(instant))
     out = {"current":{}, "prior":{}}
+    stocks, flows = INDUSTRY.get(kind, (set(), set()))
     for tr in root.iterfind(".//{*}tr"):
         if not len(tr):
             continue
         key = (tr[0].text or "").strip()
-        if kind != "ci" and not key.startswith(("A","B","C","D","E")):
+        special = key in stocks or key in flows
+        if not special and kind != "ci" and not key.startswith(("A","B","C","D","E")):
             first = tr.find(".//{*}nonFraction")
             if first is None:
                 continue
             key = TOTALS.get(first.get("name", "").split(":")[-1])
-        if key not in FIELDS:
+        if not special and key not in FIELDS:
             continue
         for fact in tr.iterfind(".//{*}nonFraction"):
             ctx = contexts.get(fact.get("contextRef"))
-            if not ctx or ctx[1] != (key in BS) or fact.get("unitRef") not in units:
+            if not ctx or ctx[1] != (key in BS or key in stocks) or fact.get("unitRef") not in units:
                 continue
             if fact.get("{http://www.w3.org/2001/XMLSchema-instance}nil") in ("true", "1"):
                 continue
@@ -318,7 +331,7 @@ def coverage(store, *, tax_pct=None):
         old_code = PREDECESSORS.get((code, period), code)
         previous = annual["companies"].get(old_code) if annual else None
         detail = dict(filing=first and first["file"], annual=previous and previous["file"],
-                      verified=False, forecast=False, sensitivity=False)
+                      verified=False, forecast=False, sensitivity=False, supplemental=False)
         companies[code] = detail
         try:
             verify_company(rows[0], first, previous)
@@ -329,22 +342,28 @@ def coverage(store, *, tax_pct=None):
             detail["reason"] = str(exc)
             issues[str(exc)] += 1
             continue
-        result = statements.report(statements.for_tw, store, code)
+        result = statements.report(statements.for_tw, store, code, standard_only=True)
         detail["forecast"] = result["ok"]
         if not result["ok"]:
             detail["reason"] = result["reason"]
             if tax_pct is not None:
-                sensitivity = statements.report(statements.for_tw, store, code, tax_pct=tax_pct)
+                sensitivity = statements.report(statements.for_tw, store, code, standard_only=True, tax_pct=tax_pct)
                 detail["sensitivity"] = sensitivity["ok"]
             if not detail["sensitivity"]:
-                issues[result["reason"].split("，差額")[0]] += 1
+                extra = statements.report(statements.for_tw, store, code)
+                if extra["ok"] and extra.get("model"):
+                    detail.update(supplemental=True, model=extra["model"], tax_pct=extra["assumptions"]["tax_pct"])
+                else:
+                    detail["reason"] = extra.get("reason", result["reason"])
+                    issues[detail["reason"].split("，差額")[0]] += 1
     archives = [i for i in (current, annual) if i]
     if any(p == period for _, p in PREDECESSORS):
         before = index(str(int(period[:4])-1)+period[4:])
         if before:
             archives.append(before)
-    counted = {k:sum(r[k] for r in companies.values()) for k in ("verified","forecast","sensitivity")}
+    counted = {k:sum(r[k] for r in companies.values()) for k in ("verified","forecast","sensitivity","supplemental")}
     return dict(period=period, count=len(companies), **counted, sensitivity_tax_pct=tax_pct,
+                models=Counter(r["model"] for r in companies.values() if r["supplemental"]),
                 unresolved=issues, sources=[i["source"] for i in archives],
                 companies=companies, disclaimer=statements.DISCLAIMER)
 
