@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from holdings import statement_inputs as data, statements as model, us_supply_chain as sec
 from holdings.store import Store
+from holdings import tifrs, sec_segments as segments
 
 
 def annual():
@@ -196,6 +197,85 @@ class Live(unittest.TestCase):
             self.assertTrue(self.sync()["errors"])
             self.assertEqual(fetch.call_count, 1)
             self.assertFalse(self.path.exists())
+
+
+class BulkReports(unittest.TestCase):
+    def test_period_identity_and_scale(self):
+        raw = b"""<html><unit id="t"><measure>iso4217:TWD</measure></unit>
+        <context id="a"><identifier>1234</identifier><startDate>2026-01-01</startDate><endDate>2026-09-30</endDate></context>
+        <context id="q"><identifier>1234</identifier><startDate>2026-07-01</startDate><endDate>2026-09-30</endDate></context>
+        <tr><td>4000</td><td><nonFraction contextRef="a" unitRef="t" scale="3">1,500</nonFraction>
+        <nonFraction contextRef="q" unitRef="t" scale="3">10</nonFraction></td></tr>
+        <tr><td>B02700</td><td><nonFraction contextRef="a" unitRef="t" scale="0" sign="-">2,000</nonFraction></td></tr></html>"""
+        parsed = tifrs.parse(raw, "1234", "2026Q3")
+        self.assertEqual(parsed["current"], {"4000":1500, "B02700":-2})
+        for bad in (raw.replace(b"1234",b"1235"), raw.replace(b"TWD",b"USD"),
+                    raw.replace(b"2026-09-30",b"2026-06-30"), b"<!DOCTYPE x>"+raw):
+            with self.assertRaises(data.Missing):
+                tifrs.parse(bad, "1234", "2026Q3")
+
+    def test_verified_totals(self):
+        quarter = {"1XXX":10, "2XXX":4, "3XXX":6, "8200":2, "AAAA":3, "E00100":5, "E00200":8, "EEEE":3}
+        total = dict(date="2026Q3", total_assets=10)
+        original = dict(current=quarter, prior=quarter)
+        tifrs.verify_company(total, original, original)
+        for change in ({"2XXX":5},{"E00200":10},{"AAAA":1}):
+            with self.assertRaises(data.Missing):
+                tifrs.verify_company(total, dict(original, current={**quarter, **change}), original)
+        with self.assertRaises(data.Missing):
+            tifrs.verify_company(dict(total, total_assets=11), original, original)
+
+    def test_optional_balances_and_cash_reconciliation(self):
+        b = dict(parse(annual()), unit="新台幣仟元", ar=None, ap=None, cash_components=2,
+                 cash_details={"E00210":20, "E00240":2})
+        result = model.forecast(b)
+        self.assertIsNone(result["years"][0]["balance"]["ar"])
+        model.check_year(b, result["years"][0])
+        with self.assertRaises(data.Missing):
+            model.forecast(dict(b, cash_details={"E00210":20, "E00240":1}))
+
+    def test_business_axis_only(self):
+        raw = b"""<xbrl><EntityCentralIndexKey>001</EntityCentralIndexKey><DocumentType>10-Q</DocumentType>
+        <DocumentPeriodEndDate>2026-09-30</DocumentPeriodEndDate><unit id="usd"><measure>iso4217:USD</measure></unit>
+        <context id="a"><identifier>001</identifier><explicitMember dimension="s:StatementBusinessSegmentsAxis">g:GoogleCloudMember</explicitMember>
+        <startDate>2026-07-01</startDate><endDate>2026-09-30</endDate></context>
+        <RevenueFromContractWithCustomerExcludingAssessedTax unitRef="usd" contextRef="a">12000000</RevenueFromContractWithCustomerExcludingAssessedTax></xbrl>"""
+        def extract(xml):
+            return segments.extract(xml, "001", "10-Q", "2026-09-30")
+        self.assertEqual(extract(raw)[("2026-07-01","2026-09-30")]["GoogleCloudMember"], 12)
+        self.assertEqual(extract(raw.replace(b"<startDate>", b'<explicitMember dimension="p:Products">p:A</explicitMember><startDate>')), {})
+        with self.assertRaises(ValueError):
+            extract(raw.replace(b"10-Q",b"10-K"))
+
+    def test_q4_and_prior_year(self):
+        def split(a,b):
+            return dict(SemiconductorSolutionsMember=a, InfrastructureSoftwareMember=b)
+        fy = {("2025-11-03","2026-11-01"):split(90,40), ("2024-11-04","2025-11-02"):split(50,35)}
+        q3 = {("2025-11-03","2026-08-02"):split(60,30), ("2024-11-04","2025-08-03"):split(30,25)}
+        main = dict(latest_end_date="2026-11-01",rev_q_usd_m=40)
+        filing = dict(form="10-K",filed="2026-12-15",src="mock")
+        rows = segments.rows("AVGO",main,filing,fy,q3)
+        self.assertEqual([r["rev_q"] for r in rows], [30,10])
+        self.assertEqual(rows[0]["rev_yoy_pct"],50)
+        for bad in (None,{}, {("2025-11-02","2026-08-02"):split(60,30)}):
+            with self.assertRaises(ValueError):
+                segments.rows("AVGO",main,filing,fy,bad)
+
+    def test_reconciling_item_is_not_a_segment(self):
+        one = dict(GoogleCloudMember=5, GoogleServicesMember=90, AllOtherSegmentsMember=4)
+        periods = {("2026-07-01","2026-09-30"):one, ("2025-07-01","2025-09-30"):one}
+        main = dict(latest_end_date="2026-09-30",rev_q_usd_m=100)
+        filing = dict(form="10-Q",filed="2026-10-20",src="https://www.sec.gov/Archives/mock")
+        with self.assertRaises(ValueError):
+            segments.rows("GOOGL",main,filing,periods)
+        one[segments.OTHER] = 1
+        st = Store(":memory:")
+        self.addCleanup(st.db.close)
+        st.upsert("us_sec_facts",[dict(ticker="GOOGL",end_date="2026-09-30",rev_q=100)])
+        st.upsert("us_sec_segments",segments.rows("GOOGL",main,filing,periods))
+        company = sec.compute_us_customer_snapshot(st)["companies"]["GOOGL"]
+        self.assertEqual(len(company["comparable_segments"]),3)
+        self.assertEqual(company["noncontract_revenue_usd_m"],1)
 
 
 if __name__ == "__main__":
