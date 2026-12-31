@@ -32,6 +32,24 @@ python -X utf8 -m holdings.statements --code 2330 --years 5 --growth 5 --margin-
 - 預設每年營收成長 0%，各年沿用基期毛利率、扣除折舊的費用占比、營運資金週轉、資本支出占比與有效稅率。折舊以期初固定資產乘基期折舊率，差額反映在營業費用。原有業外損益固定，未推演額外併購、庫藏股、匯率及其他權益變動。缺少歷史配息率時預設不分配並註明。基期稅前損益非正時須指定稅率。
 - --years 可用 1 到 5。--growth 以百分比表示，--margin-shift 為相對基期的百分點變化。--borrowing 為每年淨借款金額，負值為償還，需有可分列借款並指定 --rate-pct 年利率百分比，按年中發生計息。負現金代表未融資缺口，不會自動補借款。--json 列出基期來源、假設與逐年勾稽差額。所有推演皆為條件式情境，不回寫評分。
 
+## 全市場三表原件與美股部門補件
+
+~~~powershell
+python -X utf8 -m holdings.tifrs --live
+python -X utf8 -m holdings.tifrs --rebuild
+python -X utf8 -m holdings.tifrs --tax-pct 20 --json
+python -X utf8 -m holdings.tifrs --code 3718
+python -X utf8 -m holdings.us_supply_chain --sync --segments --tickers GOOGL,AVGO --format json
+~~~
+
+第一條指令從[公開資訊觀測站整批下載](https://mopsov.twse.com.tw/mops/web/t203sb02)取得本機最新季與所需前期的 iXBRL 原件。第二條只讀已下載的壓縮檔，重建科目索引。保留整季原件、下載時間及 SHA-256，無須逐檔重抓。預測優先用整季索引，沒有整季資料才讀個別原件。每份原件取同公司、同幣別、無維度的期末存量及年初至期末流量，金額轉為新台幣仟元。
+
+第三條分開列出當季原件與前期核對通過數 verified、預設模型通過數 forecast，以及只有指定稅率情境才通過的額外家數 sensitivity。20% 是示範假設，不代表個別公司有效稅率。第四條可查單一公司原件中的主要科目代碼，current 是當期，prior 是比較欄。金融、租賃與異業綜合報表均可核對原件，保留一般業模型的限制。資產負債不符、期初無法銜接、合併範圍改變或折舊與固定資產口徑異常時，不以調整數補平。
+
+2026 年第三季的 3718 依[櫃買中心換股公告](https://dsp.tpex.org.tw/web/announcement/announcement_detail.php?content_file=MTE1MDAwNTU0NDEuaHRtbA%3D%3D&content_number=MTE1MDAwNTU0NDE%3D)核對原代號 5371，僅在前一年度同期營收、淨利、總資產、營業現金流、期末現金及前後年度現金銜接相符時採用。
+
+最後一條使用 SEC 的申報清單與 XBRL 明細，僅採用單獨的業務部門軸。GOOGL 分列合約營收與非合約調節項，交叉維度及調節項均不計為獨立部門。AVGO 在年報期末採全年扣除同起點前三季，去年同期也採相同算法。每次核對單季營收總額，若不符就不寫入。其他公司的選配部門解析沿用 edgartools。
+
 ## 美國申報與台股事件
 
 ```powershell

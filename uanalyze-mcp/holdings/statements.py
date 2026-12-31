@@ -19,6 +19,8 @@ def _equal(a, b, label, *, tolerance=1e-6):
 def check_year(previous, row):
     """從三表各自重算，不能靠補現金或補負債達成平衡。"""
     i, b, c = row["income"], row["balance"], row["cash_flow"]
+    b = dict(b, ar=b["ar"] or 0, ap=b["ap"] or 0)
+    previous = dict(previous, ar=previous["ar"] or 0, ap=previous["ap"] or 0)
     checks = {
         "gross": (i["gross"], i["revenue"] - i["cost"]),
         "operating": (i["operating"], i["gross"] - i["opex"]),
@@ -57,6 +59,8 @@ def forecast(base, *, years=3, growth=0., margin_shift=0., capex_pct=None,
     for name in ("revenue", "cost", "operating", "pretax", "net", "cash", "assets", "ar", "ap",
                  "ppe", "liabilities", "equity", "cfo", "cfi", "cff", "cash_start", "cash_end",
                  "depreciation", "capex"):
+        if name in ("ar", "ap") and "cash_details" in base and base[name] is None:
+            continue
         inputs.checked(base.get(name), name)
     for name in ("inventory", "debt", "dividends", "fx"):
         if base[name] is not None:
@@ -71,7 +75,11 @@ def forecast(base, *, years=3, growth=0., margin_shift=0., capex_pct=None,
            base["cfo"] + base["cfi"] + base["cff"] + (base["fx"] or 0), "基期現金變動",
            tolerance=1 if base["unit"] == "新台幣仟元" else 0.001)
     restricted = base["cash_end"] - base["cash"]
-    if restricted < 0 or (base["unit"] == "新台幣仟元" and restricted):
+    if base["unit"] == "新台幣仟元" and restricted:
+        parts = base.get("cash_details", {})
+        if parts.get("E00210") != base["cash"] or sum(parts.values()) != base["cash_end"]:
+            raise inputs.Missing("現金流期末與資產負債表現金口徑不符")
+    elif restricted < 0:
         raise inputs.Missing("現金流期末與資產負債表現金口徑不符")
     notes = list(base["notes"])
     if base["fx"] is None:
@@ -111,14 +119,14 @@ def forecast(base, *, years=3, growth=0., margin_shift=0., capex_pct=None,
         raise inputs.Missing("毛利率不可超過 100%")
     opex_ratio = (rev - base["cost"] - base["operating"] - base["depreciation"])/rev
     dep_rate = base["depreciation"]/base["ppe"]
-    other_assets = base["assets"] - base["cash"] - base["ar"] - (base["inventory"] or 0) - base["ppe"]
-    other_liab = base["liabilities"] - base["ap"] - (base["debt"] or 0)
+    other_assets = base["assets"] - base["cash"] - (base["ar"] or 0) - (base["inventory"] or 0) - base["ppe"]
+    other_liab = base["liabilities"] - (base["ap"] or 0) - (base["debt"] or 0)
     if min(other_assets, other_liab) < 0 or dep_rate > 1:
         raise inputs.Missing("基期科目可能重複或折舊率異常")
     assumptions.update(depreciation_pct=dep_rate*100, gross_margin_pct=(1-cost_ratio)*100,
-                       opex_ex_dep_pct=opex_ratio*100, receivable_days=365*base["ar"]/rev,
+                       opex_ex_dep_pct=opex_ratio*100, receivable_days=None if base["ar"] is None else 365*base["ar"]/rev,
                        inventory_days=None if base["inventory"] is None else 365*base["inventory"]/base["cost"],
-                       payable_days=365*base["ap"]/base["cost"])
+                       payable_days=None if base["ap"] is None else 365*base["ap"]/base["cost"])
     previous = base
     projections = []
     for year in range(1, years+1):
@@ -130,10 +138,11 @@ def forecast(base, *, years=3, growth=0., margin_shift=0., capex_pct=None,
         pretax = operating + nonop
         tax = max(0, pretax)*tax_pct/100
         net = pretax - tax
-        ar = base["ar"] * sales/rev
+        ar = None if base["ar"] is None else base["ar"] * sales/rev
         inv = None if base["inventory"] is None else base["inventory"] * cost/base["cost"]
-        ap = base["ap"] * cost/base["cost"]
-        wc = ar - previous["ar"] + (inv or 0) - (previous["inventory"] or 0) - ap + previous["ap"]
+        ap = None if base["ap"] is None else base["ap"] * cost/base["cost"]
+        wc = ((ar or 0) - (previous["ar"] or 0) + (inv or 0) - (previous["inventory"] or 0)
+              - (ap or 0) + (previous["ap"] or 0))
         capex = sales * capex_pct/100
         ppe = previous["ppe"] + capex - depreciation
         dividends = max(0, net)*payout_pct/100
@@ -142,8 +151,8 @@ def forecast(base, *, years=3, growth=0., margin_shift=0., capex_pct=None,
             raise inputs.Missing("累計償還金額超過期初借款")
         cfo, cfi, cff = net + depreciation - wc, -capex, borrowing - dividends
         closing = previous["cash"] + cfo + cfi + cff
-        assets = closing + ar + (inv or 0) + ppe + other_assets
-        liabilities = ap + (debt or 0) + other_liab
+        assets = closing + (ar or 0) + (inv or 0) + ppe + other_assets
+        liabilities = (ap or 0) + (debt or 0) + other_liab
         equity = previous["equity"] + net - dividends
         row = dict(year=year,
                    income=dict(revenue=sales, cost=cost, gross=sales-cost, opex=opex, operating=operating,
@@ -171,7 +180,10 @@ def for_tw(store, code, *, hydrate=False, **params):
     bs = rows[0]
     if bs["sector_type"] in ("bank", "fh", "ins", "sec") or _is_financial_model(code, None, None):
         raise inputs.Missing("金融業不套用一般業三表模型")
-    base = inputs.taiwan(code, bs["date"], hydrate=hydrate)
+    from . import tifrs
+    base = tifrs.normalized(code, bs["date"], summary=bs)
+    if base is None:
+        base = inputs.taiwan(code, bs["date"], hydrate=hydrate)
     for field, key in (("assets", "total_assets"), ("liabilities", "total_liab"), ("equity", "equity_total")):
         if bs[key] is not None:
             _equal(bs[key], base[field], f"公開彙總表與原件 {field}", tolerance=1)
@@ -215,7 +227,9 @@ def render(result):
                    opening=b["cash_start"], closing=b["cash_end"], fcf=b["cfo"]-b["capex"],
                    other_assets=years[0]["balance"]["other_assets"],
                    other_liabilities=years[0]["balance"]["other_liabilities"])
-    if result["restricted_cash"]:
+    if b.get("cash_components"):
+        lines.append(f"現金流量表期末與資產負債表的現金差額為 {fmt(b['cash_components'])}，已核對附列組成。")
+    elif result["restricted_cash"]:
         lines.append(f"基期現金流期末高於資產負債表現金 {fmt(result['restricted_cash'])}，"
                      "推演將差額視為受限等項目，僅以資產負債表現金起算。")
     for key, (title, fields) in TABLES.items():
@@ -229,6 +243,8 @@ def render(result):
     if b["basis"].startswith("10-K"):
         source = b["sources"][0]
         lines.append(f"來源為 SEC 年報 {source['accession']}，申報日 {source['filed']}。")
+    elif b["sources"] and "file" in b["sources"][0]:
+        lines.append("來源為公開資訊觀測站 t203sb02 整批 iXBRL，" + "、".join(x["file"] for x in b["sources"]) + "。")
     else:
         lines.append("來源為公開資訊觀測站 t164sb03、04、05。")
     return "\n".join(lines)

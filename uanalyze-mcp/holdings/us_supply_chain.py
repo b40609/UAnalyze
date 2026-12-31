@@ -625,20 +625,33 @@ def sync_us_segments_edgartools(
     註：實際單次 HTTP 請求速率由 edgartools 內建 EDGAR_RATE_LIMIT_PER_SEC（預設 <= 9 req/s）控管，
     本函式另於各檔間保守間隔 0.25s；此流程會直連 www.sec.gov，預設不於每日排程自動啟用，須由使用者顯式呼叫。
     """
+    from . import sec_segments
     edgar_mod = _load_edgar()
-    if edgar_mod is None:
+    if edgar_mod is None and not any(t.upper() in sec_segments.LABELS for t in tickers):
         return {"enabled": False, "synced": {}, "total_rows": 0, "errors": ["edgartools 未安裝，略過部門級拆解"]}
-    ident = _set_edgar_identity(edgar_mod)
-    if not ident:
+    ident = _set_edgar_identity(edgar_mod) if edgar_mod else None
+    if not ident and "@" not in os.getenv("UANALYZE_SEC_CONTACT", ""):
         msg = "未設定 UANALYZE_SEC_CONTACT 或 EDGAR_IDENTITY，依 SEC Fair Access 規範略過 edgartools 請求"
         log(f"[edgartools Linkbase] {msg}")
         return {"enabled": False, "synced": {}, "total_rows": 0, "errors": [msg]}
     synced: dict[str, int] = {}
     errors: list[str] = []
 
+    http = PublicHttp()
+    companies = compute_us_customer_snapshot(store).get("companies", {})
     for tk in tickers:
         tk_u = tk.upper()
         try:
+            if tk_u in sec_segments.LABELS:
+                if "@" not in os.getenv("UANALYZE_SEC_CONTACT", ""):
+                    raise ValueError("直接下載部門原件需先設定 UANALYZE_SEC_CONTACT")
+                rows = sec_segments.download(http, tk_u, US_CUSTOMERS[tk_u]["cik"], companies[tk_u])
+                store.upsert("us_sec_segments", rows)
+                synced[tk_u] = sum(r["axis"] == sec_segments.AXIS for r in rows)
+                log(f"[SEC XBRL] {tk_u} {rows[0]['end_date']} 已核對 {synced[tk_u]} 個業務部門")
+                continue
+            if not edgar_mod or not ident:
+                raise ValueError("缺 edgartools 或聯絡識別")
             time.sleep(0.25)  # 各檔間額外保守間隔（實際請求速率由 edgartools EDGAR_RATE_LIMIT_PER_SEC 控管）
             comp = edgar_mod.Company(tk_u)
             filing = comp.get_filings(form="10-Q").latest(1)
@@ -673,6 +686,8 @@ def sync_us_segments_edgartools(
         except Exception as e:
             errors.append(f"{tk_u}: {e}")
             log(f"[edgartools Linkbase] {tk_u} 部門拆解略過：{e}")
+            if getattr(e, "code", None) in (403, 429) or re.search(r"\b(403|429)\b", str(e)):
+                break
 
     return {"enabled": True, "synced": synced, "total_rows": sum(synced.values()), "errors": errors}
 
@@ -913,6 +928,17 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
             csp_records.append((cal_q, cur, prev, yoy_base))
 
         segs = (seg_by_tk.get(tk) or [])[:6]
+        noncontract = None
+        if tk in ("GOOGL", "AVGO"):
+            from . import sec_segments
+            exact = [r for r in seg_by_tk.get(tk, []) if (r.get("src") or "").startswith("https://www.sec.gov/Archives/")]
+            if exact:
+                noncontract = next((r["rev_q_usd_m"] for r in exact if r["axis"] == sec_segments.OTHER), None)
+                segs = [r for r in exact if r["axis"] == sec_segments.AXIS]
+                if segs and segs[0]["end_date"] == cur["end_date"] and (
+                    not cur.get("rev_q") or abs(sum(r["rev_q_usd_m"] for r in segs) + (noncontract or 0) - cur["rev_q"]) > 0.01
+                ):
+                    segs = []
         seg_state = ("missing" if not segs else "aligned" if segs[0]["end_date"] == cur["end_date"]
                      else "prior" if segs[0]["end_date"] < cur["end_date"] else "mismatch")
         seg_label = {"missing": "缺部門資料", "aligned": "同期期末",
@@ -961,6 +987,7 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
             "segments": segs,
             "top_segment": top_seg,
             "segment_state": seg_state,
+            "noncontract_revenue_usd_m": noncontract if seg_state == "aligned" else None,
             "comparable_segments": segs if seg_state == "aligned" else [],
             "quarters": [
                 {
@@ -1115,6 +1142,8 @@ def format_us_supply_chain_markdown(snap: dict[str, Any]) -> str:
         state = {"aligned": "同期期末", "prior": "前期參考", "missing": "缺資料", "mismatch": "期間不符"}
         L.append(f"- {c['ticker']}：{state[c['segment_state']]}，主表 {c['latest_end_date']}，"
                  f"部門 {(c.get('top_segment') or {}).get('end_date') or '—'}")
+        if c.get("noncontract_revenue_usd_m") is not None:
+            L.append(f"  - 非合約收入調節項 {c['noncontract_revenue_usd_m']:,.2f} 百萬美元，獨立於部門營收。")
     seg_lines = []
     for c in (snap.get("companies") or {}).values():
         for s in (c.get("segments") or [])[:3]:
