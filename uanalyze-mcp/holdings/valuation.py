@@ -238,13 +238,11 @@ def what_if_dcf(
     }
 
     # 6. 5×5 敏感度矩陣（WACC × 前 5 年成長率；確保永遠產生 5 個嚴格大於 gt_pct 的相異 WACC 軸點）
-    center_g = int(round(max(-5.0, min(35.0, g1_pct)) / 5.0) * 5)
-    g_axis = [center_g - 10, center_g - 5, center_g, center_g + 5, center_g + 10]
-    step_w = 1.0 if (wacc_pct - 2.0 >= gt_pct + 0.5) else round(max(0.2, (wacc_pct - gt_pct) / 3.0), 2)
-    w_axis = [round(wacc_pct + k * step_w, 2) for k in (-2, -1, 0, 1, 2)]
-    if w_axis[0] <= gt_pct:
-        base_w = round(gt_pct + step_w, 2)
-        w_axis = [round(base_w + k * step_w, 2) for k in range(5)]
+    g_axis = [g1_pct + k * 5 for k in (-2, -1, 0, 1, 2)]
+    step_w = min(1.0, (wacc_pct - gt_pct) / 3.0)
+    w_axis = [wacc_pct + k * step_w for k in (-2, -1, 0, 1, 2)]
+    if w_axis[0] <= gt_pct or len(set(w_axis)) != 5:
+        return {"ok": False, "code": code, "error": "折現率與永續成長率差距不足以產生敏感度表"}
     matrix = []
     for w in w_axis:
         row_cells = []
@@ -482,7 +480,7 @@ def format_sandbox_markdown(res: dict[str, Any]) -> str:
     L += [
         "",
         "## 三、5×5 參數敏感度矩陣（WACC × 前 5 年成長率，括號為相對現價%）",
-        "| WACC \\ 成長率 | " + " | ".join(f"{g}%" for g in mat["growth_axis_pct"]) + " |",
+        "| WACC \\ 成長率 | " + " | ".join(f"{g:.6g}%" for g in mat["growth_axis_pct"]) + " |",
         "| :--- | " + " | ".join(":---:" for _ in mat["growth_axis_pct"]) + " |",
     ]
     for row in mat["rows"]:
@@ -490,7 +488,7 @@ def format_sandbox_markdown(res: dict[str, Any]) -> str:
         for c in row["cells"]:
             pct_s = f" ({c['vs_price_pct']:+}%)" if c.get("vs_price_pct") is not None else ""
             cells.append(f"{na(c['val'])}{pct_s}")
-        L.append(f"| **{row['wacc_pct']}%** | " + " | ".join(cells) + " |")
+        L.append(f"| **{row['wacc_pct']:.6g}%** | " + " | ".join(cells) + " |")
 
     if res.get("warnings"):
         L += ["", "## 四、結構性風險與模型警訊"] + [f"- {w}" for w in res["warnings"]]

@@ -179,6 +179,12 @@ check("DCF 驅動因子沙盒：毛利率 +3 點＋費用率 -1 點顯著推升�
       and sb_up["reverse_dcf"]["implied_g1_after_margin_pct"] < sb_up["reverse_dcf"]["implied_g1_base_pct"],
       f"base_val={sb_base['simulation']['simulated_value']}, up_val={sb_up['simulation']['simulated_value']}")
 
+sb_center = val.what_if_dcf(st, code="3324", rev_cagr_pct=13.7, wacc_pct=2.1, gt_pct=2.0)
+matrix = sb_center["sensitivity_matrix"]
+check("非整數成長率與窄折現差仍以基準情境為中心",
+      matrix["growth_axis_pct"][2] == 13.7 and matrix["rows"][2]["wacc_pct"] == 2.1
+      and matrix["rows"][2]["cells"][2]["val"] == sb_center["simulation"]["simulated_value"]
+      and all(row["wacc_pct"] > 2 for row in matrix["rows"]))
 sb_cold = val.what_if_dcf(st, code="9801", rev_cagr_pct=15.0, wacc_pct=10.0)
 check("DCF 沙盒對電機機械（5 家樣本）產出同業歷史基準率（Base-Rate）與 5×5 敏感度矩陣",
       sb_cold["ok"] and sb_cold["reverse_dcf"]["industry_base_rate"]["available"] is True

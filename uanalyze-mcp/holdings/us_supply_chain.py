@@ -175,6 +175,38 @@ def _parse_iso(s: str | None) -> dt.date | None:
         return None
 
 
+def _versioned_facts(gaap, as_of):
+    """在選標籤與累計差分前切斷未來申報。同值重列沿用首次可見日。"""
+    if as_of is not None:
+        as_of = dt.date.fromisoformat(as_of).isoformat()
+    out = {}
+    for tag in set(_REV_TAGS + _CAPEX_TAGS + _COGS_TAGS + _INV_TAGS + _INV_FG_TAGS):
+        groups = {}
+        for item in (gaap.get(tag, {}).get("units") or {}).get("USD", []):
+            filed = item.get("filed") or ""
+            if item.get("form") not in ("10-K", "10-K/A", "10-Q", "10-Q/A"):
+                continue
+            if (not _parse_iso(filed) or not _parse_iso(item.get("end"))
+                    or filed < item["end"] or (as_of and filed > as_of)):
+                continue
+            if not isinstance(item.get("val"), (int, float)) or not math.isfinite(item["val"]):
+                continue
+            groups.setdefault((item.get("start"), item.get("end")), []).append(item)
+        selected = []
+        for versions in groups.values():
+            versions.sort(key=lambda v: (v["filed"], v.get("accn", ""), v["form"], v["val"]))
+            changes = []
+            for v in versions:
+                if not changes or v["val"] != changes[-1]["val"]:
+                    changes.append(v)
+            last = changes[-1]
+            selected.append({**last, "versions": [
+                {k: v.get(k) for k in ("filed", "accn", "form", "val")} for v in versions
+            ], "ambiguous": len(changes) > 1 and changes[-2]["filed"] == last["filed"]})
+        out[tag] = {"units": {"USD": selected}}
+    return out
+
+
 def _collect_duration_facts(gaap: dict[str, Any], tags: tuple[str, ...]) -> list[dict[str, Any]]:
     """從多個候選 US-GAAP tag 蒐集全部 10-Q/10-K 區間流量紀錄，依 (start, end) 去重並保留最新申報值。"""
     # 若多 tag 同期間同時出現，優先取申報日較新、同日則按 tags 順序優先
@@ -204,6 +236,7 @@ def _collect_duration_facts(gaap: dict[str, Any], tags: tuple[str, ...]) -> list
                 "start": st[:10], "end": ed[:10], "days": days,
                 "val": float(val), "filed": filed, "form": form,
                 "fy": item.get("fy"), "fp": item.get("fp"), "tag": tag,
+                "versions": item.get("versions", []), "conflict": item.get("ambiguous", False),
             }
             old = by_span.get(key)
             if old is None or (filed, -prio) > (old[0], -old[1]):
@@ -259,12 +292,17 @@ def _derive_standalone_quarters(facts: list[dict[str, Any]]) -> dict[str, dict[s
                     best_diff = score_d
         if best_prev is not None:
             q_val = cur["val"] - best_prev["val"]
+            conflict = (best_prev["filed"] > cur["filed"] or best_prev.get("conflict")
+                        or cur.get("conflict"))
             standalone[ed] = {
                 "start": best_prev["end"],
                 "end": ed,
                 "days": (c_ed - _parse_iso(best_prev["end"])).days,
                 "val": q_val,
-                "filed": cur["filed"],
+                "filed": max(cur["filed"], best_prev["filed"]),
+                "conflict": bool(conflict),
+                "versions": cur.get("versions", []),
+                "base_versions": best_prev.get("versions", []),
                 "form": cur["form"],
                 "fy": cur.get("fy"),
                 "fp": "Q4" if cur["days"] >= 340 else cur.get("fp"),
@@ -295,6 +333,8 @@ def _collect_instant_facts(gaap: dict[str, Any], tags: tuple[str, ...]) -> dict[
             if old is None or (filed, -prio) > (old["filed"], -old["_prio"]):
                 out[key] = {
                     "end": key, "val": float(val), "filed": filed, "form": form,
+                    "tag": tag, "versions": item.get("versions", []),
+                    "conflict": item.get("ambiguous", False),
                     "fy": item.get("fy"), "fp": item.get("fp"), "_prio": prio,
                 }
     return out
@@ -333,10 +373,10 @@ def _fiscal_quarter_from_end(end_date: str, fy_end_month: int = 12) -> str:
     return f"{cal_q} (FY{str(fy)[-2:]}Q{fq})"
 
 
-def parse_sec_companyfacts(raw: bytes, ticker: str, src: str, *, keep_quarters: int = 12) -> list[dict[str, Any]]:
+def parse_sec_companyfacts(raw: bytes, ticker: str, src: str, *, keep_quarters: int = 12, as_of: str | None = None) -> list[dict[str, Any]]:
     """純函式：將 SEC EDGAR companyfacts JSON 解析並還原為最近 N 季真實單季列（單位：百萬美元）。"""
     j = json.loads(raw.decode("utf-8"))
-    gaap = (j.get("facts") or {}).get("us-gaap") or {}
+    gaap = _versioned_facts((j.get("facts") or {}).get("us-gaap") or {}, as_of)
 
     rev_q = _derive_standalone_quarters(_collect_duration_facts(gaap, _REV_TAGS))
     capex_q = _derive_standalone_quarters(_collect_duration_facts(gaap, _CAPEX_TAGS))
@@ -360,6 +400,15 @@ def parse_sec_companyfacts(raw: bytes, ticker: str, src: str, *, keep_quarters: 
         if not r_rec and not c_rec:
             continue
 
+        inputs = dict(revenue=r_rec, capex=c_rec, cogs=g_rec, inventory=i_rec, finished=fg_rec)
+        conflicts = [k for k, v in inputs.items() if v and v.get("conflict")]
+        provenance = {k: {key: v.get(key) for key in ("tag", "filed", "versions", "base_versions")}
+                      for k, v in inputs.items() if v}
+        primary = r_rec or c_rec
+        filed = max(v["filed"] for v in inputs.values() if v)
+        r_rec, c_rec, g_rec, i_rec, fg_rec = [
+            None if k in conflicts else v for k, v in inputs.items()
+        ]
         rev_m = round(r_rec["val"] / 1e6, 2) if r_rec else None
         # SEC PaymentsToAcquire... 正常為正現金流出；若差分得出負值（通常為重編異常），誠實留 None 不盲目 abs()
         capex_m = None
@@ -374,9 +423,7 @@ def parse_sec_companyfacts(raw: bytes, ticker: str, src: str, *, keep_quarters: 
 
         capex_int = round(capex_m / rev_m * 100.0, 2) if (capex_m is not None and rev_m and rev_m > 0) else None
         inv_ratio = round(inv_m / rev_m, 3) if (inv_m is not None and rev_m and rev_m > 0) else None
-        primary = r_rec or c_rec
         fiscal_lbl = _fiscal_quarter_from_end(ed, fy_end_m)
-        filed = max((x["filed"] for x in (r_rec, c_rec, g_rec, i_rec) if x and x.get("filed")), default="")
 
         rows.append({
             "ticker": tk_u,
@@ -392,6 +439,9 @@ def parse_sec_companyfacts(raw: bytes, ticker: str, src: str, *, keep_quarters: 
             "inv_to_sales_ratio": inv_ratio,
             "filed": filed,
             "src": src,
+            "conflicts": conflicts,
+            "provenance": provenance,
+            "unit": "USD million", "as_of": as_of,
         })
     return rows
 
@@ -436,14 +486,14 @@ def parse_edgartools_income_segments(
     if not records or not period_cols:
         return []
 
-    # 挑選最新單季欄（優先含 Q1/Q2/Q3/Q4，其次 FY；排除 YTD 累計欄）與去年同季比較欄
+    # 單季欄排除累計和全年。年報缺明確季度時，不當作第四季。
     parsed_cols: list[tuple[str, str, str]] = []  # (col_name, iso_date, tag)
     for col in period_cols:
         m = _PERIOD_COL_RE.match(str(col).strip())
         if not m:
             continue
         iso_d, tag = m.group(1), (m.group(2) or "").upper()
-        if "YTD" in tag:
+        if "YTD" in tag or "FY" in tag or (not tag and form.startswith("10-K")):
             continue
         parsed_cols.append((col, iso_d, tag))
     if not parsed_cols:
@@ -589,7 +639,10 @@ def sync_us_segments_edgartools(
         try:
             time.sleep(0.25)  # 各檔間額外保守間隔（實際請求速率由 edgartools EDGAR_RATE_LIMIT_PER_SEC 控管）
             comp = edgar_mod.Company(tk_u)
-            qf = comp.get_quarterly_financials()
+            filing = comp.get_filings(form="10-Q").latest(1)
+            if filing is None:
+                continue
+            qf = filing.obj().financials
             if qf is None:
                 continue
             inc = qf.income_statement()
@@ -600,15 +653,13 @@ def sync_us_segments_edgartools(
                 continue
             pcols = [str(c) for c in df.columns if _PERIOD_COL_RE.match(str(c).strip())]
             records = df.to_dict(orient="records")
-            latest_q = ""
-            try:
-                f_q = comp.get_filings(form="10-Q").latest(1)
-                latest_q = str(getattr(f_q, "filing_date", "") or "")
-            except Exception:
-                latest_q = ""
+            latest_q = str(filing.filing_date)
+            accession = str(filing.accession_no)
             seg_rows = parse_edgartools_income_segments(
-                records, pcols, tk_u, form="10-Q", filed=latest_q, src="edgartools:linkbase",
+                records, pcols, tk_u, form="10-Q", filed=latest_q, src=f"edgartools:linkbase:{accession}",
             )
+            if seg_rows and seg_rows[0]["end_date"] != str(filing.period_of_report):
+                raise ValueError("部門期間與申報期末不同")
             if seg_rows:
                 n = store.upsert("us_sec_segments", seg_rows)
                 synced[tk_u] = n
@@ -666,6 +717,9 @@ def sync_us_sec_customers(
                 else:
                     raise
             rows = parse_sec_companyfacts(raw, tk, src_url, keep_quarters=keep_quarters)
+            for row in rows:
+                if row["conflicts"]:
+                    log(f"[SEC EDGAR] {tk} {row['end_date']} 申報版本衝突，略過欄位 {row['conflicts']}")
             n = store.upsert("us_sec_facts", rows) if rows else 0
             synced[tk] = n
             latest = rows[-1] if rows else None
@@ -806,6 +860,10 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
             csp_records.append((cal_q, cur, prev, yoy_base))
 
         segs = (seg_by_tk.get(tk) or [])[:6]
+        seg_state = ("missing" if not segs else "aligned" if segs[0]["end_date"] == cur["end_date"]
+                     else "prior" if segs[0]["end_date"] < cur["end_date"] else "mismatch")
+        seg_label = {"missing": "缺部門資料", "aligned": "同期期末",
+                     "prior": "前期參考", "mismatch": "期間不符"}[seg_state]
         top_seg = None
         if segs:
             s0 = segs[0]
@@ -820,7 +878,7 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
                 "rev_q_usd_bn": rev_b,
                 "rev_yoy_pct": s0.get("rev_yoy_pct"),
                 "rev_share_pct": s0.get("rev_share_pct"),
-                "summary": f"{s0['segment']} {rev_b}B" + (f"（{sh_txt}，{yoy_txt}）" if sh_txt else f"（{yoy_txt}）") + dt_tag,
+                "summary": f"{seg_label}｜{s0['segment']} {rev_b}B" + (f"（{sh_txt}，{yoy_txt}）" if sh_txt else f"（{yoy_txt}）") + dt_tag,
             }
 
         companies[tk] = {
@@ -849,6 +907,8 @@ def compute_us_customer_snapshot(store: Store | None = None) -> dict[str, Any]:
             "inv_signal": inv_signal,
             "segments": segs,
             "top_segment": top_seg,
+            "segment_state": seg_state,
+            "comparable_segments": segs if seg_state == "aligned" else [],
             "quarters": [
                 {
                     "end_date": x["end_date"],
@@ -930,6 +990,7 @@ def get_us_anchor_for_chain(store: Store, chain_id: str) -> dict[str, Any] | Non
                 "capex_yoy_pct": c["capex_yoy_pct"],
                 "inv_to_sales_ratio": c["inv_to_sales_ratio"],
                 "inv_signal": c["inv_signal"],
+                "segment_state": c["segment_state"],
                 "top_segment": (c.get("top_segment") or {}).get("summary"),
             }
             for c in linked
@@ -996,6 +1057,11 @@ def format_us_supply_chain_markdown(snap: dict[str, Any]) -> str:
                 f"| {na(inv_b)} | {na(c['inv_to_sales_ratio'])} | {seg_txt} |"
             )
 
+    L += ["", "部門期末核對（與主表比較）"]
+    for c in snap["companies"].values():
+        state = {"aligned": "同期期末", "prior": "前期參考", "missing": "缺資料", "mismatch": "期間不符"}
+        L.append(f"- {c['ticker']}：{state[c['segment_state']]}，主表 {c['latest_end_date']}，"
+                 f"部門 {(c.get('top_segment') or {}).get('end_date') or '—'}")
     seg_lines = []
     for c in (snap.get("companies") or {}).values():
         for s in (c.get("segments") or [])[:3]:
@@ -1023,7 +1089,25 @@ def main(argv=None) -> int:
     ap.add_argument("--use-edgartools", action="store_true", help="若 PublicHttp 遇 SEC 403 時允許改走 edgartools 備援（需設聯絡識別）")
     ap.add_argument("--tickers", help="指定同步代號（逗號分隔，如 MSFT,NVDA）")
     ap.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    ap.add_argument("--as-of", help="僅用本機 SEC 原始快取回放，截至 YYYY-MM-DD，輸出 JSON")
     a = ap.parse_args(argv)
+    if a.as_of:
+        if a.sync:
+            ap.error("回放不允許同步")
+        dt.date.fromisoformat(a.as_of)
+        http = PublicHttp()
+        results = {}
+        for tk in ([s.strip().upper() for s in a.tickers.split(",")] if a.tickers else US_CUSTOMERS):
+            if tk not in US_CUSTOMERS:
+                ap.error(f"未追蹤的公司代號 {tk}")
+            url = SEC_FACTS_URL.format(cik=US_CUSTOMERS[tk]["cik"])
+            path = http._cache_file(url, None)
+            rows = parse_sec_companyfacts(path.read_bytes(), tk, url, as_of=a.as_of) if path.exists() else []
+            results[tk] = {"quarters": rows, "status": "ok" if rows else "no_history",
+                           "cache_timestamp_utc": dt.datetime.fromtimestamp(
+                               path.stat().st_mtime, dt.timezone.utc).isoformat() if path.exists() else None}
+        print(json.dumps(results, ensure_ascii=False))
+        return 0
 
     store = Store()
     try:
