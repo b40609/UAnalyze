@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
+import tempfile
 import math
 import os
 import re
@@ -675,6 +677,45 @@ def sync_us_segments_edgartools(
     return {"enabled": True, "synced": synced, "total_rows": sum(synced.values()), "errors": errors}
 
 
+def _live_facts(http, ticker, url, keep_quarters, store):
+    """直接取得 SEC 新回應。驗過公司、申報日期與最新季後才發佈至回放快取。"""
+    from .snapshot_provenance import atomic_write_json
+
+    raw, meta = http.fetch(url, store_cache=False, force_refresh=True,
+                           headers={"Cache-Control": "no-cache"})
+    if meta.get("from_cache") is not False or meta.get("url") != url or not meta.get("fetched_at"):
+        raise ValueError("即時回應來源、時間或快取狀態無法驗證")
+    doc = json.loads(raw)
+    if str(doc.get("cik")).zfill(10) != US_CUSTOMERS[ticker]["cik"]:
+        raise ValueError("SEC 公司識別碼不符")
+    rows = parse_sec_companyfacts(raw, ticker, url, keep_quarters=keep_quarters)
+    if not rows or not rows[-1].get("filed") or not rows[-1].get("rev_q"):
+        raise ValueError("SEC 缺可用的最新季營收與申報日")
+    if rows[-1]["filed"] > dt.datetime.fromisoformat(meta["fetched_at"]).date().isoformat():
+        raise ValueError("SEC 申報日晚於下載日期")
+    stored = store.db.execute(
+        "SELECT end_date, filed FROM us_sec_facts WHERE ticker=? ORDER BY end_date DESC LIMIT 1", (ticker,)
+    ).fetchone()
+    if stored and (rows[-1]["end_date"], rows[-1]["filed"]) < (stored[0], stored[1] or ""):
+        raise ValueError("SEC 期間或申報日早於本機紀錄")
+    path = http._cache_file(url, None)
+    if path.is_file():
+        try:
+            old = parse_sec_companyfacts(path.read_bytes(), ticker, url, keep_quarters=1)
+        except (json.JSONDecodeError, UnicodeError):
+            old = []
+        if old and (rows[-1]["end_date"], rows[-1]["filed"]) < (old[-1]["end_date"], old[-1]["filed"]):
+            raise ValueError("SEC 期間或申報日倒退，保留原快取")
+    receipt = dict(meta, sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw),
+                   cik=doc["cik"], period=rows[-1]["end_date"], filed=rows[-1]["filed"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as fh:
+        fh.write(raw)
+    os.replace(fh.name, path)
+    atomic_write_json(path.with_suffix(".json"), receipt)
+    return rows, receipt
+
+
 def sync_us_sec_customers(
     store: Store | None = None,
     *,
@@ -682,6 +723,7 @@ def sync_us_sec_customers(
     http: PublicHttp | None = None,
     ttl: float | None = 12 * 3600,
     keep_quarters: int = 12,
+    live: bool = False,
     include_segments: bool = False,
     allow_edgartools_fallback: bool = False,
     log=print,
@@ -694,7 +736,12 @@ def sync_us_sec_customers(
     store = store or Store()
     custom_http = http is not None
     http = http or PublicHttp()
-    targets = [t.upper() for t in (tickers or list(US_CUSTOMERS.keys())) if t.upper() in US_CUSTOMERS]
+    targets = list(dict.fromkeys(t.strip().upper() for t in (tickers or list(US_CUSTOMERS))))
+    if any(t not in US_CUSTOMERS for t in targets):
+        raise ValueError("包含未追蹤的 SEC 代號")
+    if live and not custom_http and "@" not in os.getenv("UANALYZE_SEC_CONTACT", ""):
+        raise ValueError("即時下載需先設定 UANALYZE_SEC_CONTACT")
+    receipts = {}
     synced: dict[str, int] = {}
     errors: list[str] = []
 
@@ -702,21 +749,24 @@ def sync_us_sec_customers(
         info = US_CUSTOMERS[tk]
         url = SEC_FACTS_URL.format(cik=info["cik"])
         try:
-            try:
-                raw, meta = http.fetch(url, ttl=ttl)
-                src_url = meta.get("url") or url
-            except Exception as http_err:
-                is_403 = "403" in str(http_err)
-                edgar_mod = _load_edgar() if (allow_edgartools_fallback and (not custom_http) and is_403) else None
-                if edgar_mod is not None and _set_edgar_identity(edgar_mod):
-                    time.sleep(0.25)
-                    from edgar import httprequests as _ehttp
-                    j_obj = _ehttp.download_json(url)
-                    raw = json.dumps(j_obj).encode("utf-8")
-                    src_url = f"edgartools:{url}"
-                else:
-                    raise
-            rows = parse_sec_companyfacts(raw, tk, src_url, keep_quarters=keep_quarters)
+            if live:
+                rows, receipts[tk] = _live_facts(http, tk, url, keep_quarters, store)
+            else:
+                try:
+                    raw, meta = http.fetch(url, ttl=ttl)
+                    src_url = meta.get("url") or url
+                except Exception as http_err:
+                    is_403 = "403" in str(http_err)
+                    edgar_mod = _load_edgar() if (allow_edgartools_fallback and (not custom_http) and is_403) else None
+                    if edgar_mod is not None and _set_edgar_identity(edgar_mod):
+                        time.sleep(0.25)
+                        from edgar import httprequests as _ehttp
+                        j_obj = _ehttp.download_json(url)
+                        raw = json.dumps(j_obj).encode("utf-8")
+                        src_url = f"edgartools:{url}"
+                    else:
+                        raise
+                rows = parse_sec_companyfacts(raw, tk, src_url, keep_quarters=keep_quarters)
             for row in rows:
                 if row["conflicts"]:
                     log(f"[SEC EDGAR] {tk} {row['end_date']} 申報版本衝突，略過欄位 {row['conflicts']}")
@@ -733,8 +783,10 @@ def sync_us_sec_customers(
         except Exception as e:
             errors.append(f"{tk}: {e}")
             log(f"[SEC EDGAR] {tk} 同步失敗：{e}")
-            if "403" in str(e):
-                log('[SEC EDGAR] 提示：SEC Fair Access 要求含聯絡 Email 的 User-Agent，請設定環境變數 UANALYZE_SEC_CONTACT="YourApp/1.0 (you@example.com)" 或改加 --use-edgartools。')
+            if getattr(e, "code", None) in (403, 429) or any(x in str(e) for x in ("403", "429")):
+                log("[SEC EDGAR] 遇到拒絕或限流，本批停止，不改用另一個下載器。")
+                include_segments = False
+                break
 
     seg_res: dict[str, Any] = {"enabled": False, "synced": {}, "total_rows": 0, "errors": []}
     if include_segments and (not custom_http) and targets:
@@ -745,6 +797,7 @@ def sync_us_sec_customers(
         "total_rows": sum(synced.values()),
         "errors": errors,
         "segments": seg_res,
+        "receipts": receipts,
     }
 
 
@@ -1082,8 +1135,52 @@ def format_us_supply_chain_markdown(snap: dict[str, Any]) -> str:
     return "\n".join(L)
 
 
+def customer_report(store, *, tickers=None, sync=False, live=False, forecasts=False,
+                    include_segments=False, allow_edgartools_fallback=False, log=print):
+    """CLI 與 MCP 使用同一下載、驗證與推演入口。"""
+    targets = list(dict.fromkeys(t.strip().upper() for t in (tickers or list(US_CUSTOMERS))))
+    if any(t not in US_CUSTOMERS for t in targets):
+        raise ValueError("包含未追蹤的 SEC 代號")
+    status = None
+    if sync or live:
+        status = sync_us_sec_customers(store, live=live, tickers=targets, include_segments=include_segments,
+                                       allow_edgartools_fallback=allow_edgartools_fallback, log=log)
+        if live and status["errors"]:
+            return dict(ready=False, sync=status, error="即時下載未完成，未使用舊資料產生摘要或預測。",
+                        disclaimer=DISCLAIMER)
+    snap = compute_us_customer_snapshot(store)
+    if status is not None:
+        snap["sync"] = status
+    if forecasts:
+        from . import statements
+        snap["statements"] = {}
+        for tk in targets:
+            receipt = status["receipts"].get(tk) if live else None
+            snap["statements"][tk] = statements.report(statements.for_us, tk, receipt=receipt)
+    return snap
+
+
+def customer_markdown(snap):
+    lines = []
+    for tk, receipt in snap.get("sync", {}).get("receipts", {}).items():
+        lines.append(f"{tk} SEC 即時下載 {receipt['fetched_at']}，{receipt['bytes']} bytes，SHA256 {receipt['sha256']}")
+    if snap.get("ready"):
+        lines.append(format_us_supply_chain_markdown(snap))
+    else:
+        lines.append(snap["error"])
+    if snap.get("statements"):
+        from . import statements
+        for tk, result in snap["statements"].items():
+            lines.append(statements.render(result) if result["ok"] else f"{tk} 三表缺件，{result['reason']}")
+    if snap.get("statements") or not snap.get("ready"):
+        lines.append(DISCLAIMER)
+    return "\n\n".join(lines)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="UAnalyze 5.7 美股關鍵客戶 SEC EDGAR 連動引擎")
+    ap.add_argument("--forecasts", action="store_true", help="附指定美股的三年三表情境")
+    ap.add_argument("--live", action="store_true", help="強制直連 SEC，驗證後更新本機資料與快取，附下載紀錄")
     ap.add_argument("--sync", action="store_true", help="從美國 SEC EDGAR 免費官方公開 API 同步 10 家美股財報")
     ap.add_argument("--segments", action="store_true", help="同步時一併以選配 edgartools 抓取最新 10-Q Presentation Linkbase 部門營收（需設 UANALYZE_SEC_CONTACT 或 EDGAR_IDENTITY）")
     ap.add_argument("--use-edgartools", action="store_true", help="若 PublicHttp 遇 SEC 403 時允許改走 edgartools 備援（需設聯絡識別）")
@@ -1091,9 +1188,11 @@ def main(argv=None) -> int:
     ap.add_argument("--format", choices=("markdown", "json"), default="markdown")
     ap.add_argument("--as-of", help="僅用本機 SEC 原始快取回放，截至 YYYY-MM-DD，輸出 JSON")
     a = ap.parse_args(argv)
+    if a.live and a.use_edgartools:
+        ap.error("--live 僅接受直接下載，部門拆解另加 --segments")
     if a.as_of:
-        if a.sync:
-            ap.error("回放不允許同步")
+        if a.sync or a.live or a.forecasts:
+            ap.error("回放不允許同步或套用最新年報推演")
         dt.date.fromisoformat(a.as_of)
         http = PublicHttp()
         results = {}
@@ -1111,20 +1210,16 @@ def main(argv=None) -> int:
 
     store = Store()
     try:
-        if a.sync:
-            tks = [x.strip().upper() for x in a.tickers.split(",") if x.strip()] if a.tickers else None
-            sync_us_sec_customers(
-                store,
-                tickers=tks,
-                include_segments=a.segments,
-                allow_edgartools_fallback=a.use_edgartools,
-                log=print if a.format == "markdown" else (lambda *_: None),
-            )
-        snap = compute_us_customer_snapshot(store)
-        if a.format == "json":
-            print(json.dumps(snap, ensure_ascii=False, indent=2))
-        else:
-            print(format_us_supply_chain_markdown(snap))
+        tks = [x.strip().upper() for x in a.tickers.split(",") if x.strip()] if a.tickers else None
+        snap = customer_report(store, tickers=tks, sync=a.sync, live=a.live, forecasts=a.forecasts,
+                               include_segments=a.segments, allow_edgartools_fallback=a.use_edgartools,
+                               log=print if a.format == "markdown" else (lambda *_: None))
+        print(json.dumps(snap, ensure_ascii=False, indent=2) if a.format == "json" else customer_markdown(snap))
+        sync = snap.get("sync")
+        if sync and (sync["errors"] or sync["segments"]["errors"]):
+            return 1
+        if any(not item["ok"] for item in snap.get("statements", {}).values()):
+            return 1
     finally:
         store.db.close()
     return 0

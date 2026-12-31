@@ -385,7 +385,9 @@ const TOOLS = [
       type: "object",
       properties: {
         sync: { type: "boolean", description: "是否先從 SEC EDGAR 更新最新 10-Q/10-K（吃 12 小時快取），預設 false" },
-        tickers: { type: "string", description: "選填：指定美股代號（逗號分隔，如 'MSFT,NVDA'），留空為全部 7 家" },
+        live: { type: "boolean", description: "強制直連 SEC，逐家驗證下載並附紀錄，預設 false" },
+        forecasts: { type: "boolean", description: "附指定公司的三年損益、資產負債與現金流量情境，預設 false" },
+        tickers: { type: "string", description: "指定同步或推演的美股代號，逗號分隔，如 MSFT,NVDA，留空為全部 10 家" },
         format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
       }
     }

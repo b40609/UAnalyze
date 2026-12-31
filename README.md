@@ -8,7 +8,7 @@
 
 ## 一、這套系統能做什麼？（對照優分析常見需求）
 
-個股檔案已附財報勾稽與月營收模型偏差。[財報與研究實驗操作說明](docs/filing-research.md)列出 SEC 回放、跨市場事件視窗與公開資料滾動實驗的口徑、指令和限制。
+完整個股檔案已附財報勾稽、月營收模型偏差與三表情境推演。[財報與研究實驗操作說明](docs/filing-research.md)列出 SEC 即時下載、申報回放、跨市場事件視窗與公開資料滾動實驗的口徑、指令和限制。
 
 優分析很適合單檔深度查閱，但當手上有十幾檔持股或想交叉比對籌碼分點時，往往得一檔一檔點。本專案補強以下能力，並區分「100% 公開資料即可跑」與「登入個人優分析後解鎖」：
 
@@ -175,7 +175,7 @@ python -X utf8 -m holdings.build
 | 策略實證第 2.1 輪（月頻改用成交可行性口徑：成交日收盤漲停買不到、跌停賣不掉順延、停損隔日成交；先 `--register` 事前登記並鎖住程式檔雜湊，再 `--run`。2026-11-29 結果：7 組月頻策略扣費後年化有 6 組高於含息 0050、0 組高於正 2，6 項事前登記標準 0 組全過，沒有開路線 C v2 紙上帳本） | `python -X utf8 -m holdings.strategy_lab21 --register` → `python -X utf8 -m holdings.strategy_lab21 --run` |
 | 策略實證第 3 輪（槓桿對齊：選股 80%＋台指期多單名目 120%，逐日檢查保證金，與正 2 及合成正 2 比，屬描述性比較；另含 2014 年以前保留期的事前登記與執行器。`--holdout` 會先檢查登記雜湊與資料閘門，資料沒補齊就拒跑、結束碼非 0。2026-11-29 結果（2014-04～2026-10）：6 組選股策略對齊後扣費年化 36.10% 到 41.76%，都高於實際正 2 的 34.14%；但把選股換成 0050 的同一個構造就有 35.71%，選股多出來的只有 +0.39% 到 +6.05%，選股對含息 0050 的超額仍不顯著，沒有新增證據。合成正 2 對實際正 2 年化差 +1.80%、日報酬相關係數 0.9761，分年差距最大到 43.9 個百分點。保留期已登記（雜湊 358ac42969ce4ad5609b4059045a15f6dd25526f3c75ea1b423ca31f5f5d0288），資料閘門目前沒過：日行情只到 2011-10-27、月營收只到 2009-09，而且本機沒有任何週六補行交易日的行情，要先補） | `python -X utf8 -m holdings.strategy_lab3 --run`、`python -X utf8 -m holdings.strategy_lab3 --register-holdout`（只寫一次）、`python -X utf8 -m holdings.strategy_lab3 --gate`、`python -X utf8 -m holdings.strategy_lab3 --holdout` |
 | 5.0 建置免持股統一研究工作檯（`private/dashboard/research.html`） | `python -X utf8 -m holdings.workbench` |
-| 5.5 美股 7 大關鍵客戶 SEC EDGAR 同步與景氣報告（B1） | `python -X utf8 -m holdings.us_supply_chain --sync` |
+| 5.5 美股 10 家關鍵客戶 SEC EDGAR 同步與景氣報告（B1） | `python -X utf8 -m holdings.us_supply_chain --sync` |
 | 美股回測資料底座：標普 500／那指 100／費半／道瓊 30 的 PIT 歷史成分股（含被剔除者）、五條含息基準序列、SEC 10-K／10-Q 財報可用日（申報日的下一個交易日），存 `private/data/us_market.db`；價格來源介面目前只有本機 CSV 版 | `python -X utf8 -m holdings.us_universe --sync` / `--status` |
 | 5.5 開獎夜 Z-Score 轉折榜／財報深剖／董監質押與法說行事曆（B2） | `python -X utf8 -m holdings.deep_events --sync-gov` / `--radar` / `--deep 2330 --fetch` / `--gov` |
 | 5.0 反討好思辨（單股／雙股 PK／蘇格拉底反詰／論點時光機） | `python -X utf8 -m holdings.research_lab debate 3324` / `h2h 3017 3324` / `challenge 3324 --thesis "..."` / `ledger audit` |

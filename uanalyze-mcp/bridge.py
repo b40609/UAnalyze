@@ -755,26 +755,21 @@ def handle_request():
 
         elif tool_name == "uanalyze_us_customers":
             from holdings.store import Store
-            from holdings.us_supply_chain import (
-                compute_us_customer_snapshot,
-                format_us_supply_chain_markdown,
-                sync_us_sec_customers,
-            )
-            do_sync = _parse_bool(args.get("sync"), False)
+            from holdings.us_supply_chain import customer_report, customer_markdown
             tickers_raw = _safe_str(args.get("tickers"))
             tks = [x.strip().upper() for x in tickers_raw.split(",") if x.strip()] if tickers_raw else None
             fmt = str(args.get("format", "markdown")).strip()
             st = Store()
             try:
-                if do_sync:
-                    sync_us_sec_customers(st, tickers=tks, log=lambda *_: None)
-                snap = compute_us_customer_snapshot(st)
+                snap = customer_report(st, tickers=tks, sync=_parse_bool(args.get("sync"), False),
+                                       live=_parse_bool(args.get("live"), False),
+                                       forecasts=_parse_bool(args.get("forecasts"), False), log=lambda *_: None)
             finally:
                 st.db.close()
             if fmt == "json":
                 print(_safe_json_dumps(snap, ensure_ascii=False))
             else:
-                print(format_us_supply_chain_markdown(snap))
+                print(customer_markdown(snap))
 
         elif tool_name == "uanalyze_transcript_credibility":
             import re as _re

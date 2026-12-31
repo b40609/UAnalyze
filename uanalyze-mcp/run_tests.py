@@ -93,6 +93,7 @@ OFFLINE_TESTS: tuple[str, ...] = (
     "test_executive_brief.py",
     "test_batch2_engine_fixes.py",
     "test_research_evidence.py",
+    "test_statements.py",
 )
 
 # 不在必跑清單的 test_*.py，以及原因（會連外或是早期手動腳本）。新增檔案必須登記在上面或這裡。
