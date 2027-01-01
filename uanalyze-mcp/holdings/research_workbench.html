@@ -1306,7 +1306,7 @@ function renderDebateTab() {
       ${chOut}`;
   }
 
-  // 合併後端 thesis_ledger.json 與瀏覽器 localStorage 論點卡並即時對帳
+  // 即時模式只使用伺服器判斷卡。離線舊紀錄保留唯讀。
   const allEntries = [
     ...((D.ledger && D.ledger.entries) || []).map(e => ({ ...e, _src: '本機帳本' })),
     ...state.localLedger.map(auditLocalThesis),
@@ -1343,7 +1343,6 @@ function renderDebateTab() {
           <div><span class="badge ${bCls}">${esc(e.verdict)}</span> <b>${esc(e.code)} ${esc(e.name)}</b> ${exBadge} <span class="muted" style="font-size:12px">建卡 ${esc(e.created_at)} · ${esc(e._src)}</span></div>
           <div style="display:flex;gap:6px;align-items:center">
             <span class="num ${clsNum(e.price_change_pct)}" style="font-size:12px">股價 <span class="priv-mask">${fmt(es.price)}</span> → <span class="priv-mask">${fmt(cs.price)}</span> (${fmt(e.price_change_pct, '%', true)})</span>
-            ${e._src === '瀏覽器暫存' ? `<button class="btn sm" data-act="delLedger" data-arg="${esc(e.id)}">移除</button>` : ''}
           </div>
         </div>
         <div style="margin:6px 0;font-size:13px">${esc(e.thesis)} · v${esc(e.version || 1)} · ${esc(e.source_quote || "未附原文")} · ${esc(e.reason)}</div>
@@ -1378,7 +1377,7 @@ function renderDebateTab() {
         <h2>免綁持股｜研究論點時光機（Thesis Ledger）</h2>
         <button class="btn sm" onclick="copyLedgerMarkdown()">複製 Markdown 分享給同事</button>
       </div>
-      ${D.shared ? `<div class="muted" style="margin-bottom:10px">目前為公開研究分享版：你在此新增的論點卡將私密保存在你自己的瀏覽器（localStorage），不會回傳給分享者。</div>` : ''}
+      ${D.shared ? `<div class="muted" style="margin-bottom:10px">目前為公開研究分享版：只能查閱舊紀錄。新增判斷請在本機開啟 start-recheck.cmd。</div>` : ''}
       <div class="filters" style="margin-bottom:12px">
         <div class="field" style="width:100px"><label>代號</label><input type="text" id="ledCode" value="${esc(state.debCodeA)}"></div>
         <div class="field" style="flex:1;min-width:200px"><label>核心投資假設（不需持有也能追蹤驗證）</label><input type="text" id="ledThesis" placeholder="寫下看好或警戒的核心邏輯..."></div>
@@ -3550,6 +3549,9 @@ async function probeLocalLiveServer() {
       const j = await resp.json();
       if (j && j.ok && j.mode === 'local_live') {
         state.localLive = true;
+        state.localLedger = [];
+        D.ledger = {entries:[], total:0};
+        await loadWebLedger();
         render();
       }
     }
@@ -3593,12 +3595,12 @@ function syncAuditFromRiskCalc() {
     }
   } catch {}
 }
-function saveAuditToLedger() {
+async function saveAuditToLedger() {
   const c = String(state.auditCode || '').trim();
   const s = STOCK_MAP.get(c);
   if (!s) return;
   const th = String(state.auditThesis || '').trim() || ('計畫進場 ' + state.auditEntry + '／風險出場 ' + state.auditRiskExit + '／獲利出場 ' + state.auditProfitExit);
-  if (!createLocalThesis(s, th, '計畫審計', Number(state.auditEntry) || s.p)) return;
+  if (!await createLocalThesis(s, th)) return;
   state.tab = 'debate';
   render();
   window.scrollTo(0, 0);
@@ -3611,16 +3613,18 @@ function runChallenge() {
   state.chResult = true;
   render();
 }
-function saveLocalLedger(next) {
+async function loadWebLedger(request) {
   try {
-    const raw = localStorage.getItem('uanalyze_5_local_ledger');
-    if (JSON.stringify(raw ? JSON.parse(raw) : []) !== JSON.stringify(state.localLedger))
-      throw new Error('資料已變更');
-    localStorage.setItem('uanalyze_5_local_ledger', JSON.stringify(next));
-    state.localLedger = next;
+    const response = await fetch('/api/recheck', request ? {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(request)
+    } : {cache:'no-store'});
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw Error(data.error || '無法核對本機帳本');
+    D.ledger = data;
+    if (data.data_warning) alert(data.data_warning);
     return true;
-  } catch {
-    alert('未儲存。請檢查瀏覽器儲存空間及其他分頁，重新載入後再試。');
+  } catch (e) {
+    alert('未能核對本機帳本，請重新載入。'+e.message);
     return false;
   }
 }
@@ -3648,7 +3652,11 @@ function auditLocalThesis(e) {
     current_snapshot:{price:cur?.p, cum_yoy:cur?.cy, gross_margin_q:cur?.gm},
     ks_checks:checks, _src:'瀏覽器暫存'};
 }
-function createLocalThesis(s, thesis, stance, price, cyText) {
+async function createLocalThesis(s, thesis, cyText) {
+  if (!state.localLive || D.shared) {
+    alert('離線舊卡僅供查閱。請雙擊 start-recheck.cmd 建立本機判斷。');
+    return false;
+  }
   if (cyText === undefined) cyText = prompt('累計營收年增低於幾 % 時重看？留白不檢查這一項。', '');
   if (cyText === null) return false;
   const gmText = prompt(thesis+'\n單季毛利率低於幾 % 時重看？例如 25。留白不檢查這一項。', '');
@@ -3660,28 +3668,23 @@ function createLocalThesis(s, thesis, stance, price, cyText) {
     return false;
   }
   const conditions = [cy !== null && '累計營收年增 < '+cy+'%', gm !== null && '單季毛利率 < '+gm+'%'].filter(Boolean);
-  const source = '本機季報 '+(s.q || '待補')+'、月營收 '+(s.rm || '待補');
+  const source = prompt('請確認原判斷依據', '本機季報 '+(s.q || '待補')+'、月營收 '+(s.rm || '待補'));
+  if (!source?.trim()) return false;
   if (!confirm([s.c+' '+thesis, source, '只核對下列條件，文字不會自動轉成規則', ...conditions].join('\n'))) return false;
-  const stamp = new Date(new Date().getTime() + 8*3600000).toISOString().replace('Z','+08:00');
-  const card = {
-    id: crypto.randomUUID(), version:1, recorded_at:stamp, created_at:stamp.slice(0,10),
-    code:s.c, name:s.n, stance, thesis, source_quote:source,
-    entry_price:price, entry_cy:s.cy, entry_gm:s.gm, entry_q:s.q, entry_rm:s.rm, ks_cy:cy, ks_gm:gm,
-  };
-  return saveLocalLedger([card, ...state.localLedger]);
+  const kill_switches = [];
+  if (cy !== null) kill_switches.push({metric:'cum_yoy_lt', threshold:cy});
+  if (gm !== null) kill_switches.push({metric:'gm_lt', threshold:gm});
+  return loadWebLedger({action:'add',code:s.c,thesis,source_quote:source,kill_switches});
 }
-function quickSaveThesis(c) {
+async function quickSaveThesis(c) {
   const db = buildDebateFor(c);
-  if (db && createLocalThesis(db.s, db.crux, '研究追蹤', db.s.p)) render();
+  if (db && await createLocalThesis(db.s, db.crux)) render();
 }
-function addLocalThesis() {
+async function addLocalThesis() {
   const s = STOCK_MAP.get((document.getElementById('ledCode')?.value || '').trim());
   const th = (document.getElementById('ledThesis')?.value || '').trim();
   const cy = document.getElementById('ledKsCy')?.value || '';
-  if (s && th && createLocalThesis(s, th, '研究追蹤', s.p, cy)) render();
-}
-function delLocalLedger(id) {
-  if (saveLocalLedger(state.localLedger.filter(x => x.id !== id))) render();
+  if (s && th && await createLocalThesis(s, th, cy)) render();
 }
 function copyLedgerMarkdown() {
   const lines = ['# UAnalyze 5.0 研究論點時光機分享', ''];
@@ -3909,7 +3912,6 @@ document.getElementById('root').addEventListener('click', (ev) => {
   else if (act === 'selectDcf') selectDcf(arg);
   else if (act === 'debMode') setDebMode(arg);
   else if (act === 'quickSave') quickSaveThesis(arg);
-  else if (act === 'delLedger') delLocalLedger(arg);
   else if (act === 'flHorizon') setFlHorizon(arg);
   else if (act === 'flStrat') setFlStrat(arg);
   else if (act === 'jumpSimFromScreen') jumpSimFromScreen(arg);

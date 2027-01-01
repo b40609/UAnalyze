@@ -179,37 +179,141 @@ class Judgement(unittest.TestCase):
         self.assertIn("A v2｜產品組合穩定", out.getvalue())
         self.assertIn("合成季報 2026Q1", out.getvalue())
 
+    def public(self, payload=None, today="2026-05-18"):
+        from holdings.public_recheck import recheck
+        return recheck(self.db, self.path, payload, today=dt.date.fromisoformat(today))
+
+    def public_card(self):
+        return dict(action="add", code="9998", thesis="產品組合穩定", source_quote="測試季報",
+                    kill_switches=[dict(metric="gm_lt", threshold=25), dict(metric="yoy_lt", threshold=5)])
+
+    def test_public_card_and_evidence(self):
+        self.month("2026-04", 10)
+        card = self.public(self.public_card())["entries"][0]
+        self.assertFalse(card["has_new_evidence"])
+        self.quarter("2026Q2", 22)
+        self.db.upsert("fin_filing_dates", [dict(code="9998", date="2026Q2", filed_date="2026-08-07")])
+        self.month("2026-07", 9)
+        row = self.public(today="2026-08-16")["entries"][0]
+        self.assertEqual((row["verdict"], row["id"]), ("要重看", card["id"]))
+        self.assertEqual(row["ks_checks"][0]["filed_date"], "2026-08-07")
+        self.assertEqual(row["entry_snapshot"]["gross_margin_q"], 30)
+        self.assertEqual(row["ks_checks"][1]["current"], 9)
+        self.assertEqual(row["ks_checks"][0]["source_detail"], "fixture")
+        self.assertEqual(row["thesis"], "產品組合穩定")
+        self.assertEqual(self.public(today="2026-09-15")["entries"][0]["verdict"], "證據不足")
+
+    def test_public_review_and_revision(self):
+        self.month("2026-04", 10)
+        c = self.public(self.public_card())["entries"][0]
+        self.month("2026-05", 4)
+        row = self.public(today="2026-06-12")["entries"][0]
+        action = dict(action="review", entry_id=c["id"], expected_version=1, event_id=row["event_id"],
+                      decision="supplement", note="等新季報")
+        self.public(action, today="2026-06-12")
+        self.assertEqual(self.public(today="2026-06-12")["entries"][0]["reviews"][0]["note"], "等新季報")
+        self.month("2026-06", 7)
+        with self.assertRaises(ValueError):
+            self.public(action, today="2026-07-12")
+        change = dict(action="revise", entry_id=c["id"], expected_version=1,
+                      kill_switches=[dict(metric="yoy_lt", threshold=2)])
+        v2 = self.public(change, today="2026-07-12")["entries"][0]
+        self.assertEqual(v2["version"], 2)
+        self.assertFalse(v2["has_new_evidence"])
+        self.assertEqual(v2["history"][0]["kill_switches"][1]["threshold"], 5)
+        with self.assertRaises(ValueError):
+            self.public(change, today="2026-07-12")
+
+    def test_public_taipei_trade_order(self):
+        from holdings import public_recheck
+        for hour, minute in ((7, 59), (8, 1)):
+            timestamp = dt.datetime(2026, 10, 13, hour, minute, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+            with patch.object(public_recheck.dt, "datetime", wraps=dt.datetime) as clock:
+                clock.now.return_value = timestamp
+                row = self.public(self.public_card())["entries"][0]
+            self.assertEqual(row["recorded_at"], timestamp.isoformat())
+            self.assertEqual(trade_review._match_thesis([row], "2026-10-12")[1], "none")
+            self.assertEqual(trade_review._match_thesis([row], "2026-10-13")[1], "unknown")
+
+    def test_public_future_and_missing_source(self):
+        self.public(self.public_card())
+        self.quarter("2026Q4", 35)
+        self.month("2026-07", 20)
+        row = self.public(today="2026-08-16")["entries"][0]
+        self.assertEqual(row["verdict"], "證據不足")
+        self.assertIn("尚未結束", row["reason"])
+        self.db.upsert("revenue", [dict(code="9998", date="2026-11", yoy=20)])
+        row = self.public(today="2027-01-01")["entries"][0]
+        self.assertIn("缺少來源", row["reason"])
+
+    def test_public_missing_is_not_support(self):
+        self.public(self.public_card())
+        self.month("2026-04", 20)
+        self.quarter("2026Q2", None)
+        row = self.public(today="2026-07-15")["entries"][0]
+        self.assertEqual(row["verdict"], "證據不足")
+        self.assertIn("毛利率", row["reason"])
+        self.assertTrue(row["ks_checks"][0]["issue"])
+
+    def test_isolated_web_ledger(self):
+        from holdings.local_server import dispatch_api_request
+        legacy = self.path.with_name("legacy.json")
+        legacy.write_bytes(b"[]")
+        db = self.path.with_name("public.db")
+        other = Store(db)
+        self.db.db.backup(other.db)
+        other.db.close()
+        def call(method, data=None):
+            return dispatch_api_request(method, "/api/recheck", json.dumps(data).encode(),
+                                        db_path=db, ledger_path=legacy, recheck_path=self.path)
+        self.assertEqual(call("GET")[1]["entries"], [])
+        self.assertEqual(call("POST", self.public_card())[0], 200)
+        self.assertEqual(len(call("GET")[1]["entries"]), 1)
+        self.assertEqual(legacy.read_bytes(), b"[]")
+        before = self.path.read_bytes()
+        status, payload = dispatch_api_request("GET", "/api/recheck", db_path=db.with_name("missing.db"),
+                                               recheck_path=self.path)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["data_warning"])
+        self.assertEqual(payload["entries"][0]["verdict"], "證據不足")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(db.with_name("missing.db").exists())
+
     def browser(self, expr):
         html = Path(lab.__file__).with_name("research_workbench.html").read_text(encoding="utf8")
         script = html[html.index("function _splitCsvRow"):html.index("async function submitTradeCsvText")]
-        script += html[html.index("function saveLocalLedger"):html.index("function delLocalLedger")]
+        script += html[html.index("async function loadWebLedger"):html.index("function copyLedgerMarkdown")]
         script += """
-const state={localLedger:[]}, D={ledger:{entries:[]}}, localStorage={getItem(){return null},setItem(){}};
+const state={localLive:true,localLedger:[]}, D={ledger:{entries:[]}};
+let now;
+const fetch=async (url,opt)=>{
+  if(url!=='/api/recheck'||opt.method!=='POST') throw Error('unexpected endpoint');
+  const payload=JSON.parse(opt.body);
+  return {ok:true,json:async()=>({ok:true,entries:[{...payload,recorded_at:now,created_at:now.slice(0,10)}]})};
+};
 const STOCK_MAP=new Map([['9998',{c:'9998',gm:30,cy:10,q:'2026Q1',rm:'2026-03'}]]);
 const document={getElementById:id=>({value:({ledCode:'9998',ledThesis:'毛利率低於 25% 重查',ledKsCy:'0'})[id]})};
 const render=()=>{}, confirm=()=>true, prompt=()=> '25', alert=console.error;
-const Clock=Date;
-let now;
-global.Date=class extends Clock {constructor(...a){super(...(a.length?a:[now]))}};
+(async()=>{
 for(const time of ['07:59','08:01']){
-  now='2026-10-13T'+time+':00+08:00';
-  state.localLedger=[];
-  addLocalThesis();
-  const card=state.localLedger[0];
+  now='2026-10-13T'+time+':00.000+08:00';
+  await addLocalThesis();
+  const card=D.ledger.entries[0];
   const lot=parseTradeCsvOfflineFallback('date,code,side,shares,price\\n2026-10-12,9998,BUY,1,10\\n2026-10-13,9998,SELL,1,10').closed_lots[0];
   console.log(JSON.stringify(""" + expr + """));
 }
+})();
 """
         return [json.loads(line) for line in subprocess.check_output(
             ["node", "-"], input=script, text=True, encoding="utf8").splitlines()]
 
     def test_browser_threshold(self):
-        self.assertEqual(self.browser("card.ks_gm"), [25, 25])
+        self.assertEqual(self.browser("card.kill_switches.find(r=>r.metric==='gm_lt').threshold"), [25, 25])
 
     def test_browser_missing_and_boundary(self):
         expr = """[null, 23, 25, 26].map(gm => {
           STOCK_MAP.set('9998',{c:'9998',gm,cy:16,q:'2026Q2',rm:'2026-04'});
-          return auditLocalThesis(card).verdict;
+          return auditLocalThesis({code:card.code,ks_gm:25,ks_cy:0,entry_q:"2026Q1",entry_rm:"2026-03"}).verdict;
         })"""
         self.assertEqual(self.browser(expr)[0], ["證據不足", "要重看", "仍成立", "仍成立"])
 
