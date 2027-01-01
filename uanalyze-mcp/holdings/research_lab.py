@@ -2330,7 +2330,12 @@ def format_ledger_markdown(audit_res: dict[str, Any]) -> str:
         L.append(f"- **證據鏈**：{' ｜ '.join(ev_bits)}")
         L.append("- **證偽線對帳**：")
         for ck in e.get("ks_checks") or []:
-            tag = "【待補】" if ck["missing"] else ("【已觸發】" if ck["triggered"] else "【未觸發】")
+            if ck["missing"]:
+                tag = "【待補】"
+            elif not ck.get("new", True):
+                tag = "【尚無新資料】"
+            else:
+                tag = "【已觸發】" if ck["triggered"] else "【未觸發】"
             L.append(f"  - {tag} {ck['label']}（{ck.get('period') or '期別待補'}：{na(ck.get('current'), ck.get('unit', ''))}）")
         L.append("")
     L.append(f"※ {DISCLAIMER}")

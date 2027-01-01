@@ -77,6 +77,9 @@ def check(rule, before, now):
     _, field, date, _, source = METRICS[metric]
     value = now.get(field)
     period, prior = now.get(date), before.get(date)
+    # 同一期可能只有部分指標可用。舊卡即使留了期別，缺值的指標仍無有效基準。
+    if field in before and not number(before[field]):
+        prior = None
     if metric == "pe_gt" and now.get("per_date") != period:
         source = "quotes/ttm_eps"
     if metric == "price_drawdown_gt":
@@ -89,7 +92,7 @@ def check(rule, before, now):
     if not missing:
         hit = {"<": value < limit, ">": value > limit, ">=": value >= limit}[ck["operator"]]
     return dict(ck, current=value if number(value) else None, period=period, previous_period=prior,
-                source=source, triggered=hit, missing=missing, new=bool(period and (not prior or period > prior)))
+                source=source, triggered=hit, missing=missing, new=not missing and (not prior or period > prior))
 
 
 def recheck(entry, ctx):
@@ -98,8 +101,9 @@ def recheck(entry, ctx):
     rules = entry.get("kill_switches")
     checks = [check(r, before, now) for r in rules] if isinstance(rules, list) else []
     missing = [c["label"] for c in checks if c["missing"]]
-    hits = [c for c in checks if c["triggered"]]
-    new = any(c["new"] for c in checks)
+    fresh = [c for c in checks if c["new"]]
+    hits = [c for c in fresh if c["triggered"]]
+    new = bool(fresh)
     verdict, code = "證據不足", "insufficient"
     if not intact(entry):
         reason = "原判斷或版本紀錄已變動，請核對備份"
@@ -115,7 +119,7 @@ def recheck(entry, ctx):
         reason = "；".join(f"{c['period']} {c['label']}（實際 {c['current']}{c['unit']}）" for c in hits)
     else:
         verdict, code = "仍成立", "intact"
-        reason = f"{len(checks)} 項條件均未觸發"
+        reason = f"{len(fresh)} 項新資料均未觸發條件"
     version = entry.get("version", 1)
     # 不含執行時間或無關指標，同一筆輸入重播時前端可直接去重。
     event_id = fingerprint({"id": entry.get("id"), "code": entry.get("code"),

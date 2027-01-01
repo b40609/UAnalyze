@@ -1807,9 +1807,9 @@ def auto_resolve_forecast_ledger(
                 ).fetchall()
                 if _is_quarter(str(d))
             }
-            filed = dict(store.db.execute(
+            filed = {q: date for q, date in store.db.execute(
                 "SELECT date, filed_date FROM fin_filing_dates WHERE code=?", (code,)
-            ))
+            ) if date and date.strip()}
 
             def available(q):
                 return prov.parse_obs_date(filed[q]) if q in filed else quarter_available_on(q)

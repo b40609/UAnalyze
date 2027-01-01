@@ -1347,7 +1347,7 @@ function renderDebateTab() {
         </div>
         <div style="margin:6px 0;font-size:13px">${esc(e.thesis)} · v${esc(e.version || 1)} · ${esc(e.source_quote || "未附原文")} · ${esc(e.reason)}</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">${(e.ks_checks || []).map(ck =>
-          `<span class="badge ${ck.triggered ? 'bad' : ''}">${ck.missing ? '【待補】' : ck.triggered ? '【已觸發】' : '【未觸發】'} ${esc(ck.period || '')} ${esc(ck.label)}（現 ${fmt(ck.current, ck.unit || '')}）</span>`
+          `<span class="badge ${ck.new !== false && ck.triggered ? 'bad' : ''}">${ck.missing ? '【待補】' : ck.new === false ? '【尚無新資料】' : ck.triggered ? '【已觸發】' : '【未觸發】'} ${esc(ck.period || '')} ${esc(ck.label)}（現 ${fmt(ck.current, ck.unit || '')}）</span>`
         ).join('')}</div>
         <details class="prov">
           <summary>報酬與基準溯源（Provenance）</summary>
@@ -3399,21 +3399,26 @@ function priorThesis(code, day) {
   const cards = [...(D.ledger?.entries || []), ...state.localLedger].filter(e => e.code === code);
   const prior = [];
   for (const e of cards.flatMap(c => [...(c.history || []), c])) {
-    const stamp = e.recorded_at || e.created_at || '';
-    const date = stamp.slice(0, 10);
+    const stamp = String(e.recorded_at || e.created_at || e.date || '').replace(' ', 'T');
+    const timed = stamp.length > 10;
+    // 無時區的舊卡按台北時間解讀，不依賴瀏覽器所在時區。
+    const iso = timed ? stamp : stamp + 'T00:00:00';
+    const ms = Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(iso) ? iso : iso + '+08:00');
+    if (!Number.isFinite(ms)) return {thesis_match:'unknown', has_thesis:false};
+    const date = new Date(ms + 8*3600000).toISOString().slice(0, 10);
     // 舊瀏覽器卡只存 UTC 日期，次日凌晨仍有可能屬於同一個 UTC 日。
-    if (!date || date === day || (!e.recorded_at && 'ks_cy' in e &&
+    if (date === day || (!timed && !e.recorded_at && 'ks_cy' in e &&
         new Date(Date.parse(date) + 86400000).toISOString().slice(0, 10) === day)) {
       return {thesis_match:'unknown', has_thesis:false};
     }
-    if (date < day) prior.push(e);
+    if (date < day) prior.push({e, date, timed, ms});
   }
-  prior.sort((a,b) => (b.recorded_at || b.created_at).localeCompare(a.recorded_at || a.created_at));
+  prior.sort((a,b) => b.ms - a.ms);
   const [a,b] = prior;
   if (!a) return {thesis_match:'none', has_thesis:false};
-  if (b && a.created_at === b.created_at && (!a.recorded_at || !b.recorded_at || a.recorded_at === b.recorded_at))
+  if (b && a.date === b.date && (a.ms === b.ms || prior.some(p => p.date === a.date && !p.timed)))
     return {thesis_match:'unknown', has_thesis:false};
-  return {thesis_match:'matched', has_thesis:true, thesis_id:a.id, thesis_version:a.version || 1};
+  return {thesis_match:'matched', has_thesis:true, thesis_id:a.e.id, thesis_version:a.e.version || 1};
 }
 function parseTradeCsvOfflineFallback(txt) {
   const lines = String(txt || '').split(/\r?\n/).filter(x => x.trim());
@@ -3635,16 +3640,16 @@ function auditLocalThesis(e) {
     if (limit == null) return;
     const missing = !Number.isFinite(value) || !Number.isFinite(limit) || !period || !!(prior && period < prior);
     checks.push({label:name+' < '+limit+'%', current:value ?? null, unit:'%', period, missing,
-      new:!!period && (!prior || period > prior), triggered:!missing && value < limit});
+      new:!missing && (!prior || period > prior), triggered:!missing && value < limit});
   }
   compare('累計營收年增', e.ks_cy, cur?.cy, cur?.rm, e.entry_rm);
   compare('單季毛利率', e.ks_gm, cur?.gm, cur?.q, e.entry_q);
   const hasNew = checks.some(c => c.new);
   const missing = checks.filter(c => c.missing);
-  const hit = checks.some(c => c.triggered);
+  const hit = checks.some(c => c.new && c.triggered);
   const unknown = !hasNew || !!missing.length;
   const reason = !checks.length ? '缺少條件' : missing.length ? '待補 '+missing.map(c => c.label).join('、')
-    : !hasNew ? '尚無新期別' : hit ? '已觸發條件' : '條件均未觸發';
+    : !hasNew ? '尚無新期別' : hit ? '新資料已觸發條件' : '新資料均未觸發條件';
   return {...e, verdict:unknown ? '證據不足' : hit ? '要重看' : '仍成立', reason,
     verdict_code:unknown ? 'insufficient' : hit ? 'falsified' : 'intact', has_new_evidence:hasNew,
     price_change_pct:cur?.p && e.entry_price ? +((cur.p/e.entry_price-1)*100).toFixed(1) : null,

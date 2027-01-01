@@ -218,7 +218,7 @@ def _falsified_key(entry: dict[str, Any]) -> str:
     hit_metrics = sorted(
         f"{ck.get('metric', '')}:{ck.get('threshold', '')}"
         for ck in (entry.get("ks_checks") or [])
-        if ck.get("triggered")
+        if ck.get("triggered") and ck.get("new", True)
     )
     return f"{eid}:{code_s}|{'+'.join(hit_metrics)}"
 
@@ -329,7 +329,7 @@ def extract_research_signals(
         hit_labels = [
             f"{ck.get('label') or ck.get('metric')}（現值 {ck.get('current')} / 門檻 {ck.get('threshold')}）"
             for ck in (e.get("ks_checks") or [])
-            if ck.get("triggered")
+            if ck.get("triggered") and ck.get("new", True)
         ]
         detail = "；".join(hit_labels[:2]) if hit_labels else "已達證偽門檻"
         cnt = e.get("triggered_count") or len(hit_labels)

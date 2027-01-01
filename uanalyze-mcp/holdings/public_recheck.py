@@ -60,7 +60,7 @@ def _read(store, code, today):
         pattern = r"[0-9]{4}Q[1-4]" if quarterly else r"[0-9]{4}-(0[1-9]|1[0-2])"
         if not period:
             issue = f"查無{label}的公開資料"
-        elif not re.fullmatch(pattern, period) or period >= current_period:
+        elif not isinstance(period, str) or not re.fullmatch(pattern, period) or period >= current_period:
             issue = f"{label}的期別無效或尚未結束"
         elif period < minimum:
             issue = f"{label}僅更新到 {period}，缺 {minimum} 資料"
@@ -73,6 +73,17 @@ def _read(store, code, today):
         snap[field] = None if issue else value
         sources[metric] = dict(source_detail=row.get("src"), filed_date=filed_date, issue=issue)
     return (name[0] if name else code), snap, sources
+
+
+def _baseline(snap, rules):
+    """無有效觀測的期別不作基準。保留當次原始期別供缺件說明使用。"""
+    baseline = snap.copy()
+    if not j.number(snap["gross_margin_q"]):
+        baseline["fin_quarter"] = None
+    monthly = [j.METRICS[r["metric"]][1] for r in rules if r["metric"] != "gm_lt"]
+    if not any(j.number(snap[field]) for field in monthly or ("yoy", "cum_yoy")):
+        baseline["rev_month"] = None
+    return baseline
 
 
 def _evaluate(entry, data, warning):
@@ -99,6 +110,10 @@ def _write(cards, req, read, now):
     action = req.get("action")
     if action not in ("add", "review", "revise"):
         raise ValueError("不支援的動作")
+    if action != "review":
+        rules = j.normalize(req.get("kill_switches"))
+        if any(r["metric"] not in METRICS for r in rules):
+            raise ValueError("僅支援單季毛利率、單月及累計營收年增")
     if action == "add":
         code = _text(req, "code")
         if not re.fullmatch("[0-9]{4}", code):
@@ -127,18 +142,18 @@ def _write(cards, req, read, now):
                                         recorded_at=now.isoformat(), version=version,
                                         event_id=result["event_id"], check=result))
         else:
+            if ({r["metric"]: r["threshold"] for r in rules}
+                    == {r["metric"]: r["threshold"] for r in card["kill_switches"]}):
+                raise ValueError("條件與現有版本相同，未建立新版本")
             prior = {k: v for k, v in card.items() if k not in ("history", "fingerprint", "reviews")}
             card["history"].append(dict(prior, last_check=result))
             card["version"] += 1
     if action != "review":
         name, snap, sources = read(code)
-        rules = j.normalize(req.get("kill_switches"))
-        if any(r["metric"] not in METRICS for r in rules):
-            raise ValueError("僅支援單季毛利率、單月及累計營收年增")
         if not snap.get("fin_quarter") and not snap.get("rev_month"):
             raise ValueError("證據不足，查無此代號的公開季報或月營收")
         card.update(name=name, recorded_at=now.isoformat(), created_at=now.date().isoformat(),
-                    entry_snapshot=snap, entry_sources=sources, kill_switches=rules)
+                    entry_snapshot=_baseline(snap, rules), entry_sources=sources, kill_switches=rules)
     assert_clean_debate(card)
     card["fingerprint"] = j.fingerprint(card)
     return card["id"]

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import bridge
-from holdings import global_forecast as gf, research_lab as lab, trade_review
+from holdings import global_forecast as gf, judgement, notify, research_lab as lab, trade_review
 from holdings.recheck_trial import trial
 from holdings.store import Store
 
@@ -171,6 +171,20 @@ class Judgement(unittest.TestCase):
         self.assertFalse(gf.resolve_forecast_prediction("old", True, path=self.path)["ok"])
         self.assertEqual(gf.load_forecast_ledger(self.path), [row])
 
+    def test_blank_filing_uses_proxy_without_scoring_late_predictions(self):
+        self.db.upsert("fin_market", [dict(code="9998", date=q, market="sii", eps_q=v)
+                                      for q, v in [("2025Q3", 1), ("2026Q3", 2)]])
+        for filed in (None, "", "  "):
+            with self.subTest(filed=filed):
+                self.db.upsert("fin_filing_dates", [dict(code="9998", date="2026Q3", filed_date=filed)])
+                rows = [dict(id=d, code="9998", metric="eps_yoy", target_period="2026Q3",
+                             issued_at=d, resolve_by="2026-12-01", threshold=0, prob_yes=0.6)
+                        for d in ("2026-11-13", "2026-11-14")]
+                self.path.write_text(json.dumps(rows), encoding="utf8")
+                report = gf.auto_resolve_forecast_ledger(self.db, path=self.path, today=dt.date(2026, 12, 2))
+                self.assertEqual([r["id"] for r in report["newly_resolved"]], ["2026-11-13"])
+                self.assertIn("推定可得日 2026-11-14", report["newly_resolved"][0]["resolution_note"])
+
     def test_trial_reopens_and_revises_offline(self):
         for answers in ("1\nA\n產品組合穩定\n25\n\n", "2\nA\n2026Q2\n23\n3\n1\n22\n\n"):
             with patch("sys.stdin", io.StringIO(answers)), patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -202,6 +216,88 @@ class Judgement(unittest.TestCase):
         self.assertEqual(row["ks_checks"][0]["source_detail"], "fixture")
         self.assertEqual(row["thesis"], "產品組合穩定")
         self.assertEqual(self.public(today="2026-09-15")["entries"][0]["verdict"], "證據不足")
+
+    def test_unavailable_quarter_becomes_new_on_release_or_completion(self):
+        for margin, filed in [(20, "2026-11-15"), (None, "2026-11-13")]:
+            with self.subTest(margin=margin):
+                self.quarter("2026Q3", margin)
+                self.db.upsert("fin_filing_dates", [dict(code="9998", date="2026Q3", filed_date=filed)])
+                req = self.public_card()
+                req["kill_switches"] = [dict(metric="gm_lt", threshold=25)]
+                card = self.public(req, "2026-11-14")["entries"][0]
+                self.quarter("2026Q3", 20)
+                row = self.public(today="2026-11-16")["entries"][0]
+                self.assertEqual(row["verdict"], "要重看", row["reason"])
+                self.assertTrue(row["ks_checks"][0]["new"])
+                self.assertIsNone(card["entry_snapshot"]["fin_quarter"])
+                self.assertFalse(card["has_new_evidence"])
+                self.assertEqual(card["verdict"], "證據不足")
+
+    def test_old_card_with_unavailable_baseline_recovers_without_rewrite(self):
+        req = self.public_card()
+        req["kill_switches"] = [dict(metric="gm_lt", threshold=25)]
+        self.quarter("2026Q3", None)
+        self.public(req, "2026-11-14")
+        card, = lab.load_thesis_ledger(self.path)
+        card["entry_snapshot"]["fin_quarter"] = "2026Q3"  # 舊版會記下缺值的期別
+        card["fingerprint"] = judgement.fingerprint(card)
+        lab.save_thesis_ledger([card], self.path)
+        original = self.path.read_bytes()
+        self.quarter("2026Q3", 20)
+        row = self.public(today="2026-11-16")["entries"][0]
+        self.assertEqual(row["verdict"], "要重看")
+        self.assertIsNone(row["ks_checks"][0]["previous_period"])
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_future_quarter_is_not_an_event_or_revision_baseline(self):
+        req = self.public_card()
+        req["kill_switches"] = [dict(metric="gm_lt", threshold=25)]
+        card = self.public(req)["entries"][0]
+        self.quarter("2026Q4", 20)
+        early = self.public(today="2026-08-16")["entries"][0]
+        self.assertFalse(early["has_new_evidence"])
+        self.assertFalse(early["ks_checks"][0]["new"])
+        self.assertIsNone(early["event_id"])
+        revised = self.public(dict(action="revise", expected_version=1, entry_id=card["id"],
+                                   kill_switches=[dict(metric="gm_lt", threshold=23)]), "2026-08-16")
+        self.assertIsNone(revised["entries"][0]["entry_snapshot"]["fin_quarter"])
+        self.assertEqual(self.public(today="2027-04-02")["entries"][0]["verdict"], "要重看")
+
+    def test_monthly_baselines_are_per_metric(self):
+        self.db.upsert("revenue", [dict(code="9998", date="2026-04", yoy=None, cum_yoy=2, src="fixture")])
+        req = self.public_card()
+        req["kill_switches"] = [dict(metric=m, threshold=5) for m in ("yoy_lt", "cum_yoy_lt")]
+        self.public(req)
+        self.month("2026-04", 2)
+        row = self.public()["entries"][0]
+        self.assertEqual([c["new"] for c in row["ks_checks"]], [True, False])
+        self.assertEqual(row["triggered_count"], 1)
+
+    def test_new_month_does_not_retrigger_baseline_quarter(self):
+        self.quarter("2026Q1", 24)
+        self.month("2026-04", 10)
+        self.public(self.public_card())
+        for growth, expected, count in [(30, "仍成立", 0), (2, "要重看", 1)]:
+            with self.subTest(growth=growth):
+                self.month("2026-05", growth)
+                report = self.public(today="2026-06-12")
+                row = report["entries"][0]
+                self.assertEqual(row["verdict"], expected, row["reason"])
+                self.assertEqual(row["triggered_count"], count)
+                self.assertNotIn("2026Q1", row["reason"])
+                self.assertNotIn("gm_lt", notify._falsified_key(row))
+                self.assertEqual(lab.format_ledger_markdown(report).count("【已觸發】"), count)
+
+    def test_unchanged_revision_cannot_reset_baseline(self):
+        self.month("2026-04", 10)
+        card = self.public(self.public_card())["entries"][0]
+        self.month("2026-05", 2)
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "相同"):
+            self.public(dict(action="revise", expected_version=1, entry_id=card["id"],
+                             kill_switches=[dict(metric="yoy_lt", threshold=5.0),
+                                            dict(metric="gm_lt", threshold=25)]), "2026-06-12")
+        self.assertEqual(self.path.read_bytes(), original)
 
     def test_public_review_and_revision(self):
         self.month("2026-04", 10)
@@ -321,6 +417,34 @@ for(const time of ['07:59','08:01']){
         self.assertEqual(self.browser("lot.has_thesis"), [False, False])
         self.assertEqual(self.browser("card.recorded_at"), ["2026-10-13T07:59:00.000+08:00",
                                                            "2026-10-13T08:01:00.000+08:00"])
+
+    def test_browser_mixed_offsets_match_python(self):
+        cases = [
+            ["2026-10-11T23:59:00Z"],
+            ["2026-10-11T11:00:00Z", "2026-10-11T18:00:00+08:00"],
+            ["2026-10-11T19:00:00+08:00", "2026-10-11T11:00:00Z"],
+            ["2026-10-11", "2026-10-11T11:00:00Z", "2026-10-11T18:00:00+08:00"],
+            ["2026-10-11T23:59:00", "2026-10-11T15:30:00Z"],
+            ["invalid"],
+        ]
+        groups = [[dict(id=str(i), code="9998", recorded_at=t) for i, t in enumerate(times)] for times in cases]
+        expr = json.dumps(groups) + """.map(entries => {
+            D.ledger.entries = entries;
+            const result = priorThesis('9998', '2026-10-12');
+            return [result.thesis_match, result.thesis_id ?? null];
+        })"""
+        actual = self.browser(expr)[0]
+        for entries, result in zip(groups, actual, strict=True):
+            with self.subTest(entries=entries):
+                card, status = trade_review._match_thesis(entries, "2026-10-12")
+                self.assertEqual(result, [status, card and card["id"]])
+
+    def test_browser_only_new_checks_can_trigger(self):
+        expr = """(() => {
+          STOCK_MAP.set('9998',{gm:24,cy:30,q:'2026Q1',rm:'2026-05'});
+          return auditLocalThesis({code:'9998',ks_gm:25,ks_cy:5,entry_q:'2026Q1',entry_rm:'2026-04'}).verdict;
+        })()"""
+        self.assertEqual(self.browser(expr)[0], "仍成立")
 
 
 if __name__ == "__main__":
