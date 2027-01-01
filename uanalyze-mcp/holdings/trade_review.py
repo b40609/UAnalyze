@@ -30,6 +30,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .judgement import TAIPEI, intact
 from .portfolio import PRIVATE
 from .store import Store, plausible_adj_factor
 
@@ -330,8 +331,40 @@ def _load_thesis_by_code(ledger_path: Path | None) -> dict[str, list[dict[str, A
     out: dict[str, list[dict[str, Any]]] = {}
     for e in entries or []:
         if isinstance(e, dict) and e.get("code"):
-            out.setdefault(str(e["code"]).strip(), []).append(e)
+            group = out.setdefault(str(e["code"]).strip(), [])
+            if not intact(e):
+                group.append({})  # 無法確認版本，不歸因
+                continue
+            group.extend(e.get("history") or [])
+            group.append(e)
     return out
+
+
+def _match_thesis(cards, trade_day):
+    """成交只精確到日。同日、時間缺漏或最新紀錄並列時不猜歸屬。"""
+    candidates = []
+    for card in cards:
+        raw = card.get("recorded_at") or card.get("created_at") or card.get("date")
+        try:
+            stamp = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            return None, "unknown"
+        if stamp.tzinfo is not None:
+            stamp = stamp.astimezone(TAIPEI)
+        day = stamp.date().isoformat()
+        if day == trade_day:
+            return None, "unknown"
+        if day < trade_day:
+            candidates.append((day, stamp.replace(tzinfo=None), len(str(raw)) > 10, card))
+    if not candidates:
+        return None, "none"
+    latest = max(c[0] for c in candidates)
+    same_day = [c for c in candidates if c[0] == latest]
+    if len(same_day) > 1 and not all(c[2] for c in same_day):
+        return None, "unknown"
+    last = max(c[1] for c in same_day)
+    matches = [c[3] for c in same_day if c[1] == last]
+    return (matches[0], "matched") if len(matches) == 1 else (None, "unknown")
 
 
 def _extract_rule_ids(th: dict[str, Any] | None) -> list[str]:
@@ -1414,14 +1447,7 @@ def analyze_trade_records(
 
         if rec["side"] == "BUY":
             first_buy_date.setdefault(code, d_iso)
-            # 嚴格檢查買進當日或之前（th_d <= d_iso）是否已在 Thesis Ledger 登記論點，並選取日期最近的一張（防止新卡在前舊卡在後被舊卡覆蓋）
-            matched_th = None
-            best_th_d = ""
-            for th in thesis_map.get(code, []):
-                th_d = str(th.get("created_at") or th.get("date") or "")[:10]
-                if th_d and len(th_d) == 10 and th_d <= d_iso and th_d > best_th_d:
-                    matched_th = th
-                    best_th_d = th_d
+            matched_th, match = _match_thesis(thesis_map.get(code, []), d_iso)
             unit_cost = (sh * px + fee) / sh
             fifo.setdefault(code, []).append({
                 "date": d_iso,
@@ -1431,6 +1457,8 @@ def analyze_trade_records(
                 "entry_price": px,
                 "unit_cost": unit_cost,
                 "has_thesis": matched_th is not None,
+                "thesis_match": match,
+                "thesis_version": matched_th.get("version", 1) if matched_th else None,
                 "thesis_id": str(matched_th.get("id") or "") if matched_th else None,
                 "rule_ids": _extract_rule_ids(matched_th),
                 "kill_switch": _extract_kill_switch(matched_th),
@@ -1474,6 +1502,8 @@ def analyze_trade_records(
                     "reconciliation_required": has_capred,
                     "has_thesis": bool(lot["has_thesis"]),
                     "thesis_id": lot.get("thesis_id"),
+                    "thesis_version": lot["thesis_version"],
+                    "thesis_match": lot["thesis_match"],
                     "rule_ids": list(lot.get("rule_ids") or []),
                     "kill_switch": lot.get("kill_switch"),
                 }
@@ -1639,8 +1669,9 @@ def analyze_trade_records(
 
     # 論點紀律歸因對照（有論點 vs 無論點；僅納入可靠已對帳樣本，且不對子集單獨認證統計優勢防多重比較誤差）
     with_th = [x for x in verified_closed_lots if x["has_thesis"]]
-    no_th = [x for x in verified_closed_lots if not x["has_thesis"]]
+    no_th = [x for x in verified_closed_lots if x["thesis_match"] == "none"]
     discipline_audit = {
+        "unknown_thesis_count": len(verified_closed_lots) - len(with_th) - len(no_th),
         "with_thesis_count": len(with_th),
         "with_thesis_win_rate_pct": round(sum(1 for x in with_th if float(x["net_pnl_twd"]) > 0) / len(with_th) * 100.0, 1) if with_th else None,
         "with_thesis_avg_ret_pct": round(sum(float(x["ret_pct"]) for x in with_th) / len(with_th), 2) if with_th else None,
