@@ -1306,27 +1306,10 @@ function renderDebateTab() {
       ${chOut}`;
   }
 
-  // 合併後端 thesis_ledger.json 與瀏覽器 localStorage 論點卡並即時對帳
+  // 即時模式只使用伺服器判斷卡。離線舊紀錄保留唯讀。
   const allEntries = [
     ...((D.ledger && D.ledger.entries) || []).map(e => ({ ...e, _src: '本機帳本' })),
-    ...state.localLedger.map(e => {
-      const cur = STOCK_MAP.get(e.code);
-      const pxChg = (cur && cur.p && e.entry_price) ? +((cur.p / e.entry_price - 1) * 100).toFixed(1) : null;
-      const hitCy = cur && cur.cy !== null && cur.cy < (e.ks_cy ?? 0);
-      const hitGm = cur && cur.gm !== null && e.ks_gm !== null && cur.gm < e.ks_gm;
-      const verdict = (hitCy || hitGm) ? '已觸發證偽' : ((cur && cur.cy >= (e.entry_cy ?? 0) + 5) ? '假設強化' : '持平觀察');
-      return {
-        id: e.id, created_at: e.created_at, code: e.code, name: e.name, stance: e.stance, thesis: e.thesis,
-        verdict, verdict_code: (hitCy || hitGm) ? 'falsified' : 'intact', price_change_pct: pxChg,
-        entry_snapshot: { price: e.entry_price, cum_yoy: e.entry_cy, gross_margin_q: e.entry_gm },
-        current_snapshot: cur ? { price: cur.p, cum_yoy: cur.cy, gross_margin_q: cur.gm } : {},
-        ks_checks: [
-          { label: `累計營收年增 < ${e.ks_cy ?? 0}%`, current: cur ? cur.cy : null, unit: '%', triggered: !!hitCy },
-          ...(e.ks_gm !== null ? [{ label: `單季毛利率 < ${e.ks_gm}%`, current: cur ? cur.gm : null, unit: '%', triggered: !!hitGm }] : []),
-        ],
-        _src: '瀏覽器暫存',
-      };
-    }),
+    ...state.localLedger.map(auditLocalThesis),
   ];
 
   const ledgerHtml = allEntries.map(e => {
@@ -1360,12 +1343,11 @@ function renderDebateTab() {
           <div><span class="badge ${bCls}">${esc(e.verdict)}</span> <b>${esc(e.code)} ${esc(e.name)}</b> ${exBadge} <span class="muted" style="font-size:12px">建卡 ${esc(e.created_at)} · ${esc(e._src)}</span></div>
           <div style="display:flex;gap:6px;align-items:center">
             <span class="num ${clsNum(e.price_change_pct)}" style="font-size:12px">股價 <span class="priv-mask">${fmt(es.price)}</span> → <span class="priv-mask">${fmt(cs.price)}</span> (${fmt(e.price_change_pct, '%', true)})</span>
-            ${e._src === '瀏覽器暫存' ? `<button class="btn sm" data-act="delLedger" data-arg="${esc(e.id)}">移除</button>` : ''}
           </div>
         </div>
-        <div style="margin:6px 0;font-size:13px">${esc(e.thesis)}</div>
+        <div style="margin:6px 0;font-size:13px">${esc(e.thesis)} · v${esc(e.version || 1)} · ${esc(e.source_quote || "未附原文")} · ${esc(e.reason)}</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">${(e.ks_checks || []).map(ck =>
-          `<span class="badge ${ck.triggered ? 'bad' : ''}">${ck.triggered ? '【已觸發】' : '【未觸發】'} ${esc(ck.label)}（現 ${fmt(ck.current, ck.unit || '')}）</span>`
+          `<span class="badge ${ck.new !== false && ck.triggered ? 'bad' : ''}">${ck.missing ? '【待補】' : ck.new === false ? '【尚無新資料】' : ck.triggered ? '【已觸發】' : '【未觸發】'} ${esc(ck.period || '')} ${esc(ck.label)}（現 ${fmt(ck.current, ck.unit || '')}）</span>`
         ).join('')}</div>
         <details class="prov">
           <summary>報酬與基準溯源（Provenance）</summary>
@@ -1395,11 +1377,11 @@ function renderDebateTab() {
         <h2>免綁持股｜研究論點時光機（Thesis Ledger）</h2>
         <button class="btn sm" onclick="copyLedgerMarkdown()">複製 Markdown 分享給同事</button>
       </div>
-      ${D.shared ? `<div class="muted" style="margin-bottom:10px">目前為公開研究分享版：你在此新增的論點卡將私密保存在你自己的瀏覽器（localStorage），不會回傳給分享者。</div>` : ''}
+      ${D.shared ? `<div class="muted" style="margin-bottom:10px">目前為公開研究分享版：只能查閱舊紀錄。新增判斷請在本機開啟 start-recheck.cmd。</div>` : ''}
       <div class="filters" style="margin-bottom:12px">
         <div class="field" style="width:100px"><label>代號</label><input type="text" id="ledCode" value="${esc(state.debCodeA)}"></div>
         <div class="field" style="flex:1;min-width:200px"><label>核心投資假設（不需持有也能追蹤驗證）</label><input type="text" id="ledThesis" placeholder="寫下看好或警戒的核心邏輯..."></div>
-        <div class="field" style="width:110px"><label>營收證偽線(%)</label><input type="number" id="ledKsCy" value="0"></div>
+        <div class="field" style="width:110px"><label>營收證偽線(%)</label><input type="number" id="ledKsCy" placeholder="選填"></div>
         <button class="btn primary" onclick="addLocalThesis()">新增論點卡</button>
       </div>
       ${ledgerHtml}
@@ -2300,7 +2282,7 @@ function renderUsEventsTab() {
           <td class="num">${l.holding_days}天</td>
           <td class="num">${pnlCell}</td>
           <td class="num ${needRec ? '' : clsNum(l.ret_pct)}">${retCell}</td>
-          <td class="left"><span class="badge ${l.has_thesis ? 'ok' : 'warn'}">${l.has_thesis ? '有論點紀錄' : '計畫外交易'}</span></td>
+          <td class="left"><span class="badge ${l.has_thesis ? 'ok' : 'warn'}">${l.thesis_match === 'unknown' ? '待核對' : l.has_thesis ? '有論點紀錄' : '查無事前卡'}</span></td>
         </tr>`;
       }).join('');
       trBody = `
@@ -3413,6 +3395,31 @@ function _numCsv(v) {
   const f = Number(s);
   return Number.isFinite(f) ? f : null;
 }
+function priorThesis(code, day) {
+  const cards = [...(D.ledger?.entries || []), ...state.localLedger].filter(e => e.code === code);
+  const prior = [];
+  for (const e of cards.flatMap(c => [...(c.history || []), c])) {
+    const stamp = String(e.recorded_at || e.created_at || e.date || '').replace(' ', 'T');
+    const timed = stamp.length > 10;
+    // 無時區的舊卡按台北時間解讀，不依賴瀏覽器所在時區。
+    const iso = timed ? stamp : stamp + 'T00:00:00';
+    const ms = Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(iso) ? iso : iso + '+08:00');
+    if (!Number.isFinite(ms)) return {thesis_match:'unknown', has_thesis:false};
+    const date = new Date(ms + 8*3600000).toISOString().slice(0, 10);
+    // 舊瀏覽器卡只存 UTC 日期，次日凌晨仍有可能屬於同一個 UTC 日。
+    if (date === day || (!timed && !e.recorded_at && 'ks_cy' in e &&
+        new Date(Date.parse(date) + 86400000).toISOString().slice(0, 10) === day)) {
+      return {thesis_match:'unknown', has_thesis:false};
+    }
+    if (date < day) prior.push({e, date, timed, ms});
+  }
+  prior.sort((a,b) => b.ms - a.ms);
+  const [a,b] = prior;
+  if (!a) return {thesis_match:'none', has_thesis:false};
+  if (b && a.date === b.date && (a.ms === b.ms || prior.some(p => p.date === a.date && !p.timed)))
+    return {thesis_match:'unknown', has_thesis:false};
+  return {thesis_match:'matched', has_thesis:true, thesis_id:a.e.id, thesis_version:a.e.version || 1};
+}
 function parseTradeCsvOfflineFallback(txt) {
   const lines = String(txt || '').split(/\r?\n/).filter(x => x.trim());
   if (lines.length < 2) throw new Error('CSV 內容過短');
@@ -3468,7 +3475,7 @@ function parseTradeCsvOfflineFallback(txt) {
         const lot = q[0]; const m = Math.min(rem, lot.sh);
         const pnl = Math.round(m * (netP - lot.uc));
         const hd = Math.max(0, Math.round((new Date(r.d) - new Date(lot.d)) / 86400000)) || 0;
-        closed.push({ code: r.code, name: r.nm || lot.nm, entry_date: lot.d, exit_date: r.d, holding_days: hd, net_pnl_twd: pnl, ret_pct: +((pnl / (m * lot.uc)) * 100).toFixed(2), has_thesis: state.localLedger.some(x => x.code === r.code && (!x.created_at || x.created_at <= lot.d)) });
+        closed.push({ code: r.code, name: r.nm || lot.nm, entry_date: lot.d, exit_date: r.d, holding_days: hd, net_pnl_twd: pnl, ret_pct: +((pnl / (m * lot.uc)) * 100).toFixed(2), ...priorThesis(r.code, lot.d) });
         lot.sh -= m; rem -= m; if (lot.sh <= 1e-6) q.shift();
       }
       if (rem > 1e-6) unmatched.push({ code: r.code, name: r.nm, sell_date: r.d, unmatched_shares: rem, note: '匯入區間前的舊庫存，或期間配股、減資造成的股數差異（離線模式無法分辨）' });
@@ -3489,11 +3496,11 @@ function parseTradeCsvOfflineFallback(txt) {
       disposition_effect_flag: lDays > wDays * 1.5 && lDays >= 10,
       disposition_note: (lDays > wDays * 1.5 && lDays >= 10) ? '警示：虧損單平均持有明顯長於獲利單' : '持有天數結構正常',
     },
-    discipline_audit: { with_thesis_count: closed.filter(x => x.has_thesis).length, without_thesis_count: closed.filter(x => !x.has_thesis).length, with_thesis_win_rate_pct: null, without_thesis_win_rate_pct: null },
+    discipline_audit: { with_thesis_count: closed.filter(x => x.has_thesis).length, without_thesis_count: closed.filter(x => x.thesis_match === 'none').length, unknown_thesis_count: closed.filter(x => x.thesis_match === 'unknown').length, with_thesis_win_rate_pct: null, without_thesis_win_rate_pct: null },
     closed_lots: closed.reverse(),
     unmatched_prior_sells: unmatched,
     limitations: [
-      '離線模式為瀏覽器內簡化估算：不讀除權息、配股與減資，也不比對論點建立時間；完整覆盤請雙擊專案根目錄 start-workbench.cmd 開啟本機即時模式。',
+      '離線模式為瀏覽器內簡化估算：不讀除權息、配股與減資，僅依本機帳本快照與瀏覽器卡核對，當日先後不明另列待核對；完整覆盤請雙擊專案根目錄 start-workbench.cmd 開啟本機即時模式。',
       ...(shortSkipped ? [`有 ${shortSkipped} 筆融券或借券（放空、回補）成交不納入現股 FIFO 損益。`] : []),
     ],
   };
@@ -3547,6 +3554,9 @@ async function probeLocalLiveServer() {
       const j = await resp.json();
       if (j && j.ok && j.mode === 'local_live') {
         state.localLive = true;
+        state.localLedger = [];
+        D.ledger = {entries:[], total:0};
+        await loadWebLedger();
         render();
       }
     }
@@ -3590,21 +3600,12 @@ function syncAuditFromRiskCalc() {
     }
   } catch {}
 }
-function saveAuditToLedger() {
+async function saveAuditToLedger() {
   const c = String(state.auditCode || '').trim();
   const s = STOCK_MAP.get(c);
   if (!s) return;
   const th = String(state.auditThesis || '').trim() || ('計畫進場 ' + state.auditEntry + '／風險出場 ' + state.auditRiskExit + '／獲利出場 ' + state.auditProfitExit);
-  state.localLedger.unshift({
-    id: Math.random().toString(36).slice(2, 10),
-    created_at: new Date().toISOString().slice(0, 10),
-    code: s.c, name: s.n, stance: '計畫審計', thesis: th,
-    entry_price: Number(state.auditEntry) || s.p,
-    entry_cy: s.cy, entry_gm: s.gm,
-    ks_cy: (s.cy !== null && s.cy >= 25) ? 5 : 0,
-    ks_gm: (s.gm !== null && s.gm > 5) ? +(s.gm - 3).toFixed(1) : null,
-  });
-  saveLocalLedger();
+  if (!await createLocalThesis(s, th)) return;
   state.tab = 'debate';
   render();
   window.scrollTo(0, 0);
@@ -3617,46 +3618,78 @@ function runChallenge() {
   state.chResult = true;
   render();
 }
-function saveLocalLedger() {
-  try { localStorage.setItem('uanalyze_5_local_ledger', JSON.stringify(state.localLedger)); } catch {}
+async function loadWebLedger(request) {
+  try {
+    const response = await fetch('/api/recheck', request ? {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(request)
+    } : {cache:'no-store'});
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw Error(data.error || '無法核對本機帳本');
+    D.ledger = data;
+    if (data.data_warning) alert(data.data_warning);
+    return true;
+  } catch (e) {
+    alert('未能核對本機帳本，請重新載入。'+e.message);
+    return false;
+  }
 }
-function quickSaveThesis(c) {
+function auditLocalThesis(e) {
+  const cur = STOCK_MAP.get(e.code);
+  const checks = [];
+  function compare(name, limit, value, period, prior) {
+    if (limit == null) return;
+    const missing = !Number.isFinite(value) || !Number.isFinite(limit) || !period || !!(prior && period < prior);
+    checks.push({label:name+' < '+limit+'%', current:value ?? null, unit:'%', period, missing,
+      new:!missing && (!prior || period > prior), triggered:!missing && value < limit});
+  }
+  compare('累計營收年增', e.ks_cy, cur?.cy, cur?.rm, e.entry_rm);
+  compare('單季毛利率', e.ks_gm, cur?.gm, cur?.q, e.entry_q);
+  const hasNew = checks.some(c => c.new);
+  const missing = checks.filter(c => c.missing);
+  const hit = checks.some(c => c.new && c.triggered);
+  const unknown = !hasNew || !!missing.length;
+  const reason = !checks.length ? '缺少條件' : missing.length ? '待補 '+missing.map(c => c.label).join('、')
+    : !hasNew ? '尚無新期別' : hit ? '新資料已觸發條件' : '新資料均未觸發條件';
+  return {...e, verdict:unknown ? '證據不足' : hit ? '要重看' : '仍成立', reason,
+    verdict_code:unknown ? 'insufficient' : hit ? 'falsified' : 'intact', has_new_evidence:hasNew,
+    price_change_pct:cur?.p && e.entry_price ? +((cur.p/e.entry_price-1)*100).toFixed(1) : null,
+    entry_snapshot:{price:e.entry_price, cum_yoy:e.entry_cy, gross_margin_q:e.entry_gm},
+    current_snapshot:{price:cur?.p, cum_yoy:cur?.cy, gross_margin_q:cur?.gm},
+    ks_checks:checks, _src:'瀏覽器暫存'};
+}
+async function createLocalThesis(s, thesis, cyText) {
+  if (!state.localLive || D.shared) {
+    alert('離線舊卡僅供查閱。請雙擊 start-recheck.cmd 建立本機判斷。');
+    return false;
+  }
+  if (cyText === undefined) cyText = prompt('累計營收年增低於幾 % 時重看？留白不檢查這一項。', '');
+  if (cyText === null) return false;
+  const gmText = prompt(thesis+'\n單季毛利率低於幾 % 時重看？例如 25。留白不檢查這一項。', '');
+  if (gmText === null) return false;
+  const cy = cyText.trim() ? Number(cyText) : null;
+  const gm = gmText.trim() ? Number(gmText) : null;
+  if (![cy,gm].some(Number.isFinite) || [cy,gm].some(x => x !== null && !Number.isFinite(x))) {
+    alert('未儲存，請至少指定一項有效數值。');
+    return false;
+  }
+  const conditions = [cy !== null && '累計營收年增 < '+cy+'%', gm !== null && '單季毛利率 < '+gm+'%'].filter(Boolean);
+  const source = prompt('請確認原判斷依據', '本機季報 '+(s.q || '待補')+'、月營收 '+(s.rm || '待補'));
+  if (!source?.trim()) return false;
+  if (!confirm([s.c+' '+thesis, source, '只核對下列條件，文字不會自動轉成規則', ...conditions].join('\n'))) return false;
+  const kill_switches = [];
+  if (cy !== null) kill_switches.push({metric:'cum_yoy_lt', threshold:cy});
+  if (gm !== null) kill_switches.push({metric:'gm_lt', threshold:gm});
+  return loadWebLedger({action:'add',code:s.c,thesis,source_quote:source,kill_switches});
+}
+async function quickSaveThesis(c) {
   const db = buildDebateFor(c);
-  if (!db) return;
-  const s = db.s;
-  state.localLedger.unshift({
-    id: Math.random().toString(36).slice(2, 10),
-    created_at: new Date().toISOString().slice(0, 10),
-    code: s.c, name: s.n, stance: '研究追蹤',
-    thesis: db.crux,
-    entry_price: s.p, entry_cy: s.cy, entry_gm: s.gm,
-    ks_cy: (s.cy !== null && s.cy >= 25) ? 5 : 0,
-    ks_gm: (s.gm !== null && s.gm > 5) ? +(s.gm - 3).toFixed(1) : null,
-  });
-  saveLocalLedger();
-  render();
+  if (db && await createLocalThesis(db.s, db.crux)) render();
 }
-function addLocalThesis() {
-  const c = (document.getElementById('ledCode')?.value || '').trim();
+async function addLocalThesis() {
+  const s = STOCK_MAP.get((document.getElementById('ledCode')?.value || '').trim());
   const th = (document.getElementById('ledThesis')?.value || '').trim();
-  const ksCy = Number(document.getElementById('ledKsCy')?.value || 0);
-  const s = STOCK_MAP.get(c);
-  if (!s || !th) return;
-  state.localLedger.unshift({
-    id: Math.random().toString(36).slice(2, 10),
-    created_at: new Date().toISOString().slice(0, 10),
-    code: s.c, name: s.n, stance: '研究追蹤', thesis: th,
-    entry_price: s.p, entry_cy: s.cy, entry_gm: s.gm,
-    ks_cy: Number.isNaN(ksCy) ? 0 : ksCy,
-    ks_gm: (s.gm !== null && s.gm > 5) ? +(s.gm - 3).toFixed(1) : null,
-  });
-  saveLocalLedger();
-  render();
-}
-function delLocalLedger(id) {
-  state.localLedger = state.localLedger.filter(x => x.id !== id);
-  saveLocalLedger();
-  render();
+  const cy = document.getElementById('ledKsCy')?.value || '';
+  if (s && th && await createLocalThesis(s, th, cy)) render();
 }
 function copyLedgerMarkdown() {
   const lines = ['# UAnalyze 5.0 研究論點時光機分享', ''];
@@ -3884,7 +3917,6 @@ document.getElementById('root').addEventListener('click', (ev) => {
   else if (act === 'selectDcf') selectDcf(arg);
   else if (act === 'debMode') setDebMode(arg);
   else if (act === 'quickSave') quickSaveThesis(arg);
-  else if (act === 'delLedger') delLocalLedger(arg);
   else if (act === 'flHorizon') setFlHorizon(arg);
   else if (act === 'flStrat') setFlStrat(arg);
   else if (act === 'jumpSimFromScreen') jumpSimFromScreen(arg);

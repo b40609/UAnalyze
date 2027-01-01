@@ -30,6 +30,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from . import judgement
 from .debate import assert_clean_debate
 from .fundamentals import compute_stock_fundamental_profile
 from .ontology import classify_business_model
@@ -215,7 +216,9 @@ def _build_stock_context(store: Store, code: str) -> dict[str, Any] | None:
     pe = round(float(val["pe"]), 1) if val.get("pe") is not None else None
     pb = round(float(val["pb"]), 2) if val.get("pb") is not None else None
     yld = round(float(val["yield"]), 2) if val.get("yield") is not None else None
+    pe_date = val.get("date")
     if pe is None and close and (fm.get("ttm_eps") or 0) > 0:
+        pe_date = price_date
         pe = round(close / fm["ttm_eps"], 1)
 
     bm = prof.get("business_model") or classify_business_model(code, prof.get("industry"))
@@ -247,6 +250,7 @@ def _build_stock_context(store: Store, code: str) -> dict[str, Any] | None:
         "peer_rank": peer_rank,
         "price": close,
         "price_date": price_date,
+        "per_date": val.get("date"), "pe_date": pe_date,
         "ret_20d": ret20,
         "pe": pe,
         "pb": pb,
@@ -695,6 +699,14 @@ def load_thesis_ledger(path: Path = THESIS_LEDGER_PATH, *, strict: bool = False)
 
 
 def save_thesis_ledger(entries: list[dict[str, Any]], path: Path = THESIS_LEDGER_PATH) -> None:
+    if any(not judgement.intact(e) for e in entries):
+        raise ValueError("論點版本檢查失敗，請先核對備份")
+    # 首次寫回舊格式前，保留可直接還原的原始位元組。讀取不寫檔。
+    if path.exists():
+        backup = path.with_name(path.name + ".pre-recheck.bak")
+        if not backup.exists():
+            with backup.open("xb") as dest:
+                dest.write(path.read_bytes())
     payload = {"updated_at": dt.datetime.now().isoformat(timespec="seconds"), "entries": entries}
     _atomic_write_json(path, payload)
 
@@ -796,6 +808,17 @@ def _classify_excess_band(
     return f"中性帶內(±{int(band)}%)"
 
 
+def _entry_snapshot(store, ctx):
+    bm, series = _lookup_benchmark_series(store)
+    snap = judgement.snapshot(ctx)
+    keys = {k for _, field, period, _, _ in judgement.METRICS.values() for k in (field, period)}
+    return {
+        **{k: snap.get(k) for k in sorted(keys)}, "benchmark_code": bm,
+        "benchmark_price": series[-1][1] if series else None,
+        "benchmark_date": series[-1][0] if series else None,
+    }
+
+
 def add_thesis_entry(
     store: Store | None,
     *,
@@ -812,7 +835,7 @@ def add_thesis_entry(
     rule_ids: list[str] | str | None = None,
     path: Path = THESIS_LEDGER_PATH,
 ) -> dict[str, Any]:
-    """新增一筆免綁持股之研究論點卡：鎖定建卡日股價、基準（0050/TAIEX）價格與日期、基本面快照、證據鏈與 3 條量化證偽線。"""
+    """保存原始論點、證據、條件與當時的資料快照。"""
     store = store or Store()
     ctx = _build_stock_context(store, code)
     if not ctx:
@@ -823,14 +846,23 @@ def add_thesis_entry(
     r_ids = _normalize_rule_ids(rule_ids)
     quote_s = str(source_quote or "").strip()
 
-    today_iso = dt.date.today().isoformat()
-    bm_code, bm_series = _lookup_benchmark_series(store)
-    bm_date = bm_series[-1][0] if bm_series else None
-    bm_px = bm_series[-1][1] if bm_series else None
-
-    ks = kill_switches if kill_switches else _default_kill_switches(ctx)
+    stamp = dt.datetime.now(judgement.TAIPEI)
+    today_iso = stamp.date().isoformat()
+    if not thesis.strip() or type(horizon_days) is not int or horizon_days < 1:
+        return {"ok": False, "error": "請填寫假設及正整數天數"}
+    if kill_switches is None:
+        if any(c.isdigit() or c in "%％<>" for c in thesis + notes):
+            return {"ok": False, "error": "文字不會自動轉為規則，請明確指定認錯條件"}
+        ks = _default_kill_switches(ctx)  # 舊版 Python 呼叫相容
+    else:
+        try:
+            ks = judgement.normalize(kill_switches)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
     entry = {
-        "id": uuid.uuid4().hex[:8],
+        "id": uuid.uuid4().hex,
+        "version": 1, "history": [], "recorded_at": stamp.isoformat(),
+        "condition_source": "explicit" if kill_switches is not None else "template",
         "created_at": today_iso,
         "horizon_days": int(horizon_days),
         "code": ctx["code"],
@@ -847,25 +879,11 @@ def add_thesis_entry(
         "confidence": conf,
         "decay_state": "active",
         "rule_ids": r_ids,
-        "entry_snapshot": {
-            "price": ctx["price"],
-            "price_date": ctx.get("price_date") or today_iso,
-            "benchmark_code": bm_code,
-            "benchmark_price": bm_px,
-            "benchmark_date": bm_date,
-            "pe": ctx["pe"],
-            "pb": ctx["pb"],
-            "cum_yoy": ctx["rv"].get("cum_yoy"),
-            "gross_margin_q": ctx["fm"].get("gross_margin_q"),
-            "op_margin_q": ctx["fm"].get("op_margin_q"),
-            "core_purity_pct": ctx["fm"].get("core_purity_pct"),
-            "f_score": ctx["fm"].get("f_score"),
-            "fin_quarter": ctx["fm"].get("fin_quarter"),
-            "rev_month": ctx["rv"].get("rev_month"),
-        },
+        "entry_snapshot": _entry_snapshot(store, ctx),
         "kill_switches": ks,
     }
     assert_clean_debate(entry)
+    entry["fingerprint"] = judgement.fingerprint(entry)
     with _locked_ledger_file(path):
         try:
             entries = load_thesis_ledger(path, strict=True)
@@ -876,52 +894,37 @@ def add_thesis_entry(
     return {"ok": True, "entry": entry, "total_entries": len(entries)}
 
 
-def _eval_kill_switch(ks: dict[str, Any], ctx: dict[str, Any], entry_price: float | None) -> dict[str, Any]:
-    """用最新本機硬數據檢驗單條證偽線是否觸發。"""
-    metric = ks.get("metric")
-    thr = ks.get("threshold")
-    fm, rv = ctx["fm"], ctx["rv"]
-    cur = None
-    triggered = False
-
-    if metric == "cum_yoy_lt":
-        cur = rv.get("cum_yoy")
-        triggered = cur is not None and thr is not None and cur < float(thr)
-    elif metric == "yoy_lt":
-        cur = rv.get("yoy")
-        triggered = cur is not None and thr is not None and cur < float(thr)
-    elif metric == "gm_lt":
-        cur = fm.get("gross_margin_q")
-        triggered = cur is not None and thr is not None and cur < float(thr)
-    elif metric == "om_lt":
-        cur = fm.get("op_margin_q")
-        triggered = cur is not None and thr is not None and cur < float(thr)
-    elif metric == "core_purity_lt":
-        cur = fm.get("core_purity_pct")
-        triggered = cur is not None and thr is not None and cur < float(thr)
-    elif metric == "f_score_lt":
-        cur = fm.get("f_score")
-        triggered = cur is not None and thr is not None and cur < float(thr)
-    elif metric == "pe_gt":
-        cur = ctx.get("pe")
-        triggered = cur is not None and thr is not None and cur > float(thr)
-    elif metric == "pb_gt":
-        cur = ctx.get("pb")
-        triggered = cur is not None and thr is not None and cur > float(thr)
-    elif metric == "price_drawdown_gt":
-        if ctx.get("price") and entry_price and entry_price > 0:
-            dd = round((ctx["price"] / entry_price - 1.0) * 100.0, 1)
-            cur = dd
-            triggered = thr is not None and dd <= -abs(float(thr))
-
-    return {
-        "metric": metric,
-        "label": ks.get("label") or metric,
-        "threshold": thr,
-        "current": cur,
-        "unit": ks.get("unit", ""),
-        "triggered": bool(triggered),
-    }
+def revise_thesis_entry(store: Store, *, entry_id: str, expected_version: int,
+                        kill_switches: list[dict[str, Any]], path: Path = THESIS_LEDGER_PATH) -> dict[str, Any]:
+    """以最新快照為新版本基準，保留舊條件及改版當下的核對結果。"""
+    with _locked_ledger_file(path):
+        try:
+            entries = load_thesis_ledger(path, strict=True)
+            rules = judgement.normalize(kill_switches)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        matches = [e for e in entries if e.get("id") == entry_id]
+        if not entry_id or len(matches) != 1:
+            return {"ok": False, "error": "找不到唯一論點編號"}
+        entry = matches[0]
+        if (not judgement.intact(entry) or type(expected_version) is not int
+                or entry.get("version", 1) != expected_version):
+            return {"ok": False, "error": "版本不符，請重新核對"}
+        ctx = _build_stock_context(store, entry["code"])
+        if not ctx:
+            return {"ok": False, "error": "缺少本機資料，無法建立新版基準"}
+        last_check = judgement.recheck(entry, ctx)
+        history = entry.pop("history", [])
+        prior = dict(entry, version=expected_version, last_check=last_check)
+        prior.pop("fingerprint", None)
+        stamp = dt.datetime.now(judgement.TAIPEI)
+        entry.update(version=expected_version + 1, history=[*history, prior],
+                     recorded_at=stamp.isoformat(), created_at=stamp.date().isoformat(),
+                     kill_switches=rules, condition_source="explicit",
+                     entry_snapshot=_entry_snapshot(store, ctx))
+        entry["fingerprint"] = judgement.fingerprint(entry)
+        save_thesis_ledger(entries, path)
+    return {"ok": True, "entry": entry}
 
 
 def audit_thesis_ledger(
@@ -930,11 +933,11 @@ def audit_thesis_ledger(
     path: Path = THESIS_LEDGER_PATH,
     filter_code: str | None = None,
 ) -> dict[str, Any]:
-    """拿本機最新 market.db 數據自動對已存論點卡對答案：判定「假設強化 / 持平觀察 / 已觸發證偽」，
+    """拿本機最新 market.db 數據自動對已存論點卡對答案：判定「仍成立 / 要重看 / 證據不足」，
     並以建卡同一基準商品、日期對齊檢核、除權息還原（或未還原標記）計算超額報酬與 ±2% 中性帶。
     """
     store = store or Store()
-    entries = load_thesis_ledger(path)
+    entries = load_thesis_ledger(path, strict=True)
     if filter_code:
         fc = str(filter_code).strip()
         entries = [e for e in entries if str(e.get("code") or "").strip() == fc]
@@ -954,6 +957,7 @@ def audit_thesis_ledger(
         if code not in ctx_cache:
             ctx_cache[code] = _build_stock_context(store, code)
         ctx = ctx_cache[code]
+        result = judgement.recheck(e, ctx)
         es = e.get("entry_snapshot") or {}
         target_bm = str(es.get("benchmark_code") or default_bm_code)
         bm_series = _get_bm(target_bm)
@@ -963,14 +967,13 @@ def audit_thesis_ledger(
         if not ctx:
             audited.append({
                 **e,
-                "verdict": "資料缺席",
+                **result,
                 "price_change_pct": None,
                 "benchmark_code": target_bm,
                 "benchmark_change_pct": None,
                 "excess_return_pct": None,
                 "excess_band": "無基準資料",
                 "return_basis": "unavailable",
-                "ks_checks": [],
             })
             continue
 
@@ -1024,35 +1027,14 @@ def audit_thesis_ledger(
             else f"觀察中（{elapsed_days or 0}/{horizon_days}天）"
         )
 
-        checks = [_eval_kill_switch(ks, ctx, es.get("price")) for ks in (e.get("kill_switches") or [])]
-        hit_cnt = sum(1 for c in checks if c["triggered"])
-
-        # 判定假設強化 vs 持平 vs 觸發證偽
         cur_cy = ctx["rv"].get("cum_yoy")
-        old_cy = es.get("cum_yoy")
         cur_gm = ctx["fm"].get("gross_margin_q")
-        old_gm = es.get("gross_margin_q")
-        strengthened = (
-            hit_cnt == 0
-            and (
-                (cur_cy is not None and old_cy is not None and cur_cy >= old_cy + 5.0)
-                or (cur_gm is not None and old_gm is not None and cur_gm >= old_gm + 1.0)
-            )
-        )
-        if hit_cnt > 0:
-            verdict = f"已觸發證偽（{hit_cnt}/{len(checks)} 條）"
-            verdict_code = "falsified"
-        elif strengthened:
-            verdict = "假設強化"
-            verdict_code = "strengthened"
-        else:
-            verdict = "持平觀察"
-            verdict_code = "intact"
+        verdict_code = result["verdict_code"]
 
         if verdict_code == "falsified":
             suggested_decay = "decayed"
-        elif verdict_code == "strengthened":
-            suggested_decay = "active"
+        elif verdict_code == "insufficient":
+            suggested_decay = str(e.get("decay_state") or "active")
         elif excess_pct is not None and (
             (excess_pct <= -5.0 and "偏空" not in str(e.get("stance") or ""))
             or (excess_pct >= 5.0 and "偏空" in str(e.get("stance") or ""))
@@ -1071,6 +1053,7 @@ def audit_thesis_ledger(
             "suggested_decay_state": suggested_decay,
             "rule_ids": _normalize_rule_ids(e.get("rule_ids")),
             "current_snapshot": {
+                "yoy": ctx["rv"].get("yoy"), "per_date": ctx.get("per_date"), "pe_date": ctx.get("pe_date"),
                 "price": ctx["price"], "price_date": stock_date,
                 "pe": ctx["pe"], "pb": ctx["pb"],
                 "benchmark_code": target_bm,
@@ -1090,20 +1073,19 @@ def audit_thesis_ledger(
             "excess_band": excess_band,
             "return_basis": return_basis,
             "horizon_status": horizon_status,
-            "ks_checks": checks,
-            "triggered_count": hit_cnt,
-            "verdict": verdict,
-            "verdict_code": verdict_code,
+            **result,
         })
 
     return {
         "ok": True,
-        "audited_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "schema_version": "judgement.v1",
+        "audited_at": dt.datetime.now(judgement.TAIPEI).isoformat(timespec="seconds"),
         "benchmark_code": default_bm_code,
         "neutral_band_pct": EXCESS_NEUTRAL_BAND_PCT,
         "total": len(audited),
         "falsified_count": sum(1 for x in audited if x.get("verdict_code") == "falsified"),
-        "strengthened_count": sum(1 for x in audited if x.get("verdict_code") == "strengthened"),
+        "strengthened_count": 0,
+        "insufficient_count": sum(x["verdict_code"] == "insufficient" for x in audited),
         "entries": audited,
         "disclaimer": DISCLAIMER,
     }
@@ -2310,11 +2292,11 @@ def format_ledger_markdown(audit_res: dict[str, Any]) -> str:
     L = [
         f"# UAnalyze 5.0 研究論點時光機（Thesis Ledger｜更新於 {audit_res['audited_at']}）",
         "",
-        f"- 總論點數：**{audit_res['total']}** ｜ 假設強化：**{audit_res['strengthened_count']}** ｜ 已觸發證偽：**{audit_res['falsified_count']}**",
+        f"- 總論點數：**{audit_res['total']}** ｜ 證據不足：**{audit_res.get('insufficient_count', 0)}** ｜ 要重看：**{audit_res['falsified_count']}**",
         "",
     ]
     if not audit_res["entries"]:
-        L.append("> 目前尚未儲存任何研究論點卡；可在討論完個股後執行 `ledger add <代號> --thesis \"...\"` 或透過 MCP `uanalyze_thesis_ledger` 寫入。")
+        L.append("> 目前尚未儲存任何研究論點卡；可在討論完個股後執行 `ledger add <代號> --thesis \"...\" --condition gm_lt=25` 或透過 MCP `uanalyze_thesis_ledger` 寫入。")
     for e in audit_res["entries"]:
         es = e.get("entry_snapshot") or {}
         cs = e.get("current_snapshot") or {}
@@ -2326,8 +2308,9 @@ def format_ledger_markdown(audit_res: dict[str, Any]) -> str:
             else ""
         )
         L += [
-            f"## [{e['verdict']}] {e['code']} {e['name']}（`#{e['id']}`｜建卡 {e['created_at']}｜{e['stance']}）",
-            f"- **核心假設**：{e['thesis']}",
+            f"## [{e['verdict']}] {e['code']} {e.get('name', '')}（`#{e.get('id', '—')}`｜建卡 {e.get('created_at', '—')}｜{e.get('stance', '—')}）",
+            f"- **核心假設**：{e.get('thesis', '—')}（v{e['version']}）",
+            f"- **核對原因**：{e['reason']}",
             f"- **建卡 vs 現況**：股價 {na(es.get('price'))} → {na(cs.get('price'))}（{px_s}{ex_s}）｜累計營收年增 {na(es.get('cum_yoy'), '%')} → {na(cs.get('cum_yoy'), '%')}｜毛利率 {na(es.get('gross_margin_q'), '%')} → {na(cs.get('gross_margin_q'), '%')}",
         ]
         ev_bits = [
@@ -2347,8 +2330,13 @@ def format_ledger_markdown(audit_res: dict[str, Any]) -> str:
         L.append(f"- **證據鏈**：{' ｜ '.join(ev_bits)}")
         L.append("- **證偽線對帳**：")
         for ck in e.get("ks_checks") or []:
-            tag = "【已觸發】" if ck["triggered"] else "【未觸發】"
-            L.append(f"  - {tag} {ck['label']}（最新：{na(ck.get('current'), ck.get('unit', ''))}）")
+            if ck["missing"]:
+                tag = "【待補】"
+            elif not ck.get("new", True):
+                tag = "【尚無新資料】"
+            else:
+                tag = "【已觸發】" if ck["triggered"] else "【未觸發】"
+            L.append(f"  - {tag} {ck['label']}（{ck.get('period') or '期別待補'}：{na(ck.get('current'), ck.get('unit', ''))}）")
         L.append("")
     L.append(f"※ {DISCLAIMER}")
     return "\n".join(L)
@@ -2376,7 +2364,10 @@ def main(argv=None):
     p_ch.add_argument("--format", choices=["markdown", "json"], default="markdown")
 
     p_led = sub.add_parser("ledger", help="免綁持股研究論點時光機（add / list / audit / delete）")
-    p_led.add_argument("action", choices=["add", "list", "audit", "delete"])
+    p_led.add_argument("action", choices=["add", "revise", "list", "audit", "delete"])
+    p_led.add_argument("--condition", action="append", default=[], help="可重複，例如 gm_lt=25")
+    p_led.add_argument("--expected-version", type=int)
+    p_led.add_argument("--horizon-days", type=int, default=90)
     p_led.add_argument("target", nargs="?", default=None, help="add 時填代號、delete 時填論點 id")
     p_led.add_argument("--thesis", type=str, default="")
     p_led.add_argument("--stance", choices=["bull", "bear"], default="bull")
@@ -2455,11 +2446,23 @@ def main(argv=None):
         res = devils_advocate(store, a.code, a.thesis, stance=a.stance)
         print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_devils_advocate_markdown(res))
     elif a.cmd == "ledger":
-        if a.action == "add":
+        rules = []
+        for item in a.condition:
+            key, _, limit = item.partition("=")
+            try:
+                rules.append({"metric": key, "threshold": float(limit)})
+            except ValueError:
+                ap.error("條件格式範例：--condition gm_lt=25")
+        if a.action == "revise":
+            res = revise_thesis_entry(store, entry_id=a.target or "", expected_version=a.expected_version,
+                                      kill_switches=rules)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif a.action == "add":
             res = add_thesis_entry(
                 store,
                 code=a.target or "",
                 thesis=a.thesis,
+                kill_switches=rules, horizon_days=a.horizon_days,
                 stance=a.stance,
                 notes=a.notes,
                 source_quote=a.source_quote,
@@ -2472,7 +2475,7 @@ def main(argv=None):
             res = delete_thesis_entry(a.target or "")
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
-            res = audit_thesis_ledger(store)
+            res = audit_thesis_ledger(store, filter_code=a.target)
             print(json.dumps(res, ensure_ascii=False, indent=2) if a.format == "json" else format_ledger_markdown(res))
     else:
         ap.print_help()

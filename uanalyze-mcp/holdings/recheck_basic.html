@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>台股判斷重驗｜本機公開資料</title>
+<h1>台股判斷重驗</h1>
+<p>公開季報與月營收 · 卡片只存在本機。開啟或重新核對時，讀取最近一次同步的公開資料。</p>
+<button id="reload" type="button">重新核對</button>
+<p id="status" role="status"></p>
+<main id="cards"></main>
+<h2>新增判斷</h2>
+<form id="create">
+<p><label>台股代號 <input name="code" inputmode="numeric" pattern="[0-9]{4}" required></label></p>
+<p><label>原假設 <input name="thesis" required></label></p>
+<p><label>依據 <input name="source_quote" required></label></p>
+<fieldset><legend>低於以下數值時重看，至少填一項。留白的條件不檢查。</legend>
+<p><label>單季毛利率 % <input name="gm_lt" type="number" step="any"></label></p>
+<p><label>單月營收年增 % <input name="yoy_lt" type="number" step="any"></label></p>
+<p><label>累計營收年增 % <input name="cum_yoy_lt" type="number" step="any"></label></p>
+</fieldset>
+<button>確認建卡</button>
+</form>
+<p>僅供研究核對，不構成投資建議。</p>
+<script>
+const el = id => document.getElementById(id);
+const form = el('create');
+let busy = false;
+function text(parent, tag, value) {
+  const child = document.createElement(tag);
+  child.textContent = value;
+  parent.append(child);
+  return child;
+}
+function show(card) {
+  const root = document.createElement('article');
+  text(root, 'h2', card.code+' '+card.name+' · v'+card.version+' · '+card.verdict);
+  text(root, 'p', card.reason);
+  text(root, 'p', '原假設　'+card.thesis+'　依據　'+card.source_quote+'　記錄於 '+card.recorded_at);
+  for (const c of card.ks_checks) {
+    const value = c.current == null ? '待補' : +c.current.toFixed(4)+'%';
+    text(root, 'p', [c.label, c.previous_period || '無基準期', '→', c.period || '未知期別',
+      value, c.issue || '', c.source_detail || '', c.filed_date && '申報日 '+c.filed_date].filter(Boolean).join(' '));
+  }
+  for (const r of card.reviews) text(root, 'p', 'v'+r.version+' '+r.recorded_at+' '+(r.decision==='keep'?'維持':'補證據')+' '+r.note);
+  for (const [decision,label] of [['keep','維持'],['supplement','補證據'],['revise','修訂門檻']]) {
+    text(root, 'button', label).onclick = () => {
+      const request = {entry_id:card.id, expected_version:card.version, event_id:card.event_id};
+      if (decision === 'revise') {
+        request.action = 'revise';
+        request.kill_switches = [];
+        for (const rule of card.kill_switches) {
+          const raw = prompt('目前條件 '+rule.label+'，請輸入新門檻', rule.threshold);
+          if (raw === null) return;
+          if (!raw.trim() || !Number.isFinite(Number(raw))) return alert('請輸入有效門檻');
+          request.kill_switches.push({metric:rule.metric, threshold:Number(raw)});
+        }
+      } else {
+        const note = prompt(label+'的理由或資料來源');
+        if (!note?.trim()) return;
+        Object.assign(request, {action:'review', decision, note});
+      }
+      refresh(request);
+    };
+  }
+  el('cards').append(root);
+}
+async function refresh(request) {
+  if (busy) return;
+  busy = true;
+  el('status').textContent = '核對中…';
+  try {
+    const res = await fetch('/api/recheck', request ? {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(request)} : {cache:'no-store'});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw Error(data.error || '核對失敗');
+    el('cards').replaceChildren();
+    data.entries.sort((a,b) => Number(b.has_new_evidence)-Number(a.has_new_evidence)).forEach(show);
+    el('status').textContent = data.data_warning || ('共 '+data.total+' 張，'+data.falsified_count+' 張要重看，'+data.insufficient_count+' 張證據不足');
+    if (request?.action === 'add') form.reset();
+  } catch (e) {
+    el('cards').replaceChildren();
+    el('status').textContent = '未能核對，請重新讀取。'+e.message;
+    alert(el('status').textContent);
+  } finally { busy = false; }
+}
+form.onsubmit = event => {
+  event.preventDefault();
+  const {code, thesis, source_quote, ...fields} = Object.fromEntries(new FormData(form));
+  const kill_switches = Object.entries(fields).filter(([,v]) => v !== '').map(([metric,v]) => ({metric,threshold:Number(v)}));
+  if (!kill_switches.length) return alert('請至少填一項門檻');
+  refresh({action:'add', code, thesis, source_quote, kill_switches});
+};
+el('reload').onclick = () => refresh();
+refresh();
+</script>
+</html>

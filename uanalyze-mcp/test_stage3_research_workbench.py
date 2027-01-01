@@ -140,10 +140,11 @@ with tempfile.TemporaryDirectory() as tmp:
     check("Thesis Ledger 新增免持股論點卡成功並自動帶入 3 條證偽線",
           add_r["ok"] and len(add_r["entry"]["kill_switches"]) == 3)
 
-    # 先對帳：尚無變化 → 持平觀察
+    # 先對帳：沒有新的相關期別時不算支持
     aud1 = rl.audit_thesis_ledger(st, path=led_f)
-    check("Thesis Ledger 首次對帳：0 條觸發、判定持平觀察",
-          aud1["ok"] and aud1["total"] == 1 and aud1["falsified_count"] == 0 and aud1["entries"][0]["verdict_code"] == "intact")
+    check("Thesis Ledger 首次對帳：未到新期別，明列證據不足",
+          aud1["ok"] and aud1["total"] == 1 and aud1["falsified_count"] == 0 and aud1["entries"][0]["verdict_code"] == "insufficient"
+          and not aud1["entries"][0]["has_new_evidence"])
 
     # 模擬下一期營收轉負 → 自動觸發證偽！
     st.upsert("revenue", [{"code": "3324", "date": "2026-11", "revenue": 1800, "yoy": -20.0, "mom": -50.0, "cum_yoy": -5.0, "industry": "其他電子業", "src": "test"}])

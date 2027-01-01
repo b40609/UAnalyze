@@ -26,6 +26,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
+from . import public_recheck
 from .card import build_card, market_metrics
 from .charts import build_stock_chart_pack
 from .contract_canary import run_offline_canary
@@ -104,6 +105,7 @@ def dispatch_api_request(
     db_path: Path | str = DEFAULT_DB,
     ledger_path: Path | None = DEFAULT_LEDGER_PATH,
     trial_ledger_path: Path | None = None,
+    recheck_path: Path = public_recheck.CARDS,
 ) -> tuple[int, dict[str, Any]]:
     """純函式風格之 API 路由核心（可直接於離線單元測試無網路呼叫驗證）。
 
@@ -111,6 +113,18 @@ def dispatch_api_request(
     """
     parsed = urllib.parse.urlsplit(path)
     route = parsed.path.rstrip("/") or "/"
+
+    if route == "/api/recheck" and method in ("GET", "POST"):
+        try:
+            request = None
+            if method == "POST":
+                request = json.loads(body_bytes)
+                if not isinstance(request, dict):
+                    raise ValueError("請提供 JSON 物件")
+            return 200, public_recheck.run(db_path, recheck_path, request)
+        except (ValueError, OSError, RecursionError) as exc:
+            msg = str(exc) if isinstance(exc, ValueError) and str(recheck_path) not in str(exc) else "無法存取本機卡片，請核對備份"
+            return 400, {"ok": False, "error": msg}
 
     if method == "GET" and route == "/api/ping":
         st = Store(db_path, readonly=True)
@@ -231,6 +245,8 @@ def make_handler(
     dash_dir: Path = OUT_DIR,
     ledger_path: Path = DEFAULT_LEDGER_PATH,
     trial_ledger_path: Path | None = None,
+    recheck_path: Path = public_recheck.CARDS,
+    recheck_only: bool = False,
 ):
     trial_path = trial_ledger_path if trial_ledger_path is not None else default_ledger_path()
 
@@ -255,6 +271,16 @@ def make_handler(
             if not _is_trusted_host(self.headers.get("Host")):
                 self._send_json(403, {"ok": False, "error": "Forbidden Host header"})
                 return False
+            route = urllib.parse.urlsplit(self.path).path.rstrip("/")
+            if recheck_only and route not in ("/api/recheck", "/recheck.html", ""):
+                self._send_json(404, {"ok": False, "error": "Page not found"})
+                return False
+            if route == "/api/recheck":
+                origin = self.headers.get("Origin")
+                if (self.headers.get("Sec-Fetch-Site") == "cross-site"
+                        or (origin and origin != "http://" + self.headers["Host"])):
+                    self._send_json(403, {"ok": False, "error": "Forbidden Origin"})
+                    return False
             if is_post:
                 if not _is_trusted_origin(self.headers.get("Origin"), self.headers.get("Host")):
                     self._send_json(403, {"ok": False, "error": "Forbidden Origin header"})
@@ -271,14 +297,19 @@ def make_handler(
             p = parsed.path
             if p.startswith("/api/"):
                 status, payload = dispatch_api_request(
-                "GET", self.path, db_path=db_path, ledger_path=ledger_path, trial_ledger_path=trial_path,
-            )
+                    "GET", self.path, db_path=db_path, ledger_path=ledger_path,
+                    trial_ledger_path=trial_path, recheck_path=recheck_path,
+                )
                 self._send_json(status, payload)
                 return
 
             page_name = "research.html" if p in ("/", "", "/research.html") else p.lstrip("/")
-            if page_name in _SAFE_HTML_PAGES or re.fullmatch(r"chart_[0-9A-Za-z]{4,6}\.html", page_name):
-                target = Path(dash_dir) / page_name
+            if recheck_only:
+                page_name = "recheck.html"
+            if page_name == "recheck.html" or page_name in _SAFE_HTML_PAGES or re.fullmatch(r"chart_[0-9A-Za-z]{4,6}\.html", page_name):
+                target = Path(__file__).with_name(page_name) if page_name == "recheck.html" else Path(dash_dir) / page_name
+                if page_name == "recheck.html" and not target.exists():
+                    target = Path(__file__).with_name("recheck_basic.html")
                 if target.exists() and target.is_file():
                     raw = target.read_bytes()
                     self.send_response(200)
@@ -306,7 +337,8 @@ def make_handler(
                 return
             body = self.rfile.read(length) if length > 0 else b""
             status, payload = dispatch_api_request(
-                "POST", self.path, body, db_path=db_path, ledger_path=ledger_path, trial_ledger_path=trial_path,
+                "POST", self.path, body, db_path=db_path, ledger_path=ledger_path,
+                trial_ledger_path=trial_path, recheck_path=recheck_path,
             )
             self._send_json(status, payload)
 
@@ -326,18 +358,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8765, help="本機監聽埠號（預設 8765）")
     ap.add_argument("--no-browser", action="store_true", help="啟動後不自動開啟瀏覽器")
     ap.add_argument("--rebuild", action="store_true", help="啟動前先以最新資料庫離線重建 research.html")
+    ap.add_argument("--recheck", action="store_true", help="只開啟本機論點重驗頁")
     args = ap.parse_args(argv)
 
     target_html = OUT_DIR / "research.html"
     needs_rebuild = args.rebuild or not target_html.exists()
-    if not needs_rebuild:
+    if not args.recheck and not needs_rebuild:
         try:
             head_chk = target_html.read_text(encoding="utf-8", errors="ignore")
             if '"version":"6.0.0"' not in head_chk and '"version": "6.0.0"' not in head_chk:
                 needs_rebuild = True
         except OSError:
             needs_rebuild = True
-    if needs_rebuild:
+    if needs_rebuild and not args.recheck:
         st = Store(DEFAULT_DB, readonly=True)
         try:
             build_research_workbench(st, out_dir=OUT_DIR)
@@ -345,12 +378,13 @@ def main(argv: list[str] | None = None) -> int:
             st.db.close()
 
     port = _find_free_port(args.port)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_handler())
-    url = f"http://127.0.0.1:{port}/research.html"
+    handler = make_handler(db_path=public_recheck.market_path(), recheck_only=args.recheck)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+    page = "recheck.html" if args.recheck else "research.html"
+    url = f"http://127.0.0.1:{port}/{page}"
     print("============================================================")
-    print(" UAnalyze 6.0 本機即時工作檯已啟動（純本機迴路 127.0.0.1）")
+    print(" UAnalyze 本機論點重驗｜公開資料" if args.recheck else " UAnalyze 6.0 本機即時工作檯已啟動")
     print(f" 網址：{url}")
-    print(" 支援：全市場 2,000+ 檔即時 7 圖隨查、13 年自訂回測、對帳單 CSV 覆盤")
     print(" 按 Ctrl+C 或直接關閉此視窗即可停止服務。")
     print("============================================================")
     if not args.no_browser:

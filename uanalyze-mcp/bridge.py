@@ -582,6 +582,7 @@ def handle_request():
             from holdings.research_lab import (
                 add_living_rule,
                 add_thesis_entry,
+                revise_thesis_entry,
                 audit_living_rules,
                 audit_thesis_ledger,
                 delete_thesis_entry,
@@ -625,12 +626,21 @@ def handle_request():
                     reason=str(args.get("reason") or "").strip(),
                 )
                 print(_safe_json_dumps(res, ensure_ascii=False))
+            elif action == "revise":
+                res = revise_thesis_entry(
+                    Store(), entry_id=str(args.get("entry_id") or ""),
+                    expected_version=args.get("expected_version"),
+                    kill_switches=args.get("kill_switches") or [],
+                )
+                print(_safe_json_dumps(res, ensure_ascii=False))
             elif action == "add":
                 store = Store()
                 res = add_thesis_entry(
                     store,
                     code=str(args.get("stock_code", "")).strip(),
-                    thesis=str(args.get("thesis", "")),
+                    thesis=str(args.get("thesis") or ""),
+                    kill_switches=args.get("kill_switches") or [],
+                    horizon_days=args.get("horizon_days", 90),
                     stance=str(args.get("stance", "bull")),
                     notes=str(args.get("notes", "")),
                     source_quote=str(args.get("source_quote") or "").strip(),
@@ -644,7 +654,7 @@ def handle_request():
                 print(_safe_json_dumps(res, ensure_ascii=False))
             else:
                 store = Store()
-                res = audit_thesis_ledger(store)
+                res = audit_thesis_ledger(store, filter_code=args.get("stock_code"))
                 if fmt == "json":
                     print(_safe_json_dumps(res, ensure_ascii=False))
                 else:

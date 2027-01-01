@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .judgement import TAIPEI
 from . import fred_api
 from . import snapshot_provenance as prov
 from .catalyst_engine import (
@@ -751,7 +752,7 @@ def record_forecast_prediction(
         "target_period": str(target_period).strip() if target_period else None,
         "regime_id": str(regime_id).strip(),
         "rationale": str(rationale).strip(),
-        "issued_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "issued_at": dt.datetime.now(TAIPEI).isoformat(timespec="seconds"),
         "status": "pending",
         "outcome_yes": None,
         "brier_score": None,
@@ -777,6 +778,8 @@ def resolve_forecast_prediction(
         if r.get("id") == prediction_id:
             if r.get("status") == "resolved":
                 return {"ok": False, "error": f"{prediction_id} 已於 {r.get('resolved_at')} 結算，不重複結算"}
+            if str(r.get("metric")).strip().lower() in ("rev_yoy", "eps_yoy", "op_inc_yoy"):
+                return {"ok": False, "error": "結構化預測請依公告期別自動核對，不能手動計分"}
             y = 1.0 if outcome_yes else 0.0
             p_val = float(r.get("prob_yes", 0.5))
             r["status"] = "resolved"
@@ -1755,7 +1758,7 @@ def _pick_settlement_period(
     發出預測時就已經公告的期別不能拿來結算（等於用已知答案替自己打分）。
     """
     if explicit:
-        return explicit if explicit in periods else None
+        periods = [p for p in periods if p == explicit]
     if issued is None or due is None:
         return None
     ok = [q for q in periods if (d := available_on(q)) is not None and issued < d <= due]
@@ -1769,7 +1772,7 @@ def auto_resolve_forecast_ledger(
     today: dt.date | None = None,
 ) -> dict[str, Any]:
     """對到期（resolve_by <= today）且具結構化 metric（op_inc_yoy / eps_yoy / rev_yoy）之預測自動對照 market.db 結算。"""
-    ref_day = today or dt.date.today()
+    ref_day = today or dt.datetime.now(TAIPEI).date()
     rows = load_forecast_ledger(path, for_write=True)
     resolved_now: list[dict[str, Any]] = []
     skipped = 0
@@ -1784,7 +1787,12 @@ def auto_resolve_forecast_ledger(
         code = str(r.get("code") or "").strip()
         metric = str(r.get("metric") or "").strip().lower()
         thr = float(r["threshold"]) if r.get("threshold") is not None else 0.0
-        issued, due = prov.parse_obs_date(r.get("issued_at")), prov.parse_obs_date(rb)
+        try:
+            stamp = dt.datetime.fromisoformat(str(r.get("issued_at")).replace("Z", "+00:00"))
+            issued = (stamp.astimezone(TAIPEI) if stamp.tzinfo else stamp).date()
+            due = dt.date.fromisoformat(rb)
+        except ValueError:
+            issued = due = None
         explicit = str(r.get("target_period") or "").strip() or None
         outcome_val: float | None = None
         note = ""
@@ -1799,7 +1807,14 @@ def auto_resolve_forecast_ledger(
                 ).fetchall()
                 if _is_quarter(str(d))
             }
-            tgt = _pick_settlement_period(sorted(qmap), quarter_available_on, issued, due, explicit)
+            filed = {q: date for q, date in store.db.execute(
+                "SELECT date, filed_date FROM fin_filing_dates WHERE code=?", (code,)
+            ) if date and date.strip()}
+
+            def available(q):
+                return prov.parse_obs_date(filed[q]) if q in filed else quarter_available_on(q)
+
+            tgt = _pick_settlement_period(sorted(qmap), available, issued, due, explicit)
             ly_q = _prev_year_quarter(tgt) if tgt else ""
             if tgt is None:
                 reason = "發出日到到期日之間沒有新公告的季報可供結算"
@@ -1807,7 +1822,8 @@ def auto_resolve_forecast_ledger(
                 reason = f"{tgt} 缺去年同季基期"
             else:
                 outcome_val = round((qmap[tgt] - qmap[ly_q]) / abs(qmap[ly_q]) * 100.0, 2)
-                note = f"自動結算 {tgt} vs {ly_q} {metric}={outcome_val:+.2f}%（門檻 {thr:+.2f}%）"
+                basis = "實際申報日" if tgt in filed else "推定可得日"
+                note = f"自動結算（{basis} {available(tgt)}）{tgt} vs {ly_q} {metric}={outcome_val:+.2f}%（門檻 {thr:+.2f}%）"
         elif metric == "rev_yoy":
             ymap = {
                 str(d): float(v)
@@ -1818,7 +1834,7 @@ def auto_resolve_forecast_ledger(
                 reason = "發出日到到期日之間沒有新公告的月營收可供結算"
             else:
                 outcome_val = round(ymap[tgt], 2)
-                note = f"自動結算 {tgt} 月營收 YoY={outcome_val:+.2f}%（門檻 {thr:+.2f}%）"
+                note = f"自動結算（推定可得日 {_month_available_on(tgt)}）{tgt} 月營收 YoY={outcome_val:+.2f}%（門檻 {thr:+.2f}%）"
 
         if outcome_val is None:
             skipped += 1

@@ -288,12 +288,21 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["audit", "list", "add", "delete", "rules_audit", "rule_add", "rule_evidence", "rule_revive"], description: "動作：audit（對論點卡對帳，預設）、list、add（新增論點卡）、delete（刪除論點卡）、rules_audit（稽核活規則衰退狀態）、rule_add（新增活規則）、rule_evidence（灌入實績證據驅動狀態機）、rule_revive（人工覆審重啟規則）" },
+        action: { type: "string", enum: ["audit", "list", "add", "revise", "delete", "rules_audit", "rule_add", "rule_evidence", "rule_revive"], description: "動作：audit（對論點卡對帳，預設）、list、add（新增論點卡）、delete（刪除論點卡）、rules_audit（稽核活規則衰退狀態）、rule_add（新增活規則）、rule_evidence（灌入實績證據驅動狀態機）、rule_revive（人工覆審重啟規則）" },
         stock_code: { type: "string", description: "add 時必填：台股代號" },
         thesis: { type: "string", description: "add 時必填：核心研究假設摘要" },
         stance: { type: "string", enum: ["bull", "bear"], description: "add 時選填：bull 或 bear，預設 bull" },
         notes: { type: "string", description: "add 時選填：補充備註" },
-        entry_id: { type: "string", description: "delete 時必填：論點卡片 id" },
+        entry_id: { type: "string", description: "revise / delete 時必填的論點卡片 id" },
+        expected_version: { type: "integer", minimum: 1, description: "revise 時必填，請先核對原版號" },
+        horizon_days: { type: "integer", minimum: 1, description: "建卡追蹤天數，預設 90" },
+        kill_switches: {
+          type: "array", minItems: 1, description: "add / revise 必填，請先確認全部條件。百分比填 25 代表 25%。文字不會自動轉為規則。",
+          items: { type: "object", required: ["metric", "threshold"], properties: {
+            metric: { type: "string", enum: ["gm_lt", "om_lt", "cum_yoy_lt", "yoy_lt", "core_purity_lt", "f_score_lt", "pe_gt", "pb_gt", "price_drawdown_gt"] },
+            threshold: { type: "number" }
+          } }
+        },
         source_quote: { type: "string", description: "add/rule_add/rule_evidence 選填（rule_add 必填）：原文出處、回測摘要或財報依據" },
         evidence_type: { type: "string", enum: ["EXTRACTED", "INFERRED"], description: "證據等級：EXTRACTED（實證硬數據）或 INFERRED（經驗推論）" },
         confidence: { type: "number", description: "初始信心值（0.10～0.95），預設 0.6" },
