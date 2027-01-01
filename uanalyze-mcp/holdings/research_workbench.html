@@ -336,6 +336,8 @@ const state = {
   localLive: false,
   loadingCode: '',
   simPreset: 'monthly_rev_quality',
+  simUnavailable: '',
+  simRequest: 0,
   simRebalance: 'monthly',
   simStart: '2015-01-01',
   simMaxPos: 15,
@@ -855,7 +857,7 @@ function renderScreenTab() {
         <label class="chk"><input type="checkbox" ${state.exclCyc ? 'checked' : ''} onchange="setFilter('exclCyc',this.checked)">排除循環低PE</label>
         <label class="chk"><input type="checkbox" ${state.newHighOnly ? 'checked' : ''} onchange="setFilter('newHighOnly',this.checked)">創近月新高</label>
         <button class="btn sm" onclick="resetFilters()">重設</button>
-        <button class="btn sm primary" data-act="jumpSimFromScreen" data-arg="${esc(state.strategy)}">回測此策略淨值</button>
+        <button class="btn sm primary" data-act="jumpSimFromScreen" data-arg="${esc(state.strategy)}">查看對應回測範本</button>
       </div>
       <div class="grid-4" style="margin-bottom:12px">
         <div class="kpi"><div class="k-l">標準門檻通過</div><div class="k-v accent">${rows.length} 檔</div><div class="k-s">點擊列右側可直接進入估值滑桿或紅藍軍思辨</div></div>
@@ -1446,7 +1448,8 @@ function renderRegimeTab() {
 function renderSimLabPanel() {
   const sl = D.sim_lab || {};
   const presets = sl.presets || {};
-  const curRes = state.simCustomResult || presets[state.simPreset] || presets.monthly_rev_quality || Object.values(presets)[0] || null;
+  const result = state.simCustomResult || presets[state.simPreset];
+  const curRes = result?.spec?.preset === state.simPreset && !state.simError ? result : null;
   const presetOpts = [
     ['monthly_rev_quality', '月營收動能 × 本業獲利品質（月頻主力）'],
     ['three_margins_up', '三率雙升 × 營收成長（月頻）'],
@@ -1456,6 +1459,17 @@ function renderSimLabPanel() {
     ['custom', '自訂多因子條件組合'],
   ].map(([k, lbl]) => `<option value="${k}" ${state.simPreset === k ? 'selected' : ''}>${esc(lbl)}</option>`).join('');
 
+  const selector = `<div class="filters" style="margin-bottom:8px">
+    <div class="field" style="min-width:0"><label for="sim-template">選擇跨頻回測策略範本</label>
+      <select id="sim-template" onchange="selectSimPreset(this.value)">
+        ${state.simUnavailable ? '<option selected disabled value="">沒有對應範本</option>' : ''}${presetOpts}
+      </select>
+    </div>
+  </div>`;
+  if (state.simUnavailable) {
+    return `<div class="panel"><h2>策略回測</h2>
+      <p role="status">「${esc(state.simUnavailable)}」沒有對應的回測範本，沒有資料可顯示。</p>${selector}</div>`;
+  }
   const liveControls = state.localLive ? `
     <div class="filters" style="margin-top:8px;padding:10px 12px;border-radius:9px;background:var(--raised);border:1px solid var(--line)">
       <div class="field"><label>起始日期</label><input id="simStartInp" type="text" style="width:118px" value="${esc(state.simStart)}" onchange="state.simStart=this.value.trim()"></div>
@@ -1485,8 +1499,9 @@ function renderSimLabPanel() {
     </div>` : `
     <div class="muted" style="font-size:12px;margin-bottom:10px">目前為離線靜態模式（顯示預載全市場回測快照）；雙擊專案根目錄 <code>start-workbench.cmd</code> 開啟本機即時引擎即可任意調整停損、移動停利、HRP 權重與自訂因子即時重跑。</div>`;
 
-  if (!curRes || !curRes.metrics) {
-    return `<div class="panel"><h2>通用跨頻向量化策略回測引擎（UAnalyze 6.0）</h2>${liveControls}<div class="muted">${esc(state.simError || sl.note || '尚無回測預載快照')}</div></div>`;
+  if (!curRes?.metrics || !Object.keys(curRes.metrics).length) {
+    return `<div class="panel"><h2>策略回測</h2>${selector}
+      <p role="status">此範本沒有可顯示的回測資料。${esc(state.simError || sl.note || '')}</p>${liveControls}</div>`;
   }
 
   const m = curRes.metrics || {};
@@ -1553,11 +1568,7 @@ function renderSimLabPanel() {
         <h2>UAnalyze 6.0 通用跨頻向量化回測工作檯（含費稅 × 漲跌停防呆 × ${esc(bm)} 對照）</h2>
         <span class="badge ${g.beats_benchmark ? 'ok' : 'warn'}">${g.beats_benchmark ? '跑贏含息基準' : '落後含息基準'}（年化超額 ${fmt(m.excess_cagr_pp, ' 點', true)}）</span>
       </div>
-      <div class="filters" style="margin-bottom:8px">
-        <div class="field" style="min-width:260px"><label>選擇跨頻回測策略模板</label>
-          <select onchange="selectSimPreset(this.value)">${presetOpts}</select>
-        </div>
-      </div>
+      ${selector}
       ${liveControls}
       ${state.simError ? `<div class="trap-box" style="margin-bottom:10px">${esc(state.simError)}</div>` : ''}
       <div class="grid-5" style="margin-bottom:10px">
@@ -1749,6 +1760,7 @@ function renderToolsTab() {
 }
 
 function renderFactorLabTab() {
+  if (state.simUnavailable) return renderSimLabPanel();
   const simHtml = renderSimLabPanel() + renderBenchmarkHeatPanel();
   const fl = D.factor_lab;
   if (!fl || !fl.ready) {
@@ -1762,7 +1774,7 @@ function renderFactorLabTab() {
   const hs = fl.horizons || {};
   const availKeys = ['1Q', '2Q', '4Q'].filter(k => hs[k] && hs[k].periods_available > 0);
   if (!availKeys.length) {
-    return `<div class="panel"><h2>Point-in-Time 因子勝率實驗室</h2><div class="muted">目前庫內無可用持有期樣本。</div></div>`;
+    return simHtml + `<div class="panel"><h2>Point-in-Time 因子勝率實驗室</h2><div class="muted">目前庫內無可用持有期樣本。</div></div>`;
   }
   const hk = availKeys.includes(state.flHorizon) ? state.flHorizon : availKeys[0];
   const h = hs[hk];
@@ -3281,8 +3293,12 @@ function selectChart(c) {
     render();
   }
 }
-function selectSimPreset(p) {
+function selectSimPreset(p, unavailable = '') {
+  state.simRequest++;
+  state.simRunning = false;
+  state.simUnavailable = unavailable;
   state.simPreset = p;
+  state.simRebalance = p === 'forensic_turnaround' ? 'quarterly' : 'monthly';
   state.simCustomResult = null;
   state.simError = '';
   render();
@@ -3294,10 +3310,9 @@ function jumpSimFromScreen(strat) {
     revenue_breakout: 'revenue_breakout',
     forensic_turnaround: 'forensic_turnaround',
   };
-  state.simPreset = map[strat] || 'monthly_rev_quality';
-  state.simCustomResult = null;
   state.tab = 'factor';
-  render();
+  const preset = Object.hasOwn(map, strat) ? map[strat] : '';
+  selectSimPreset(preset, preset ? '' : STRATEGY_PRESETS[strat]?.label || '目前的篩選條件');
   window.scrollTo(0, 0);
 }
 
@@ -3340,7 +3355,8 @@ function buildLiveSimPayload(includeHtml) {
 }
 
 async function runLiveSim(exportHtml) {
-  if (!state.localLive) return;
+  if (!state.localLive || !state.simPreset || state.simRunning) return;
+  const request = ++state.simRequest;
   state.simRunning = true;
   state.simError = '';
   render();
@@ -3351,8 +3367,11 @@ async function runLiveSim(exportHtml) {
       body: JSON.stringify(buildLiveSimPayload(exportHtml)),
     });
     const j = await resp.json();
+    if (request !== state.simRequest) return;
     if (!j || !j.ok) {
       state.simError = (j && j.error) || '回測執行失敗';
+    } else if (j.result?.spec?.preset !== state.simPreset) {
+      state.simError = '回傳結果與所選範本不符，已停止顯示。';
     } else {
       state.simCustomResult = j.result;
       if (exportHtml && j.result && j.result.standalone_html) {
@@ -3364,6 +3383,7 @@ async function runLiveSim(exportHtml) {
       }
     }
   } catch (e) {
+    if (request !== state.simRequest) return;
     state.simError = String(e);
   }
   state.simRunning = false;
