@@ -1,4 +1,5 @@
 """Offline checks for the actual inline scripts. No network or personal ledger."""
+import json
 import subprocess
 import unittest
 from pathlib import Path
@@ -101,6 +102,48 @@ assert.match(html,/28%/);
 assert.match(html,/低於門檻 2 個百分點/);
 assert.match(html,/當時的核對結果 · 要重看/);
 assert.doesNotMatch(html,/<svg onload|<b>source|<i>note/);
+""")
+
+    def test_old_margin_breach_with_new_revenue(self):
+        from holdings import judgement
+
+        entry = {"entry_snapshot": {"fin_quarter": "2026Q3", "gross_margin_q": 23, "rev_month": "202610"},
+                 "kill_switches": [{"metric": "gm_lt", "threshold": 25}, {"metric": "yoy_lt", "threshold": 10}]}
+        result = judgement.recheck(entry, {"fm": {"fin_quarter": "2026Q3", "gross_margin_q": 23},
+                                            "rv": {"rev_month": "202611", "yoy": 15}})
+        self.assertEqual(result["verdict_code"], "intact")
+        self.check("const card = " + json.dumps({**entry, **result}) + ";\n" + """
+assert.match(badge(card),/仍成立/);
+assert.match(evidence(card),/尚無新期別/);
+assert.doesNotMatch(evidence(card),/要重看|實際 23%/);
+""")
+
+    def test_only_new_hits_and_formatted_history(self):
+        self.check("""
+const old = {metric:'gm_lt',threshold:60,triggered:true,new:false,current:57.99999999999999,period:'OLD'};
+const fresh = {...old,metric:'yoy_lt',new:true,period:'NEW'};
+const card = {version:1,verdict_code:'falsified',has_new_evidence:true,
+              reason:'實際 57.99999999999999%',ks_checks:[old,fresh]};
+assert.doesNotMatch(evidence(card),/OLD 單季/);
+assert.match(evidence(card),/NEW 單月.*實際 58%/);
+""")
+
+    def test_history_precision(self):
+        self.check("""
+const last_check = {verdict_code:'falsified',has_new_evidence:true,reason:'實際 57.99999999999999%',
+  ks_checks:[{metric:'gm_lt',threshold:60,triggered:true,new:true,current:57.99999999999999,period:'Q3'}]};
+const html = recordList({version:2,history:[{version:1,last_check}]});
+assert.doesNotMatch(html,/57[.]999/);
+assert.match(html,/實際 58%/);
+""")
+
+    def test_refresh_keeps_selection(self):
+        self.check("""
+selected = {id:'second'};
+let target;
+render = (_,id) => {target = id};
+const fetch = async()=>({ok:true,json:async()=>({schema_version:'judgement.v1',entries:[],entry_id:null})});
+sync().then(()=>assert.equal(target,'second'));
 """)
 
     def test_actions(self):

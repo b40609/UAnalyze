@@ -353,13 +353,17 @@ function checkView(card,c) {
     <div class="small">${esc(c.source_detail || c.source || '來源待補')}　${c.filed_date ? '申報 '+esc(c.filed_date) : '申報日待補'}</div>
   </div>`;
 }
-function evidence(card) {
-  const hits = (card.ks_checks || []).filter(c => c.triggered && !c.missing);
+function checkReason(card) {
+  const hits = (card.ks_checks || []).filter(c => c.triggered && c.new && !c.missing);
   let reason = card.reason;
   if (statusOf(card) === 'intact') reason = '本次未觸發認錯條件，仍需持續核對。';
   if (statusOf(card) === 'falsified' && hits.length) {
     reason = hits.map(c => c.period+' '+ruleLabel(c)+'（實際 '+percent(c.current)+'）').join('、');
   }
+  return {reason, hits};
+}
+function evidence(card) {
+  const {reason, hits} = checkReason(card);
   const repeat = statusOf(card) === 'falsified' && hits.length === 1 && card.ks_checks.length === 1;
   return (card.ks_checks || []).map(c => checkView(card,c)).join('') +
     `<p class="reason ${statusOf(card)}${repeat ? ' repeat' : ''}">${esc(reason)}</p>`;
@@ -372,7 +376,7 @@ function recordList(card) {
     events.push({at, text:`<b>v${esc(v.version)}　${v.version === 1 ? '建立原判' : '修訂條件'}</b>
       <small>${esc(time(at))}</small>
       ${old ? `<details><summary>查看當時的原判與結果</summary>
-        ${original(v)}<p class="reason ${statusOf(v.last_check || {})}">${esc(v.last_check?.verdict)}　${esc(v.last_check?.reason)}</p>
+        ${original(v)}<p class="reason ${statusOf(v.last_check || {})}">${esc(v.last_check?.verdict)}　${esc(checkReason(v.last_check || {}).reason)}</p>
         ${(v.last_check?.ks_checks || []).map(c => checkView({...v,ks_checks:v.last_check.ks_checks},c)).join('')}</details>` : ''}`});
   }
   for (const r of card.reviews || []) {
@@ -543,7 +547,7 @@ async function sync(body) {
     const data = await response.json();
     if (!response.ok || data.ok === false) throw Error(data.error || '暫時無法核對，請重新整理。');
     if (data.schema_version !== 'judgement.v1' || !Array.isArray(data.entries)) throw Error('無法辨識資料格式，請確認本機服務版本。');
-    render(data, data.entry_id);
+    render(data, data.entry_id ?? selected?.id);
     if (body) {
       $('editor').close();
       $('message').textContent = action === 'add' ? '已建立判斷。' : '已記錄「'+decisions[action]+'」。';
