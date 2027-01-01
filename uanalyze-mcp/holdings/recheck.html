@@ -185,7 +185,8 @@ form .buttons { margin-top:18px }
   blockquote { font-size:var(--control) }
   dt { margin:9px 0 1px }
   #evidence .content { padding-bottom:9px }
-  .plot { height:70px }
+  .plot { height:66px }
+  #evidence .repeat { display:none }
   .metric { margin:6px 0 2px }
   .metric b { font-size:var(--title) }
   .buttons { gap:6px }
@@ -296,12 +297,25 @@ function rules(card) {
     `<li>${esc(ruleLabel(r))}</li>`).join('') || '<li>未確認</li>'}</ul>`;
 }
 function original(card) {
+  const sources = (card.kill_switches || []).map(r => {
+    const source = card.entry_sources?.[r.metric];
+    if (!source) return '';
+    const [label,field] = metrics[r.metric] || [];
+    const snap = card.entry_snapshot || {};
+    const period = r.metric === 'gm_lt' ? snap.fin_quarter : snap.rev_month;
+    const detail = [period,source.source_detail,source.filed_date && '申報 '+source.filed_date,source.issue]
+      .filter(Boolean).join(' · ');
+    return `<p>${esc(label)}　${percent(snap[field])}</p><p class="small">${esc(detail)}</p>`;
+  }).join('');
   return `<blockquote>${esc(card.thesis || '假設待補')}</blockquote>
     <dl><dt>當時依據</dt><dd>${esc(card.source_quote || '依據待補')}</dd>
-    <dt>認錯條件</dt><dd>${rules(card)}</dd></dl>`;
+    <dt>認錯條件</dt><dd>${rules(card)}</dd></dl>
+    ${sources ? `<details><summary>建卡時的資料來源</summary>${sources}</details>` : ''}`;
 }
 function percent(n) {
-  return Number.isFinite(n) ? n + '%' : '待補';
+  if (!Number.isFinite(n)) return '待補';
+  const value = Number(n.toPrecision(15));
+  return (Number(value.toFixed(4)) === value ? value : '約 '+Number(value.toFixed(4))) + '%';
 }
 // Fit all three values on the same scale. The table also carries the exact values.
 function plot(before, after, limit) {
@@ -340,9 +354,15 @@ function checkView(card,c) {
   </div>`;
 }
 function evidence(card) {
-  const reason = statusOf(card) === 'intact' ? '本次未觸發認錯條件，仍需持續核對。' : card.reason;
+  const hits = (card.ks_checks || []).filter(c => c.triggered && !c.missing);
+  let reason = card.reason;
+  if (statusOf(card) === 'intact') reason = '本次未觸發認錯條件，仍需持續核對。';
+  if (statusOf(card) === 'falsified' && hits.length) {
+    reason = hits.map(c => c.period+' '+ruleLabel(c)+'（實際 '+percent(c.current)+'）').join('、');
+  }
+  const repeat = statusOf(card) === 'falsified' && hits.length === 1 && card.ks_checks.length === 1;
   return (card.ks_checks || []).map(c => checkView(card,c)).join('') +
-    `<p class="reason ${statusOf(card)}">${esc(reason)}</p>`;
+    `<p class="reason ${statusOf(card)}${repeat ? ' repeat' : ''}">${esc(reason)}</p>`;
 }
 function recordList(card) {
   const events = [];
@@ -356,8 +376,11 @@ function recordList(card) {
         ${(v.last_check?.ks_checks || []).map(c => checkView({...v,ks_checks:v.last_check.ks_checks},c)).join('')}</details>` : ''}`});
   }
   for (const r of card.reviews || []) {
+    const version = [card,...(card.history || [])].find(v => v.version === r.version);
+    const snapshot = version && r.check ? `<details><summary>當時的核對結果 · ${esc(r.check.verdict)}</summary>
+      ${evidence({...version,...r.check})}</details>` : '';
     events.push({at:r.recorded_at, text:`<b>v${esc(r.version)}　${esc(decisions[r.decision] || '複查')}</b>
-      <small>${esc(time(r.recorded_at))}</small><p class="entry-note">${esc(r.note)}</p>`});
+      <small>${esc(time(r.recorded_at))}</small><p class="entry-note">${esc(r.note)}</p>${snapshot}`});
   }
   events.sort((a,b) => String(b.at).localeCompare(String(a.at)));
   return '<ol class="history">' + events.map(e => `<li class="record">${e.text}</li>`).join('') + '</ol>';

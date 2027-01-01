@@ -83,6 +83,24 @@ assert.doesNotMatch(evidence(incomplete),/23%|<b>missing/);
 assert.doesNotMatch(original({thesis:'<img onerror=1>',source_quote:'<script>'}),/<img|<script>/);
 assert.equal(statusOf({...incomplete,has_new_evidence:false,ks_checks:[{missing:false}]}),'wait');
 assert.equal(percent(0),'0%');
+assert.equal(percent(28.000000000000004),'28%');
+assert.equal(percent(null),'待補');
+""")
+
+    def test_saved_check_uses_its_original_version(self):
+        self.check("""
+const first = {version:1,entry_snapshot:{gross_margin_q:28},
+  entry_sources:{gm_lt:{source_detail:'<svg onload=1>'}},
+  kill_switches:[{metric:'gm_lt',threshold:25}]};
+const check = {verdict_code:'falsified',verdict:'要重看',has_new_evidence:true,
+  ks_checks:[{metric:'gm_lt',threshold:25,triggered:true,period:'2026Q3',
+    previous_period:'2026Q2',new:true,current:23,source_detail:'<b>source</b>'}]};
+const html = recordList({version:2,entry_snapshot:{gross_margin_q:23},history:[first],
+    reviews:[{version:1,check,note:'<i>note</i>',decision:'keep'}]});
+assert.match(html,/28%/);
+assert.match(html,/低於門檻 2 個百分點/);
+assert.match(html,/當時的核對結果 · 要重看/);
+assert.doesNotMatch(html,/<svg onload|<b>source|<i>note/);
 """)
 
     def test_actions(self):
