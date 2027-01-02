@@ -47,7 +47,9 @@ ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
                  # 美股回測資料轉接層（holdings/us_universe.py）：免金鑰公開資料＋Tiingo 免費 Starter EOD
                  "indexes.nasdaqomx.com", "query1.finance.yahoo.com", "en.wikipedia.org",
                  "raw.githubusercontent.com", "api.github.com", "www.sec.gov",
-                 "api.tiingo.com", "apimedia.tiingo.com"}
+                 "api.tiingo.com", "apimedia.tiingo.com",
+                 # AI 趨勢公開研究資料層（holdings/ai_trends.py）：美國政府公開資料與免金鑰鏈上指標
+                 "www.census.gov", "api.bls.gov", "www.eia.gov", "stablecoins.llama.fi"}
 # www.twse.com.tw 常見說法是每 5 秒不超過 3 次【待驗證】，這裡取更保守的 3 秒一次。
 # doc.twse.com.tw：證交所電子書申報查詢。2026-11-28 實測 2.5 秒一次時第 13 次起回「查詢過量，請稍後再查詢!」，
 # 夜間批次呈「成功 12 次、被擋 12 次」交替（約每分鐘 12 次上限），改 6 秒一次（每分鐘 10 次）留餘裕。
@@ -62,7 +64,8 @@ HOST_MIN_INTERVAL = {"mopsov.twse.com.tw": 6.0, "www.twse.com.tw": 3.0, "doc.tws
                      "www.sec.gov": 0.25, "indexes.nasdaqomx.com": 1.5, "en.wikipedia.org": 1.0,
                      "query1.finance.yahoo.com": 0.15,
                      "raw.githubusercontent.com": 1.0, "api.github.com": 1.0,
-                     "api.tiingo.com": 1.0, "apimedia.tiingo.com": 1.0}
+                     "api.tiingo.com": 1.0, "apimedia.tiingo.com": 1.0,
+                     "www.census.gov": 1.5, "api.bls.gov": 1.0, "www.eia.gov": 1.5, "stablecoins.llama.fi": 1.0}
 DEFAULT_MIN_INTERVAL = 2.0
 SNAPSHOT_TTL = 12 * 3600
 # 單次讀取逾時、伺服器中途斷線與上游／Cloudflare 暫時性 5xx（如 525 SSL 握手失敗、502/503/504）的有限次退避重試。
@@ -270,7 +273,7 @@ class PublicHttp:
     def fetch(
         self,
         url: str,
-        data: dict | None = None,
+        data: dict | bytes | None = None,
         ttl: float | None = SNAPSHOT_TTL,
         *,
         force_refresh: bool = False,
@@ -282,7 +285,10 @@ class PublicHttp:
         store_cache=False：不讀也不寫本機快取（大檔一次性下載用，例如 SEC 季度索引，避免快取目錄堆到數百 MB）。
         headers 僅供本次 HTTP 請求使用（例如 Authorization），絕不寫入快取鍵值、meta 檔或日誌。"""
         host = self.check_host(url)
-        body = urllib.parse.urlencode(data).encode("ascii") if data else None
+        if isinstance(data, (bytes, bytearray)):
+            body = bytes(data)
+        else:
+            body = urllib.parse.urlencode(data).encode("ascii") if data else None
         cf = self._cache_file(url, body)
         meta_f = cf.with_suffix(".json")
         if store_cache and not force_refresh and cf.exists() and meta_f.exists():
@@ -295,7 +301,8 @@ class PublicHttp:
         raw = self._request(url, host, body, extra_headers=headers)
         if not raw.strip():
             raise PublicDataError(f"來源回傳空白內容，不寫入快取：{url}")
-        meta = {"url": url, "post": data or None, "fetched_at": _dt.datetime.now().isoformat(timespec="seconds")}
+        meta = {"url": url, "post": (data if isinstance(data, dict) else None),
+                "fetched_at": _dt.datetime.now().isoformat(timespec="seconds")}
         if any("查詢過於頻繁".encode(enc) in raw for enc in ("utf-8", "cp950")):
             raise PublicDataError(f"MOPS 回應查詢過於頻繁，停止並稍後再試：{url}")
         if not store_cache:

@@ -39,6 +39,7 @@ const LEGACY_BRIDGE_TOOLS = new Set([
   "uanalyze_analyze_transcript",
   "uanalyze_calculate_margin_sensitivity",
   "uanalyze_causal_dcf",
+  "uanalyze_get_realtime_quote",
 ]);
 
 const TOOLS = [
@@ -55,14 +56,16 @@ const TOOLS = [
     }
   },
   {
-    name: "uanalyze_get_realtime_quote",
-    description: "取得台股上市 (TWSE) 與上櫃 (TPEX) 即時現貨行情 (含雙源容災與 60 秒快取)",
+    name: "uanalyze_ai_trends",
+    description: "（6.0 AI 趨勢與跨資產研究引擎）整合 16 項公開與人工核對核心指標（METR/Epoch/SEC CSP 資本支出與折舊/雲端與軟體 RPO/受衝擊公司營收/EIA 電力與 PJM 容量/台積電與台灣 AI 供應鏈月營收/Census BTOS/BLS/Indeed Hiring Lab/六大資產類別），輸出「趨勢 → 證據 → 反證 → 利潤池 → 對應台美股 → 證偽門檻」與相容 Brier 帳本之預測模板（預設只讀不連網、絕不寫入正式帳本、抓不到即誠實顯示缺資料）",
     inputSchema: {
       type: "object",
       properties: {
-        stock_code: { type: "string", description: "台股股票代號，例如 '6187'、'2330'" }
-      },
-      required: ["stock_code"]
+        sync: { type: "boolean", description: "是否先從免金鑰且條款允許之公開端點同步快照（SEC/Census/EIA/BLS/Indeed/Epoch/DefiLlama/Yahoo），預設 false" },
+        trend: { type: "string", enum: ["all", "T1", "T2", "T3", "T4", "T5", "T6", "T7"], description: "選填：輸出全部（all，預設）或指定單一趨勢 T1–T7" },
+        as_of: { type: "string", description: "選填：檢視基準日 YYYY-MM-DD（供新鮮度與過期判定）" },
+        format: { type: "string", enum: ["markdown", "json"], description: "輸出格式，預設 markdown" }
+      }
     }
   },
   {

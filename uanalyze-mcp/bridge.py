@@ -1141,6 +1141,27 @@ def handle_request():
                 st.db.close()
             print(_safe_json_dumps(res, ensure_ascii=False))
 
+        elif tool_name == "uanalyze_ai_trends":
+            import datetime as _dt
+
+            from holdings.ai_trends import (
+                build_ai_trends_report,
+                format_ai_trends_markdown,
+                sync_ai_trends_snapshot,
+            )
+            do_sync = _parse_bool(args.get("sync"), False)
+            trend_arg = _safe_str(args.get("trend")) or "all"
+            as_of_s = _safe_str(args.get("as_of"))
+            fmt = _safe_str(args.get("format")) or "markdown"
+            ref_day = _dt.date.fromisoformat(as_of_s) if as_of_s else None
+            if do_sync:
+                sync_ai_trends_snapshot(today=ref_day)
+            res = build_ai_trends_report(trend_filter=trend_arg, today=ref_day)
+            if fmt == "json":
+                print(_safe_json_dumps(res, ensure_ascii=False))
+            else:
+                print(format_ai_trends_markdown(res))
+
         else:
             print(_safe_json_dumps({"error": f"Tool not implemented in bridge: {tool_name}"}))
 
