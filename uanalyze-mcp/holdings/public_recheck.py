@@ -142,9 +142,7 @@ def _write(cards, req, read, now):
                                         recorded_at=now.isoformat(), version=version,
                                         event_id=result["event_id"], check=result))
         else:
-            if ({r["metric"]: r["threshold"] for r in rules}
-                    == {r["metric"]: r["threshold"] for r in card["kill_switches"]}):
-                raise ValueError("條件與現有版本相同，未建立新版本")
+            j.require_changed_conditions(card["kill_switches"], rules)
             prior = {k: v for k, v in card.items() if k not in ("history", "fingerprint", "reviews")}
             card["history"].append(dict(prior, last_check=result))
             card["version"] += 1

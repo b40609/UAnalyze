@@ -90,6 +90,47 @@ class Judgement(unittest.TestCase):
             self.assertEqual(self.audit()[0], rows[b["id"]])
         self.assertEqual(self.path.read_bytes(), original)
 
+    def test_same_conditions_cannot_reset_baseline(self):
+        rules = [dict(metric="gm_lt", threshold=25), dict(metric="yoy_lt", threshold=10)]
+        card = lab.add_thesis_entry(self.db, path=self.path, code="9998", thesis="產品組合穩定",
+                                    source_quote="合成季報", kill_switches=rules)["entry"]
+        self.quarter("2026Q2", 23)
+        original = self.path.read_bytes()
+        for proposed in (rules, [rules[1], dict(metric="gm_lt", threshold=25.0)]):
+            with self.subTest(proposed=proposed):
+                result = lab.revise_thesis_entry(self.db, path=self.path, entry_id=card["id"],
+                                                  expected_version=1, kill_switches=proposed)
+                self.assertFalse(result["ok"])
+                self.assertIn("條件與現有版本相同", result["error"])
+                self.assertEqual(self.path.read_bytes(), original)
+
+    def test_revise_duplicate_template(self):
+        self.quarter("2026Q2", None)
+        card = lab.add_thesis_entry(self.db, path=self.path, code="9998",
+                                    thesis="沒有數字的假設", kill_switches=None)["entry"]
+        rules = card["kill_switches"]
+        self.assertEqual([r["metric"] for r in rules].count("core_purity_lt"), 2)
+        args = dict(path=self.path, entry_id=card["id"], expected_version=1)
+        same = lab.revise_thesis_entry(self.db, **args, kill_switches=rules[:2])
+        with self.subTest("移除重複列仍是同條件"):
+            self.assertIn("條件與現有版本相同", same["error"])
+        result = lab.revise_thesis_entry(self.db, **args, kill_switches=[dict(metric="yoy_lt", threshold=5)])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["entry"]["version"], 2)
+        self.assertEqual(result["entry"]["history"][0]["kill_switches"], rules)
+
+    def test_revise_label_only_legacy_card(self):
+        old = dict(id="older", code="9998", thesis="收益改善",
+                   kill_switches=[{"label": "毛利率低於 22%"}])
+        self.path.write_text(json.dumps([old]), encoding="utf8")
+        args = dict(path=self.path, entry_id=old["id"], expected_version=1)
+        rule = dict(metric="gm_lt", threshold=22)
+        self.assertFalse(lab.revise_thesis_entry(self.db, **args, kill_switches=[rule, rule])["ok"])
+        result = lab.revise_thesis_entry(self.db, **args, kill_switches=[rule])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["entry"]["version"], 2)
+        self.assertEqual(result["entry"]["history"][0]["kill_switches"], old["kill_switches"])
+
     def test_revision_freezes_prior_version(self):
         a = self.add()
         self.quarter("2026Q2", 23)

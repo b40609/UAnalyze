@@ -88,6 +88,14 @@ assert.equal(percent(28.000000000000004),'28%');
 assert.equal(percent(null),'待補');
 """)
 
+    def test_percent_rounds_only_for_display(self):
+        self.check("""
+assert.equal(percent(30.99991234),'約 31.0%');
+assert.equal(percent(-2.3456),'約 -2.3%');
+assert.equal(percent(-0.001),'約 0.0%');
+assert.equal(percent(30.5),'30.5%');
+""")
+
     def test_saved_check_uses_its_original_version(self):
         self.check("""
 const first = {version:1,entry_snapshot:{gross_margin_q:28},
