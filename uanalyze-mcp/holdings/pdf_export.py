@@ -1,4 +1,4 @@
-"""UAnalyze 6.1 原生 Playwright 向量 PDF 統一渲染引擎（`pdf_export.py`）。
+"""OpenCIO 6.1 原生 Playwright 向量 PDF 統一渲染引擎（`pdf_export.py`）。
 
 設計目標（100% 離線確定性、零外部網路、零重型繪圖依賴）：
 1. 統一承接全專案之向量 PDF 交付需求：
@@ -96,7 +96,7 @@ def _inline_md_fmt(s: str) -> str:
     return s
 
 
-def _markdown_to_body_html(md_text: str, *, subtitle: str = "", kicker: str = "UANALYZE 6.1 INSTITUTIONAL RESEARCH") -> str:
+def _markdown_to_body_html(md_text: str, *, subtitle: str = "", kicker: str = "OpenCIO 6.1 INSTITUTIONAL RESEARCH") -> str:
     """純 Python 確定性 Markdown → 結構化列印 HTML 主體（跨頁表頭、色標對比、零外部依賴）。"""
     lines = md_text.splitlines()
     out: list[str] = []
@@ -452,12 +452,12 @@ def svg_yearly_bar_chart(
 def render_markdown_to_print_html(
     md_text: str,
     *,
-    title: str = "UAnalyze 6.1 量化研究報告",
+    title: str = "OpenCIO 6.1 量化研究報告",
     subtitle: str = "",
     compact: bool = False,
     mode: str = "dossier_landscape",
     charts: list[dict[str, Any]] | None = None,
-    kicker: str = "UANALYZE 6.0 INSTITUTIONAL RESEARCH DOSSIER",
+    kicker: str = "OpenCIO 6.0 INSTITUTIONAL RESEARCH DOSSIER",
     extra_css: str = "",
 ) -> str:
     """將 Markdown 與選填向量圖表編譯為高密度列印 HTML（支援 dossier_landscape / telegram_2page / committee_full）。"""
@@ -564,7 +564,7 @@ def render_html_to_pdf(
     *,
     landscape: bool = False,
     margin: dict[str, str] | None = None,
-    footer_text: str = "UAnalyze 6.1 確定性量化編譯器產出 · 僅供客觀研究參考，非投資推介",
+    footer_text: str = "OpenCIO 6.1 確定性量化編譯器產出 · 僅供客觀研究參考，非投資推介",
     validate_no_broken_assets: bool = True,
 ) -> dict[str, Any]:
     """透過本機 Playwright Chromium 將自包含 HTML 確定性渲染為 A4 向量 PDF 並驗證實體完整性。"""
@@ -685,11 +685,11 @@ def render_report_pdf(
     out_path: Path | str,
     *,
     charts: list[dict[str, Any]] | None = None,
-    title: str = "UAnalyze 6.1 量化研究報告",
+    title: str = "OpenCIO 6.1 量化研究報告",
     subtitle: str = "",
     mode: str = "committee_full",
     compact: bool = False,
-    kicker: str = "UANALYZE 6.0 INSTITUTIONAL RESEARCH DOSSIER",
+    kicker: str = "OpenCIO 6.0 INSTITUTIONAL RESEARCH DOSSIER",
     footer_text: str | None = None,
     validate_no_broken_assets: bool = True,
 ) -> dict[str, Any]:
@@ -718,7 +718,7 @@ def render_report_pdf(
     else:
         margin_cfg = {"top": "10mm", "right": "11mm", "bottom": "13mm", "left": "11mm"}
 
-    ft = footer_text or "UAnalyze 6.0 確定性複合編譯器自動產出 · 僅供客觀研究參考，非投資推介"
+    ft = footer_text or "OpenCIO 6.0 確定性複合編譯器自動產出 · 僅供客觀研究參考，非投資推介"
     return render_html_to_pdf(
         html_doc,
         out_path,
@@ -738,7 +738,7 @@ def build_backtest_print_html(
     title: str | None = None,
 ) -> str:
     """將 `sim_engine.run_backtest()` 或 `strategy_spec.run_custom_*()` 結果編譯為高密度向量列印 HTML。"""
-    rep_title = str(title or res.get("title") or "UAnalyze 6.1 全市場量化回測報告")
+    rep_title = str(title or res.get("title") or "OpenCIO 6.1 全市場量化回測報告")
     res_mode = str(res.get("mode") or "sim_backtest")
 
     if res_mode == "custom_signals":
@@ -884,7 +884,7 @@ def _build_custom_signals_print_html(res: dict[str, Any], *, rep_title: str, mod
 
     html_body = f"""
 <div class="doc-banner">
-  <div class="doc-kicker">UANALYZE 6.1 PIT 全市場開放式回測報告 · ZERO-LOOKAHEAD VERIFIED</div>
+  <div class="doc-kicker">OpenCIO 6.1 PIT 全市場開放式回測報告 · ZERO-LOOKAHEAD VERIFIED</div>
   <h1>{esc(rep_title)}</h1>
   <div class="doc-sub">區間 {esc(str(pp.get('from_date', '')))} ～ {esc(str(pp.get('to_date', '')))}（{pp.get('years', 0)} 年）｜基準：{esc(bm_lbl)}｜進場：{esc(str(esem.get('entry', '')))}｜雙邊成本 {_fmt_num(esem.get('roundtrip_cost_pct'), 3, False, '%')}</div>
 </div>
@@ -1031,7 +1031,7 @@ def _build_custom_weights_print_html(res: dict[str, Any], *, rep_title: str, mod
         subtitle=f"{m.get('from_date', '')} ～ {m.get('to_date', '')}｜基準：{bm_lbl}",
         mode="telegram_2page" if mode == "telegram_2page" else "committee_full",
         charts=[{"title": "淨值曲線與水下回撤", "svg": eq_svg}, {"title": "逐年報酬對照", "svg": yr_svg}],
-        kicker="UANALYZE 6.1 OPEN WEIGHTS BACKTEST REPORT",
+        kicker="OpenCIO 6.1 OPEN WEIGHTS BACKTEST REPORT",
     )
 
 
@@ -1093,7 +1093,7 @@ def _build_sim_engine_print_html(res: dict[str, Any], *, rep_title: str, mode: s
         subtitle=f"區間 {m.get('from_date', '')} ～ {m.get('to_date', '')}｜基準：{bm_lbl}",
         mode="telegram_2page" if mode == "telegram_2page" else "committee_full",
         charts=charts,
-        kicker="UANALYZE 6.1 PIT BACKTEST REPORT",
+        kicker="OpenCIO 6.1 PIT BACKTEST REPORT",
     )
 
 
@@ -1110,6 +1110,6 @@ def render_backtest_report_pdf(
         html_doc,
         pdf_path,
         mode=mode,
-        title=str(title or res.get("title") or "UAnalyze 6.1 量化回測報告"),
-        footer_text="UAnalyze 6.1 PIT 量化回測引擎自動產出 · 僅供客觀研究參考，非投資推介",
+        title=str(title or res.get("title") or "OpenCIO 6.1 量化回測報告"),
+        footer_text="OpenCIO 6.1 PIT 量化回測引擎自動產出 · 僅供客觀研究參考，非投資推介",
     )

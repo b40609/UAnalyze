@@ -1,4 +1,4 @@
-"""Architecture as Code — UAnalyze AST 邊界、TLS 安全紅線與 MCP 簽章防漂移測試（100% 離線）。
+"""Architecture as Code — OpenCIO AST 邊界、TLS 安全紅線與 MCP 簽章防漂移測試（100% 離線）。
 
 確保任何工程師或 AI 助手修改程式碼時守住核心架構不變量：
 1. 全生產程式碼零本機使用者絕對路徑外洩（C:\\Users\\...、/Users/...、/home/...）。

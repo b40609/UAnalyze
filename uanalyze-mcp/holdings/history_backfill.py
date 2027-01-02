@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 全歷史無限期資料海底座 × 本機官方分片高速灌庫 × 優分析共識修正軌跡雷達。
+"""OpenCIO 6.0 全歷史無限期資料海底座 × 本機官方分片高速灌庫 × 優分析共識修正軌跡雷達。
 
 核心職責：
 1. 本機官方歷史分片高速融合灌庫（`hydrate_local_archives`）：
@@ -1044,7 +1044,7 @@ def get_history_coverage_status(store: Store | None = None) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 6.0 全歷史無限期回補與共識軌跡引擎")
+    ap = argparse.ArgumentParser(description="OpenCIO 6.0 全歷史無限期回補與共識軌跡引擎")
     ap.add_argument("--status", action="store_true", help="查看目前歷史資料海覆蓋深度")
     ap.add_argument("--hydrate-local", action="store_true", help="從本機官方歷史分片庫高速融合 13+ 年日 K 與 15 年月營收")
     ap.add_argument("--backfill-adj", action="store_true", help="補齊 2004～2006 上市官方除權息還原係數（每年 1 次請求）")

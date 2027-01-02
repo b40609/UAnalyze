@@ -1,4 +1,4 @@
-"""UAnalyze 4.0 全景體制感知 × 策略路由 × 因果本體論 × Walk-Forward 回測 離線單元測試。
+"""OpenCIO 4.0 全景體制感知 × 策略路由 × 因果本體論 × Walk-Forward 回測 離線單元測試。
 
 100% 離線假資料、零外網請求、覆蓋 Phase A / B / C / D 全部核心邏輯與合規紅線。
 用法（在 uanalyze-mcp 資料夾）：

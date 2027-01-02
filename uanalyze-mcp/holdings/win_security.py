@@ -126,7 +126,7 @@ def win_cred_write(key: str, secret: str) -> bool:
     cred.Flags = 0
     cred.Type = _CRED_TYPE_GENERIC
     cred.TargetName = target
-    cred.Comment = "UAnalyze local credential"
+    cred.Comment = "OpenCIO local credential"
     cred.CredentialBlobSize = len(raw)
     cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
     cred.Persist = _CRED_PERSIST_LOCAL_MACHINE
@@ -197,7 +197,7 @@ def win_cred_write_pair(service: str, username: str, password: str) -> bool:
     cred.Flags = 0
     cred.Type = _CRED_TYPE_GENERIC
     cred.TargetName = target
-    cred.Comment = f"UAnalyze account credential ({service})"
+    cred.Comment = f"OpenCIO account credential ({service})"
     cred.CredentialBlobSize = len(raw)
     cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
     cred.Persist = _CRED_PERSIST_LOCAL_MACHINE

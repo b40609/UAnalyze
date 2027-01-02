@@ -1,4 +1,4 @@
-"""UAnalyze 5.5 四層自動化防呆與系統邏輯不變量稽核閘門（零重型外部依賴、100% 離線確定性）。
+"""OpenCIO 5.5 四層自動化防呆與系統邏輯不變量稽核閘門（零重型外部依賴、100% 離線確定性）。
 
 涵蓋四大防線：
 - Layer 1｜跨模組鍵名與資料覆蓋率契約（Data & Cross-Module Schema Contracts）
@@ -766,7 +766,7 @@ class TestLayer4GoldenQueriesAndRepoGovernance(unittest.TestCase):
             if fn.endswith(".md"):
                 _assert_compliance_and_no_latex(self, txt, fn)
         mcp_cfg = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
-        self.assertIn("uanalyze", mcp_cfg.get("mcpServers", {}))
+        self.assertIn("opencio", mcp_cfg.get("mcpServers", {}))
 
     def test_offline_tests_never_save_regime_snapshot_to_production_path(self) -> None:
         """UA-X-01：測試呼叫 build_regime_html／compute_regime_snapshot(save=True) 時必須傳暫存 snapshot_path，

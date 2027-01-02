@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 v13 亞太半導體高頻硬數據 × 歐盟 ESEF XBRL × OpenFIGI 跨市場對齊引擎。
+"""OpenCIO 6.0 v13 亞太半導體高頻硬數據 × 歐盟 ESEF XBRL × OpenFIGI 跨市場對齊引擎。
 
 所有來源均為免費官方／監管介面，純 Python 標準庫實作、逐一容錯隔離，抓不到時沿用上次實測值並標 cached，從未抓到則不計分：
 1. 韓國關稅廳（관세청）10 日 / 20 日出口暫定值與 HS 10 位數半導體明細（data.go.kr ID 15157941）
@@ -27,7 +27,7 @@ from . import snapshot_provenance as prov
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 APAC_EU_HARD_DATA_FILE = PRIVATE_DATA_DIR / "apac_eu_hard_data_snapshot.json"
 
-USER_AGENT = "UAnalyze/6.0 (+local-research)"
+USER_AGENT = "OpenCIO/6.0 (+local-research)"
 
 # 官方免費端點常數
 KR_CUSTOMS_PORTAL_ID = "15157941"

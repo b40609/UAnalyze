@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-UAnalyze 法說會逐字稿 NLP 與管理層指引分析引擎 (Work Package D)
+OpenCIO 法說會逐字稿 NLP 與管理層指引分析引擎 (Work Package D)
 針對美股、台股龍頭與產業供應鏈法說會逐字稿，進行：
 1. 資本支出 (CAPEX)、訂單能見度與財務 Guidance 結構化提取
 2. 管理層多空語意情感 (Bullish / Bearish / Neutral) 與信心指數評分
@@ -829,7 +829,7 @@ class UAnalyzeTranscriptAnalyzer:
     @classmethod
     def format_credibility_markdown(cls, res: Dict[str, Any]) -> str:
         L = [
-            f"# UAnalyze 5.5 法說會管理層言行兌現度檢驗｜{res['code']} {res['name']}",
+            f"# OpenCIO 5.5 法說會管理層言行兌現度檢驗｜{res['code']} {res['name']}",
             f"> **總體信譽評估**：**{res['overall_rating']}**（共核對 {res['checked_count']} 筆法說紀錄）",
             "",
         ]

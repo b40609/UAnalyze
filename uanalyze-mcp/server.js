@@ -577,7 +577,8 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: "2024-11-05",
           serverInfo: {
-            name: "uanalyze-mcp",
+            name: "opencio-mcp",
+            title: "OpenCIO",
             version: "6.0.0"
           },
           capabilities: {

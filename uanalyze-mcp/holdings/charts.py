@@ -832,7 +832,7 @@ def render_standalone_chart_html(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>{esc_code} {esc_name}｜UAnalyze 7 大離線互動圖表工作檯</title>
+<title>{esc_code} {esc_name}｜OpenCIO 7 大離線互動圖表工作檯</title>
 <style>
 :root{{--bg:#f6f6f4;--surface:#ffffff;--raised:#fafaf8;--line:rgba(28,30,33,.10);--text:#1c1e21;--text2:#4c5158;--muted:#767b82;--accent:#22477a;--accent-weak:rgba(34,71,122,.09);--good:#236c48;--bad:#b2372a;--warn:#966010;--mono:ui-monospace,Consolas,monospace;--sans:"Noto Sans TC","Microsoft JhengHei UI",system-ui,sans-serif}}
 @media (prefers-color-scheme:dark){{:root:not([data-theme="light"]){{--bg:#121417;--surface:#191c21;--raised:#20242b;--line:rgba(230,234,240,.10);--text:#e6eaf0;--text2:#a8b0bc;--muted:#7a828e;--accent:#7fa7dc;--accent-weak:rgba(127,167,220,.14);--good:#56b886;--bad:#e06b5d;--warn:#d8a44c}}}}

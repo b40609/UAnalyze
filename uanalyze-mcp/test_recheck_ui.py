@@ -1,7 +1,9 @@
 """Offline checks for the actual inline scripts. No network or personal ledger."""
 import json
 import subprocess
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -11,6 +13,28 @@ ROOT = Path(__file__).parent / "holdings"
 def run_js(script):
     subprocess.run(["node", "-"], input="const assert = require('node:assert/strict');\n" + script,
                    encoding="utf-8", check=True)
+
+
+class TestWorkbenchStartup(unittest.TestCase):
+    def test_legacy_title_keeps_existing_workbench(self):
+        from holdings import local_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "research.html"
+            original = b'<title>UAnalyze 5.0</title><script>const meta = {"version":"6.0.0"}</script>'
+            page.write_bytes(original)
+            with (
+                mock.patch.object(local_server, "OUT_DIR", Path(tmp)),
+                mock.patch.object(local_server, "_find_free_port", return_value=8765),
+                mock.patch.object(local_server.http.server, "ThreadingHTTPServer") as server,
+                mock.patch.object(local_server, "Store") as store,
+                mock.patch.object(local_server, "build_research_workbench") as rebuild,
+            ):
+                self.assertEqual(local_server.main(["--no-browser"]), 0)
+                server.return_value.serve_forever.assert_called_once()
+                store.assert_not_called()
+                rebuild.assert_not_called()
+            self.assertEqual(page.read_bytes(), original)
 
 
 class TestSimulationSelection(unittest.TestCase):

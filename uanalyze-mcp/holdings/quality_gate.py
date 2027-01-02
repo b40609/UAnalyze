@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 雙重守門員：正面機構專業度硬閘門（Competence Gate）× 負面合規紅線閘門（Compliance Gate）。
+"""OpenCIO 6.0 雙重守門員：正面機構專業度硬閘門（Competence Gate）× 負面合規紅線閘門（Compliance Gate）。
 
 設計動機（借鏡 rollingSirius/equity-research-skill MIT check_research_output.py 架構模式並針對台股本體論內化）：
 - 單純只靠 `debate.assert_clean_debate()` 檢查負面禁語，會產生「越空洞、越像免費財經網站廢話越容易過關」的單邊獎懲偏誤。

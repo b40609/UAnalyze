@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 v15 四層可證偽狀態機與跨層傳導引擎（`holdings/regime_falsification_engine.py`）。
+"""OpenCIO 6.0 v15 四層可證偽狀態機與跨層傳導引擎（`holdings/regime_falsification_engine.py`）。
 
 整合 v15 四大底層引擎，輸出可量化、可回測、可證偽的「Pillar 9：全球貨幣管道 × 跨國資金流 × 衍生品微結構狀態機」：
 1. 美元分層清算與流動性脈衝（`usd_plumbing_telemetry.py`）

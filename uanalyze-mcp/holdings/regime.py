@@ -1,4 +1,4 @@
-"""UAnalyze 4.0 五維全景市場體制感知層（Phase A 核心）。
+"""OpenCIO 4.0 五維全景市場體制感知層（Phase A 核心）。
 
 整合 100% 免費官方公開資料（TWSE／TPEx／期交所 OpenAPI／國發會 Open Data 6099／
 美國財政部殖利率曲線／CBOE VIX），每日產出 `regime_snapshot.json`，涵蓋五大維度：
@@ -1600,7 +1600,7 @@ def format_regime_markdown(snap: dict[str, Any]) -> str:
     )
 
     L = [
-        f"# UAnalyze 4.0 五維全景市場體制雷達（基準日 {snap['asof_date']}）",
+        f"# OpenCIO 4.0 五維全景市場體制雷達（基準日 {snap['asof_date']}）",
         "",
         f"> **{syn['headline']}**",
         f"> 建議體制折現率溢酬調整：`{syn['wacc_adj_pct']:+.1f}%`（基準 10% → 參考 {10.0 + syn['wacc_adj_pct']:.1f}%）",
@@ -1746,7 +1746,7 @@ def build_regime_html(
     today: dt.date | None = None,
     snapshot_path: Path | None = None,
 ) -> Path:
-    """產出 UAnalyze 4.0 全景體制 × 動態策略路由 × Walk-Forward 回測互動工作台（unslop 風格）。
+    """產出 OpenCIO 4.0 全景體制 × 動態策略路由 × Walk-Forward 回測互動工作台（unslop 風格）。
 
     會順便存體制快照：snapshot_path 未指定時寫正式 SNAPSHOT_PATH（每日排程用）；
     out_path 只管 HTML，測試必須另傳暫存的 snapshot_path。
@@ -1780,7 +1780,7 @@ def build_regime_html(
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="UAnalyze 4.0 五維全景市場體制雷達")
+    ap = argparse.ArgumentParser(description="OpenCIO 4.0 五維全景市場體制雷達")
     ap.add_argument("--update", action="store_true", help="先從免費官方公開端點同步五維全景資料")
     ap.add_argument("--width-days", type=int, default=25, help="同步全市場寬度行情之交易日數（預設 25）")
     ap.add_argument("--html", action="store_true", help="產出互動全景體制工作台 private/dashboard/regime.html")

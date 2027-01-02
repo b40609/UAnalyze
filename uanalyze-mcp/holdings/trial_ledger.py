@@ -10,7 +10,7 @@
   要把這份帳本當成對外證據時，須另存筆數與末筆雜湊當錨點。
 - 次數以「不重複參數組合」計：同一組設定重跑不會灌水，換任何一個參數就算新的一次試驗。
 - 只由使用者觸發的入口（MCP 工具、本機伺服器、CLI）記錄；夜間固定預設的重跑不記錄。
-- 預設位置 private/research/trial_ledger.jsonl，可用環境變數 UANALYZE_TRIAL_LEDGER 或參數覆寫
+- 預設位置 private/research/trial_ledger.jsonl，可用環境變數 OPENCIO_TRIAL_LEDGER 或參數覆寫
   （離線測試一律傳暫存路徑，不得寫入 private/）。
 
 借鏡 Blave-TW/blave-agent（Apache-2.0）lib/iterate.py「輪數計數」思路，以雜湊鏈自行重寫。
@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import app_config
 from .portfolio import PRIVATE
 
 DEFAULT_TRIAL_LEDGER = PRIVATE / "research" / "trial_ledger.jsonl"
@@ -85,7 +86,7 @@ def _ledger_lock(path: Path, *, readonly: bool = False):
 
 
 def default_ledger_path() -> Path:
-    env = os.getenv("UANALYZE_TRIAL_LEDGER", "").strip()
+    env = app_config.public_setting("TRIAL_LEDGER").strip()
     return Path(env) if env else DEFAULT_TRIAL_LEDGER
 
 

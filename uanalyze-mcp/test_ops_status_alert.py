@@ -675,7 +675,7 @@ class TestNotifyCatchup(unittest.TestCase):
                 reported = json.loads((tmp / "state.json").read_text(encoding="utf-8"))["ops_reported"]
                 self.assertEqual(len(reported), 60, "沒有逐筆列出的也算報過了，隔天不再補")
                 self.assertEqual(notify.main(_notify_args(tmp, "--ops-catchup")), 0)
-            self.assertEqual(text.count("【UAnalyze 排程異常】"), 1)
+            self.assertEqual(text.count("【OpenCIO 排程異常】"), 1)
             self.assertEqual("\n".join(sent), text, "第二次不再送")
 
     def test_overlong_message_is_split_and_partial_delivery_records_nothing(self):

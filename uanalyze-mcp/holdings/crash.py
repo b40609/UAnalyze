@@ -1123,7 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
-    ap = argparse.ArgumentParser(description="UAnalyze M3 崩盤選股與全市場崩盤漲跌統計引擎")
+    ap = argparse.ArgumentParser(description="OpenCIO M3 崩盤選股與全市場崩盤漲跌統計引擎")
     ap.add_argument("--update", action="store_true", help="從 TWSE／TPEx 官方端點同步歷史崩盤與近期波段資料（過去日期永久快取）")
     ap.add_argument("--events", choices=("classic4", "all6"), default="classic4",
                     help="歷史崩盤事件組：classic4（2008/11/15/18，對齊優分析）或 all6（加 2020/2022）")

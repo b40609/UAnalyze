@@ -1,4 +1,4 @@
-"""UAnalyze 5.0 Stage 3：免持股全市場研究與思辨主工作檯打包器（research.html）。
+"""OpenCIO 5.0 Stage 3：免持股全市場研究與思辨主工作檯打包器（research.html）。
 
 設計原則：
 1. 零持股 CSV 依賴：任何投資人或同事不建 private/holdings-*.csv 即可直接建置並開啟 private/dashboard/research.html。
@@ -658,12 +658,12 @@ def build_research_workbench(
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="建置 UAnalyze 5.0 免持股全市場選股與深度思辨主工作檯 (research.html)")
+    ap = argparse.ArgumentParser(description="建置 OpenCIO 5.0 免持股全市場選股與深度思辨主工作檯 (research.html)")
     ap.add_argument("--out", type=str, default=str(OUT_DIR), help="輸出目錄（預設 private/dashboard）")
     a = ap.parse_args(argv)
     out_html = build_research_workbench(Store(), out_dir=Path(a.out))
     sz_kb = round(out_html.stat().st_size / 1024, 1)
-    print(f"已產出 UAnalyze 5.0 全市場研究工作檯：{out_html}（{sz_kb} KB）")
+    print(f"已產出 OpenCIO 5.0 全市場研究工作檯：{out_html}（{sz_kb} KB）")
 
 
 if __name__ == "__main__":

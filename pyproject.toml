@@ -1,7 +1,7 @@
 [project]
-name = "uanalyze-workbench"
+name = "opencio-workbench"
 version = "6.0.0"
-description = "台股本機買方級免持股全市場基本面選股、美股 SEC 供應鏈連動、同業 PK、反討好思辨與 Point-in-Time 勝率實驗室工作檯"
+description = "OpenCIO 本機投資研究工具，從世界觀出發推演情境、提出預測、驗證假設並追蹤結果。"
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=42.0.0",

@@ -1,4 +1,4 @@
-"""UAnalyze 5.6 紅隊防呆離線測試（對應 private/research/quant_20261124/RED_TEAM_AUDIT.md V1／V2／V3／V8／V9／V10 與 T1b 體制燈號）。
+"""OpenCIO 5.6 紅隊防呆離線測試（對應 private/research/quant_20261124/RED_TEAM_AUDIT.md V1／V2／V3／V8／V9／V10 與 T1b 體制燈號）。
 
 完全離線（記憶體 SQLite :memory: 與合成序列），不發任何網路請求。
 執行：python -X utf8 test_stage5_6_redteam_guards.py

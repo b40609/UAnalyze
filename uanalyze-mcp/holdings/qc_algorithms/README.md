@@ -1,6 +1,6 @@
 # QuantConnect 免費網頁版（$0）無倖存者偏差交叉驗證指南
 
-本目錄提供對應 UAnalyze 美股雙引擎實證（`2026-12-07`）之即貼即跑單檔 QuantConnect Cloud IDE 腳本：[us_dual_engine_pit.py](us_dual_engine_pit.py)。
+本目錄提供對應 OpenCIO 美股雙引擎實證（`2026-12-07`）之即貼即跑單檔 QuantConnect Cloud IDE 腳本：[us_dual_engine_pit.py](us_dual_engine_pit.py)。
 
 ## 為什麼需要 QuantConnect 免費雲端交叉驗證？
 本機免費公開日 K 資料庫對 2005～2026 年 `NDX ∪ SOX` 歷史成分股覆蓋率為 `77.4%`（245/391 檔，缺口 146 檔主要為歷史現金／換股併購與部分破產註銷代號）。QuantConnect 免費雲端日線引擎原生內建 **100% Point-in-Time 全美股歷史資料（完整含所有已下市與併購股票）**，可用零額外月費驗證本機實證數字是否存在殘餘下市倖存偏誤。

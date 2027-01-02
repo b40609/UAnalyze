@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 v15 造市商微結構、Vanna/Charm 與機械資金流引擎（`holdings/dealer_microstructure_engine.py`）。
+"""OpenCIO 6.0 v15 造市商微結構、Vanna/Charm 與機械資金流引擎（`holdings/dealer_microstructure_engine.py`）。
 
 直接串接並升級專案既有之 `holdings/options_gex.py`（臺指選 TXO GEX 與 Black-Scholes 數學核心），
 補齊高階衍生品微結構與非基本面機械資金流定量估算：
@@ -25,7 +25,7 @@ from .options_gex import GEX_SNAPSHOT_PATH, bs_greeks, estimate_time_to_expiry_y
 _STD_NORMAL = NormalDist()
 _MIN_T_YEARS = 1.0 / (365.0 * 24.0)
 
-USER_AGENT = "UAnalyze/6.0 (+local-research)"
+USER_AGENT = "OpenCIO/6.0 (+local-research)"
 # 本模組自己的快照檔。不得寫入 options_gex 的 txo_gex_latest.json：兩邊欄位名稱與單位不同，互相覆寫會讓對方讀不到值。
 OPENAPI_GEX_FILENAME = "txo_gex_openapi_v15.json"
 GEX_MAX_AGE_DAYS = 5

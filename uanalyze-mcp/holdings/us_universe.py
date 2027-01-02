@@ -51,11 +51,11 @@ from pathlib import Path
 from typing import Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import app_config
 from public_data import PublicDataError, PublicHttp
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_DB = (Path(os.environ["UANALYZE_US_DB_PATH"]) if os.environ.get("UANALYZE_US_DB_PATH")
-              else REPO / "private" / "data" / "us_market.db")
+DEFAULT_DB = Path(app_config.public_setting("US_DB_PATH") or REPO / "private" / "data" / "us_market.db")
 
 NASDAQ_WEIGHTING_URL = "https://indexes.nasdaqomx.com/Index/WeightingData"
 NASDAQ_HISTORY_URL = "https://indexes.nasdaqomx.com/Index/HistoryData"

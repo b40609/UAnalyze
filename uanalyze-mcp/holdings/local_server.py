@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 零終端機本機即時研究工作檯伺服器（`local_server.py`）。
+"""OpenCIO 6.0 零終端機本機即時研究工作檯伺服器（`local_server.py`）。
 
 設計鐵律：
 1. 嚴格僅綁定本機迴路 `127.0.0.1`（絕不綁 `0.0.0.0`），並強制檢核 `Host` 與 POST `Origin` 標頭，
@@ -354,7 +354,7 @@ def _find_free_port(preferred: int = 8765) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="啟動 UAnalyze 6.0 本機零終端機互動工作檯伺服器（僅綁 127.0.0.1）")
+    ap = argparse.ArgumentParser(description="啟動 OpenCIO 6.0 本機零終端機互動工作檯伺服器（僅綁 127.0.0.1）")
     ap.add_argument("--port", type=int, default=8765, help="本機監聽埠號（預設 8765）")
     ap.add_argument("--no-browser", action="store_true", help="啟動後不自動開啟瀏覽器")
     ap.add_argument("--rebuild", action="store_true", help="啟動前先以最新資料庫離線重建 research.html")
@@ -383,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     page = "recheck.html" if args.recheck else "research.html"
     url = f"http://127.0.0.1:{port}/{page}"
     print("============================================================")
-    print(" UAnalyze 本機論點重驗｜公開資料" if args.recheck else " UAnalyze 6.0 本機即時工作檯已啟動")
+    print(" OpenCIO 本機論點重驗｜公開資料" if args.recheck else " OpenCIO 6.0 本機即時工作檯已啟動")
     print(f" 網址：{url}")
     print(" 按 Ctrl+C 或直接關閉此視窗即可停止服務。")
     print("============================================================")

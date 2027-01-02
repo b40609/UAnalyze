@@ -1,4 +1,4 @@
-"""UAnalyze 6.1 開放式防誤讀自訂回測原語（Typed Strategy Spec ＋ 無 LLM Spec Echo ＋ stat_guard 自動掛載）。
+"""OpenCIO 6.1 開放式防誤讀自訂回測原語（Typed Strategy Spec ＋ 無 LLM Spec Echo ＋ stat_guard 自動掛載）。
 
 設計目標（100% 純確定性 NumPy，零碰觸保留期 7 支鎖定檔，僅唯讀 import `stat_guard.py`）：
 1. 終結兩大回測事故：

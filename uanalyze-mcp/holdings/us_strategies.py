@@ -20,21 +20,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import sqlite3
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import app_config
 from . import us_universe as _uu
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_US_DB = (
-    Path(os.environ["UANALYZE_US_DB_PATH"])
-    if os.environ.get("UANALYZE_US_DB_PATH")
-    else REPO / "private" / "data" / "us_market.db"
-)
+DEFAULT_US_DB = Path(app_config.public_setting("US_DB_PATH") or REPO / "private" / "data" / "us_market.db")
 
 
 @dataclass(frozen=True)
@@ -1232,7 +1228,7 @@ def run_pit_suite(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 美股一線實戰派策略實證與 QC 對照引擎")
+    ap = argparse.ArgumentParser(description="OpenCIO 美股一線實戰派策略實證與 QC 對照引擎")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--run-benchmarks", action="store_true", help="於本機 us_market.db 執行美股宏觀實戰派策略對決（含 SPY/QQQ IBS 與 Carver 合體版）")
     g.add_argument("--run-pit", action="store_true", help="於本機 us_market.db us_prices（Tiingo+Yahoo 雙源）執行 PIT 個股 FIP 與 RS 輪動")

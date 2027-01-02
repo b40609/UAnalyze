@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-UAnalyze Commodity Tracker & Margin Sensitivity Engine (工作包 C)
+OpenCIO Commodity Tracker & Margin Sensitivity Engine (工作包 C)
 專注於關鍵原物料行情監控（銅、金、銀、鋁、原油、天然氣、鈀金）與個股/產業毛利率成本敏感度連動模型
 """
 
@@ -760,7 +760,7 @@ class MarginSensitivityModel:
 # CLI 測試與模組直接執行支援
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="UAnalyze 原物料行情監控與成本敏感度模型")
+    parser = argparse.ArgumentParser(description="OpenCIO 原物料行情監控與成本敏感度模型")
     parser.add_argument("--mode", choices=["trends", "sensitivity", "both"], default="both", help="執行模式")
     parser.add_argument("--stock", default="3017", help="股票代號 (例如 3017, 2351, 3533)")
     parser.add_argument("--commodity", default="COPPER", help="原物料代碼 (例如 COPPER, GOLD, OIL_WTI)")

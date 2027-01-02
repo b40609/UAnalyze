@@ -1,4 +1,4 @@
-"""UAnalyze 5.0 營運閉環離線單元測試（每日增量排程 × research.html 加密分享 × 5.0 例外推播）。
+"""OpenCIO 5.0 營運閉環離線單元測試（每日增量排程 × research.html 加密分享 × 5.0 例外推播）。
 
 零外網請求、零實際發送 Telegram、零修改本機 private/ 設定檔。
 執行：python -X utf8 uanalyze-mcp/test_ops_5_0.py

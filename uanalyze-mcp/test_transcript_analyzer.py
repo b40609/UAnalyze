@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-UAnalyze 工作包 D 端對端實測腳本 (test_transcript_analyzer.py)
+OpenCIO 工作包 D 端對端實測腳本 (test_transcript_analyzer.py)
 嚴格遵守 100% 真實數據，無 Mock / 造假數據
 測試標的涵蓋：
 1. 2330 台積電 (晶圓代工與先進製程龍頭)
@@ -20,7 +20,7 @@ from uanalyze_transcript_analyzer import UAnalyzeTranscriptAnalyzer
 def run_tests():
     analyzer = UAnalyzeTranscriptAnalyzer()
     print("=" * 60)
-    print("開始執行 UAnalyze 法說逐字稿 NLP 分析引擎真實端對端測試")
+    print("開始執行 OpenCIO 法說逐字稿 NLP 分析引擎真實端對端測試")
     print("=" * 60)
 
     test_targets = [

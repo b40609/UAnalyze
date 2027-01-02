@@ -1,7 +1,7 @@
 """公開免費資料源 Schema 金絲雀探針（Contract Canary，`holdings/contract_canary.py`）。
 
 設計目的（對應 S-UA-1，零觸碰保留期 7 鎖檔）：
-- UAnalyze 仰賴免金鑰公開端點（TWSE FMTQIK、TPEx、證交所電子書、MOPS 法說行事曆、TDCC 集保、Nasdaq 指數成分、SEC EDGAR）。
+- OpenCIO 仰賴免金鑰公開端點（TWSE FMTQIK、TPEx、證交所電子書、MOPS 法說行事曆、TDCC 集保、Nasdaq 指數成分、SEC EDGAR）。
 - 部分上游若改欄位名稱或欄序，單純呼叫解析器可能靜默回空陣列或錯位數值，等到夜間全量排程才爆錯。
 - 本模組對 7 大公開資料源建立顯式欄位契約（Contract Assertion）＋ 真實生產解析器煙霧驗證 ＋ 破壞突變自檢（Mutation Self-Test）：
   1. 預設 `--offline`（100% 離線，0 網路請求）：驗證全部 7 組黃金樣本通過本機生產解析器，且 7 組欄位漂移突變樣本 100% 拋出 `ContractDriftError`（驗證探針本身不假綠燈；注意離線模式不連外網，偵測上游即時改版需跑 `--live`）。

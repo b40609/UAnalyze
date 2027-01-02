@@ -1,4 +1,4 @@
-"""UAnalyze Phase 1a（選項 A 階梯第 1 階：2 張全市場整表＋隨頁免費 3 件套＋source_tier 白名單防線）離線回歸測試。
+"""OpenCIO Phase 1a（選項 A 階梯第 1 階：2 張全市場整表＋隨頁免費 3 件套＋source_tier 白名單防線）離線回歸測試。
 
 全測試預設 100% 離線（:memory: + 暫存目錄 + 合成 fixture），絕不啟動瀏覽器或打外網。
 """

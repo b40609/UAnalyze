@@ -1,4 +1,4 @@
-"""UAnalyze 5.0 Stage 2：互動式反推 DCF 驅動因子沙盒 × 兩業務分段估值與 TAM 飽和度引擎。
+"""OpenCIO 5.0 Stage 2：互動式反推 DCF 驅動因子沙盒 × 兩業務分段估值與 TAM 飽和度引擎。
 
 解決「靜態 DCF 給死數字、同事不信假設就吵不完」以及「舊業務＋新規格業務該不該 Re-rating」兩大核心痛點：
 1. what_if_dcf：自動載入本機全市場財報與評價，允許使用者直接調整
@@ -440,7 +440,7 @@ def format_sandbox_markdown(res: dict[str, Any]) -> str:
     bd = sim["breakdown"]
 
     L = [
-        f"# UAnalyze 5.0 互動式反推 DCF 驅動因子沙盒｜{res['code']} {res['name']}（{res['industry']}）",
+        f"# OpenCIO 5.0 互動式反推 DCF 驅動因子沙盒｜{res['code']} {res['name']}（{res['industry']}）",
         "",
         f"- **商業模式**：{res['business_model']} ｜ **參考現價**：{na(res['price'], ' 元')}",
         f"- **基期獲利**：{inp['base_eps']} 元（{inp['eps_source']}）",
@@ -503,7 +503,7 @@ def format_segment_markdown(res: dict[str, Any]) -> str:
     na = lambda x, suf="": "—" if x is None else f"{x}{suf}"
     leg, nw = res["legacy_segment"], res["new_segment"]
     L = [
-        f"# UAnalyze 5.0 兩業務分段估值（SOTP）與 TAM 飽和度檢驗｜{res['name']}",
+        f"# OpenCIO 5.0 兩業務分段估值（SOTP）與 TAM 飽和度檢驗｜{res['name']}",
         "",
         "| 業務分段 | 每股獲利貢獻 | 評價方法 | 分段估算價值(元) | 佔總估值比重 |",
         "| :--- | ---: | :--- | ---: | ---: |",
@@ -528,7 +528,7 @@ def format_segment_markdown(res: dict[str, Any]) -> str:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="UAnalyze 5.0 互動估值沙盒與兩業務分段估值")
+    ap = argparse.ArgumentParser(description="OpenCIO 5.0 互動估值沙盒與兩業務分段估值")
     ap.add_argument("--code", type=str, default=None, help="股票代號（跑驅動因子反推 DCF 沙盒）")
     ap.add_argument("--rev-cagr", type=float, default=None, help="前 5 年複合成長率 (百分比)")
     ap.add_argument("--delta-gm", type=float, default=0.0, help="目標毛利率變動（百分點）")

@@ -241,7 +241,7 @@ def _skipped_slow_cases(targets) -> list[str]:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 單一離線測試入口")
+    ap = argparse.ArgumentParser(description="OpenCIO 單一離線測試入口")
     ap.add_argument("tests", nargs="*", help="只跑指定的測試檔（預設全部）")
     ap.add_argument("--list", action="store_true", help="只列出必跑清單（加 --fast 另列快層會跳過的慢項）")
     ap.add_argument("--fast", action="store_true", help="快層：跳過 SLOW_CASES 的慢項、多支同時跑；合併前仍要跑完整版")
@@ -262,6 +262,8 @@ def main(argv=None) -> int:
         return 2
 
     env = dict(os.environ)
+    for key in ("DB_PATH", "US_DB_PATH", "TAIFEX_DB_PATH", "TRIAL_LEDGER", "SEC_CONTACT", "PUBLIC_MIN_INTERVAL"):
+        env.pop("OPENCIO_" + key, None)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     # P1-6 測試隔離加固：避免先 import holdings 再 import unittest 的測試讀入本機真實 .env 或 Windows 憑證庫

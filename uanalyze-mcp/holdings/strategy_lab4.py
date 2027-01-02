@@ -2265,7 +2265,7 @@ def render_markdown(res: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 策略實證第 4 輪支線 A：台指期動態槓桿逐組件消融")
+    ap = argparse.ArgumentParser(description="OpenCIO 策略實證第 4 輪支線 A：台指期動態槓桿逐組件消融")
     ap.add_argument("--register", action="store_true", help="凍結規格與程式雜湊寫入事前登記帳本")
     ap.add_argument("--status", action="store_true", help="查看事前登記與雜湊鎖狀態")
     ap.add_argument("--run", action="store_true", help="驗明事前登記鎖後執行完整 12.93 年消融實證")

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>UAnalyze 4.0 全景體制與策略路由工作台</title>
+<title>OpenCIO 4.0 全景體制與策略路由工作台</title>
 <style>
   :root {
     --safe-top: env(safe-area-inset-top, 0px);
@@ -152,7 +152,7 @@ function render() {
 
   document.getElementById('app').innerHTML = `
     <header>
-      <h1>UAnalyze 4.0 全景體制雷達 × 動態策略路由工作台</h1>
+      <h1>OpenCIO 4.0 全景體制雷達 × 動態策略路由工作台</h1>
       <div class="meta">基準日 ${esc(snap.asof_date)} ｜ 生成 ${esc(snap.generated_at)} ｜ 全市場 ${curRoute.universe_meta.universe_size} 檔</div>
       ${window.UAOS && window.UAOS.gearHtml ? window.UAOS.gearHtml() : ''}
     </header>

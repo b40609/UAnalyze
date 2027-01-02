@@ -26,8 +26,8 @@ KNOWN_KEYS: dict[str, str] = {
     "TELEGRAM_CHAT_ID": "holdings/notify.py：盤後例外推播",
     "TELEGRAM_CREDENTIAL_SOURCE": "app_config.py：上面兩個沒設定時，改從這個路徑的 .env 借（共用另一個專案的 Bot）",
     "NOTIFY_QUIET_HOURS": "holdings/notify.py：推播靜音時段（選用）",
-    "UANALYZE_SEC_CONTACT": "public_data.py：SEC EDGAR 要求 User-Agent 帶聯絡信箱，沒設會被 403",
-    "UANALYZE_PUBLIC_MIN_INTERVAL": "public_data.py：公開資料同主機最小請求間隔（秒）",
+    "OPENCIO_SEC_CONTACT": "public_data.py：SEC EDGAR 要求 User-Agent 帶聯絡信箱，沒設會被 403",
+    "OPENCIO_PUBLIC_MIN_INTERVAL": "public_data.py：公開資料同主機最小請求間隔（秒）",
     "GEMINI_API_KEY": "holdings/debate.py：紅藍軍思辨（選用）",
     "UANALYZE_REMOTE_ENABLED": "uanalyze_client.py：優分析遠端存取總開關，預設 0",
     "UANALYZE_TOKEN": "uanalyze_client.py（總開關開啟時才會用到）",
@@ -146,6 +146,17 @@ def _borrow_telegram_credentials(applied: list[str]) -> list[str]:
     return borrowed
 
 
+# 僅對公開資料與研究路徑提供別名。遠端授權、憑證與測試隔離開關維持原契約。
+PUBLIC_SETTINGS = {"DB_PATH", "US_DB_PATH", "TAIFEX_DB_PATH", "TRIAL_LEDGER",
+                   "SEC_CONTACT", "PUBLIC_MIN_INTERVAL"}
+
+
+def public_setting(name: str, default: str = "") -> str:
+    if name not in PUBLIC_SETTINGS:
+        raise ValueError(name)
+    return os.getenv("OPENCIO_" + name, os.getenv("UANALYZE_" + name, default))
+
+
 def load_env(path: Path | None = None, *, force: bool = False) -> list[str]:
     """把 `.env` 與 Windows Credential Manager（選用補位）的鍵灌進 os.environ（不覆寫既有值），回傳這次實際設定的鍵名。"""
     global _loaded_from, _loaded_keys, _borrowed_keys, _wincred_keys
@@ -163,6 +174,10 @@ def load_env(path: Path | None = None, *, force: bool = False) -> list[str]:
             pairs = parse_env_text(p.read_text(encoding="utf-8-sig"))
         except OSError:
             pairs = {}
+        # 行程設定優先於檔案，即使行程仍使用舊鍵。
+        for name in PUBLIC_SETTINGS:
+            if "UANALYZE_" + name in os.environ:
+                pairs.pop("OPENCIO_" + name, None)
         for k, v in pairs.items():
             if k not in os.environ:
                 os.environ[k] = v
@@ -178,7 +193,13 @@ def load_env(path: Path | None = None, *, force: bool = False) -> list[str]:
 
 def status(keys=None) -> dict[str, bool]:
     """各鍵目前有沒有值（只回 True／False）。"""
-    return {k: bool(os.getenv(k, "").strip()) for k in (keys or KNOWN_KEYS)}
+    def configured(key: str) -> bool:
+        name = key.removeprefix("OPENCIO_")
+        if name != key and name in PUBLIC_SETTINGS:
+            return bool(public_setting(name).strip())
+        return bool(os.getenv(key, "").strip())
+
+    return {k: configured(k) for k in (keys or KNOWN_KEYS)}
 
 
 def main(argv=None) -> int:

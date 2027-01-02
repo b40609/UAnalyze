@@ -1,4 +1,4 @@
-// UAnalyze 看盤被動側錄 Service Worker（Manifest V3）
+// OpenCIO 看盤被動側錄 Service Worker（Manifest V3）
 // 安全底線：
 // 1. 僅在用戶親手點擊擴充圖示時掛載該單一優分析分頁；再點一下即匯出並立刻卸載。
 // 2. 絕不發送任何額外網路請求，絕不讀取 cookies、localStorage 或 Request/Response Headers。
@@ -122,7 +122,7 @@ async function exportAndStop(tabId, { forceCleanup = false } = {}) {
     try { await chrome.debugger.detach({ tabId }); } catch {}
     updateBadge(tabId, "", "#555555");
   } catch (err) {
-    console.error("UAnalyze passive capture export failed:", err);
+    console.error("OpenCIO passive capture export failed:", err);
     if (forceCleanup) {
       sessions.delete(tabId);
     } else {
@@ -163,7 +163,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     sessions.set(tabId, { items: new Map(), pending: new Map(), failedReads: 0 });
     updateBadge(tabId, "REC", "#236c48");
   } catch (err) {
-    console.warn("UAnalyze passive capture attach failed:", err);
+    console.warn("OpenCIO passive capture attach failed:", err);
     updateBadge(tabId, "ERR", "#b2372a");
   }
 });

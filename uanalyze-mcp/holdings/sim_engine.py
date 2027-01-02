@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 通用跨頻向量化回測引擎（`sim_engine.py`）與個股歷史事件研究（Event Study）。
+"""OpenCIO 6.0 通用跨頻向量化回測引擎（`sim_engine.py`）與個股歷史事件研究（Event Study）。
 
 設計目標（100% Clean-Room 純原創 NumPy 實作，零 GPL 外部套件依賴）：
 1. 全面取代商業量化回測框架之核心日常需求：
@@ -2578,7 +2578,7 @@ def render_backtest_html(res: dict[str, Any]) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(str(res.get("title") or "UAnalyze 量化回測報告"))}</title>
+<title>{esc(str(res.get("title") or "OpenCIO 量化回測報告"))}</title>
 <style>
 :root {{ --bg:#0c1017; --surface:#141a24; --line:#242e3e; --text:#e6edf5; --muted:#8c9bb0; --accent:#4da3ff; --up:#ef5350; --down:#26a69a; --good:#5ce0a8; --warn:#ffca63; }}
 * {{ box-sizing:border-box; }}
@@ -2607,7 +2607,7 @@ th, td {{ padding:7px 8px; border-bottom:1px solid var(--line); text-align:left;
 </head>
 <body>
 <div class="wrap">
-  <div class="topbar"><h1>{esc(str(res.get("title") or "UAnalyze 量化回測報告"))}</h1><span data-ua-os-slot></span></div>
+  <div class="topbar"><h1>{esc(str(res.get("title") or "OpenCIO 量化回測報告"))}</h1><span data-ua-os-slot></span></div>
   <p class="sub">區間 {esc(str(m.get("from_date")))} ～ {esc(str(m.get("to_date")))}（{m.get("trading_days", 0)} 交易日）｜基準：{esc(bm_lbl)}｜已計入台股手續費、證交稅與滑價</p>
   <div style="margin-bottom:14px">
     <span class="badge {'ok' if gates.get('beats_benchmark') else 'warn'}">對基準超額：{'通過' if gates.get('beats_benchmark') else '未贏基準'}（{m.get('excess_cagr_pp', 0):+.2f} pp/年）</span>
@@ -2673,7 +2673,7 @@ draw();
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 6.0 通用跨頻向量化回測與個股事件研究引擎")
+    ap = argparse.ArgumentParser(description="OpenCIO 6.0 通用跨頻向量化回測與個股事件研究引擎")
     ap.add_argument("--preset", default="monthly_rev_quality", choices=list(PRESET_TEMPLATES.keys()), help="策略模板")
     ap.add_argument("--start", default="2015-01-01", help="回測起始日 YYYY-MM-DD")
     ap.add_argument("--end", default=None, help="回測結束日 YYYY-MM-DD")

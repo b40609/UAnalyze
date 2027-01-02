@@ -1,10 +1,10 @@
-"""OS 個人化層：所有 UAnalyze 單檔 HTML 共用的底色／輔色／漲跌色慣例與共用元件。
+"""OS 個人化層：所有 OpenCIO 單檔 HTML 共用的底色／輔色／漲跌色慣例與共用元件。
 
 屬性契約照 CatOS v1（`personalOsStore.ts`）：
 - `data-surface-tone`：noir／oled／titanium／midnight／carbon／emerald-dark
 - `data-accent`：cyan／silver／emerald／blue／violet／gold／amber／rose
 - `data-color-conv`：red-up／green-up／blue-up／gold-up
-UAnalyze 預設組合「台股墨黑紅漲」＝ noir＋cyan＋red-up。
+OpenCIO 預設組合「台股墨黑紅漲」＝ noir＋cyan＋red-up。
 
 做法：建置時把 `os_ui.css`（含由下方色票產生的 token 規則）、`os_boot.js`（同步套用設定，避免閃色）、
 `risk_math.js` 與 `os_ui.js`（面板、熱力矩陣、四問、計算器）全部內嵌進單檔 HTML 的 </head> 前，不連 CDN，在 `local_server.HTML_CSP`
@@ -12,8 +12,8 @@ UAnalyze 預設組合「台股墨黑紅漲」＝ noir＋cyan＋red-up。
 
 變數對應（不必改模板既有規則）：模板原本的 `--bg --surface --raised --line --text --muted --accent --accent-weak
 --up --down --warn --good --bad`、`regime_dashboard.html` 的 `--panel --border` 都由這層覆寫；另外輸出 CatOS 同名 token
-（`--background --sidebar --surface-raised --border --primary --accent-hex`）。差異：UAnalyze 模板的 `--accent` 一直是
-實色輔色，CatOS 的 `--accent` 是混色背景，這裡維持 UAnalyze 語意，混色背景用 `--accent-weak`。
+（`--background --sidebar --surface-raised --border --primary --accent-hex`）。差異：OpenCIO 模板的 `--accent` 一直是
+實色輔色，CatOS 的 `--accent` 是混色背景，這裡維持 OpenCIO 語意，混色背景用 `--accent-weak`。
 
 漲跌方向色（價格、報酬正負）一律 `--up／--down`，跟著漲跌慣例切換；好壞判斷色（通過／未過、警示）
 用 `--good／--bad／--warn`，固定不隨漲跌慣例改變。

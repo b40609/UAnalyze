@@ -1,4 +1,4 @@
-"""UAnalyze 5.5 B1：美股關鍵客戶 SEC EDGAR 官方 XBRL 連動引擎（免金鑰、純確定性單季還原）。
+"""OpenCIO 5.5 B1：美股關鍵客戶 SEC EDGAR 官方 XBRL 連動引擎（免金鑰、純確定性單季還原）。
 
 核心職責：
 1. 直連美國證管會 SEC EDGAR 官方免費公開 API（`data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json`），
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import app_config
 from public_data import PublicHttp  # noqa: E402
 from .store import Store
 
@@ -601,10 +602,10 @@ def parse_edgartools_income_segments(
 
 
 def _set_edgar_identity(edgar_mod: Any) -> str | None:
-    """設定 SEC Fair Access 識別：優先 UANALYZE_SEC_CONTACT，否則沿用既有 EDGAR_IDENTITY；絕不自編假信箱覆寫環境變數。"""
-    contact = os.getenv("UANALYZE_SEC_CONTACT", "").strip()
+    """設定 SEC Fair Access 識別：優先 OPENCIO_SEC_CONTACT，否則沿用既有 EDGAR_IDENTITY；絕不自編假信箱覆寫環境變數。"""
+    contact = app_config.public_setting("SEC_CONTACT").strip()
     if contact:
-        ident = f"UAnalyzeResearch/5.7 ({contact})"
+        ident = f"OpenCIOResearch/5.7 ({contact})"
         edgar_mod.set_identity(ident)
         return ident
     existing = os.getenv("EDGAR_IDENTITY", "").strip()
@@ -630,8 +631,8 @@ def sync_us_segments_edgartools(
     if edgar_mod is None and not any(t.upper() in sec_segments.LABELS for t in tickers):
         return {"enabled": False, "synced": {}, "total_rows": 0, "errors": ["edgartools 未安裝，略過部門級拆解"]}
     ident = _set_edgar_identity(edgar_mod) if edgar_mod else None
-    if not ident and "@" not in os.getenv("UANALYZE_SEC_CONTACT", ""):
-        msg = "未設定 UANALYZE_SEC_CONTACT 或 EDGAR_IDENTITY，依 SEC Fair Access 規範略過 edgartools 請求"
+    if not ident and "@" not in app_config.public_setting("SEC_CONTACT"):
+        msg = "未設定 OPENCIO_SEC_CONTACT 或 EDGAR_IDENTITY，依 SEC Fair Access 規範略過 edgartools 請求"
         log(f"[edgartools Linkbase] {msg}")
         return {"enabled": False, "synced": {}, "total_rows": 0, "errors": [msg]}
     synced: dict[str, int] = {}
@@ -643,8 +644,8 @@ def sync_us_segments_edgartools(
         tk_u = tk.upper()
         try:
             if tk_u in sec_segments.LABELS:
-                if "@" not in os.getenv("UANALYZE_SEC_CONTACT", ""):
-                    raise ValueError("直接下載部門原件需先設定 UANALYZE_SEC_CONTACT")
+                if "@" not in app_config.public_setting("SEC_CONTACT"):
+                    raise ValueError("直接下載部門原件需先設定 OPENCIO_SEC_CONTACT")
                 rows = sec_segments.download(http, tk_u, US_CUSTOMERS[tk_u]["cik"], companies[tk_u])
                 store.upsert("us_sec_segments", rows)
                 synced[tk_u] = sum(r["axis"] == sec_segments.AXIS for r in rows)
@@ -754,8 +755,8 @@ def sync_us_sec_customers(
     targets = list(dict.fromkeys(t.strip().upper() for t in (tickers or list(US_CUSTOMERS))))
     if any(t not in US_CUSTOMERS for t in targets):
         raise ValueError("包含未追蹤的 SEC 代號")
-    if live and not custom_http and "@" not in os.getenv("UANALYZE_SEC_CONTACT", ""):
-        raise ValueError("即時下載需先設定 UANALYZE_SEC_CONTACT")
+    if live and not custom_http and "@" not in app_config.public_setting("SEC_CONTACT"):
+        raise ValueError("即時下載需先設定 OPENCIO_SEC_CONTACT")
     receipts = {}
     synced: dict[str, int] = {}
     errors: list[str] = []
@@ -1086,7 +1087,7 @@ def format_us_supply_chain_markdown(snap: dict[str, Any]) -> str:
     na = lambda v, suf="": "—" if v is None else f"{v}{suf}"
     cs = snap["csp_summary"]
     L = [
-        "# UAnalyze 5.5 美股關鍵客戶 SEC EDGAR 景氣領先連動報告",
+        "# OpenCIO 5.5 美股關鍵客戶 SEC EDGAR 景氣領先連動報告",
         "",
         f"> **四大 CSP 資本支出總評**：**{cs['regime']}**",
         f"> 四大 CSP 最新單季 CAPEX 合計：**{cs['latest_capex_sum_usd_bn']} 十億美元（USD Bn）**（年增 {na(cs['yoy_pct'], '%')} ｜ 季增 {na(cs['qoq_pct'], '%')}）",
@@ -1207,11 +1208,11 @@ def customer_markdown(snap):
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 5.7 美股關鍵客戶 SEC EDGAR 連動引擎")
+    ap = argparse.ArgumentParser(description="OpenCIO 5.7 美股關鍵客戶 SEC EDGAR 連動引擎")
     ap.add_argument("--forecasts", action="store_true", help="附指定美股的三年三表情境")
     ap.add_argument("--live", action="store_true", help="強制直連 SEC，驗證後更新本機資料與快取，附下載紀錄")
     ap.add_argument("--sync", action="store_true", help="從美國 SEC EDGAR 免費官方公開 API 同步 10 家美股財報")
-    ap.add_argument("--segments", action="store_true", help="同步時一併以選配 edgartools 抓取最新 10-Q Presentation Linkbase 部門營收（需設 UANALYZE_SEC_CONTACT 或 EDGAR_IDENTITY）")
+    ap.add_argument("--segments", action="store_true", help="同步時一併以選配 edgartools 抓取最新 10-Q Presentation Linkbase 部門營收（需設 OPENCIO_SEC_CONTACT 或 EDGAR_IDENTITY）")
     ap.add_argument("--use-edgartools", action="store_true", help="若 PublicHttp 遇 SEC 403 時允許改走 edgartools 備援（需設聯絡識別）")
     ap.add_argument("--tickers", help="指定同步代號（逗號分隔，如 MSFT,NVDA）")
     ap.add_argument("--format", choices=("markdown", "json"), default="markdown")

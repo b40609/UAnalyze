@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 v15 全球壓力分解、跨國美債流向與多極影子匯率矩陣（`holdings/global_stress_fx_matrix.py`）。
+"""OpenCIO 6.0 v15 全球壓力分解、跨國美債流向與多極影子匯率矩陣（`holdings/global_stress_fx_matrix.py`）。
 
 超越單一美中雙邊視角的全球四極資金流引擎（100% 免金鑰官方公開資料，純 Python 標準庫）：
 1. 美國財政部 OFR Financial Stress Index（`financialresearch.gov/financial-stress-index/data/fsi.csv`）：
@@ -30,7 +30,7 @@ from . import snapshot_provenance as prov
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 GLOBAL_STRESS_FX_FILE = PRIVATE_DATA_DIR / "global_stress_fx_v15_snapshot.json"
 
-USER_AGENT = "UAnalyze/6.0 (+local-research)"
+USER_AGENT = "OpenCIO/6.0 (+local-research)"
 
 OFR_FSI_CSV_URL = "https://www.financialresearch.gov/financial-stress-index/data/fsi.csv"
 # 舊網址 /Publish/mfh.txt 仍可下載但內容停在 2023-01（2026-12-22 實測）；財政部現行表為 slt_table5.txt

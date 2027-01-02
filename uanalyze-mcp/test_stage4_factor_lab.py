@@ -1,4 +1,4 @@
-"""UAnalyze 5.0 Stage 4 離線單元測試：Point-in-Time 因子實驗室、防前視隔離、除權息還原與合規守門。
+"""OpenCIO 5.0 Stage 4 離線單元測試：Point-in-Time 因子實驗室、防前視隔離、除權息還原與合規守門。
 
 完全離線（記憶體 SQLite :memory: 與 tmpdir），不發任何網路請求。
 執行：python -X utf8 test_stage4_factor_lab.py

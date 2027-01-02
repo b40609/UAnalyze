@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 v15 嚴格驗收測試套件（全球貨幣管道 × 跨國壓力與匯率 × 鏈上穩定幣 × 造市商微結構 × 可證偽狀態機）。"""
+"""OpenCIO 6.0 v15 嚴格驗收測試套件（全球貨幣管道 × 跨國壓力與匯率 × 鏈上穩定幣 × 造市商微結構 × 可證偽狀態機）。"""
 from __future__ import annotations
 
 import datetime as dt

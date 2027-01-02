@@ -906,7 +906,7 @@ def export_all(config_path: Path = CONFIG_PATH, *, only: str | None = None,
             if r_auth == "link":
                 r_enc_html = encrypt_link_html(r_plain_html, r_info["link_key"])
             else:
-                r_enc_html = encrypt_html(r_plain_html, r_info["password"], page_title="UAnalyze 5.0 研究工作檯驗證")
+                r_enc_html = encrypt_html(r_plain_html, r_info["password"], page_title="OpenCIO 5.0 研究工作檯驗證")
             assert_no_secret_leak(r_enc_html, cfg=cfg, context="research:encrypted")
             r_slug_dir = _safe_child_path(site_dir, r_info["slug"], kind="research_slug")
             r_slug_dir.mkdir(parents=True, exist_ok=True)
