@@ -62,6 +62,15 @@ def normalize(rules):
     return result
 
 
+def require_changed_conditions(previous, rules):
+    """比對正規化後的指標與門檻，忽略順序和顯示文字。"""
+    if not previous:  # 舊卡可能尚未指定條件
+        return
+    if ({r["metric"]: r["threshold"] for r in rules}
+            == {r["metric"]: r["threshold"] for r in normalize(previous)}):
+        raise ValueError("條件與現有版本相同，未建立新版本")
+
+
 def snapshot(ctx):
     return {**ctx["fm"], **ctx["rv"], **{k: ctx.get(k) for k in
             ("price", "price_date", "pe", "pb", "per_date", "pe_date")}}

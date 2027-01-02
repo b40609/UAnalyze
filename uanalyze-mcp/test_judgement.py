@@ -90,6 +90,20 @@ class Judgement(unittest.TestCase):
             self.assertEqual(self.audit()[0], rows[b["id"]])
         self.assertEqual(self.path.read_bytes(), original)
 
+    def test_same_conditions_cannot_reset_baseline(self):
+        rules = [dict(metric="gm_lt", threshold=25), dict(metric="yoy_lt", threshold=10)]
+        card = lab.add_thesis_entry(self.db, path=self.path, code="9998", thesis="產品組合穩定",
+                                    source_quote="合成季報", kill_switches=rules)["entry"]
+        self.quarter("2026Q2", 23)
+        original = self.path.read_bytes()
+        for proposed in (rules, [rules[1], dict(metric="gm_lt", threshold=25.0)]):
+            with self.subTest(proposed=proposed):
+                result = lab.revise_thesis_entry(self.db, path=self.path, entry_id=card["id"],
+                                                  expected_version=1, kill_switches=proposed)
+                self.assertFalse(result["ok"])
+                self.assertIn("條件與現有版本相同", result["error"])
+                self.assertEqual(self.path.read_bytes(), original)
+
     def test_revision_freezes_prior_version(self):
         a = self.add()
         self.quarter("2026Q2", 23)

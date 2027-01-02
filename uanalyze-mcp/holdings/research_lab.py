@@ -910,6 +910,10 @@ def revise_thesis_entry(store: Store, *, entry_id: str, expected_version: int,
         if (not judgement.intact(entry) or type(expected_version) is not int
                 or entry.get("version", 1) != expected_version):
             return {"ok": False, "error": "版本不符，請重新核對"}
+        try:
+            judgement.require_changed_conditions(entry.get("kill_switches"), rules)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         ctx = _build_stock_context(store, entry["code"])
         if not ctx:
             return {"ok": False, "error": "缺少本機資料，無法建立新版基準"}
