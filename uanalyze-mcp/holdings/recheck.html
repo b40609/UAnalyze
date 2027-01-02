@@ -315,7 +315,7 @@ function original(card) {
 function percent(n) {
   if (!Number.isFinite(n)) return '待補';
   const value = Number(n.toPrecision(15));
-  const rounded = value.toFixed(1);
+  const rounded = value.toFixed(1).replace(/^-0\.0$/, '0.0');
   return (Number(rounded) === value ? value : '約 '+rounded) + '%';
 }
 // Fit all three values on the same scale. The table also carries the exact values.

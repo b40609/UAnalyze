@@ -64,10 +64,16 @@ def normalize(rules):
 
 def require_changed_conditions(previous, rules):
     """比對正規化後的指標與門檻，忽略順序和顯示文字。"""
-    if not previous:  # 舊卡可能尚未指定條件
+    proposed = normalize(rules)
+    if not isinstance(previous, list):
         return
-    if ({r["metric"]: r["threshold"] for r in rules}
-            == {r["metric"]: r["threshold"] for r in normalize(previous)}):
+    try:
+        # 舊範本可能重複列出相同條件，逐條解析後再去重。
+        prior = [condition(rule) for rule in previous]
+    except ValueError:
+        return  # 只有文字等無法比對的舊條件，允許以有效規則修訂。
+    if ({(r["metric"], r["threshold"]) for r in proposed}
+            == {(r["metric"], r["threshold"]) for r in prior}):
         raise ValueError("條件與現有版本相同，未建立新版本")
 
 

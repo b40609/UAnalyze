@@ -92,6 +92,7 @@ assert.equal(percent(null),'待補');
         self.check("""
 assert.equal(percent(30.99991234),'約 31.0%');
 assert.equal(percent(-2.3456),'約 -2.3%');
+assert.equal(percent(-0.001),'約 0.0%');
 assert.equal(percent(30.5),'30.5%');
 """)
 
