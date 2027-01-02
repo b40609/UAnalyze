@@ -24,9 +24,9 @@
 from __future__ import annotations
 
 import argparse
-import calendar
 import csv
 import datetime as dt
+import functools
 import io
 import json
 import math
@@ -62,6 +62,8 @@ from .us_supply_chain import (
 )
 
 _SYNC_ERRORS = (
+    AttributeError,
+    OverflowError,
     OSError,
     ValueError,
     KeyError,
@@ -73,7 +75,7 @@ _SYNC_ERRORS = (
 )
 _XLSX_ERRORS = (OSError, ValueError, KeyError, zipfile.BadZipFile, ET.ParseError)
 
-SCHEMA_VERSION = "u6_ai_trends_v1"
+SCHEMA_VERSION = "u6_ai_trends_v2"
 SNAPSHOT_FILE = PRIVATE / "data" / "ai_trends_snapshot.json"
 
 DISCLAIMER = (
@@ -199,13 +201,11 @@ INDICATOR_CATALOG: dict[str, dict[str, Any]] = {
         "max_age_days": 150,
         "update_frequency": "季／不定期",
         "definition": (
-            "METR Q4 2026 正文（Sec. 3.A.1）對較難新版 TH2 可驗證任務子集之公開前沿模型 50% 時間視界上限（27 小時）；"
-            "另附 Appendix Pooled TH1.1+TH2 標準估時（GPT-6 Astra 40h [95% CI 13–2,645h]、Opus 5.5 39h [12–1,253h]，調整估時後 29–32h）"
-            "與合併翻倍期 3.6 個月。條款未授權自動爬蟲，採連結＋人工核對單筆數字。"
+            "METR TH2 可驗證任務子集的成功率中位時間視界，與附錄合併估計分開呈現。"
         ),
     },
     "epoch_inference_cost_drop_yoy": {
-        "label": "Epoch AI 固定能力推論成本年降倍數",
+        "label": "Epoch CSV 推論成本年化比（期初／期末）",
         "category": "推論成本通縮",
         "unit": "x / year (annual deflation factor)",
         "source_name": "Epoch AI (The Plunging Price of Thought)",
@@ -217,7 +217,7 @@ INDICATOR_CATALOG: dict[str, dict[str, Any]] = {
         "update_frequency": "不定期研究資料集（CC BY 4.0）",
         "definition": (
             "Epoch AI CC-BY-4.0 資料集（droodman/inference-cost cost_truncated_curves.csv）驗證跨基準推論成本通縮；"
-            "主報告跨五大基準測算自 2023 年以來固定能力推論成本每季降約 47%（年降約 13 倍），並於同步時實算 CSV 基準成本倍數與樣本覆蓋。"
+            "CSV 取準確度至少一半的基準，首尾各距端點 45 天內最低成本之比年化後取中位數。小於一表示成本上升。"
         ),
     },
     "csp_capex_vs_depreciation": {
@@ -237,7 +237,7 @@ INDICATOR_CATALOG: dict[str, dict[str, Any]] = {
         ),
     },
     "csp_cloud_rpo_total": {
-        "label": "雲端巨頭剩餘履約義務（RPO）合計",
+        "label": "雲端巨頭剩餘履約義務（RPO）混合季末最新合計",
         "category": "雲端變現與合約能見度",
         "unit": "USD billion",
         "source_name": "U.S. SEC EDGAR XBRL (MSFT/GOOGL/ORCL)",
@@ -249,7 +249,7 @@ INDICATOR_CATALOG: dict[str, dict[str, Any]] = {
         "update_frequency": "季更（10-Q / 10-K 申報日）",
         "definition": (
             "以 US-GAAP 標準 XBRL 標籤 RevenueRemainingPerformanceObligation 彙總 MSFT、GOOGL、ORCL 最新已申報 RPO（十億美元）與各家 YoY；"
-            "AMZN／META 近年未於該 XBRL 標籤申報最新 RPO，誠實留缺不補值。"
+            "AMZN／META 近年未於該 XBRL 標籤申報最新 RPO，缺值不推估。"
         ),
     },
     "us_datacenter_electricity_price": {
@@ -269,19 +269,18 @@ INDICATOR_CATALOG: dict[str, dict[str, Any]] = {
         ),
     },
     "pjm_capacity_auction_price": {
-        "label": "美國 PJM 電網容量拍賣結算價（2027/2028 交付年）",
+        "label": "美國 PJM 電網容量拍賣結算價（2029/2030 交付年）",
         "category": "電力與容量價格",
         "unit": "USD / MW-day (UCAP)",
-        "source_name": "PJM Interconnection 2027/2028 BRA Official Report",
-        "source_url": "https://www.pjm.com/-/media/DotCom/markets-ops/rpm/rpm-auction-info/2027-2028/2027-2028-bra-report.pdf",
+        "source_name": "PJM Interconnection 2029/2030 BRA Official Report",
+        "source_url": "https://www.pjm.com/-/media/DotCom/markets-ops/rpm/rpm-auction-info/2029-2030/2029-2030-bra-results-report.pdf",
         "license_url": "https://www.pjm.com/about-pjm/terms-of-use",
         "fetch_mode": "manual_verified",
         "credibility": "manual_single_point",
         "max_age_days": 400,
         "update_frequency": "年更（年度容量拍賣）",
         "definition": (
-            "PJM Reliability Pricing Model 2027/2028 交付年 Base Residual Auction RTO 結算價（$333.44/MW-day，觸及 FERC 核准上限）；"
-            "對照 2026/2027 $329.17 與 2024/2025 $28.92。PJM 條款禁批次自動抓取，採官方連結＋人工核對單筆事實。"
+            "PJM RTO 拍賣結算容量價，按可用容量每日計價，與終端用戶的用電費率不同。"
         ),
     },
     "tw_tsmc_monthly_revenue": {
@@ -372,7 +371,7 @@ INDICATOR_CATALOG: dict[str, dict[str, Any]] = {
         "max_age_days": 90,
         "update_frequency": "月更（網站禁爬蟲；FRED 需金鑰）",
         "definition": (
-            "有付費使用 AI 企業之中位數每員工月支出（$16.10）；同步揭露總採用率 57.8%、前 10% 企業 $739.87、前 1% 企業 $9,656.30 之極端雙峰分化。"
+            "付費企業每員工月支出的中位數，另列採用率與高支出分位數。"
             "Ramp 條款禁止未授權自動爬蟲，僅存官方連結與人工核對單筆數字。"
         ),
     },
@@ -436,7 +435,7 @@ INDICATOR_CATALOG: dict[str, dict[str, Any]] = {
         "max_age_days": 10,
         "update_frequency": "日更（僅供個人研究代理，非交易所授權行情）",
         "definition": (
-            "計算 Equinix（EQIX）減去商辦 REIT（BXP）之近一年報酬差（pp），衡量 AI 對商業不動產之兩極重定價；"
+            "計算 Equinix（EQIX）減去商辦 REIT（BXP）近一年價格報酬差（pp），未含股息，不作因果識別；"
             "細項涵蓋 DLR、VNQ、半導體（SMH）vs 軟體（IGV）剪刀差、DefiLlama 美元穩定幣總市值（十億美元）與 BTC-USD。"
         ),
     },
@@ -466,17 +465,21 @@ MANUAL_VERIFIED_RECORDS: dict[str, dict[str, Any]] = {
         },
     },
     "pjm_capacity_auction_price": {
-        "value": 333.44,
-        "observation_date": "2026-12-17",
-        "release_date": "2026-12-17",
+        "value": 337.83,
+        "observation_date": "2026-12-22",
+        "release_date": "2026-12-22",
         "verified_date": "2027-01-02",
         "details": {
+            "delivery_year_2028_2029_usd_mw_day": 325.00,
+            "announcement_2027_2028": "2025-12-17",
             "delivery_year_2027_2028_usd_mw_day": 333.44,
             "delivery_year_2026_2027_usd_mw_day": 329.17,
             "delivery_year_2024_2025_usd_mw_day": 28.92,
             "hit_ferc_price_cap": True,
             "cleared_ucap_mw_2027_2028": 134478,
-            "multiple_vs_2024_2025": 11.53,
+            "history_url": "https://www.pjm.com/-/media/DotCom/documents/ferc/filings/2026/20261103-el27-11-000.pdf#page=64",
+            "base_url": "https://www.pjm.com/-/media/DotCom/markets-ops/rpm/rpm-auction-info/2024-2025/2024-2025-base-residual-auction-report.pdf#page=6",
+            "comparison_url": "https://www.pjm.com/-/media/DotCom/markets-ops/rpm/rpm-auction-info/2027-2028/2027-2028-bra-report.pdf#page=15",
         },
     },
     "ramp_enterprise_ai_spend_median": {
@@ -502,6 +505,10 @@ MANUAL_VERIFIED_RECORDS: dict[str, dict[str, Any]] = {
 
 # 影片點名、條款不允許自動抓或屬靜態報告之輔助核對文獻（供趨勢證據與反證引用）
 MANUAL_REFERENCE_NOTES: dict[str, dict[str, Any]] = {
+    "epoch_paper": {
+        "source_name": "Epoch AI", "source_url": INDICATOR_CATALOG["epoch_inference_cost_drop_yoy"]["source_url"],
+        "verified_date": "2027-01-02", "summary": "論文估計固定能力成本每季降約 47%，年降約 13 倍。CSV 指標另採端點窗口法，兩者不可互換。",
+    },
     "revelio_fde_salary": {
         "source_name": "Revelio Labs (2026-12)",
         "source_url": "https://www.reveliolabs.com/news/tech/forward-deployed-engineer-jobs-salary",
@@ -582,17 +589,19 @@ def _pct_yoy(cur: float | None, prev: float | None) -> float | None:
     return round((cur / prev - 1.0) * 100.0, 2)
 
 
-def _btos_period_to_iso(code: str) -> str | None:
-    """將 Census BTOS 雙週期碼 YYYYPP（如 202625）近似換算為該雙週結束日 YYYY-MM-DD。"""
-    m = re.fullmatch(r"(\d{4})(\d{2})", str(code or "").strip())
-    if not m:
-        return None
-    year, period = int(m.group(1)), int(m.group(2))
-    if not (2023 <= year <= 2035 and 1 <= period <= 26):
-        return None
-    # BTOS 每年 26 個雙週期，取該年第 period*14 天（不超過年底）作為標準化觀測錨日
-    day_of_year = min(period * 14, 366 if calendar.isleap(year) else 365)
-    return (dt.date(year, 1, 1) + dt.timedelta(days=day_of_year - 1)).isoformat()
+def _btos_dates(xml: bytes, shared: list[str], period: str) -> dict[str, str]:
+    _guard_xxe(xml)
+    for row in ET.fromstring(xml).findall(".//{*}sheetData/{*}row"):
+        cells = {}
+        for c in row.findall("{*}c"):
+            v = c.findtext("{*}v") or "".join(t.text or "" for t in c.findall(".//{*}t"))
+            cells[c.get("r", "")[:1]] = shared[int(v)] if c.get("t") == "s" else v
+        if cells.get("D") == period:
+            keys = ("collection_start", "collection_end", "reference_start", "observation_date", "release_date")
+            return {key: (dt.date(1899, 12, 30) + dt.timedelta(days=int(float(cells[col])))).isoformat()
+                    for key, col in zip(keys, "EFGHI", strict=True)}
+    raise ValueError(f"BTOS 日期表缺少 {period}")
+
 
 
 def parse_census_btos_xlsx(raw: bytes) -> dict[str, Any]:
@@ -601,6 +610,7 @@ def parse_census_btos_xlsx(raw: bytes) -> dict[str, Any]:
         return {"ok": False, "error": "Census BTOS 檔案為空"}
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            date_xml = zf.read("xl/worksheets/sheet5.xml")
             xml_bytes = zf.read("xl/worksheets/sheet1.xml")
             _guard_xxe(xml_bytes)
             sh_xml = ET.fromstring(xml_bytes)
@@ -638,9 +648,10 @@ def parse_census_btos_xlsx(raw: bytes) -> dict[str, Any]:
     if not period_cols:
         return {"ok": False, "error": "Census BTOS 找不到雙週期欄名"}
     latest_idx, latest_code = max(period_cols, key=lambda x: x[1])
-    obs_date = _btos_period_to_iso(latest_code)
-    if not obs_date:
-        return {"ok": False, "error": f"無法換算 BTOS 期別：{latest_code}"}
+    try:
+        dates = _btos_dates(date_xml, shared, latest_code)
+    except (*_XLSX_ERRORS, IndexError, OverflowError) as exc:
+        return {"ok": False, "error": f"BTOS 日期異常：{exc}"}
 
     extracted: dict[str, dict[str, float]] = {}
     for r in rows[1:]:
@@ -662,8 +673,7 @@ def parse_census_btos_xlsx(raw: bytes) -> dict[str, Any]:
     return {
         "ok": True,
         "period_code": latest_code,
-        "observation_date": obs_date,
-        "release_date": obs_date,
+        **dates,
         "q7_business_ai_use_pct": q7_yes,
         "q8_worker_genai_use_pct": extracted.get("8", {}).get("yes"),
         "q28_expected_6m_ai_use_pct": extracted.get("28", {}).get("yes"),
@@ -772,16 +782,29 @@ def parse_eia_electricity_xlsx(raw: bytes) -> dict[str, Any]:
         "states": states,
     }
 
+def _json_source(parser):
+    @functools.wraps(parser)
+    def checked(raw, *args, **kwargs):
+        try:
+            return parser(raw, *args, **kwargs)
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError) as exc:
+            return {"ok": False, "error": f"{parser.__name__} JSON 結構異常：{type(exc).__name__}"}
+    return checked
 
+
+@_json_source
 def parse_bls_v1_json(raw: bytes) -> dict[str, Any]:
     """純函式解析 BLS Public Data API v1 JSON，計算軟體發行與電腦系統設計合計就業年增率。"""
     try:
         doc = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(doc, dict):
+            raise TypeError("JSON 根節點須為物件")
     except ValueError as exc:
         return {"ok": False, "error": f"BLS JSON 解析失敗：{exc}"}
     if str(doc.get("status") or "").upper() != "REQUEST_SUCCEEDED":
         return {"ok": False, "error": f"BLS API 狀態異常：{doc.get('status')} {doc.get('message')}"}
 
+    histories = {}
     series_out: dict[str, dict[str, Any]] = {}
     for s in (doc.get("Results") or {}).get("series", []):
         sid = str(s.get("seriesID") or "").strip()
@@ -796,36 +819,23 @@ def parse_bls_v1_json(raw: bytes) -> dict[str, Any]:
                 pts[f"{yr}-{per[1:]}"] = val
         if not pts:
             continue
-        latest_ym = max(pts.keys())
-        y, m = int(latest_ym[:4]), int(latest_ym[5:7])
-        prev_ym = f"{y - 1:04d}-{m:02d}"
-        cur_v = pts[latest_ym]
-        prev_v = pts.get(prev_ym)
-        series_out[sid] = {
-            "label": BLS_SERIES_LABELS.get(sid, sid),
-            "latest_month": latest_ym,
-            "latest_k": round(cur_v, 1),
-            "prior_year_month": prev_ym if prev_v is not None else None,
-            "prior_year_k": round(prev_v, 1) if prev_v is not None else None,
-            "yoy_pct": _pct_yoy(cur_v, prev_v),
-        }
-
-    # 軟體發行（CES5051320001）＋電腦系統設計（CES6054150001）合計 YoY（各自同期對齊）
-    sw = series_out.get("CES5051320001")
-    cs = series_out.get("CES6054150001")
-    if not sw and not cs:
-        return {"ok": False, "error": "BLS 回傳缺少軟體與電腦系統設計序列"}
-
-    cur_sum = 0.0
-    prev_sum = 0.0
-    dates: list[str] = []
-    for blk in (sw, cs):
-        if blk and blk.get("latest_k") is not None and blk.get("prior_year_k") is not None:
-            cur_sum += blk["latest_k"]
-            prev_sum += blk["prior_year_k"]
-            dates.append(blk["latest_month"])
-    combined_yoy = _pct_yoy(cur_sum, prev_sum) if prev_sum > 0 else None
-    obs_ym = min(dates) if dates else max(x["latest_month"] for x in series_out.values())
+        histories[sid] = pts
+    ids = ("CES5051320001", "CES6054150001")
+    common = set.intersection(*(set(histories.get(sid, {})) for sid in ids))
+    if not common:
+        return {"ok": False, "error": "BLS 缺序列或無共同月份"}
+    obs_ym = max(common)
+    prev_ym = f"{int(obs_ym[:4]) - 1}{obs_ym[4:]}"
+    for sid, pts in histories.items():
+        if obs_ym in pts:
+            series_out[sid] = {
+                "label": BLS_SERIES_LABELS.get(sid, sid), "latest_month": obs_ym,
+                "latest_k": pts[obs_ym], "prior_year_month": prev_ym,
+                "prior_year_k": pts.get(prev_ym), "yoy_pct": _pct_yoy(pts[obs_ym], pts.get(prev_ym)),
+            }
+    cur_sum = sum(histories[s][obs_ym] for s in ids)
+    prev_sum = sum(histories[s][prev_ym] for s in ids) if prev_ym in common else None
+    combined_yoy = _pct_yoy(cur_sum, prev_sum)
     obs_d = prov.parse_obs_date(obs_ym)
     return {
         "ok": True,
@@ -919,14 +929,14 @@ def parse_epoch_inference_csv(raw: bytes) -> dict[str, Any]:
     if not dates:
         return {"ok": False, "error": "Epoch CSV 無有效價格觀測列"}
 
-    # 在同一基準、相同達標精度門檻（>= 0.50）下，計算最早與最晚最低成本之年化降幅倍數（驗證論文 ~13x/yr）
+    # 在同一基準、相同達標精度門檻（>= 0.50）下，計算最早與最晚最低成本之年化降幅倍數（與論文估計分列）
     annual_factors: dict[str, float] = {}
     for b, pts in by_bench.items():
         qualified = [(d, c) for d, a, c in pts if a >= 0.50]
         if len(qualified) < 2:
             continue
         qualified.sort(key=lambda x: x[0])
-        # 取前 30 天與最後 30 天各自最低成本
+        # 取前 45 天與最後 45 天各自最低成本
         d0 = dt.date.fromisoformat(qualified[0][0])
         d1 = dt.date.fromisoformat(qualified[-1][0])
         span_years = (d1 - d0).days / 365.25
@@ -934,7 +944,7 @@ def parse_epoch_inference_csv(raw: bytes) -> dict[str, Any]:
             continue
         early_min = min(c for d, c in qualified if (dt.date.fromisoformat(d) - d0).days <= 45)
         late_min = min(c for d, c in qualified if (d1 - dt.date.fromisoformat(d)).days <= 45)
-        if late_min > 0 and early_min > late_min:
+        if late_min > 0:
             ratio = early_min / late_min
             annual_factors[b] = round(ratio ** (1.0 / span_years), 2)
 
@@ -943,13 +953,13 @@ def parse_epoch_inference_csv(raw: bytes) -> dict[str, Any]:
         "ok": True,
         "observation_date": max(dates),
         "earliest_price_date": min(dates),
-        "release_date": "2026-09-22",
+        "release_date": None,
         "rows_parsed": row_count,
         "benchmarks": sorted(benchmarks),
         "annual_drop_factor_by_benchmark": annual_factors,
         "csv_median_annual_drop_x": median_factor,
-        "paper_headline_annual_drop_x": 13.0,
-        "paper_quarterly_drop_pct": 47.0,
+
+
     }
 
 
@@ -977,6 +987,7 @@ def _latest_and_yoy_map(dmap: dict[str, dict[str, Any]]) -> dict[str, Any] | Non
         "end_date": cur_k,
         "filed": cur.get("filed"),
         "form": cur.get("form"),
+        "prior_usd_m": prev["val"] / 1e6 if prev else None,
         "val_usd_m": val_m,
         "yoy_pct": yoy,
         "qoq_pct": qoq,
@@ -984,10 +995,13 @@ def _latest_and_yoy_map(dmap: dict[str, dict[str, Any]]) -> dict[str, Any] | Non
     }
 
 
+@_json_source
 def parse_sec_ai_company(raw: bytes, ticker: str, cik: str, role: str) -> dict[str, Any]:
     """純函式解析 SEC EDGAR companyfacts JSON，重用 us_supply_chain 單季差分還原，抽取營收/CAPEX/折舊/RPO。"""
     try:
         doc = json.loads(raw.decode("utf-8"))
+        if not isinstance(doc, dict):
+            raise TypeError("JSON 根節點須為物件")
     except ValueError as exc:
         return {"ok": False, "ticker": ticker, "error": f"SEC JSON 解析失敗：{exc}"}
     if str(doc.get("cik") or "").zfill(10) != str(cik).zfill(10):
@@ -1020,12 +1034,19 @@ def parse_sec_ai_company(raw: bytes, ticker: str, cik: str, role: str) -> dict[s
     capex_intensity_pct = None
     if cap_l and rev_l and cap_l["end_date"] == rev_l["end_date"] and rev_l["val_usd_m"] and rev_l["val_usd_m"] > 0:
         capex_intensity_pct = round(cap_l["val_usd_m"] / rev_l["val_usd_m"] * 100.0, 2)
+    paired = {}
+    for end in sorted(cap_q.keys() & dep_q.keys())[-8:]:
+        paired[end] = {
+            name: _latest_and_yoy_map({k: v for k, v in series.items() if k <= end})
+            for name, series in (("capex_q", cap_q), ("dep_q", dep_q), ("rev_q", rev_q))
+        }
 
     return {
         "ok": bool(rev_l or cap_l),
         "ticker": ticker,
         "cik": cik,
         "role": role,
+        "paired_quarters": paired,
         "rev_q": rev_l,
         "capex_q": cap_l,
         "dep_q": dep_l,
@@ -1036,10 +1057,13 @@ def parse_sec_ai_company(raw: bytes, ticker: str, cik: str, role: str) -> dict[s
     }
 
 
+@_json_source
 def parse_yahoo_chart_json(raw: bytes, symbol: str) -> dict[str, Any]:
     """純函式解析 Yahoo Finance v8 chart JSON（僅供跨資產研究代理）。"""
     try:
         doc = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(doc, dict):
+            raise TypeError("JSON 根節點須為物件")
         res = (doc.get("chart") or {}).get("result")[0]
         ts = res.get("timestamp") or []
         closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
@@ -1099,16 +1123,25 @@ def read_local_market_db(db_path: Path | None = None) -> dict[str, Any]:
         names_map = {r["code"]: r["name"] for r in st.db.execute("SELECT code, name FROM names").fetchall()}
         chains_out: dict[str, dict[str, Any]] = {}
         all_yoys: list[float] = []
-        all_months: list[str] = []
+        codes = sorted({code for meta in TW_AI_CHAINS.values() for code in meta["codes"]})
+        # 取最近一年有效覆蓋最多的共同月，同數時取最新。
+        month_counts = {}
+        for code in codes:
+            for row in st.db.execute("SELECT date, yoy FROM revenue WHERE code=? ORDER BY date DESC LIMIT 12", (code,)):
+                if _safe_float(row["yoy"]) is not None:
+                    month_counts[row["date"]] = month_counts.get(row["date"], 0) + 1
+        latest_m = max(month_counts, key=lambda m: (month_counts[m], m), default=None)
+        missing_codes = []
         for cid, meta in TW_AI_CHAINS.items():
             members: list[dict[str, Any]] = []
             c_yoys: list[float] = []
             for code in meta["codes"]:
                 r = st.db.execute(
-                    "SELECT date, revenue, yoy, cum_yoy FROM revenue WHERE code = ? ORDER BY date DESC LIMIT 1",
-                    (code,),
+                    "SELECT date, revenue, yoy, cum_yoy FROM revenue WHERE code=? AND date=?",
+                    (code, latest_m),
                 ).fetchone()
-                if not r:
+                if not r or _safe_float(r["yoy"]) is None:
+                    missing_codes.append(code)
                     continue
                 yv = _safe_float(r["yoy"])
                 cv = _safe_float(r["cum_yoy"])
@@ -1116,8 +1149,6 @@ def read_local_market_db(db_path: Path | None = None) -> dict[str, Any]:
                 if yv is not None:
                     c_yoys.append(yv)
                     all_yoys.append(yv)
-                if r["date"]:
-                    all_months.append(str(r["date"]))
                 members.append({
                     "code": code,
                     "name": names_map.get(code, code),
@@ -1136,7 +1167,6 @@ def read_local_market_db(db_path: Path | None = None) -> dict[str, Any]:
 
         tw_chain_summary = None
         if all_yoys:
-            latest_m = max(all_months) if all_months else None
             obs_d = prov.parse_obs_date(latest_m) if latest_m else None
             tw_chain_summary = {
                 "latest_month": latest_m,
@@ -1144,6 +1174,7 @@ def read_local_market_db(db_path: Path | None = None) -> dict[str, Any]:
                 "median_yoy_pct": round(statistics.median(all_yoys), 2),
                 "positive_breadth_pct": round(sum(1 for x in all_yoys if x > 0) / len(all_yoys) * 100.0, 1),
                 "total_samples": len(all_yoys),
+                "expected_samples": len(codes), "missing_codes": missing_codes,
                 "chains": chains_out,
             }
 
@@ -1184,7 +1215,7 @@ def read_local_market_db(db_path: Path | None = None) -> dict[str, Any]:
 
 def _sec_headers() -> dict[str, str]:
     contact = os.environ.get("UANALYZE_SEC_CONTACT", "").strip()
-    ua = f"UAnalyzeResearch/6.0 {contact}" if contact else "UAnalyzeResearch/6.0 open-research@uanalyze-oss.org"
+    ua = f"UAnalyzeResearch/6.0 {contact}" if contact else "UAnalyzeResearch/6.0 (Public Research)"
     return {"User-Agent": ua, "Accept-Encoding": "identity"}
 
 
@@ -1193,9 +1224,9 @@ def _read_snapshot_file(path: Path | None) -> dict[str, Any]:
         return {}
     try:
         obj = json.loads(path.read_text(encoding="utf-8-sig"))
-        return obj if isinstance(obj, dict) else {}
+        return obj if isinstance(obj, dict) else {"errors": ["快照 JSON 根節點須為物件"]}
     except (OSError, ValueError):
-        return {}
+        return {"errors": ["快照讀取失敗，未載入外部觀測"]}
 
 
 def sync_ai_trends_snapshot(
@@ -1209,159 +1240,67 @@ def sync_ai_trends_snapshot(
     """同步免金鑰且條款允許之公開資料來源，逐源容錯隔離；失敗絕不補假數字。"""
     ref_day = today or dt.date.today()
     prev_snap = _read_snapshot_file(out_path)
-    prev_raw = prev_snap.get("raw_sources") if isinstance(prev_snap.get("raw_sources"), dict) else {}
-    raw_sources: dict[str, Any] = {}
-    for k, v in prev_raw.items():
-        if isinstance(v, dict) and v.get("ok"):
-            raw_sources[k] = {**v, "_status": prov.CACHED}
-
-    http_client = http if (http is not None or fetcher is not None) else PublicHttp()
-    updated: list[str] = []
-    errors: list[str] = []
-
-    def _get(name: str, url: str, body: bytes | None = None, headers: dict[str, str] | None = None) -> bytes:
-        if fetcher is not None:
-            return fetcher(name, url, body, headers)
-        assert http_client is not None
-        raw, _ = http_client.fetch(url, data=body, ttl=ttl, headers=headers)
-        return raw
-
-    # 1. SEC EDGAR 13 家公司（四大 CSP + ORCL + 三大 SaaS + 三家受衝擊公司 + 兩家資料中心 REIT）
-    sec_prev = prev_raw.get("sec_companies") if isinstance(prev_raw.get("sec_companies"), dict) else {}
-    sec_map: dict[str, Any] = {
-        tk: {**val, "_status": prov.CACHED}
-        for tk, val in sec_prev.items()
-        if isinstance(val, dict) and val.get("ok")
-    }
-    sec_hdrs = _sec_headers()
+    prev_raw = prev_snap.get("raw_sources", {}) if prev_snap.get("schema_version") == SCHEMA_VERSION else {}
+    if not isinstance(prev_raw, dict):
+        prev_raw = {}
+    raw_sources = {}
+    client = http or (PublicHttp() if fetcher is None else None)
+    updated, errors, audit = [], [], {}
+    bls_body = json.dumps({
+        "seriesid": list(BLS_SERIES_IDS), "startyear": str(ref_day.year - 2), "endyear": str(ref_day.year),
+    }).encode("utf-8")
+    jobs = [
+        ("census_btos", CENSUS_BTOS_NATIONAL_URL, parse_census_btos_xlsx),
+        ("eia_electricity", EIA_ELECTRICITY_TABLE_5_6_A_URL, parse_eia_electricity_xlsx),
+        ("bls_v1", BLS_PUBLIC_API_V1_URL, parse_bls_v1_json),
+        ("indeed_ai", INDEED_AI_POSTINGS_CSV_URL, parse_indeed_ai_csv),
+        ("indeed_sector", INDEED_US_SECTOR_CSV_URL, parse_indeed_sector_csv),
+        ("epoch_inference", EPOCH_INFERENCE_COST_CSV_URL, parse_epoch_inference_csv),
+        ("defillama_stablecoins", DEFILLAMA_STABLECOINS_URL, onchain.parse_defillama_stablecoins_json),
+    ]
     for tk, info in SEC_AI_COMPANIES.items():
-        url = SEC_FACTS_URL.format(cik=info["cik"])
-        try:
-            b = _get(f"sec_{tk}", url, None, sec_hdrs)
-            parsed = parse_sec_ai_company(b, tk, info["cik"], info["role"])
-            if parsed.get("ok"):
-                parsed["_status"] = prov.LIVE
-                sec_map[tk] = parsed
-                updated.append(f"sec_{tk}")
-            else:
-                errors.append(f"sec_{tk}: {parsed.get('error')}")
-        except _SYNC_ERRORS as exc:
-            errors.append(f"sec_{tk}: {type(exc).__name__}: {exc}")
-    if sec_map:
-        raw_sources["sec_companies"] = sec_map
-
-    # 2. Census BTOS National.xlsx
-    try:
-        parsed = parse_census_btos_xlsx(_get("census_btos", CENSUS_BTOS_NATIONAL_URL))
-        if parsed.get("ok"):
-            parsed["_status"] = prov.LIVE
-            raw_sources["census_btos"] = parsed
-            updated.append("census_btos")
-        else:
-            errors.append(f"census_btos: {parsed.get('error')}")
-    except _SYNC_ERRORS as exc:
-        errors.append(f"census_btos: {type(exc).__name__}: {exc}")
-
-    # 3. EIA Table 5.6.A XLSX
-    try:
-        parsed = parse_eia_electricity_xlsx(_get("eia_electricity", EIA_ELECTRICITY_TABLE_5_6_A_URL))
-        if parsed.get("ok"):
-            parsed["_status"] = prov.LIVE
-            raw_sources["eia_electricity"] = parsed
-            updated.append("eia_electricity")
-        else:
-            errors.append(f"eia_electricity: {parsed.get('error')}")
-    except _SYNC_ERRORS as exc:
-        errors.append(f"eia_electricity: {type(exc).__name__}: {exc}")
-
-    # 4. BLS Public API v1
-    try:
-        bls_body = json.dumps({
-            "seriesid": list(BLS_SERIES_IDS),
-            "startyear": str(ref_day.year - 2),
-            "endyear": str(ref_day.year),
-        }).encode("utf-8")
-        parsed = parse_bls_v1_json(_get("bls_v1", BLS_PUBLIC_API_V1_URL, bls_body, {"Content-Type": "application/json"}))
-        if parsed.get("ok"):
-            parsed["_status"] = prov.LIVE
-            raw_sources["bls_v1"] = parsed
-            updated.append("bls_v1")
-        else:
-            errors.append(f"bls_v1: {parsed.get('error')}")
-    except _SYNC_ERRORS as exc:
-        errors.append(f"bls_v1: {type(exc).__name__}: {exc}")
-
-    # 5. Indeed Hiring Lab GitHub CSV (CC-BY-4.0)
-    try:
-        p_ai = parse_indeed_ai_csv(_get("indeed_ai", INDEED_AI_POSTINGS_CSV_URL))
-        if p_ai.get("ok"):
-            p_ai["_status"] = prov.LIVE
-            raw_sources["indeed_ai"] = p_ai
-            updated.append("indeed_ai")
-        else:
-            errors.append(f"indeed_ai: {p_ai.get('error')}")
-    except _SYNC_ERRORS as exc:
-        errors.append(f"indeed_ai: {type(exc).__name__}: {exc}")
-
-    try:
-        p_sec = parse_indeed_sector_csv(_get("indeed_sector", INDEED_US_SECTOR_CSV_URL))
-        if p_sec.get("ok"):
-            p_sec["_status"] = prov.LIVE
-            raw_sources["indeed_sector"] = p_sec
-            updated.append("indeed_sector")
-        else:
-            errors.append(f"indeed_sector: {p_sec.get('error')}")
-    except _SYNC_ERRORS as exc:
-        errors.append(f"indeed_sector: {type(exc).__name__}: {exc}")
-
-    # 6. Epoch AI Inference Cost CSV (CC-BY-4.0)
-    try:
-        p_ep = parse_epoch_inference_csv(_get("epoch_inference", EPOCH_INFERENCE_COST_CSV_URL))
-        if p_ep.get("ok"):
-            p_ep["_status"] = prov.LIVE
-            raw_sources["epoch_inference"] = p_ep
-            updated.append("epoch_inference")
-        else:
-            errors.append(f"epoch_inference: {p_ep.get('error')}")
-    except _SYNC_ERRORS as exc:
-        errors.append(f"epoch_inference: {type(exc).__name__}: {exc}")
-
-    # 7. DefiLlama USD Stablecoins（重用既有解析器）
-    try:
-        p_dl = onchain.parse_defillama_stablecoins_json(_get("defillama_stablecoins", DEFILLAMA_STABLECOINS_URL))
-        if p_dl.get("ok"):
-            p_dl["_status"] = prov.LIVE
-            p_dl["observation_date"] = ref_day.isoformat()
-            raw_sources["defillama_stablecoins"] = p_dl
-            updated.append("defillama_stablecoins")
-        else:
-            errors.append(f"defillama_stablecoins: {p_dl.get('error')}")
-    except _SYNC_ERRORS as exc:
-        errors.append(f"defillama_stablecoins: {type(exc).__name__}: {exc}")
-
-    # 8. Yahoo Finance 跨資產代理（銅、天然氣、黃金、BTC、REIT、SMH/IGV）
-    yh_prev = prev_raw.get("yahoo_proxies") if isinstance(prev_raw.get("yahoo_proxies"), dict) else {}
-    yh_map: dict[str, Any] = {
-        sym: {**val, "_status": prov.CACHED}
-        for sym, val in yh_prev.items()
-        if isinstance(val, dict) and val.get("ok")
-    }
+        parse = functools.partial(parse_sec_ai_company, ticker=tk, cik=info["cik"], role=info["role"])
+        jobs.append((f"sec_{tk}", SEC_FACTS_URL.format(cik=info["cik"]), parse))
     for sym in YAHOO_CROSS_ASSET_SYMBOLS:
-        url = YAHOO_CHART_URL.format(symbol=urllib.parse.quote(sym))
+        jobs.append((f"yahoo_{sym}", YAHOO_CHART_URL.format(symbol=urllib.parse.quote(sym)),
+                     functools.partial(parse_yahoo_chart_json, symbol=sym)))
+
+    for name, url, parser in jobs:
+        prefix, _, key = name.partition("_")
+        group = {"sec": "sec_companies", "yahoo": "yahoo_proxies"}.get(prefix)
+        dest = raw_sources.setdefault(group, {}) if group else raw_sources
+        previous = prev_raw.get(group) if group else prev_raw
+        old = previous.get(key if group else name) if isinstance(previous, dict) else None
+        body = bls_body if name == "bls_v1" else None
+        headers = {"Content-Type": "application/json"} if body else _sec_headers() if prefix == "sec" else None
+        error = None
         try:
-            parsed = parse_yahoo_chart_json(_get(f"yahoo_{sym}", url), sym)
-            if parsed.get("ok"):
-                parsed["_status"] = prov.LIVE
-                yh_map[sym] = parsed
-                updated.append(f"yahoo_{sym}")
+            if fetcher is not None:
+                data = fetcher(name, url, body, headers)
+                meta = {"fetched_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds")}
             else:
-                errors.append(f"yahoo_{sym}: {parsed.get('error')}")
+                data, meta = client.fetch(url, data=body, ttl=ttl, headers=headers)
+            parsed = parser(data)
+            if not parsed.get("ok"):
+                raise ValueError(parsed.get("error") or "無有效觀測值")
+            origin = "http_cache" if meta.get("from_cache") else "network" if not fetcher else "fixture"
+            parsed["_status"] = prov.CACHED if meta.get("from_cache") else prov.LIVE
+            parsed["fetched_at"] = meta.get("fetched_at")
+            if name == "defillama_stablecoins":
+                parsed["observation_date"] = ref_day.isoformat() if fetcher else str(parsed["fetched_at"] or "")[:10]
+            updated.append(name)
         except _SYNC_ERRORS as exc:
-            errors.append(f"yahoo_{sym}: {type(exc).__name__}: {exc}")
-    if yh_map:
-        raw_sources["yahoo_proxies"] = yh_map
+            error = f"{type(exc).__name__}: {exc}"
+            errors.append(f"{name}: {error}")
+            parsed = {**old, "_status": prov.CACHED} if isinstance(old, dict) and old.get("ok") else {}
+            origin = "snapshot_fallback" if parsed else "missing"
+        if parsed:
+            dest[key if group else name] = parsed
+        audit[name] = {"origin": origin, "status": parsed.get("_status", "missing"),
+                       "last_success_at": parsed.get("fetched_at"), "error": error, "url": url}
 
     snap = {
+        "source_audit": audit,
         "schema_version": SCHEMA_VERSION,
         "source_tier": TIER_PUBLIC,
         "synced_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
@@ -1392,8 +1331,22 @@ def _make_datapoint(
     meta = INDICATOR_CATALOG[indicator_id]
     max_age = int(meta["max_age_days"])
     obs_d = prov.parse_obs_date(observation_date) if observation_date else None
+    oldest = (details or {}).get("oldest_observation_date")
+    if oldest:
+        obs_d = prov.parse_obs_date(oldest)
     age_days: int | None = (today - obs_d).days if obs_d is not None else None
 
+    def future_date(obj):
+        if isinstance(obj, dict):
+            for key, item in obj.items():
+                if key in {"filed", "end_date", "observation_date", "release_date", "fx_date", "software_dev_index_date"} and item and str(item) > today.isoformat():
+                    return True
+                if future_date(item):
+                    return True
+        return isinstance(obj, list) and any(future_date(v) for v in obj)
+
+    if future_date({"observation_date": observation_date, "release_date": release_date, "details": details}):
+        value, details, missing_reason = None, {}, "觀測、發布或申報日晚於基準日，不採用"
     if value is None:
         status = "missing_data"
         is_stale = True
@@ -1406,7 +1359,7 @@ def _make_datapoint(
     elif age_days is not None and age_days > max_age:
         status = "stale"
         is_stale = True
-        reason = f"觀測日 {observation_date} 距今 {age_days} 天，已超過新鮮度上限 {max_age} 天"
+        reason = f"觀測日 {obs_d.isoformat()} 距今 {age_days} 天，已超過新鮮度上限 {max_age} 天"
     else:
         status = "ok"
         is_stale = False
@@ -1464,7 +1417,7 @@ def _build_indicators(
     if ep.get("ok"):
         out["epoch_inference_cost_drop_yoy"] = _make_datapoint(
             "epoch_inference_cost_drop_yoy",
-            value=ep.get("paper_headline_annual_drop_x"),
+            value=ep.get("csv_median_annual_drop_x"),
             observation_date=ep.get("observation_date"),
             release_date=ep.get("release_date"),
             today=today,
@@ -1473,7 +1426,6 @@ def _build_indicators(
                 "csv_benchmarks": ep.get("benchmarks"),
                 "csv_median_annual_drop_x": ep.get("csv_median_annual_drop_x"),
                 "csv_annual_drop_by_benchmark": ep.get("annual_drop_factor_by_benchmark"),
-                "paper_quarterly_drop_pct": ep.get("paper_quarterly_drop_pct"),
                 "data_csv_url": EPOCH_INFERENCE_COST_CSV_URL,
             },
         )
@@ -1489,31 +1441,34 @@ def _build_indicators(
     csp_entries: dict[str, dict[str, Any]] = {}
     capex_sum = 0.0
     dep_sum = 0.0
-    capex_yoy_num = 0.0
-    capex_yoy_den = 0.0
-    dep_yoy_num = 0.0
-    dep_yoy_den = 0.0
-    csp_dates: list[str] = []
-    csp_filed: list[str] = []
+    histories = {}
     for tk in csp_keys:
-        c = sec.get(tk) if isinstance(sec.get(tk), dict) else None
-        if not c or not c.get("capex_q") or not c.get("dep_q"):
+        company = sec.get(tk) or {}
+        cap, dep = company.get("capex_q"), company.get("dep_q")
+        history = dict(company.get("paired_quarters") or {})
+        if cap and dep and cap["end_date"] == dep["end_date"]:
+            history[cap["end_date"]] = company
+        histories[tk] = history
+    common = set.intersection(*(set(h) for h in histories.values()))
+    end = max(common, default=None)
+    coverage = max((sum(d in h for h in histories.values()) for h in histories.values() for d in h), default=0)
+    csp_filed = []
+    prior_cap, prior_dep = [], []
+    for tk, history in histories.items():
+        if end is None:
             continue
+        c = history[end]
         cq, dq, rq = c["capex_q"], c["dep_q"], c.get("rev_q") or {}
-        if cq["end_date"] != dq["end_date"]:
-            continue
+        if rq.get("end_date") != end:
+            rq = {}
+        csp_filed.extend(x["filed"] for x in (cq, dq, rq) if x.get("filed"))
+        if cq.get("prior_usd_m") is not None:
+            prior_cap.append(cq["prior_usd_m"])
+        if dq.get("prior_usd_m") is not None:
+            prior_dep.append(dq["prior_usd_m"])
         cap_v, dep_v = cq["val_usd_m"], dq["val_usd_m"]
         capex_sum += cap_v
         dep_sum += dep_v
-        csp_dates.append(cq["end_date"])
-        if cq.get("filed"):
-            csp_filed.append(cq["filed"])
-        if cq.get("yoy_pct") is not None and cq["yoy_pct"] > -99:
-            capex_yoy_num += cap_v
-            capex_yoy_den += cap_v / (1.0 + cq["yoy_pct"] / 100.0)
-        if dq.get("yoy_pct") is not None and dq["yoy_pct"] > -99:
-            dep_yoy_num += dep_v
-            dep_yoy_den += dep_v / (1.0 + dq["yoy_pct"] / 100.0)
         csp_entries[tk] = {
             "end_date": cq["end_date"],
             "filed": cq.get("filed"),
@@ -1523,12 +1478,12 @@ def _build_indicators(
             "capex_yoy_pct": cq.get("yoy_pct"),
             "dep_q_usd_bn": round(dep_v / 1000.0, 2),
             "dep_yoy_pct": dq.get("yoy_pct"),
-            "capex_to_depreciation": c.get("capex_to_depreciation"),
-            "capex_intensity_pct": c.get("capex_intensity_pct"),
+            "capex_to_depreciation": round(cap_v / dep_v, 2) if dep_v else None,
+            "capex_intensity_pct": round(100 * cap_v / rq["val_usd_m"], 2) if rq.get("val_usd_m") else None,
         }
     orcl = sec.get("ORCL") if isinstance(sec.get("ORCL"), dict) else None
     orcl_detail = None
-    if orcl and orcl.get("capex_q") and orcl.get("dep_q"):
+    if orcl and orcl.get("capex_q") and orcl.get("dep_q") and orcl["capex_q"]["end_date"] == orcl["dep_q"]["end_date"]:
         orcl_detail = {
             "end_date": orcl["capex_q"]["end_date"],
             "filed": orcl["capex_q"].get("filed"),
@@ -1543,15 +1498,16 @@ def _build_indicators(
         out["csp_capex_vs_depreciation"] = _make_datapoint(
             "csp_capex_vs_depreciation",
             value=round(capex_sum / dep_sum, 2),
-            observation_date=min(csp_dates),
+            observation_date=end,
             release_date=max(csp_filed) if csp_filed else None,
             today=today,
             details={
                 "aligned_csp_count": len(csp_entries),
                 "total_capex_q_usd_bn": round(capex_sum / 1000.0, 2),
                 "total_dep_q_usd_bn": round(dep_sum / 1000.0, 2),
-                "total_capex_yoy_pct": _pct_yoy(capex_yoy_num, capex_yoy_den),
-                "total_dep_yoy_pct": _pct_yoy(dep_yoy_num, dep_yoy_den),
+                "coverage_pct": 100, "prior_capex_count": len(prior_cap), "prior_dep_count": len(prior_dep),
+                "total_capex_yoy_pct": _pct_yoy(capex_sum, sum(prior_cap)) if len(prior_cap) == 4 else None,
+                "total_dep_yoy_pct": _pct_yoy(dep_sum, sum(prior_dep)) if len(prior_dep) == 4 else None,
                 "companies": csp_entries,
                 "oracle_reference": orcl_detail,
             },
@@ -1560,7 +1516,8 @@ def _build_indicators(
         out["csp_capex_vs_depreciation"] = _make_datapoint(
             "csp_capex_vs_depreciation",
             value=None, observation_date=None, release_date=None, today=today,
-            missing_reason=f"四大 CSP 同期 SEC EDGAR 資本支出與折舊資料不足（已取得 {len(csp_entries)}/4 家），請執行 --sync",
+            details={"aligned_csp_count": coverage, "coverage_pct": coverage * 25},
+            missing_reason=f"四大 CSP 同期 SEC EDGAR 資本支出與折舊資料不足（已取得 {coverage}/4 家），請執行 --sync",
         )
 
     # 4. 雲端巨頭 RPO 合計（MSFT / GOOGL / ORCL）
@@ -1586,14 +1543,20 @@ def _build_indicators(
             "rpo_yoy_pct": rp.get("yoy_pct"),
             "tag": rp.get("tag"),
         }
-    if rpo_entries:
+    groups = {}
+    for tk, entry in rpo_entries.items():
+        group = groups.setdefault(entry["end_date"], {"tickers": [], "usd_bn": 0.0})
+        group["tickers"].append(tk)
+        group["usd_bn"] = round(group["usd_bn"] + entry["rpo_usd_bn"], 2)
+    if len(rpo_entries) == len(rpo_tks):
         out["csp_cloud_rpo_total"] = _make_datapoint(
             "csp_cloud_rpo_total",
             value=round(rpo_sum_bn, 2),
-            observation_date=min(rpo_dates),
+            observation_date=max(rpo_dates),
             release_date=max(rpo_filed) if rpo_filed else None,
             today=today,
             details={
+                "by_end_date": groups, "oldest_observation_date": min(rpo_dates),
                 "covered_companies": sorted(rpo_entries.keys()),
                 "missing_xbrl_rpo_companies": ["AMZN", "META"],
                 "companies": rpo_entries,
@@ -1603,7 +1566,8 @@ def _build_indicators(
         out["csp_cloud_rpo_total"] = _make_datapoint(
             "csp_cloud_rpo_total",
             value=None, observation_date=None, release_date=None, today=today,
-            missing_reason="尚未從 SEC EDGAR 同步雲端巨頭 RPO（RevenueRemainingPerformanceObligation），請執行 --sync",
+            details={"by_end_date": groups, "companies": rpo_entries},
+            missing_reason=f"RPO 僅取得 {len(rpo_entries)}/3 家，撤回合計",
         )
 
     # 5. EIA 維吉尼亞州與全美商業／工業電價
@@ -1676,6 +1640,10 @@ def _build_indicators(
         if not c or not c.get("rev_q"):
             continue
         rq, rp = c["rev_q"], c.get("rpo")
+        if not rp or rp["end_date"] != rq["end_date"] or rp.get("yoy_pct") is None or rq.get("yoy_pct") is None:
+            continue
+        if rp.get("filed"):
+            saas_filed.append(rp["filed"])
         rpo_yoy = rp.get("yoy_pct") if rp else None
         rev_yoy = rq.get("yoy_pct")
         if rpo_yoy is not None:
@@ -1704,6 +1672,7 @@ def _build_indicators(
             today=today,
             details={
                 "companies": saas_entries,
+                "missing_codes": sorted(set(saas_tks) - set(saas_entries)), "valid_count": len(saas_entries),
                 "nrr_retention_status": "missing_data",
                 "nrr_note": "淨留存率（NRR/NDR）與續約率屬 Non-GAAP 營運 KPI，SEC US-GAAP XBRL 無標準欄位，不補值，須自 10-Q/10-K MD&A 逐家核對",
             },
@@ -1712,6 +1681,7 @@ def _build_indicators(
         out["enterprise_saas_rpo_vs_rev"] = _make_datapoint(
             "enterprise_saas_rpo_vs_rev",
             value=None, observation_date=None, release_date=None, today=today,
+            details={"companies": {}, "valid_count": 0, "missing_codes": list(saas_tks)},
             missing_reason="尚未從 SEC EDGAR 同步企業軟體（NOW/CRM/ADBE）RPO 與營收，請執行 --sync",
         )
 
@@ -1764,6 +1734,7 @@ def _build_indicators(
             release_date=bt.get("release_date"),
             today=today,
             details={
+                "reference_start": bt.get("reference_start"), "collection_start": bt.get("collection_start"), "collection_end": bt.get("collection_end"),
                 "period_code": bt.get("period_code"),
                 "q7_business_ai_use_pct": bt.get("q7_business_ai_use_pct"),
                 "q8_worker_genai_use_pct": bt.get("q8_worker_genai_use_pct"),
@@ -1899,6 +1870,8 @@ def _build_indicators(
         release_date=reit_obs,
         today=today,
         details={
+            "component_dates": [{"observation_date": item.get("observation_date")} for item in (eqix, bxp, dlr, vnq, smh, igv, btc, dl_sc) if item],
+            "filed": ((eqix_sec or {}).get("rpo") or {}).get("filed"),
             "eqix_1y_pct": eqix.get("return_1y_pct") if eqix else None,
             "dlr_1y_pct": dlr.get("return_1y_pct") if dlr else None,
             "bxp_1y_pct": bxp.get("return_1y_pct") if bxp else None,
@@ -1926,7 +1899,7 @@ def _ev_item(ind: dict[str, Any], summary_ok: str) -> dict[str, Any]:
         text = f"缺資料（{ind['missing_reason']}）"
     else:
         stale_tag = " [已過期]" if ind["is_stale"] else ""
-        text = f"{summary_ok}{stale_tag}（觀測日 {ind['observation_date']}，來源：{ind['source_name']}）"
+        text = f"{summary_ok}{stale_tag}（指標觀測日 {ind['observation_date']}，來源：{ind['source_name']}）"
     return {
         "indicator_id": ind["indicator_id"],
         "status": ind["status"],
@@ -1992,39 +1965,49 @@ def _build_trends(inds: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
 
     saas_cos = saas_d.get("companies") or {}
     dis_cos = dis_d.get("companies") or {}
+    rpo_text = "、".join(
+        f"{day} {'+'.join(group['tickers'])} {group['usd_bn']}B"
+        for day, group in sorted(crpo_d.get("by_end_date", {}).items())
+    )
+    rpo_text += f"。混合季末最新合計 USD {_fmt_num(m_crpo['value'], 'B')}，以最早季末檢查新鮮度，含非 AI 合約"
+    pj = m_pjm["details"]
+    pj_text = ""
+    if m_pjm["value"] is not None:
+        ratio = pj["delivery_year_2027_2028_usd_mw_day"] / pj["delivery_year_2024_2025_usd_mw_day"]
+        pj_text = (
+            f"PJM 容量價（USD/MW-day，非終端電費）由 2024/25 的 {pj['delivery_year_2024_2025_usd_mw_day']} "
+            f"至 2027/28 的 {pj['delivery_year_2027_2028_usd_mw_day']}（{pj['announcement_2027_2028']} 公告），"
+            f"為原先的 {ratio:.2f} 倍、累計上升約 {(ratio - 1) * 100:,.0f}%。"
+            f"2028/29 為 {pj['delivery_year_2028_2029_usd_mw_day']:.2f}，2029/30 為 {m_pjm['value']}"
+        )
 
-    return [
+    trends = [
         {
             "trend_id": "T1",
             "video_point": "觀察點 1｜最強模型不再零售",
-            "title": "前沿能力分層與推論劇烈通縮：算力與受控企業合約吃掉定價權，純零售 API 淪為微利通道",
-            "core_thesis": (
-                "可驗證任務自主時長達 27 小時（合併口徑 39–40 小時但信賴區間極寬）且推論成本年降約 13 倍，"
-                "迫使模型大廠因資安雙用途管控與資本回收壓力轉向高客單價企業／政府合約；單純套殼或低切換成本 API 供應商毛利被快速壓縮。"
-            ),
+            "title": "模型分層與推論成本",
+            "core_thesis": "若推論成本下降，轉售商須靠用量或差異化維持毛利。前沿模型限制存取也可能出於安全考量。",
             "evidence": [
                 _ev_item(
                     m_metr,
-                    f"METR TH2 可驗證任務 50% 時間視界上限 {_fmt_num(m_metr['value'], ' 小時')}（Appendix Pooled TH1.1+TH2 40h [95% CI 13–2,645h]，合併翻倍期 3.6 個月；Anthropic 內部研發加速約 2.0x [1.3x–3.0x]）",
+                    f"METR TH2 可驗證子集時間視界 {_fmt_num(m_metr['value'], ' 小時')}，合併估計 {m_metr['details'].get('pooled_th11_th2_standard_gpt6_astra_hours')} 小時，信賴區間 {m_metr['details'].get('pooled_gpt6_astra_ci95_hours')}",
                 ),
                 _ev_item(
                     m_ep,
-                    f"Epoch AI 固定能力推論成本年降約 {_fmt_num(m_ep['value'], 'x')}（每季 -47%；CC-BY CSV 實算 {len(ep_d.get('csv_benchmarks') or [])} 項基準中位數年降 {_fmt_num(ep_d.get('csv_median_annual_drop_x'), 'x')}）",
+                    f"Epoch CSV 年化成本比（期初除以期末）中位數 {_fmt_num(m_ep['value'], 'x')}，有效基準 {len(ep_d.get('csv_annual_drop_by_benchmark') or {})} 項",
                 ),
                 _ev_item(
                     m_crpo,
-                    f"雲端巨頭（MSFT/GOOGL/ORCL）合計 RPO 達 USD {_fmt_num(m_crpo['value'], 'B')}，顯示大額企業與政府長約正鎖定前沿算力",
+                    rpo_text,
                 ),
             ],
             "counter_evidence": [
-                "METR Q4 2026 明言：在缺乏快速客觀回饋、需要主觀判斷與泛化之任務（TH2 judgment），AI 仍劣於人類專家，且前沿模型出現更隱蔽之 reward hacking。",
-                "METR 40 小時合併估計之 95% 信賴區間寬達 13–2,645 小時，調整少數任務估時即回落至 29–32 小時；Anthropic R&D 評估之多數關鍵證據亦遭塗黑無法外部複核。",
-                "Anthropic Claude Mythos Preview / Fable 5 分層延後對外開放，主因含自動化零日資安雙用途風險，並非純粹商業放棄散戶訂閱。",
+                "可驗證任務的時間視界不能直接推廣至缺乏客觀回饋的判斷工作。合併估計對任務估時敏感。",
             ],
             "profit_pools": {
                 "beneficiaries": ["先進製程晶圓代工與先進封裝", "雲端超大規模基礎設施（受控合規合約與專用算力）", "高階網通與記憶體（HBM）"],
                 "pressured": ["純文字模型 API 轉售商與薄包裝應用", "無專有工作流鎖定之中游模型開發商"],
-                "mechanism": "推論單價年降 13 倍觸發傑文斯悖論（總呼叫量暴增），利潤從軟體 API 單價向底層矽片、封裝、電力與長約雲端平台集中。",
+                "mechanism": "若用量增幅超過單價降幅，晶片與封裝需求才可能獲得支撐。",
             },
             "companies": {
                 "us_beneficiaries": ["NVDA", "AVGO", "MSFT", "GOOGL", "AMZN", "ORCL", "MU", "ANET"],
@@ -2041,11 +2024,8 @@ def _build_trends(inds: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         {
             "trend_id": "T2",
             "video_point": "觀察點 2｜軟體免洗化與接案改收結果",
-            "title": "軟體與服務利潤池大分化：無鎖定問答與工時媒合失血，系統級工作流軟體靠長約防禦",
-            "core_thesis": (
-                "AI 寫碼大幅壓低工具型功能開發成本，直接衝擊純解答與按時計費外包平台；"
-                "但財報實證系統級企業軟體並未全面崩壞，勝負取決於是否掌握核心流程權限與跨年合約（RPO）。"
-            ),
+            "title": "軟體授權與按時計費的替代風險",
+            "core_thesis": "低切換成本的功能較易被替代。流程軟體能否維持議價力，須比較同季合約餘額、營收及後續續約。",
             "evidence": [
                 _ev_item(
                     m_dis,
@@ -2053,26 +2033,26 @@ def _build_trends(inds: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
                 ),
                 _ev_item(
                     m_saas,
-                    f"系統級 SaaS RPO YoY 中位數 {_fmt_num(m_saas['value'], '%')}（NOW RPO {_fmt_num((saas_cos.get('NOW') or {}).get('rpo_yoy_pct'), '%')} vs 營收 {_fmt_num((saas_cos.get('NOW') or {}).get('rev_yoy_pct'), '%')}；ADBE RPO {_fmt_num((saas_cos.get('ADBE') or {}).get('rpo_yoy_pct'), '%')} 落後營收 {_fmt_num((saas_cos.get('ADBE') or {}).get('rev_yoy_pct'), '%')}）",
+                    f"同季比較 RPO 年增中位數 {_fmt_num(m_saas['value'], '%')}，有效 {len(saas_cos)} 家，"
+                    f"缺漏 {', '.join(saas_d.get('missing_codes') or []) or '無'}。"
+                    + "、".join(f"{tk} {v['end_date']} RPO {v['rpo_yoy_pct']}%／營收 {v['rev_yoy_pct']}%" for tk, v in saas_cos.items()),
                 ),
                 _ev_item(
                     m_reit,
-                    f"美股結構剪刀差：半導體 ETF（SMH）1Y {_fmt_num(reit_d.get('smh_1y_pct'), '%')} vs 北美軟體 ETF（IGV）1Y {_fmt_num(reit_d.get('igv_1y_pct'), '%')}（差距 {_fmt_num(reit_d.get('smh_minus_igv_1y_pp'), 'pp')}）",
+                    f"價格報酬（不含股息）：半導體 ETF（SMH）1Y {_fmt_num(reit_d.get('smh_1y_pct'), '%')} vs 北美軟體 ETF（IGV）1Y {_fmt_num(reit_d.get('igv_1y_pct'), '%')}（差距 {_fmt_num(reit_d.get('smh_minus_igv_1y_pp'), 'pp')}）",
                 ),
             ],
             "counter_evidence": [
-                "ServiceNow（NOW）單季營收 +20.5%、RPO +22.2%，Adobe（ADBE）單季營收仍維持 +12.9%，直接反駁「所有傳統套裝軟體已即時歸零」之單線敘事。",
-                "Duolingo（DUOL）單季營收仍年增 +13.7%，顯示具遊戲化習慣與品牌護城河之消費應用抗衝擊力顯著強於純問答型 Chegg（-40.2%）。",
-                "影片推估之「1.5–2 年資訊差窗口」為個人類推法則，無實證計量模型支持；且 NRR／續約率屬 Non-GAAP 口徑，SEC XBRL 無法直接自動交叉比對。",
+                "品牌、客戶規模和產品組合可能解釋營收差異。剩餘履約義務不等同續約率，淨留存需另查公司揭露。",
             ],
             "profit_pools": {
                 "beneficiaries": ["掌握企業工作流與資料權限之 System-of-Record 平台", "按結果／用量定價之 AI 原生自動化平台"],
                 "pressured": ["純知識問答與作業輔助網站", "初階人力外包／按時計費媒合平台", "僅靠按席位收費且缺乏流程鎖定之單點工具軟體"],
-                "mechanism": "Census CES-WP-26-25R 指出 16% AI 採用企業優先以 AI 替換既有軟體／設備（為人力變動 5% 之三倍），壓縮邊緣席位型 SaaS 續約彈性。",
+                "mechanism": "若客戶自行開發功能，外包計費工時與續約席位可能減少。",
             },
             "companies": {
                 "us_beneficiaries": ["NOW", "MSFT", "ORCL"],
-                "us_pressured": ["CHGG", "UPWK", "ADBE（RPO 增速落後營收，列轉折觀察）", "CRM（RPO 增速低於營收，列轉折觀察）"],
+                "us_pressured": ["CHGG", "UPWK", "ADBE", "CRM"],
                 "tw_beneficiaries": ["台股 AI 雲端／資安系統整合與企業資料治理概念（須逐家檢視合約負債與毛利）"],
                 "tw_pressured": ["低門檻人力派遣、傳統外包接案與無專有資料之工具代理商"],
             },
@@ -2084,15 +2064,12 @@ def _build_trends(inds: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         {
             "trend_id": "T3",
             "video_point": "觀察點 3｜AI 變公司基礎建設",
-            "title": "從個人補丁轉向企業流程重組：雙峰支出分化催生高毛利前線整合與系統重建需求",
-            "core_thesis": (
-                "美國企業 AI 採用率已攀升至 24.7%（Ramp 樣本 57.8%），但付費支出呈現中位數 $16.10 vs 前 1% $9,656.30 的極端雙峰；"
-                "真正帶來營收與利潤率的不是買個人帳號，而是跨職能整合、清理老舊系統與 FDE 級別的流程落地。"
-            ),
+            "title": "企業採用與整合支出",
+            "core_thesis": "企業採用與付費深度須分開衡量。若整合支出增加，顧問收入可能先於企業生產力改善。",
             "evidence": [
                 _ev_item(
                     m_btos,
-                    f"Census BTOS（{btos_d.get('period_code') or '—'}）企業商業職能 AI 採用率 {_fmt_num(m_btos['value'], '%')}、員工使用 {_fmt_num(btos_d.get('q8_worker_genai_use_pct'), '%')}、未來半年預期 {_fmt_num(btos_d.get('q28_expected_6m_ai_use_pct'), '%')}；總人數增 {_fmt_num(btos_d.get('q9_headcount_increased_pct'), '%')} vs 減 {_fmt_num(btos_d.get('q9_headcount_decreased_pct'), '%')}，但新招聘減 {_fmt_num(btos_d.get('q10_hiring_decreased_pct'), '%')} > 增 {_fmt_num(btos_d.get('q10_hiring_increased_pct'), '%')}！",
+                    f"Census BTOS（{btos_d.get('period_code') or '—'}，參考期自 {btos_d.get('reference_start')}）企業商業職能 AI 採用率 {_fmt_num(m_btos['value'], '%')}、員工使用 {_fmt_num(btos_d.get('q8_worker_genai_use_pct'), '%')}、未來半年預期 {_fmt_num(btos_d.get('q28_expected_6m_ai_use_pct'), '%')}；總人數增 {_fmt_num(btos_d.get('q9_headcount_increased_pct'), '%')} vs 減 {_fmt_num(btos_d.get('q9_headcount_decreased_pct'), '%')}，但新招聘減 {_fmt_num(btos_d.get('q10_hiring_decreased_pct'), '%')}、增 {_fmt_num(btos_d.get('q10_hiring_increased_pct'), '%')}，未區分年資",
                 ),
                 _ev_item(
                     m_ramp,
@@ -2100,18 +2077,17 @@ def _build_trends(inds: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
                 ),
                 _ev_item(
                     m_ind,
-                    f"Indeed 美國全職缺提及 AI 佔比達 {_fmt_num(m_ind['value'], '%')}（較去年同期 {_fmt_num(ind_d.get('us_ai_share_yoy_pp'), 'pp')}）；輔以 Revelio Labs 核對 FDE 職缺增逾 60 倍、開價均薪 $193k（+28.7% 溢價）",
+                    f"Indeed 美國全職缺提及 AI 佔比達 {_fmt_num(m_ind['value'], '%')}（較去年同期 {_fmt_num(ind_d.get('us_ai_share_yoy_pp'), 'pp')}）",
                 ),
             ],
             "counter_evidence": [
-                "影片引 Census CES-WP-26-25R 的 95.7% 稱企業導入沒用，但原論文與最新 BTOS 202625 均顯示「增員企業（6.8%）遠多於減員企業（2.5%）」且跨職能整合與商業績效呈正相關。",
-                "Stanford HAI 2026 彙整 Yotzov et al. (2026) 6,000 位高管調查與 Penn Wharton 模型指出，目前總體全要素生產力（TFP）貢獻仍僅約 +0.01pp，存在典型 J-curve 落地時滯。",
+                "調查與支付平台涵蓋的企業不同。人數不變也可能伴隨軟體替換或工作重分配。",
                 "Revelio Labs FDE 薪資樣本集中於美國一線科技與顧問龍頭，並非普遍中小企業IT預算常態。",
             ],
             "profit_pools": {
-                "beneficiaries": ["企業 AI 流程編排平台與雲端託管服務", "跨系統資料整合／前線部署工程（FDE）顧問服務", "大型企業內部生產力領先者（Top 1% 高投入群）"],
+                "beneficiaries": ["企業 AI 流程編排平台與雲端託管服務", "跨系統資料整合／前線部署工程（FDE）顧問服務", "具備流程整合能力的企業"],
                 "pressured": ["無法串接 API／MCP 之封閉老舊 ERP 軟體商", "僅售賣個人席位卻無企業流程嵌入力之工具商"],
-                "mechanism": "AI 投資從個人工具預算轉入 IT 基礎建設與營運資本，推動雲端長約 RPO 與資料治理／整合支出擴張。",
+                "mechanism": "若採用延伸到跨部門流程，資料治理和整合服務可能取得更多預算。",
             },
             "companies": {
                 "us_beneficiaries": ["MSFT", "GOOGL", "AMZN", "ORCL", "NOW", "PLTR（FDE 商業模式先驅，本版尚未納入 SEC 同步）"],
@@ -2127,33 +2103,30 @@ def _build_trends(inds: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         {
             "trend_id": "T4",
             "video_point": "觀察點 4｜資料比模型更重要",
-            "title": "模型與框架快速商品化，專有資料層、雲端合約與評測閉環決定長期 ROIC",
-            "core_thesis": (
-                "固定能力價格每 2.5 個月減半使外圍提示詞與綁定單一模型之工程快速折舊；"
-                "具備長期複利價值的護城河在於不可複製的專有資料、企業系統鎖定（RPO）與領域評測閉環。"
-            ),
+            "title": "可攜資料的價值與開發時機",
+            "core_thesis": "模型更新可能縮短專屬工具的使用年限。可跨模型重用的資料和評測有機會減少重建成本。",
             "evidence": [
                 _ev_item(
                     m_ep,
-                    f"推論價格年降 {_fmt_num(m_ep['value'], 'x')}（對應 arXiv:2612.38354 固定能力每 2.5 個月減半），使綁定舊模型工期 > 7 個月之開發快速貶值",
+                    f"Epoch CSV 年化成本比（期初除以期末）中位數 {_fmt_num(m_ep['value'], 'x')}，有效基準 {len(ep_d.get('csv_annual_drop_by_benchmark') or {})} 項",
                 ),
                 _ev_item(
                     m_crpo,
-                    f"掌握企業資料與雲端算力生態之 MSFT/GOOGL/ORCL 合計 RPO 達 USD {_fmt_num(m_crpo['value'], 'B')}（MSFT +{_fmt_num(((crpo_d.get('companies') or {}).get('MSFT') or {}).get('rpo_yoy_pct'), '%')}、GOOGL +{_fmt_num(((crpo_d.get('companies') or {}).get('GOOGL') or {}).get('rpo_yoy_pct'), '%')}）",
+                    rpo_text,
                 ),
                 _ev_item(
                     m_saas,
-                    f"核心企業流程資料庫 ServiceNow（NOW）RPO 年增 {_fmt_num((saas_cos.get('NOW') or {}).get('rpo_yoy_pct'), '%')}，驗證高黏著資料層抗通縮能力",
+                    f"ServiceNow（NOW，{saas_cos.get('NOW', {}).get('end_date', '缺資料')}）RPO 年增 {_fmt_num((saas_cos.get('NOW') or {}).get('rpo_yoy_pct'), '%')}",
                 ),
             ],
             "counter_evidence": [
-                "arXiv:2612.38354 原論文明確證明：在競爭賽局中，採「大睡理論」延遲開發的團隊會輸給搶先上線鎖定客戶與資料飛輪的對手。",
+                "等待成本下降可能讓競爭者先取得客戶與使用資料。",
                 "實戰中早期建立外圍框架（Harness）雖會隨模型更新重寫，但過程中累積的錯誤案例與領域評測（Eval）本身即是高價值可攜資產。",
             ],
             "profit_pools": {
                 "beneficiaries": ["掌握高頻專有交易／流程資料之雲端與系統平台", "具高轉換成本之資料中心互連網路（EQIX RPO 擴張）"],
                 "pressured": ["純靠模型微調權重或薄層工作流封裝、缺乏專有資料壁壘的新創與外包框架商"],
-                "mechanism": "權重與框架價值隨模型世代歸零，可跨世代沿用的結構化資料資產與客戶合約成為剩餘利潤的唯一載體。",
+                "mechanism": "可攜資料與領域評測若能降低遷移成本，可改善軟體維護毛利。",
             },
             "companies": {
                 "us_beneficiaries": ["MSFT", "GOOGL", "NOW", "ORCL", "EQIX"],
@@ -2169,121 +2142,112 @@ def _build_trends(inds: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         {
             "trend_id": "T5",
             "video_point": "觀察點 5｜學歷貶值與新人衝擊",
-            "title": "白領招聘「高資深化、低新人化」：結構性抑制初階薪資與商辦需求，但非總量崩盤",
-            "core_thesis": (
-                "AI 正在拉高初階白領的生產力門檻並壓抑新招聘（BTOS Q10 減 3.1% > 增 2.0%、軟體新人職缺佔比 4.5%），"
-                "但官方總體科技就業尚未斷崖崩跌，投資含義指向線上教育／基礎人力服務承壓與都會商辦長線結構逆風。"
-            ),
+            "title": "新聘需求與就業存量",
+            "core_thesis": "新聘放緩可與在職人數增加並存。評估初階就業須另查分齡資料，並控制景氣與利率。",
             "evidence": [
                 _ev_item(
                     m_btos,
-                    f"Census BTOS Q10 顯示過去半年受 AI 影響「減少新招聘」企業（{_fmt_num(btos_d.get('q10_hiring_decreased_pct'), '%')}）高於「增加新招聘」（{_fmt_num(btos_d.get('q10_hiring_increased_pct'), '%')}），與總人數 Q9 增高於減形成剪刀差",
+                    f"Census BTOS Q10 顯示過去半年受 AI 影響「減少新招聘」企業（{_fmt_num(btos_d.get('q10_hiring_decreased_pct'), '%')}）與「增加新招聘」（{_fmt_num(btos_d.get('q10_hiring_increased_pct'), '%')}），未按年資分組",
                 ),
                 _ev_item(
                     m_ind,
-                    f"Indeed 美國軟體開發總職缺指數為 {_fmt_num(ind_d.get('software_dev_total_index'))}（2020-02=100，年變動 {_fmt_num(ind_d.get('software_dev_total_yoy_pct'), '%')}）；專文核對 Q1 2026 軟體新人職缺僅佔 4.5%、資深佔 69.3%",
+                    f"Indeed 美國軟體開發總職缺指數為 {_fmt_num(ind_d.get('software_dev_total_index'))}（2020-02=100，年變動 {_fmt_num(ind_d.get('software_dev_total_yoy_pct'), '%')}）",
                 ),
                 _ev_item(
                     m_bls,
-                    f"BLS 官方非農就業顯示美國軟體發行＋電腦系統設計合計約 {_fmt_num(bls_d.get('combined_tech_latest_k'), ' 千人')}（年增 {_fmt_num(m_bls['value'], '%')}），尚未出現全面淨裁員潮",
+                    f"BLS 官方非農就業顯示美國軟體發行＋電腦系統設計合計約 {_fmt_num(bls_d.get('combined_tech_latest_k'), ' 千人')}（年增 {_fmt_num(m_bls['value'], '%')}）",
                 ),
             ],
             "counter_evidence": [
-                "Stanford HAI 2026（p.223）顯示 2022–2025 初最高 AI 曝險群體（Q5）失業率僅增 +0.30pp，低於最低曝險群體（Q1）+0.94pp。",
-                "Indeed 原文警告高利率、遠距工作與 2022 疫後過度招聘修正皆可解釋資深傾斜，且 2019–2025 科技業資深佔比 +9pp 主要由中階職缺 -7.7pp 移轉。",
-                "WEF Future of Jobs 2027 雖見學歷關鍵度降至 23%，但同報告 49% 雇主將 25 歲以下新人列為戰略重要性上升第一名人才庫，僅 19% 真正移除學歷門檻，且員工受訓完成率升至 59%。",
+                "高利率、遠距工作與疫後徵才修正也可能改變職缺組成。職缺結構不能單獨證明學歷回報下降。",
             ],
             "profit_pools": {
                 "beneficiaries": ["企業技能評測、實作認證與在職再培訓平台", "高階自動化與資深工程師賦能工具"],
                 "pressured": ["傳統應試與作業解答線上教育（CHGG）", "初階白領人力仲介與按人頭擴張之都會 B/C 級商辦（BXP）"],
-                "mechanism": "企業以較少初階人頭搭配更高資本支出（GPU＋AI 工具）維持產出，降低辦公坪數需求與初階教育溢價。",
+                "mechanism": "若企業將部分工作自動化，人才需求可能轉向流程設計與驗證。",
             },
             "companies": {
-                "us_beneficiaries": ["MSFT", "NOW", "DUOL（消費語言習慣黏性仍維持正成長）"],
+                "us_beneficiaries": ["MSFT", "NOW", "DUOL"],
                 "us_pressured": ["CHGG", "UPWK", "BXP（頂級商辦 REIT）"],
                 "tw_beneficiaries": ["AI 企業導入與自動化系統整合龍頭"],
                 "tw_pressured": ["低階程式委外與純應試型數位學習業者"],
             },
             "tracking_metrics_and_thresholds": [
-                _track_item(m_bls, "若 BLS 軟體＋電腦系統設計合計就業 YoY 跌破 -3.0%，代表 AI 衝擊已從新人凍結外溢為全產業淨裁員"),
-                _track_item(m_ind, "若美國軟體開發職缺指數跌破 65（較疫前腰斬以上），代表白領研發需求嚴重惡化"),
+                _track_item(m_bls, "若 BLS 軟體＋電腦系統設計合計就業 YoY 跌破 -3.0%，重新檢驗產業需求與景氣因素"),
+                _track_item(m_ind, "若美國軟體開發職缺指數跌破 65（65 相對基準 100 下降 35%），代表白領研發需求嚴重惡化"),
             ],
         },
         {
             "trend_id": "T6",
             "video_point": "我方新增核心主線 A｜資本支出 × 折舊懸崖 × 電力高牆 × 台灣供應鏈",
-            "title": "實體基建超級週期與損益表折舊倒數：矽片、水冷、高階 CCL 與電網設備賺取確定性現金流",
-            "core_thesis": (
-                "四大 CSP 單季合計 CAPEX 破 $201.9B（+107.6% YoY）且達折舊之 4.87 倍，直接轉化為台積電與台灣 AI 供應鏈爆炸性月營收，"
-                "並將瓶頸推向美國電力與電網容量（PJM $333.44/MW-day、維吉尼亞商業電價 +12.7% YoY）；但未來 3–5 年折舊浪潮將考驗雲端巨頭 ROIC。"
-            ),
+            "title": "雲端擴產、供應鏈營收與電力成本",
+            "core_thesis": "若設備投資快於折舊，後續利用率與增量毛利將決定資本回收。供應商認列營收後仍須檢查收款、營運現金流及自由現金流。",
             "evidence": [
                 _ev_item(
                     m_cap,
-                    f"四大 CSP 單季 CAPEX 合計 USD {_fmt_num(cap_d.get('total_capex_q_usd_bn'), 'B')}（YoY +{_fmt_num(cap_d.get('total_capex_yoy_pct'), '%')}）對單季折舊 USD {_fmt_num(cap_d.get('total_dep_q_usd_bn'), 'B')}（YoY +{_fmt_num(cap_d.get('total_dep_yoy_pct'), '%')}），CapEx/折舊倍數達 {_fmt_num(m_cap['value'], 'x')}",
+                    f"CSP（{cap_d.get('aligned_csp_count')}/4 家） 單季 CAPEX 合計 USD {_fmt_num(cap_d.get('total_capex_q_usd_bn'), 'B')}（YoY {_fmt_num(cap_d.get('total_capex_yoy_pct'), '%')}）對單季折舊 USD {_fmt_num(cap_d.get('total_dep_q_usd_bn'), 'B')}（YoY {_fmt_num(cap_d.get('total_dep_yoy_pct'), '%')}），CapEx/折舊倍數達 {_fmt_num(m_cap['value'], 'x')}",
                 ),
                 _ev_item(
                     m_tsmc,
-                    f"台積電（2330）{tsmc_d.get('month') or '—'} 單月營收 NT${_fmt_num(tsmc_d.get('revenue_twd_bn'), 'B')}（單月 YoY +{_fmt_num(m_tsmc['value'], '%')}，累計 YoY +{_fmt_num(tsmc_d.get('cum_yoy_pct'), '%')}）",
+                    f"台積電（2330）{tsmc_d.get('month') or '—'} 單月營收 NT${_fmt_num(tsmc_d.get('revenue_twd_bn'), 'B')}（單月 YoY {_fmt_num(m_tsmc['value'], '%')}，累計 YoY {_fmt_num(tsmc_d.get('cum_yoy_pct'), '%')}）",
                 ),
                 _ev_item(
                     m_twc,
-                    f"台灣五大 AI 硬體供應鏈（{twc_d.get('total_samples') or 0} 檔）{twc_d.get('latest_month') or '—'} 月營收 YoY 中位數 +{_fmt_num(m_twc['value'], '%')}，正成長廣度 {_fmt_num(twc_d.get('positive_breadth_pct'), '%')}",
+                    f"台灣五大 AI 硬體供應鏈（{twc_d.get('total_samples') or 0}/{twc_d.get('expected_samples')} 檔，缺漏 {', '.join(twc_d.get('missing_codes') or []) or '無'}）{twc_d.get('latest_month') or '—'} 月營收 YoY 中位數 {_fmt_num(m_twc['value'], '%')}，正成長廣度 {_fmt_num(twc_d.get('positive_breadth_pct'), '%')}",
                 ),
                 _ev_item(
                     m_elec,
-                    f"EIA（{elec_d.get('period') or '—'}）維吉尼亞州商業電價 YoY +{_fmt_num(m_elec['value'], '%')}（全美商業 +{_fmt_num(elec_d.get('us_commercial_yoy_pct'), '%')}、工業 +{_fmt_num(elec_d.get('us_industrial_yoy_pct'), '%')}）；PJM 2027/2028 容量拍賣觸頂 USD {_fmt_num(m_pjm['value'])}/MW-day",
+                    f"EIA（{elec_d.get('period') or '—'}）維吉尼亞州商業電價 YoY {_fmt_num(m_elec['value'], '%')}（全美商業 {_fmt_num(elec_d.get('us_commercial_yoy_pct'), '%')}、工業 {_fmt_num(elec_d.get('us_industrial_yoy_pct'), '%')}）",
                 ),
+                _ev_item(m_pjm, pj_text),
             ],
             "counter_evidence": [
-                "四大 CSP 單季折舊年增率已加速至 +45.9%（ORCL 折舊 +147.1%、單季 CAPEX 甚至超過單季營收達 139.5%），若 AI 應用端變現無法持續跑贏折舊膨脹，2027 下半年起資本支出恐被迫減速。",
+                "若轉售價格下降或機櫃利用率不足，折舊可能侵蝕雲端服務利潤。",
                 "美國部分州級資料中心用電管制或電網併網排隊延宕，可能造成伺服器出貨與實際上架裝機間出現階段性庫存錯配。",
-                "台灣重電族群累計月營收年增分化（1519 累計 +1.0% vs 2308 累計 +36.9%），顯示單一變壓器交期認列具專案波動性，並非齊頭式暴衝。",
+                "專案交付和認列時點可能使單月營收偏離終端需求。",
             ],
             "profit_pools": {
                 "beneficiaries": ["先進製程晶圓代工與 CoWoS 封測設備", "AI 水冷散熱、高階 M8/M9 CCL 與伺服器機櫃", "美國發電／電網容量與重電電源設備商"],
                 "pressured": ["受 HBM 產能排擠之消費性 PC／中低階手機品牌（記憶體 BOM 上升）", "高負債且無電力長約鎖定之二線算力租賃商"],
-                "mechanism": "CSP 資產負債表將自由現金流大舉轉化為固定資產，先由上游半導體與電力設備廠確認現金流，再由 CSP 承擔後續數年折舊攤提與變現驗證風險。",
+                "mechanism": "設備交付可能先反映在供應商營收，雲端業者則須用服務毛利吸收投產後的折舊。",
             },
             "companies": {
                 "us_beneficiaries": ["NVDA", "AVGO", "MU", "VRT", "ANET", "EQIX", "DLR"],
-                "us_pressured": ["高資本密度且現金流吃緊之次級算力業者（觀察 ORCL CapEx/營收 139.5% 槓桿壓力）"],
+                "us_pressured": ["高資本密度且現金流吃緊之次級算力業者"],
                 "tw_beneficiaries": ["2330", "3017", "3324", "3653", "8996", "2383", "6274", "2368", "3044", "3131", "6187", "2404", "2382", "6669", "2059", "2308", "1519"],
                 "tw_pressured": ["2357", "2353", "2324"],
             },
             "tracking_metrics_and_thresholds": [
                 _track_item(m_cap, "若四大 CSP 合計 CAPEX YoY 跌破 +15% 或連續兩季 QoQ 負成長，實體算力擴產超級週期進入修正"),
                 _track_item(m_tsmc, "若台積電單月與累計營收 YoY 同步跌破 +15%，代表全球先進製程拉貨顯著降溫"),
-                _track_item(m_twc, "若台灣五大 AI 供應鏈中位數月營收 YoY 轉負或正成長廣度跌破 60%，代表上游砍單已落地"),
-                _track_item(m_elec, "若維吉尼亞州與全美商業電價 YoY 連兩季低於 +2% 且 PJM 容量結算價回落逾 35%（< $215/MW-day），代表電力稀缺溢價消退"),
+                _track_item(m_twc, "若台灣五大 AI 供應鏈中位數月營收 YoY 轉負或正成長廣度跌破 60%，檢查庫存與訂單調整"),
+                _track_item(m_elec, "若維州及全美商業電價年增連兩季低於 2%，重估用電成本壓力"),
+                _track_item(m_pjm, "若下屆容量價較本屆回落逾 35%，重估容量稀缺溢價" +
+                            (f"（低於 {m_pjm['value'] * 0.65:.2f} USD/MW-day）" if m_pjm["value"] else "")),
             ],
         },
         {
             "trend_id": "T7",
             "video_point": "我方新增核心主線 B｜跨資產重定價（股、債、商品、匯率、房地產、加密）",
-            "title": "AI 資本週期重塑全資產定價：推升長債實質利率、拉開地產與科技股內部剪刀差",
-            "core_thesis": (
-                "AI 不只是科技股題材：天量實體資本支出支撐美國 10Y 殖利率維持 5% 上方，壓抑長久期無獲利資產與高 Beta 加密風險偏好，"
-                "同時在股市（SMH vs IGV）、房地產（資料中心 REIT vs 傳統商辦）與工業金屬（銅）製造結構性分化。"
-            ),
+            "title": "跨資產價格與融資環境",
+            "core_thesis": "名目殖利率同時反映通膨預期、實質利率和期限溢酬。判斷 AI 投資效應仍需 TIPS 與發債供給資料。",
             "evidence": [
                 _ev_item(
                     m_rates,
-                    f"美國 10Y 公債殖利率 {_fmt_num(m_rates['value'], '%')}（2Y {_fmt_num(rates_d.get('us2y_pct'), '%')}、10Y-2Y {_fmt_num(rates_d.get('curve_10y2y_pct'), '%')}）；USD/TWD {_fmt_num(rates_d.get('usdtwd'))}；期銅 1Y {_fmt_num(((rates_d.get('commodities_proxy') or {}).get('HG=F') or {}).get('return_1y_pct'), '%')}、天然氣 1Y {_fmt_num(((rates_d.get('commodities_proxy') or {}).get('NG=F') or {}).get('return_1y_pct'), '%')}",
+                    f"美國 10Y 名目殖利率（截至 {m_rates['observation_date']}） {_fmt_num(m_rates['value'], '%')}（2Y {_fmt_num(rates_d.get('us2y_pct'), '%')}、10Y-2Y {_fmt_num(rates_d.get('curve_10y2y_pct'), '%')}）；USD/TWD（{rates_d.get('fx_date')}） {_fmt_num(rates_d.get('usdtwd'))}；期銅 1Y {_fmt_num(((rates_d.get('commodities_proxy') or {}).get('HG=F') or {}).get('return_1y_pct'), '%')}、天然氣 1Y {_fmt_num(((rates_d.get('commodities_proxy') or {}).get('NG=F') or {}).get('return_1y_pct'), '%')}",
                 ),
                 _ev_item(
                     m_reit,
-                    f"資料中心 REIT EQIX 1Y {_fmt_num(reit_d.get('eqix_1y_pct'), '%')}（SEC RPO USD {_fmt_num(reit_d.get('eqix_sec_rpo_usd_bn'), 'B')}，YoY +{_fmt_num(reit_d.get('eqix_sec_rpo_yoy_pct'), '%')}）領先商辦 BXP（{_fmt_num(reit_d.get('bxp_1y_pct'), '%')}）達 {_fmt_num(m_reit['value'], 'pp')}；美元穩定幣 USD {_fmt_num(reit_d.get('usd_stablecoin_mcap_bn'), 'B')} vs BTC 1Y {_fmt_num(reit_d.get('btc_1y_pct'), '%')}",
+                    f"價格報酬（不含股息）資料中心 REIT EQIX 1Y {_fmt_num(reit_d.get('eqix_1y_pct'), '%')}（SEC RPO USD {_fmt_num(reit_d.get('eqix_sec_rpo_usd_bn'), 'B')}，YoY {_fmt_num(reit_d.get('eqix_sec_rpo_yoy_pct'), '%')}）與商辦 BXP（{_fmt_num(reit_d.get('bxp_1y_pct'), '%')}）相差 {_fmt_num(m_reit['value'], 'pp')}；美元穩定幣 USD {_fmt_num(reit_d.get('usd_stablecoin_mcap_bn'), 'B')} vs BTC 1Y {_fmt_num(reit_d.get('btc_1y_pct'), '%')}",
                 ),
             ],
             "counter_evidence": [
-                "天然氣（NG=F）與黃金（GC=F）近一年出現回調，說明商品價格受供給與總體流動性共同支配，並非所有能源與原物料都單向受惠 AI 敘事。",
-                "美元穩定幣總市值仍高檔（USD 280B 等級）但 BTC 近一年大幅回檔，顯示加密資產現階段仍高度受制於實質利率與流動性折現，而非單純受 AI Agent 鏈上結算敘事驅動。",
+                "ETF 與 REIT 價格差也受利率、估值起點、槓桿及股息差異影響。穩定幣市值不能識別 AI 付款量。",
             ],
             "profit_pools": {
                 "beneficiaries": ["具定價權之資料中心不動產與電力互連樞紐", "短久期高現金流與AI硬體供應鏈出口順差經濟體", "電網銅材與特規電子材料"],
-                "pressured": ["長久期無獲利成長資產（受 5% 美債 WACC 折現壓縮）", "白領密集區傳統商辦不動產", "高槓桿純風險偏好加密部位"],
-                "mechanism": "AI 資本支出抬高均衡實質利率 r*，重估各類資產折現率，並使實體稀缺要素（電網、機房土地、先進晶圓、銅）享有相對溢價。",
+                "pressured": ["長久期無獲利成長資產（受 美債 WACC 折現壓縮）", "白領密集區傳統商辦不動產", "高槓桿純風險偏好加密部位"],
+                "mechanism": "若融資變貴，高槓桿資產的估值對現金流變化更敏感。",
             },
             "companies": {
                 "us_beneficiaries": ["EQIX", "DLR", "SMH（半導體族群）"],
@@ -2298,6 +2262,18 @@ def _build_trends(inds: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         },
     ]
 
+    has_observations = any(v["value"] is not None and v["fetch_mode"] != "manual_verified" for v in inds.values())
+    for trend in trends:
+        evidence = trend["evidence"]
+        if not any(ev["status"] == "ok" and ev["fetch_mode"] != "manual_verified" for ev in evidence):
+            trend["core_thesis"] = "缺乏有效當期觀測，暫不判定趨勢。"
+        if not has_observations:
+            trend["evidence"] = [ev for ev in evidence if ev["fetch_mode"] != "manual_verified"]
+            trend["tracking_metrics_and_thresholds"] = [
+                m for m in trend["tracking_metrics_and_thresholds"] if inds[m["indicator_id"]]["fetch_mode"] != "manual_verified"
+            ]
+    return trends
+
 
 def _build_cross_asset_matrix(inds: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     rates_d = inds["cross_asset_rates_fx_commodities"]["details"]
@@ -2306,7 +2282,7 @@ def _build_cross_asset_matrix(inds: dict[str, dict[str, Any]]) -> dict[str, dict
     return {
         "equities": {
             "label": "股票（Equities）",
-            "mechanism": "利潤池從純工具軟體與基礎人力外包流向先進製程半導體、電力散熱基建、雲端長約龍頭與具系統鎖定之企業軟體。",
+            "mechanism": "若晶片需求增加且軟體席位縮減，硬體與軟體的利潤成長可能分化。",
             "observed_metrics": {
                 "smh_1y_pct": reit_d.get("smh_1y_pct"),
                 "igv_1y_pct": reit_d.get("igv_1y_pct"),
@@ -2320,7 +2296,7 @@ def _build_cross_asset_matrix(inds: dict[str, dict[str, Any]]) -> dict[str, dict
         },
         "bonds": {
             "label": "債券（Bonds & Credit）",
-            "mechanism": "超大規模 AI 資本支出拉動實體投資需求與主權／企業發債供給，推升均衡實質利率並使 10Y 殖利率維持高檔；同時需警惕高資本支出雲端次級玩家之槓桿信用利差。",
+            "mechanism": "擴產融資可能增加信用供給壓力，須與通膨預期、貨幣政策和財政發債分開檢驗。",
             "observed_metrics": {
                 "us10y_pct": rates_d.get("us10y_pct"),
                 "us2y_pct": rates_d.get("us2y_pct"),
@@ -2329,7 +2305,7 @@ def _build_cross_asset_matrix(inds: dict[str, dict[str, Any]]) -> dict[str, dict
             },
             "winners": "短久期高品質國債／投資級債、受惠高利率息差之大型現金牛",
             "losers": "超長久期利率敏感債券、過度舉債擴建算力之高收益發行人",
-            "kill_switch": "美國 10Y 殖利率跌破 4.0%（反映經濟衰退迫使 CapEx 凍結）或突破 5.5%（引發融資壓力）",
+            "kill_switch": "美國 10Y 名目殖利率跌破 4.0% 或突破 5.5% 時，另查通膨預期與信用利差",
         },
         "commodities": {
             "label": "商品（Commodities & Energy）",
@@ -2349,7 +2325,7 @@ def _build_cross_asset_matrix(inds: dict[str, dict[str, Any]]) -> dict[str, dict
         },
         "fx": {
             "label": "匯率（FX）",
-            "mechanism": "美國高實質利率＋全球 AI 資本流入美股科技龍頭支撐美元強勢；同時台灣因 AI 硬體出口順差龐大，形成「利差偏貶 vs 科技貿易順差偏升」之雙向拉扯。",
+            "mechanism": "美元利差與台灣出口結匯可能對匯率產生相反影響。",
             "observed_metrics": {
                 "usdtwd": rates_d.get("usdtwd"),
                 "us10y_pct": rates_d.get("us10y_pct"),
@@ -2361,7 +2337,7 @@ def _build_cross_asset_matrix(inds: dict[str, dict[str, Any]]) -> dict[str, dict
         },
         "real_estate": {
             "label": "房地產（Real Estate）",
-            "mechanism": "AI 造成商業不動產最劇烈的內部兩極分化：掌握電力核配與網路互連之資料中心 REIT 享受長約 RPO 擴張，而白領新人凍結與遠距辦公雙重壓抑傳統都會商辦需求。",
+            "mechanism": "機房電力配額可能提高租金議價力。REIT 價格報酬不含股息，亦受利率、槓桿與估值起點影響。",
             "observed_metrics": {
                 "eqix_1y_pct": reit_d.get("eqix_1y_pct"),
                 "dlr_1y_pct": reit_d.get("dlr_1y_pct"),
@@ -2371,12 +2347,12 @@ def _build_cross_asset_matrix(inds: dict[str, dict[str, Any]]) -> dict[str, dict
                 "eqix_sec_rpo_yoy_pct": reit_d.get("eqix_sec_rpo_yoy_pct"),
             },
             "winners": "具電力接入配額與低延遲互連之資料中心 REIT（EQIX/DLR）",
-            "losers": "依賴初階白領人頭擴張之都會 B/C 級商辦 REIT（BXP 等）",
+            "losers": "受企業縮減承租面積影響的商辦 REIT",
             "kill_switch": "EQIX RPO 年增率跌破 +10% 或資料中心空置率顯著跳升",
         },
         "crypto": {
             "label": "加密資產與鏈上美元（Crypto & On-Chain Liquidity）",
-            "mechanism": "高實質利率（US10Y > 5%）直接壓抑高 Beta 加密資產風險偏好（BTC 大幅回調）；但鏈上美元穩定幣總市值反映全球 24/7 美元清算底池與未來 AI 代理微支付的潛在軌道，須區分「穩定幣結算量」與「風險代幣價格」。",
+            "mechanism": "流動性可能同時影響代幣價格和穩定幣供給。市值無法衡量代理支付量。",
             "observed_metrics": {
                 "usd_stablecoin_mcap_bn": reit_d.get("usd_stablecoin_mcap_bn"),
                 "usd_stablecoin_30d_pct": reit_d.get("usd_stablecoin_30d_pct"),
@@ -2405,7 +2381,7 @@ def _build_forecast_templates(today: dt.date) -> list[dict[str, Any]]:
             "threshold": 25.0,
             "target_period": "2027Q2",
             "regime_id": "ai_trends_v1",
-            "rationale": "依 2026Q3 合計 CAPEX +107.6% YoY 與雲端 RPO 強勁能見度，預期 2027 上半年仍維持高增，但高基期與折舊壓力（+45.9% YoY）將使增速收斂。",
+            "rationale": "主觀情境機率，依題列觀測期間與門檻結算，尚未經歷史校準。",
             "resolution_source": "SEC EDGAR 10-Q XBRL (holdings.ai_trends csp_capex_vs_depreciation)",
             "status": "template_not_recorded",
         },
@@ -2414,11 +2390,11 @@ def _build_forecast_templates(today: dt.date) -> list[dict[str, Any]]:
             "question": "台積電（2330）2027 上半年（2027-01 至 2027-06）累計月營收年增率是否 >= +20%？",
             "prob_yes": 0.72,
             "resolve_by": "2027-07-15",
-            "metric": "rev_yoy",
+            "metric": "cum_rev_yoy", "comparator": "ge",
             "threshold": 20.0,
             "target_period": "2027-06",
             "regime_id": "ai_trends_v1",
-            "rationale": "2026-11 累計營收年增 +45.3%，配合先進製程與 CoWoS 滿載，檢驗 AI 矽片需求是否順利銜接 2027 上半年高基期。",
+            "rationale": "主觀情境機率，依題列觀測期間與門檻結算，尚未經歷史校準。",
             "resolution_source": "MOPS 公開月營收（可由 global_forecast 自動核對）",
             "status": "template_not_recorded",
         },
@@ -2431,7 +2407,7 @@ def _build_forecast_templates(today: dt.date) -> list[dict[str, Any]]:
             "threshold": 10.0,
             "target_period": "2027Q2",
             "regime_id": "ai_trends_v1",
-            "rationale": "檢驗「軟體免洗化」假說：目前 NOW +22.2%、CRM +9.7%、ADBE +8.4%，若中位數跌破 10% 代表席位縮編擴散至核心系統軟體。",
+            "rationale": "主觀情境機率，依題列觀測期間與門檻結算，尚未經歷史校準。",
             "resolution_source": "SEC EDGAR 10-Q XBRL RevenueRemainingPerformanceObligation",
             "status": "template_not_recorded",
         },
@@ -2444,7 +2420,7 @@ def _build_forecast_templates(today: dt.date) -> list[dict[str, Any]]:
             "threshold": 30.0,
             "target_period": "2027-06",
             "regime_id": "ai_trends_v1",
-            "rationale": "202625 期已達 24.7% 且未來 6 個月預期採用達 29.0%，以 30% 作為企業基礎建設加速擴散之明確分水嶺。",
+            "rationale": "主觀情境機率，依題列觀測期間與門檻結算，尚未經歷史校準。",
             "resolution_source": "Census BTOS National.xlsx Q7 Yes",
             "status": "template_not_recorded",
         },
@@ -2457,7 +2433,7 @@ def _build_forecast_templates(today: dt.date) -> list[dict[str, Any]]:
             "threshold": 5.0,
             "target_period": "2027-06",
             "regime_id": "ai_trends_v1",
-            "rationale": "2026-10 VA 商業電價年增 +12.7% 且 PJM 容量價格連兩屆觸頂，檢驗 AI 電力瓶頸是否持續傳導至終端電價。",
+            "rationale": "主觀情境機率，依題列觀測期間與門檻結算，尚未經歷史校準。",
             "resolution_source": "U.S. EIA Electric Power Monthly Table 5.6.A",
             "status": "template_not_recorded",
         },
@@ -2470,21 +2446,21 @@ def _build_forecast_templates(today: dt.date) -> list[dict[str, Any]]:
             "threshold": -3.0,
             "target_period": "2027-06",
             "regime_id": "ai_trends_v1",
-            "rationale": "檢驗 AI 對白領就業衝擊是否仍停留在「新人凍結＋資深傾斜」而非全產業淨裁員潮。",
+            "rationale": "主觀情境機率，依題列觀測期間與門檻結算，尚未經歷史校準。",
             "resolution_source": "U.S. BLS Public API v1 (CES5051320001 + CES6054150001)",
             "status": "template_not_recorded",
         },
         {
             "code": "REITPAIR",
-            "question": "未來半年（至 2027-06-30）資料中心 REIT（EQIX）累計報酬率是否繼續領先商辦 REIT（BXP）？",
+            "question": "未來半年（至 2027-06-30）資料中心 REIT（EQIX）累計價格報酬率（不含股息）是否高於商辦 REIT（BXP）？",
             "prob_yes": 0.64,
             "resolve_by": "2027-07-05",
             "metric": "custom",
             "threshold": 0.0,
             "target_period": "2027H1",
             "regime_id": "ai_trends_v1",
-            "rationale": "EQIX 擁有 +25.2% YoY RPO 成長與稀缺電力機櫃，對照 BXP 面臨白領人頭凍結與高利率再融資雙重壓力。",
-            "resolution_source": "Yahoo Finance 代理收盤報酬差（EQIX vs BXP）",
+            "rationale": "主觀情境機率，依題列觀測期間與門檻結算，尚未經歷史校準。",
+            "resolution_source": "Yahoo Finance 代理收盤價格報酬差（不含股息）（EQIX vs BXP）",
             "status": "template_not_recorded",
         },
     ]
@@ -2506,6 +2482,8 @@ def build_ai_trends_report(
     snap = snapshot_override if snapshot_override is not None else _read_snapshot_file(snapshot_path)
     ldb = local_db_override if local_db_override is not None else read_local_market_db(db_path)
 
+    if not isinstance(snap, dict) or snap.get("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION:
+        snap = {"errors": ["舊版或無效快照，請重新同步"]}
     inds = _build_indicators(snap, ldb, today=ref_day)
     trends = _build_trends(inds)
     if trend_filter and trend_filter.strip().lower() != "all":
@@ -2522,6 +2500,8 @@ def build_ai_trends_report(
         "source_tier": TIER_PUBLIC,
         "as_of_date": ref_day.isoformat(),
         "snapshot_synced_at": snap.get("synced_at") if isinstance(snap, dict) else None,
+        "source_audit": snap.get("source_audit", {}), "sync_errors": snap.get("errors", []),
+        "as_of_scope": "基準日只檢查新鮮度與已知日期，無法重建歷史修訂版本。",
         "coverage_summary": {
             "total_indicators": len(inds),
             "ok_count": len(ok_ids),
@@ -2532,14 +2512,14 @@ def build_ai_trends_report(
             "missing_ids": missing_ids,
         },
         "indicators": inds,
-        "manual_reference_notes": MANUAL_REFERENCE_NOTES,
+        "manual_reference_notes": {k: v for k, v in MANUAL_REFERENCE_NOTES.items() if v["verified_date"] <= ref_day.isoformat()},
         "trends": trends,
         "cross_asset_implications": _build_cross_asset_matrix(inds),
         "forecast_ledger_integration": {
             "compatible_module": "holdings.global_forecast",
             "compatible_function": "record_forecast_prediction",
             "ledger_written": False,
-            "note": "以下預測已對齊 forecast_ledger.json 欄位格式，供 Brier Score 追蹤評分使用；本工具預設絕不主動寫入正式預測帳本。",
+            "note": "初始機率為主觀假設，未經歷史校準。以下預測已對齊 forecast_ledger.json 欄位格式，供 Brier Score 追蹤評分使用；本工具預設絕不主動寫入正式預測帳本。",
             "templates": _build_forecast_templates(ref_day),
         },
         "key_required_sources": KEY_REQUIRED_SOURCES,
@@ -2572,6 +2552,20 @@ def format_ai_trends_markdown(report: dict[str, Any]) -> str:
             f"| `{iid}` | {dp['label']} | {val_s} | {dp['unit']} | {obs_s} | {rel_s} | {dp['fetch_mode']} | {st_s} |"
         )
 
+    lines += ["", report["as_of_scope"], "### 來源與取得時間（HTTP 快取及舊快照降級分列）"]
+    for name, item in report["source_audit"].items():
+        lines.append(f"- [{name}]({item['url']}) · {item['origin']} · 最後成功取得 {item['last_success_at'] or '未知'}")
+    lines.extend(f"- 同步錯誤 {err}" for err in report["sync_errors"])
+    for iid, dp in report["indicators"].items():
+        lines.append(f"- [{iid}]({dp['source_url']}) · {dp['definition']}")
+        if iid == "pjm_capacity_auction_price":
+            for key, url in dp["details"].items():
+                if key.endswith("_url"):
+                    lines.append(f"  - [PJM {key}]({url})")
+    lines += ["", "### 人工核對文獻（與自動觀測分列）"]
+    for key, ref in report["manual_reference_notes"].items():
+        lines.append(f"- [{key}]({ref['source_url']}) {ref['summary']} {ref.get('caveat', '')}")
+
     lines += ["", "## 二、趨勢 → 證據 → 反證 → 利潤池 → 台美股對照 → 證偽門檻"]
     for tr in report["trends"]:
         lines += [
@@ -2599,7 +2593,7 @@ def format_ai_trends_markdown(report: dict[str, Any]) -> str:
         ]
         for tk in tr["tracking_metrics_and_thresholds"]:
             cur = "缺資料" if tk["current_value"] is None else f"{tk['current_value']} {tk['unit']}"
-            lines.append(f"  - `{tk['indicator_id']}`（現值：{cur}，狀態：{tk['status']}）→ 證偽門檻：{tk['kill_switch']}")
+            lines.append(f"  - `{tk['indicator_id']}`（觀測 {tk['observation_date'] or '—'}，數值 {cur}，狀態 {tk['status']}）→ 證偽門檻：{tk['kill_switch']}")
 
     lines += [
         "",

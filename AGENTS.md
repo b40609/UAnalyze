@@ -54,7 +54,9 @@
 
 > **第 8 列只讀**：使用者只是問「幫我看組合」時，用 MCP `uanalyze_portfolio_review` 或上面那條不加 `--update` 的指令。`uanalyze-mcp/holdings/run_daily.ps1` 僅供平日 18:30 排程使用：它會連網同步全市場、對外發佈朋友持股頁並推播，**不要為了回答問題手動執行**；真的要手動補跑每日全量更新，先向使用者確認（對外發佈屬於先確認才做）。
 >
-> **新舊工具收斂規則**：早期 v1～v3 工具（如 `uanalyze_screener`、`uanalyze_peer_matrix`、`uanalyze_generate_decision_report`）已在 `bridge.py` 自動轉接至 5.0 全市場引擎以維持向下相容；新研究任務一律直接使用上表右側之 `5.0 / 5.5` 主力工具與模組。
+> **新舊工具收斂規則**：早期 v1～v3 工具（如 `uanalyze_screener`、`uanalyze_peer_matrix`、`uanalyze_generate_decision_report`）已在 `bridge.py` 自動轉接至 5.0 全市場引擎以維持向下相容；另因 `server.js` 主力清單硬上限為 30 支（由 `test_architecture_boundaries.py` 守護），新增 `uanalyze_ai_trends` 時已將 `uanalyze_get_realtime_quote` 自 `tools/list` 遷入 `LEGACY_BRIDGE_TOOLS`（已知工具名者仍可直接透過 `tools/call` 呼叫，不影響既有腳本；依賴 `tools/list` 自動探索之客戶端改用 `uanalyze_stock_card` 檢視最新收盤與體檢）。新研究任務一律直接使用上表右側之 `5.0 / 5.5 / 6.0` 主力工具與模組。
+>
+> **行情工具遷移**　行情查詢只接收單一代碼，既有收盤研究可由體檢工具涵蓋，故優先保留其他獨立研究入口。即時行情仍須用 `tools/call` 指定 `{"name":"uanalyze_get_realtime_quote","arguments":{"stock_code":"2330"}}`。僅支援自動探索的客戶端會失去即時查詢能力，收盤資料不能替代即時行情。其他方案包括把行情模式併入體檢工具，或合併兩個研究入口後恢復行情列名，均需另調整參數契約。
 >
 > **保留期登記鎖檔紀錄（2026-12-07 完成開箱）**：第 3 輪 2014 年前保留期事前登記輪次 `r3_holdout_v2_20261207`（雜湊 `64dd8652ae5c…`，對應程式提交 `5726717`）已於 `2026-12-07` 完成唯一一次開箱（`runs=1`，報告 `private/research/strategy_lab_r3_holdout_v2_20261207_run1.md`）；前輪 `r3_holdout_20261129`／`358ac429…` 未開箱且保留供稽核。為維持歷史可重查性，R1～R3 既有 7 檔（`strategy_lab.py`、`strategy_lab2.py`、`strategy_lab21.py`、`strategy_lab3.py`、`stat_guard.py`、`factor_lab.py`、`rf_tw_1m_deposit.csv`）維持零改動；第 4 輪起一律另開獨立模組（如 `strategy_lab4.py`）並先 `--register` 再 `--run`。
 

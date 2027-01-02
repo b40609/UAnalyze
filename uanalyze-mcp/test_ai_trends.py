@@ -48,6 +48,12 @@ def _make_inline_xlsx(rows: list[list[str]]) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("xl/worksheets/sheet1.xml", sheet.encode("utf-8"))
+        dates = ["2026-11-30", "2026-12-13", "2026-11-16", "2026-11-29", "2026-12-17"]
+        cells = '<c r="D2"><v>202625</v></c>' + "".join(
+            f'<c r="{col}2"><v>{(dt.date.fromisoformat(d) - dt.date(1899, 12, 30)).days}</v></c>'
+            for col, d in zip("EFGHI", dates, strict=True)
+        )
+        zf.writestr("xl/worksheets/sheet5.xml", f"<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>")
     return buf.getvalue()
 
 
@@ -148,11 +154,13 @@ def _build_full_fake_fetcher(*, fail_names: set[str] | None = None):
                 ]},
                 {"seriesID": "CES5051320001", "data": [
                     {"year": "2026", "period": "M10", "value": "655.9"},
-                    {"year": "2025", "period": "M10", "value": "648.0"},
+                    {"year": "2025", "period": "M10", "value": "657.6"},
                 ]},
                 {"seriesID": "CES6054150001", "data": [
                     {"year": "2026", "period": "M11", "value": "2351.1"},
                     {"year": "2025", "period": "M11", "value": "2360.0"},
+                    {"year": "2026", "period": "M10", "value": "2351.1"},
+                    {"year": "2025", "period": "M10", "value": "2379.7"},
                 ]},
             ]
         },
@@ -332,6 +340,95 @@ class TestAiTrendsEngineAndHonesty(unittest.TestCase):
         assert_no_private_leak(rep)
         assert_clean_debate(rep)
 
+        body = json.dumps(rep["trends"], ensure_ascii=False)
+        for number in ("201.9", "107.6", "4.87", "12.7", "24.7", "6.8%", "3.1%", "22.2%", "337.83", "280B"):
+            self.assertNotIn(number, body)
+        self.assertNotIn("增速落後營收", body)
+        self.assertNotIn("增速低於營收", body)
+        for trend in rep["trends"]:
+            self.assertIn("暫不判定", trend["core_thesis"])
+            self.assertTrue(all(ev["status"] == "missing_data" for ev in trend["evidence"]))
+
+    def test_periods_and_invalid_sources(self):
+        fake = _build_full_fake_fetcher()
+        data = json.loads(fake("bls_v1", "", None, None))
+        bls = ai_trends.parse_bls_v1_json(json.dumps(data).encode())
+        self.assertEqual((bls["combined_tech_latest_k"], bls["combined_tech_yoy_pct"], bls["observation_date"]),
+                         (3007.0, -1.0, "2026-10-31"))
+        data["Results"]["series"].pop()
+        self.assertFalse(ai_trends.parse_bls_v1_json(json.dumps(data).encode())["ok"])
+        for bad in (b"[]", b'{"chart":[1],"Results":[1],"status":"REQUEST_SUCCEEDED","cik":1,"facts":[1]}'):
+            self.assertFalse(ai_trends.parse_bls_v1_json(bad)["ok"])
+            self.assertFalse(ai_trends.parse_sec_ai_company(bad, "A", "1", "")["ok"])
+            self.assertFalse(ai_trends.parse_yahoo_chart_json(bad, "A")["ok"])
+        snap = ai_trends.sync_ai_trends_snapshot(out_path=None, fetcher=fake)
+        bt = snap["raw_sources"]["census_btos"]
+        self.assertEqual((bt["reference_start"], bt["observation_date"], bt["release_date"]),
+                         ("2026-11-16", "2026-11-29", "2026-12-17"))
+        early = ai_trends.build_ai_trends_report(snapshot_override=snap, local_db_override={}, today=dt.date(2020, 1, 1))
+        self.assertEqual(early["coverage_summary"]["ok_count"], 0)
+        report = ai_trends.build_ai_trends_report(snapshot_override=snap, local_db_override={}, today=dt.date(2026, 12, 16))
+        self.assertIsNone(report["indicators"]["census_btos_ai_adoption_hiring"]["value"])
+        sec = snap["raw_sources"]["sec_companies"]
+        sec["MSFT"]["capex_q"]["end_date"] = "2026-12-31"
+        sec["MSFT"]["dep_q"]["end_date"] = "2026-12-31"
+        sec["GOOGL"]["capex_q"]["prior_usd_m"] = None
+        sec["NOW"]["rpo"]["end_date"] = "2026-06-30"
+        sec["ORCL"]["rpo"] = None
+        inds = ai_trends.build_ai_trends_report(snapshot_override=snap, local_db_override={}, today=dt.date(2027, 1, 2))["indicators"]
+        self.assertEqual(inds["csp_capex_vs_depreciation"]["observation_date"], "2026-09-30")
+        self.assertIsNone(inds["csp_capex_vs_depreciation"]["details"]["total_capex_yoy_pct"])
+        self.assertIsNone(inds["csp_cloud_rpo_total"]["value"])
+        self.assertIn("NOW", inds["enterprise_saas_rpo_vs_rev"]["details"]["missing_codes"])
+        self.assertEqual(inds["pjm_capacity_auction_price"]["value"], 337.83)
+
+    def test_cache_fallback_and_epoch(self):
+        fake = _build_full_fake_fetcher()
+        class Cached:
+            def fetch(self, url, **kwargs):
+                if url == ai_trends.BLS_PUBLIC_API_V1_URL:
+                    return fake("bls_v1", url, None, None), {"from_cache": True, "fetched_at": "2026-12-19"}
+                return b"[]", {"from_cache": False}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "sample.json"
+            snap = ai_trends.sync_ai_trends_snapshot(out_path=path, http=Cached())
+            self.assertEqual(snap["raw_sources"]["bls_v1"]["_status"], "cached")
+            self.assertEqual(snap["source_audit"]["sec_MSFT"]["origin"], "missing")
+            snap = ai_trends.sync_ai_trends_snapshot(out_path=path, fetcher=_build_full_fake_fetcher(fail_names={"bls_v1"}))
+            report = ai_trends.build_ai_trends_report(snapshot_override=snap, local_db_override={})
+            self.assertEqual(report["source_audit"]["bls_v1"]["last_success_at"], "2026-12-19")
+            self.assertIn("snapshot_fallback", ai_trends.format_ai_trends_markdown(report))
+            self.assertTrue(report["sync_errors"])
+        raw = fake("epoch_inference", "", None, None).replace(b"0.08,", b"2.00,").replace(b"0.04,", b"0.50,")
+        result = ai_trends.parse_epoch_inference_csv(raw)
+        self.assertEqual(result["csv_median_annual_drop_x"], 0.75)
+        self.assertNotIn("paper_headline_annual_drop_x", result)
+
+    def test_cumulative_inclusive_settlement_and_supply_month(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "market.db"
+            _seed_temp_market_db(db)
+            store = Store(db)
+            try:
+                store.upsert("revenue", [
+                    {"code": "2330", "date": "2027-06", "revenue": 100, "yoy": -10, "cum_yoy": 20, "src": "mock"},
+                    {"code": "3017", "date": "2026-12", "revenue": 100, "yoy": -10, "cum_yoy": 20, "src": "mock"},
+                ])
+                tpl = ai_trends._build_forecast_templates(dt.date(2027, 1, 2))[1]
+                path = Path(td) / "ledger.json"
+                entry = global_forecast.record_forecast_prediction(path=path, **{
+                    k: v for k, v in tpl.items() if k not in {"status", "resolution_source"}
+                })
+                entry["issued_at"] = "2027-01-02T12:00:00+08:00"
+                global_forecast._save_forecast_ledger([entry], path)
+                result = global_forecast.auto_resolve_forecast_ledger(store, path=path, today=dt.date(2027, 7, 15))
+                self.assertTrue(result["newly_resolved"][0]["outcome_yes"])
+            finally:
+                store.db.close()
+            tw = ai_trends.read_local_market_db(db)["tw_ai_chains"]
+            self.assertEqual((tw["latest_month"], tw["total_samples"]), ("2026-11", 5))
+            self.assertEqual(len(tw["missing_codes"]), tw["expected_samples"] - 5)
+
     def test_full_offline_sync_report_staleness_and_forecast_compatibility(self):
         """完整離線假資料同步 → 16 指標全有效 → 過期判定 → 7 趨勢與 6 大資產 → 預測帳本相容零寫入。"""
         today = dt.date(2027, 1, 2)
@@ -472,8 +569,16 @@ class TestAiTrendsEngineAndHonesty(unittest.TestCase):
                     "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                     "params": {"name": "uanalyze_ai_trends", "arguments": {"sync": False, "trend": "T1", "as_of": "2027-01-02", "format": "json"}},
                 }),
+                json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                            "params": {"name": "uanalyze_get_realtime_quote", "arguments": {"stock_code": "2330"}}}),
             ]) + "\n"
+            # 在子行程啟動時只替換行情提供者，保留 Node、bridge 和 JSON-RPC 序列化。
+            (root / "sitecustomize.py").write_text(
+                "import sys, types\n"
+                "sys.modules['realtime_quote_provider'] = types.SimpleNamespace("
+                "get_realtime_quote=lambda code: dict(mock=True, code=code, price=123.45))\n", encoding="utf-8")
             env = dict(os.environ)
+            env["PYTHONPATH"] = str(root)
             env["UANALYZE_DB_PATH"] = str(root / "isolated_empty.db")
             proc = subprocess.run(
                 ["node", str(HERE / "server.js")],
@@ -489,6 +594,9 @@ class TestAiTrendsEngineAndHonesty(unittest.TestCase):
             tool_names = [t["name"] for t in next(r for r in resps if r.get("id") == 2)["result"]["tools"]]
             self.assertIn("uanalyze_ai_trends", tool_names)
             self.assertLessEqual(len(tool_names), 30)
+            self.assertNotIn("uanalyze_get_realtime_quote", tool_names)
+            quote = next(r for r in resps if r.get("id") == 4)["result"]["content"][0]["text"]
+            self.assertEqual(json.loads(quote), {"mock": True, "code": "2330", "price": 123.45})
 
             call_resp = next(r for r in resps if r.get("id") == 3)
             self.assertNotIn("error", call_resp)

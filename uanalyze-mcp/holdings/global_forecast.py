@@ -726,6 +726,7 @@ def record_forecast_prediction(
     resolve_by: str,
     metric: str = "custom",
     threshold: float | None = None,
+    comparator: str = "gt",
     regime_id: str = "",
     rationale: str = "",
     target_period: str | None = None,
@@ -734,11 +735,16 @@ def record_forecast_prediction(
     """寫入一筆帶時間戳與明確結算條件的二元機率預測（0.01 ~ 0.99）。
 
     target_period 指定要用哪一期結算（季報 YYYYQn、月營收 YYYY-MM）；不指定時由 auto_resolve 依法定公告期限推定。
+    comparator 支援 gt（>）、ge（>=）、lt（<）、le（<=），預設 gt 維持既有行為相容。
     """
     p_val = float(prob_yes)
     if p_val > 1.0:
         p_val = p_val / 100.0
     p_val = round(max(0.01, min(0.99, p_val)), 4)
+
+    cmp_norm = str(comparator or "gt").strip().lower()
+    if cmp_norm not in ("gt", "ge", "lt", "le"):
+        raise ValueError(f"不支援的比較運算子 comparator={comparator!r}（僅接受 gt/ge/lt/le）")
 
     rows = load_forecast_ledger(path, for_write=True)
     entry = {
@@ -749,6 +755,7 @@ def record_forecast_prediction(
         "resolve_by": str(resolve_by).strip()[:10],
         "metric": str(metric).strip(),
         "threshold": threshold,
+        "comparator": cmp_norm,
         "target_period": str(target_period).strip() if target_period else None,
         "regime_id": str(regime_id).strip(),
         "rationale": str(rationale).strip(),
@@ -778,7 +785,7 @@ def resolve_forecast_prediction(
         if r.get("id") == prediction_id:
             if r.get("status") == "resolved":
                 return {"ok": False, "error": f"{prediction_id} 已於 {r.get('resolved_at')} 結算，不重複結算"}
-            if str(r.get("metric")).strip().lower() in ("rev_yoy", "eps_yoy", "op_inc_yoy"):
+            if str(r.get("metric")).strip().lower() in ("rev_yoy", "cum_rev_yoy", "eps_yoy", "op_inc_yoy"):
                 return {"ok": False, "error": "結構化預測請依公告期別自動核對，不能手動計分"}
             y = 1.0 if outcome_yes else 0.0
             p_val = float(r.get("prob_yes", 0.5))
@@ -1771,7 +1778,7 @@ def auto_resolve_forecast_ledger(
     path: Path = FORECAST_LEDGER_FILE,
     today: dt.date | None = None,
 ) -> dict[str, Any]:
-    """對到期（resolve_by <= today）且具結構化 metric（op_inc_yoy / eps_yoy / rev_yoy）之預測自動對照 market.db 結算。"""
+    """對到期（resolve_by <= today）且具結構化 metric（op_inc_yoy / eps_yoy / rev_yoy / cum_rev_yoy）之預測自動對照 market.db 結算。"""
     ref_day = today or dt.datetime.now(TAIPEI).date()
     rows = load_forecast_ledger(path, for_write=True)
     resolved_now: list[dict[str, Any]] = []
@@ -1834,14 +1841,37 @@ def auto_resolve_forecast_ledger(
                 reason = "發出日到到期日之間沒有新公告的月營收可供結算"
             else:
                 outcome_val = round(ymap[tgt], 2)
-                note = f"自動結算（推定可得日 {_month_available_on(tgt)}）{tgt} 月營收 YoY={outcome_val:+.2f}%（門檻 {thr:+.2f}%）"
+                note = f"自動結算（推定可得日 {_month_available_on(tgt)}）{tgt} 單月營收 YoY={outcome_val:+.2f}%（門檻 {thr:+.2f}%）"
+        elif metric == "cum_rev_yoy":
+            ymap = {
+                str(d): float(v)
+                for d, v in store.db.execute(
+                    "SELECT date, cum_yoy FROM revenue WHERE code=? AND cum_yoy IS NOT NULL", (code,)
+                ).fetchall()
+            }
+            tgt = _pick_settlement_period(sorted(ymap), _month_available_on, issued, due, explicit)
+            if tgt is None:
+                reason = "發出日到到期日之間沒有新公告的累計月營收可供結算"
+            else:
+                outcome_val = ymap[tgt]
+                note = f"自動結算（推定可得日 {_month_available_on(tgt)}）{tgt} 累計月營收 YoY={outcome_val:+.2f}%（門檻 {thr:+.2f}%）"
 
         if outcome_val is None:
             skipped += 1
             skipped_reasons[str(r.get("id") or "")] = reason
             continue
 
-        outcome_yes = bool(outcome_val > thr)
+        cmp_op = str(r.get("comparator") or "gt").strip().lower()
+        cmp_sym = {"gt": ">", "ge": ">=", "lt": "<", "le": "<="}.get(cmp_op, ">")
+        if cmp_op == "ge":
+            outcome_yes = bool(outcome_val >= thr)
+        elif cmp_op == "lt":
+            outcome_yes = bool(outcome_val < thr)
+        elif cmp_op == "le":
+            outcome_yes = bool(outcome_val <= thr)
+        else:
+            outcome_yes = bool(outcome_val > thr)
+        note = f"{note}［條件 {outcome_val:+.2f}% {cmp_sym} {thr:+.2f}%］"
         y = 1.0 if outcome_yes else 0.0
         p_val = float(r.get("prob_yes", 0.5))
         r["status"] = "resolved"
