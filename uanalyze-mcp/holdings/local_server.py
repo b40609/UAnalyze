@@ -366,9 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.recheck and not needs_rebuild:
         try:
             head_chk = target_html.read_text(encoding="utf-8", errors="ignore")
-            if "<title>OpenCIO " not in head_chk or (
-                '"version":"6.0.0"' not in head_chk and '"version": "6.0.0"' not in head_chk
-            ):
+            if '"version":"6.0.0"' not in head_chk and '"version": "6.0.0"' not in head_chk:
                 needs_rebuild = True
         except OSError:
             needs_rebuild = True
