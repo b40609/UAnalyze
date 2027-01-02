@@ -1,4 +1,4 @@
-"""UAnalyze 5.7 離線回歸測試（100% 離線、:memory:、零外網、不動 private/）：
+"""OpenCIO 5.7 離線回歸測試（100% 離線、:memory:、零外網、不動 private/）：
 覆蓋四大推薦升級＋FinLab 風格資料健康監控卡：
 1. 候選 1：美股 10 檔供應鏈契約（含 VRT/ANET/MU）＋ edgartools Presentation Linkbase 部門級營收解析
 2. 候選 2：Ledoit-Wolf 協方差收縮 × 階層風險平價 HRP-CVaR95 數學與共振壓制不變量
@@ -485,4 +485,4 @@ if __name__ == "__main__":
     test_4_data_health_card_and_share_isolation()
     test_5_filing_dates_and_revenue_chunked_sync()
     test_6_review_p1_p2_regressions()
-    print("\nALL 6/6 UANALYZE 5.7 UPGRADE & REVIEW REGRESSION TESTS PASSED!")
+    print("\nALL 6/6 OpenCIO 5.7 UPGRADE & REVIEW REGRESSION TESTS PASSED!")

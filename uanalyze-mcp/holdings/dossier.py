@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 單一確定性複合檔案編譯器（Coarse-Grained Dossier Megatool）。
+"""OpenCIO 6.0 單一確定性複合檔案編譯器（Coarse-Grained Dossier Megatool）。
 
 核心定位（對應 Anthropic Coarse-Grained Workflow Tools 與 Amplitude Outcome-Based Tool Consolidation）：
 - 終結 Agent 在面對「單股深度研報」或「外部持股截圖／客製組合診斷」時，繞過深層引擎跑去 `scratch/` 臨場手寫淺層腳本、
@@ -447,7 +447,7 @@ def _event_study_summary(d: dict[str, Any]) -> dict[str, Any]:
 def render_dossier_print_html(
     md_text: str,
     *,
-    title: str = "UAnalyze 6.0 投委會深度報告",
+    title: str = "OpenCIO 6.0 投委會深度報告",
     subtitle: str = "",
     compact: bool = False,
 ) -> str:
@@ -458,7 +458,7 @@ def render_dossier_print_html(
         subtitle=subtitle,
         compact=compact,
         mode="dossier_landscape",
-        kicker="UANALYZE 6.0 INSTITUTIONAL RESEARCH DOSSIER",
+        kicker="OpenCIO 6.0 INSTITUTIONAL RESEARCH DOSSIER",
     )
 
 
@@ -466,7 +466,7 @@ def render_dossier_pdf(
     md_text: str,
     pdf_path: Path,
     *,
-    title: str = "UAnalyze 6.0 投委會深度報告",
+    title: str = "OpenCIO 6.0 投委會深度報告",
     subtitle: str = "",
     compact: bool = False,
 ) -> dict[str, Any]:
@@ -478,8 +478,8 @@ def render_dossier_pdf(
         subtitle=subtitle,
         mode="dossier_landscape",
         compact=compact,
-        kicker="UANALYZE 6.0 INSTITUTIONAL RESEARCH DOSSIER",
-        footer_text="UAnalyze 6.0 確定性複合編譯器自動產出 · 僅供客觀研究參考，非投資推介",
+        kicker="OpenCIO 6.0 INSTITUTIONAL RESEARCH DOSSIER",
+        footer_text="OpenCIO 6.0 確定性複合編譯器自動產出 · 僅供客觀研究參考，非投資推介",
     )
 
 
@@ -563,7 +563,7 @@ def render_stock_dossier_markdown(d: dict[str, Any], *, chart_path: Path | None 
     pl = gov.get("pledge") or {}
 
     L = [
-        f"# {c} {d['name']}｜UAnalyze 6.0 單股全模組投委會深度檔案",
+        f"# {c} {d['name']}｜OpenCIO 6.0 單股全模組投委會深度檔案",
         "",
         f"- **商業模式本體論**：`{d.get('bm_label') or '—'}`｜**林區分類**：`{d.get('lynch_class') or '—'}`｜**最新收盤**：`{fmt_num(d.get('close'), 2)}` 元",
         f"- **定價結構客觀判讀**：{_pricing_verdict(d)}",
@@ -783,7 +783,7 @@ def compile_stock_dossier(
             pdf_meta = render_dossier_pdf(
                 md_text,
                 staged_pdf_path,
-                title=f"{code} {dossier['name']}｜UAnalyze 6.0 {'一頁核心結論' if style == 'brief' else '單股投委會深度檔案'}",
+                title=f"{code} {dossier['name']}｜OpenCIO 6.0 {'一頁核心結論' if style == 'brief' else '單股投委會深度檔案'}",
                 subtitle=f"商業模式：{dossier.get('bm_label') or '—'} ｜ 最新收盤：{fmt_num(dossier.get('close'), 2)} 元",
                 compact=(style == "brief"),
             )
@@ -1153,7 +1153,7 @@ def render_portfolio_hub_html(dash_data: dict[str, Any], top_dossiers: list[dict
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{html_lib.escape(str(dash_data.get('title') or '投資組合'))}｜UAnalyze 6.0 戰情總控台</title>
+<title>{html_lib.escape(str(dash_data.get('title') or '投資組合'))}｜OpenCIO 6.0 戰情總控台</title>
 <style>
   *, *::before, *::after {{ box-sizing: border-box; }}
   html, body {{ margin: 0; padding: 0; max-width: 100%; overflow-x: clip; overscroll-behavior: contain; touch-action: pan-y; -webkit-overflow-scrolling: touch; font-family: system-ui, -apple-system, "Microsoft JhengHei", sans-serif; background: var(--ua-bg, #0b0f17); color: var(--ua-fg, #e5e7eb); line-height: 1.5; }}
@@ -1194,7 +1194,7 @@ def render_portfolio_hub_html(dash_data: dict[str, Any], top_dossiers: list[dict
   <div class="hero">
     <div>
       <span class="badge">{html_lib.escape(mode_badge)}</span>
-      <h1>{html_lib.escape(str(dash_data.get('title') or '投資組合'))}｜UAnalyze 6.0 戰情總控台</h1>
+      <h1>{html_lib.escape(str(dash_data.get('title') or '投資組合'))}｜OpenCIO 6.0 戰情總控台</h1>
     </div>
     <div class="hero-right">
       <span>基準日：{html_lib.escape(str(dash_data.get('last_trading_day') or '—'))}</span>
@@ -1266,7 +1266,7 @@ def render_portfolio_brief_markdown(
     cash_target_pct: float = 20.0,
     include_ua: bool = True,
 ) -> str:
-    """1 頁 A4 橫式高信噪比精簡重點報告：後端跑滿全 8 大 UAnalyze 引擎，前端只印決策核心結論。"""
+    """1 頁 A4 橫式高信噪比精簡重點報告：後端跑滿全 8 大 OpenCIO 引擎，前端只印決策核心結論。"""
     reg = dash_data.get("regime") or {}
     assert_regime_schema(reg)
     syn = reg.get("synthesis") or {}
@@ -1402,7 +1402,7 @@ def render_portfolio_brief_markdown(
 
     L += [
         "",
-        f"※ 客觀免責聲明：本 1 頁簡報由 UAnalyze 6.0 確定性引擎彙整官方公開財報{'與本機訂閱預估層（僅供自用）' if include_ua else '（純公開版）'}自動產出，不構成任何個別證券之買賣推介或操作指示；完整 8 頁明細可由 `--style full` 產出。",
+        f"※ 客觀免責聲明：本 1 頁簡報由 OpenCIO 6.0 確定性引擎彙整官方公開財報{'與本機訂閱預估層（僅供自用）' if include_ua else '（純公開版）'}自動產出，不構成任何個別證券之買賣推介或操作指示；完整 8 頁明細可由 `--style full` 產出。",
     ]
     return "\n".join(L)
 
@@ -1429,7 +1429,7 @@ def render_portfolio_dossier_markdown(
     tier_note = "本機自用滿血版（含優分析預估層，請勿直接對外散布）" if include_ua else "100% 官方公開資料純淨版"
 
     L = [
-        f"# {dash_data.get('title') or '投資組合'}｜UAnalyze 6.0 滿血機構級投委會深度報告",
+        f"# {dash_data.get('title') or '投資組合'}｜OpenCIO 6.0 滿血機構級投委會深度報告",
         "",
         "> **資料分級與全模組確定性覆蓋聲明**",
         f"> - **基準交易日**：`{dash_data.get('last_trading_day') or '—'}`｜**總市值**：`{port.get('total_mv', 0):,} 元`（共 `{len(dash_data.get('rows') or [])}` 檔）｜**帳面未實現淨損益**：`{port.get('total_pnl', 0):+,} 元`",
@@ -1829,7 +1829,7 @@ def compile_portfolio_dossier(
                 pdf_meta = render_dossier_pdf(
                     md_text,
                     staged_pdf_path,
-                    title=f"{dash_raw.get('title') or slug}｜UAnalyze 6.0 {'一頁核心結論簡報' if style == 'brief' else '投委會深度報告'}",
+                    title=f"{dash_raw.get('title') or slug}｜OpenCIO 6.0 {'一頁核心結論簡報' if style == 'brief' else '投委會深度報告'}",
                     subtitle=(
                         f"基準日 {dash_raw.get('last_trading_day') or '—'} ｜ 總市值 {port_meta.get('total_mv', 0):,} 元 ｜ "
                         f"未實現 {port_meta.get('total_pnl', 0):+,} 元 ｜ ENB {fmt_num(an_meta.get('effective_bets'), 2)} 檔"
@@ -1903,7 +1903,7 @@ def compile_portfolio_dossier(
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 6.0 單一確定性複合檔案編譯器（單股與投資組合滿血研報＋互動網頁）")
+    ap = argparse.ArgumentParser(description="OpenCIO 6.0 單一確定性複合檔案編譯器（單股與投資組合滿血研報＋互動網頁）")
     sub = ap.add_subparsers(dest="subcmd")
 
     sp_stock = sub.add_parser("stock", help="編譯單一個股全模組投委會檔案與 7 圖 Studio")

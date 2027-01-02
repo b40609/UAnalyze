@@ -417,7 +417,7 @@ def format_message(
         or str((sync_state or {}).get("date") or "")
         or str((freshness_state or {}).get("ref_date") or "")
     )
-    lines = [f"【UAnalyze 盤後異常追蹤】{day}"]
+    lines = [f"【OpenCIO 盤後異常追蹤】{day}"]
     if notice:
         lines.append(f"⚠️ 同步提示：{notice}")
 
@@ -582,7 +582,7 @@ def main(argv=None) -> int:
 
     if ops_alerts:
         ops_block = "\n".join(
-            [f"【UAnalyze 排程異常】{_dt.date.today().isoformat()}"] + [f"🚨 {x}" for x in ops_alerts]
+            [f"【OpenCIO 排程異常】{_dt.date.today().isoformat()}"] + [f"🚨 {x}" for x in ops_alerts]
         )
         msg = f"{ops_block}\n\n{msg}" if msg else f"{ops_block}\n\n※ 純屬系統運作狀態通知，非投資推介。"
     if not msg:

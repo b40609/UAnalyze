@@ -1,10 +1,14 @@
-# UAnalyze 5.5 台股全市場基本面選股、美股供應鏈連動與深度思辨工作檯
+# OpenCIO
+
+OpenCIO 是幫你在投資裡更容易找出方向的投資研究工具。CIO 指投資長，非資訊長。從你的世界觀出發，推演情境、提出預測、驗證假設、追蹤結果。它不是選股器，也不提供交易訊號或承諾獲利。
 
 一套本機優先（Local-First）、免持股 CSV 開箱即用的台股買方級研究系統：整合 **TWSE／TPEx／MOPS／集保／公開券商分點／美國 SEC EDGAR XBRL** 與選用之個人優分析共識，提供全市場 1,940+ 檔基本面多策略選股、16 條細分供應鏈同業 PK、美股四大 CSP CAPEX 與晶片龍頭存銷比校準、反討好紅藍軍思辨室、Point-in-Time 因子勝率實驗室、開獎夜去季節性轉折榜、董監質押／法說行事曆，以及支援 Claude／Cursor 的 **MCP 6.0（30 工具，含單一呼叫複合編譯器 `uanalyze_full_dossier`）** 伺服器。
 
 > **隱私設計**：所有個人持股明細、SQLite 資料庫（`market.db`）、優分析瀏覽器登入設定檔與分享金鑰，一律只存在你電腦本機的 `private/` 資料夾（已列入 `.gitignore`），**不會上傳到 GitHub，協作者之間也彼此看不到對方的持股或帳號**。
 
 ---
+
+**更名相容性**　Python 專案名稱改為 `opencio-workbench`。原有安裝無需重裝。沿用 GitHub 倉庫、`uanalyze-mcp/` 目錄、`python -m holdings.*` 指令與 MCP 工具 ID。新設定使用 `OPENCIO_DB_PATH`、`OPENCIO_US_DB_PATH`、`OPENCIO_TAIFEX_DB_PATH`、`OPENCIO_TRIAL_LEDGER`、`OPENCIO_SEC_CONTACT`、`OPENCIO_PUBLIC_MIN_INTERVAL`。同一來源中新鍵優先，舊的 `UANALYZE_` 前綴仍可用。保留原有 `.env`、`private/data/`、優分析連線設定與憑證，不需搬移資料。
 
 ## 一、這套系統能做什麼？（對照優分析常見需求）
 
@@ -140,7 +144,7 @@ python -X utf8 -m holdings.build
 ```
 
 接上後可直接對 AI 提問：
-- 「用 `uanalyze_factor_lab` 檢視 UAnalyze 5.0 嚴格 Point-in-Time 歷史實證：比較未排雷高 ROE vs 排雷 ROIC 護城河 vs 業外／循環低 PE 警戒池的勝率、超額 Alpha 與踩雷率」
+- 「用 `uanalyze_factor_lab` 檢視 OpenCIO 5.0 嚴格 Point-in-Time 歷史實證：比較未排雷高 ROE vs 排雷 ROIC 護城河 vs 業外／循環低 PE 警戒池的勝率、超額 Alpha 與踩雷率」
 - 「用 `uanalyze_devils_advocate` 針對 `3324` 雙鴻挑我的刺：我偏多，覺得水冷滲透率翻倍且 PE 17 倍很便宜，請先用硬數據反駁我」
 - 「用 `uanalyze_head_to_head` 把 `3017` 奇鋐跟 `3324` 雙鴻做 8 維二選一 PK 辯論」
 - 「用 `uanalyze_thesis_ledger` 幫我記錄 `2467` 志聖的研究論點與 3 條證偽線，之後隨時自動對答案」

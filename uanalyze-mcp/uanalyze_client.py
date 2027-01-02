@@ -49,7 +49,7 @@ class UAnalyzeClient:
         self.base_headers = {
             "Accept": "application/json",
             "Authorization": f"Bearer {self.token}",
-            "User-Agent": "UAnalyze-personal-client/0.2 (python-urllib)",
+            "User-Agent": "OpenCIO-personal-client/0.2 (python-urllib)",
         }
 
     # ── 對優分析主機的節流與冷卻（避免被伺服器封鎖 IP）──

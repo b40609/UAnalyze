@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 離線單元與整合回歸測試（`test_u6_sim_review_server.py`）。
+"""OpenCIO 6.0 離線單元與整合回歸測試（`test_u6_sim_review_server.py`）。
 
 100% 離線執行（`:memory:` 與暫存目錄，零網路請求、零觸碰 `private/` 正式資料），驗證：
 1. `store.py` + `history_backfill.py`：`market_quotes` 真實 OHLC 向後相容遷移、`ua_consensus_history` 時序快照與上修雷達、公開分享 `TIER_UA_DATA` 剝除。
@@ -795,4 +795,4 @@ if __name__ == "__main__":
     test_7_filing_backfill_throttle_and_budget()
     test_8_store_busy_timeout()
     test_9_trading_calendar_saturday_sessions()
-    print("\nALL 9/9 UANALYZE 6.0 FULL SUITE TESTS PASSED!")
+    print("\nALL 9/9 OpenCIO 6.0 FULL SUITE TESTS PASSED!")

@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 複合編譯器（dossier.py）、正面專業度閘門（quality_gate.py）與資料平面修復離線單元測試。"""
+"""OpenCIO 6.0 複合編譯器（dossier.py）、正面專業度閘門（quality_gate.py）與資料平面修復離線單元測試。"""
 from __future__ import annotations
 
 import datetime as dt

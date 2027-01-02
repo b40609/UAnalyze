@@ -1,4 +1,4 @@
-"""UAnalyze 5.0 Stage 2：台股細分供應鏈圖譜 × 同業並排 PK 擂台引擎（免持股 CSV、零外網毫秒級）。
+"""OpenCIO 5.0 Stage 2：台股細分供應鏈圖譜 × 同業並排 PK 擂台引擎（免持股 CSV、零外網毫秒級）。
 
 核心能力：
 1. 16 條台股實戰細分產業鏈圖譜（彌補證交所 34 類粗分類混雜滑鼠廠與 AI 水冷散熱廠之痛點），
@@ -809,7 +809,7 @@ def format_peer_pk_markdown(res: dict[str, Any]) -> str:
     ch = res.get("chain")
     med = res["medians"]
 
-    L = [f"# UAnalyze 5.0 供應鏈同業並排 PK 擂台｜{res['title']}", ""]
+    L = [f"# OpenCIO 5.0 供應鏈同業並排 PK 擂台｜{res['title']}", ""]
     if ch:
         L += [
             f"> **產業鏈脈絡**：{ch['summary']}",
@@ -901,7 +901,7 @@ def format_peer_pk_markdown(res: dict[str, Any]) -> str:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="UAnalyze 5.0 台股細分供應鏈與同業並排 PK 擂台")
+    ap = argparse.ArgumentParser(description="OpenCIO 5.0 台股細分供應鏈與同業並排 PK 擂台")
     ap.add_argument("--query", type=str, default=None, help="題材關鍵字（如 水冷、CoWoS、重電）或單一代號")
     ap.add_argument("--codes", type=str, default=None, help="自訂 2～8 檔代號並排 PK（逗號分隔）")
     ap.add_argument("--max-peers", type=int, default=8)

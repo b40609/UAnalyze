@@ -1,4 +1,4 @@
-/* UAnalyze OS 個人化層：head 內同步執行，先套好 data-* 屬性再畫頁面（避免閃色）。 */
+/* OpenCIO OS 個人化層：head 內同步執行，先套好 data-* 屬性再畫頁面（避免閃色）。 */
 (function () {
   'use strict';
   var META = /*__UA_OS_META__*/null;

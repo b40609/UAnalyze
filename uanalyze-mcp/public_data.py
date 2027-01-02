@@ -3,7 +3,7 @@
 原則
 - 只連白名單主機；任何 *.uanalyze.com.tw 一律拒絕。
 - 照實標示 User-Agent，不冒充瀏覽器；SSL 驗證開啟；不走 proxy。
-- 同一主機請求間隔：MOPS 6 秒、其他 2 秒（可用 UANALYZE_PUBLIC_MIN_INTERVAL 覆蓋為更長）。
+- 同一主機請求間隔：MOPS 6 秒、其他 2 秒（可用 OPENCIO_PUBLIC_MIN_INTERVAL 覆蓋為更長）。
 - 回應快取在 cache/public：已結束的月份與季度永久保存，最新快照 12 小時。
 - 每個數字都附來源網址、資料期別與取得時間；拿不到就回 None 並寫原因，不補數字。
 
@@ -34,11 +34,11 @@ from pathlib import Path
 import app_config  # noqa: E402  單一設定載入點（讀 repo 根目錄 .env，不覆寫既有環境變數）
 
 app_config.load_env()
-_SEC_CONTACT = os.getenv("UANALYZE_SEC_CONTACT", "").strip()
+_SEC_CONTACT = app_config.public_setting("SEC_CONTACT").strip()
 USER_AGENT = (
-    f"UAnalyze-Research/5.5 ({_SEC_CONTACT})"
+    f"OpenCIO-Research/5.5 ({_SEC_CONTACT})"
     if _SEC_CONTACT
-    else "UAnalyze-Research/5.5 (personal open-source research; github.com/b40609/UAnalyze)"
+    else "OpenCIO-Research/5.5 (personal open-source research; github.com/b40609/UAnalyze)"
 )
 ALLOWED_HOSTS = {"openapi.twse.com.tw", "www.tpex.org.tw", "mopsov.twse.com.tw",
                  "www.twse.com.tw", "doc.twse.com.tw", "opendata.tdcc.com.tw", "fubon-ebrokerdj.fbs.com.tw",
@@ -142,7 +142,7 @@ class PublicHttp:
 
     def _throttle(self, host: str):
         interval = max(HOST_MIN_INTERVAL.get(host, DEFAULT_MIN_INTERVAL),
-                       float(os.getenv("UANALYZE_PUBLIC_MIN_INTERVAL", "0") or 0))
+                       float(app_config.public_setting("PUBLIC_MIN_INTERVAL", "0") or 0))
         with self._lock:
             now = time.time()
             ready = self._last_request.get(host, 0) + interval

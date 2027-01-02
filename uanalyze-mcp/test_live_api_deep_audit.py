@@ -37,7 +37,7 @@ def audit_live_apis():
     }
     
     print("=" * 80)
-    print("【UAnalyze 實盤 API 深度連線與風控排查】")
+    print("【OpenCIO 實盤 API 深度連線與風控排查】")
     print(f"測試時間: {time.strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"測試標的: {test_stocks}")
     print("=" * 80)

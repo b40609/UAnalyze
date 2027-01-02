@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 v15 鏈上美元穩定幣與雙重 Beta 流動性追蹤器（`holdings/onchain_stablecoin_liquidity.py`）。
+"""OpenCIO 6.0 v15 鏈上美元穩定幣與雙重 Beta 流動性追蹤器（`holdings/onchain_stablecoin_liquidity.py`）。
 
 100% 免費免金鑰官方端點（DefiLlama `stablecoins.llama.fi`），純 Python 標準庫實作：
 - 追蹤全網美元錨定穩定幣（USDT / USDC / USDe / USDS / PYUSD / RLUSD 等）總市值、7日/30日淨鑄造與銷毀速度（Mint/Burn Velocity）
@@ -19,7 +19,7 @@ from . import snapshot_provenance as prov
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 ONCHAIN_STABLECOIN_FILE = PRIVATE_DATA_DIR / "onchain_stablecoin_v15_snapshot.json"
 
-USER_AGENT = "UAnalyze/6.0 (+local-research)"
+USER_AGENT = "OpenCIO/6.0 (+local-research)"
 DEFILLAMA_STABLECOINS_URL = "https://stablecoins.llama.fi/stablecoins?includePrices=true"
 
 MAX_AGE_DAYS = 5

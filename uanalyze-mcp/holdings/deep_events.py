@@ -1,4 +1,4 @@
-"""UAnalyze 5.5 B2：財報結構深剖（存貨×折舊時滯）× S3 開獎夜事件轉折榜 × 董監質押與公司行事曆引擎。
+"""OpenCIO 5.5 B2：財報結構深剖（存貨×折舊時滯）× S3 開獎夜事件轉折榜 × 董監質押與公司行事曆引擎。
 
 三大核心模組（100% 免費官方公開源、純確定性計算、零買賣禁語、零 LaTeX）：
 1. Stage B 財報結構深剖（`sync_stock_deep_fin` / `analyze_stock_deep_structure`）：
@@ -1349,7 +1349,7 @@ def format_deep_structure_markdown(res: dict[str, Any]) -> str:
     inv = res["inventory_section"]
     cap = res["capex_depreciation_section"]
     L = [
-        f"# UAnalyze 5.5 Stage B 財報結構深剖｜{res['code']} {res['name']}（{res.get('latest_quarter') or '—'}）",
+        f"# OpenCIO 5.5 Stage B 財報結構深剖｜{res['code']} {res['name']}（{res.get('latest_quarter') or '—'}）",
         "",
         "## 一、存貨結構 × 合約負債 × 應收帳款（備料接單 vs 滯銷塞貨）",
         f"- **判讀**：**{inv['verdict']}**",
@@ -1379,7 +1379,7 @@ def format_deep_structure_markdown(res: dict[str, Any]) -> str:
 def format_radar_markdown(res: dict[str, Any]) -> str:
     na = lambda v, suf="": "—" if v is None else f"{v}{suf}"
     L = [
-        f"# UAnalyze 5.5 開獎夜事件轉折與族群共振榜（月營收 {res.get('rev_month') or '—'} ｜ 季報 {res.get('fin_quarter') or '—'}）",
+        f"# OpenCIO 5.5 開獎夜事件轉折與族群共振榜（月營收 {res.get('rev_month') or '—'} ｜ 季報 {res.get('fin_quarter') or '—'}）",
         "",
         f"## 一、近 12 月常模 Z-Score × 歷年同月濾網月營收轉強榜（共 {res['rev_zscore_total']} 檔，已濾除營建單次交屋與業外陷阱）",
         "| 代號 | 名稱 | 產業 | Z-Score | 歷年同月比 | 單月 YoY | 累計 YoY | 加速差 | 新高 | PE |",
@@ -1425,7 +1425,7 @@ def format_governance_markdown(res: dict[str, Any]) -> str:
     if res.get("mode") == "stock":
         pl = res.get("pledge")
         L = [
-            f"# UAnalyze 5.5 治理質押與事件行事曆｜{res['code']} {res['name']}",
+            f"# OpenCIO 5.5 治理質押與事件行事曆｜{res['code']} {res['name']}",
             f"- **董監質押狀態**：**{res['pledge_flag']}**",
             f"- **處置／注意狀態**：**{res.get('disposition_status') or '正常'}**",
         ]
@@ -1448,7 +1448,7 @@ def format_governance_markdown(res: dict[str, Any]) -> str:
         return "\n".join(L)
 
     L = [
-        f"# UAnalyze 5.5 全市場董監高質押警戒 × 近期法說與轉讓行事曆（{res['asof']}）",
+        f"# OpenCIO 5.5 全市場董監高質押警戒 × 近期法說與轉讓行事曆（{res['asof']}）",
         "",
         f"## 一、董監高質押警戒榜（資料年月 {res.get('pledge_ym') or '尚未同步'}）",
         "| 代號 | 名稱 | 平均設質% | 最高設質% | 最高設質職稱 | 高設質人數(>=50%) |",
@@ -1491,7 +1491,7 @@ def format_governance_markdown(res: dict[str, Any]) -> str:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 5.5 B2：財報深剖 × 開獎夜轉折 × 董監質押與法說行事曆")
+    ap = argparse.ArgumentParser(description="OpenCIO 5.5 B2：財報深剖 × 開獎夜轉折 × 董監質押與法說行事曆")
     ap.add_argument("--sync-gov", action="store_true", help="同步全市場董監質押、內部人轉讓、法說會與除權息預告")
     ap.add_argument("--radar", action="store_true", help="輸出開獎夜去季節性 Z-Score 與族群共振轉折榜")
     ap.add_argument("--deep", help="查詢指定股票 Stage B 財報結構深剖（存貨×折舊時滯），如 2330")

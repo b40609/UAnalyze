@@ -1,4 +1,4 @@
-"""UAnalyze 5.0 Stage 1：全市場基本面資料湖 × 兩段式選股與會計品質排雷引擎（免持股 CSV）。
+"""OpenCIO 5.0 Stage 1：全市場基本面資料湖 × 兩段式選股與會計品質排雷引擎（免持股 CSV）。
 
 核心設計（依 2026-11-24 一手實測 MOPS 公開端點）：
 1. Stage A（全市場毫秒底座）：
@@ -1694,7 +1694,7 @@ def format_fundamental_screen_markdown(res: dict[str, Any]) -> str:
     lad = res["ladder"]
 
     L = [
-        f"# UAnalyze 5.0 全市場基本面選股報告｜{res['title']}",
+        f"# OpenCIO 5.0 全市場基本面選股報告｜{res['title']}",
         "",
         f"> **策略說明**：{res['description']}",
         f"> **選股漏斗透明帳本**：{res.get('funnel_summary', '—')}",
@@ -1862,7 +1862,7 @@ def format_stock_profile_markdown(prof: dict[str, Any]) -> str:
 # ── 七、CLI 入口 ─────────────────────────────────────────────────────────────
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="UAnalyze 5.0 全市場基本面資料湖與策略選股引擎")
+    ap = argparse.ArgumentParser(description="OpenCIO 5.0 全市場基本面資料湖與策略選股引擎")
     ap.add_argument("--sync", action="store_true", help="同步全市場季報彙總表（fin_market）與多月月營收（revenue）")
     ap.add_argument("--quarters", type=int, default=6, help="同步最近幾季全市場季報（預設 6，最大建議 12；設 0 跳過）")
     ap.add_argument("--months", type=int, default=13, help="同步最近幾個月全市場月營收（預設 13，支援 120 個月／10 年分段回補；設 0 跳過）")

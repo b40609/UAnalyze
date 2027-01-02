@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+import app_config
+
 # crash_adj 還原係數的合理範圍（讀取端共用）：除權息、減資約 0.05～20；官方分割表到 50（00631L 22 拆 1、00685L 24 拆 1）。
 ADJ_FACTOR_MIN = 0.02
 ADJ_FACTOR_MAX = 50.0
@@ -15,7 +17,7 @@ ADJ_FACTOR_MAX = 50.0
 def plausible_adj_factor(f) -> bool:
     return f is not None and ADJ_FACTOR_MIN <= float(f) <= ADJ_FACTOR_MAX
 
-DEFAULT_DB = Path(os.environ["UANALYZE_DB_PATH"]) if os.environ.get("UANALYZE_DB_PATH") else (Path(__file__).resolve().parents[2] / "private" / "data" / "market.db")
+DEFAULT_DB = Path(app_config.public_setting("DB_PATH") or (Path(__file__).resolve().parents[2] / "private" / "data" / "market.db"))
 
 SCHEMA = {
     "prices": "code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL, src TEXT",

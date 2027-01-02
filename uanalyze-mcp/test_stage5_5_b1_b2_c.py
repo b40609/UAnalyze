@@ -1,4 +1,4 @@
-"""UAnalyze 5.5 離線單元測試（B1 美股 SEC 連動×法說言行兌現 ＋ B2 財報深剖×開獎轉折×董監法說 ＋ C 工程清債）。
+"""OpenCIO 5.5 離線單元測試（B1 美股 SEC 連動×法說言行兌現 ＋ B2 財報深剖×開獎轉折×董監法說 ＋ C 工程清債）。
 
 100% 離線（零外網請求、零修改本機 private/）。
 執行：python -X utf8 uanalyze-mcp/test_stage5_5_b1_b2_c.py

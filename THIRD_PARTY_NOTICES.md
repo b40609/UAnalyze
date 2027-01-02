@@ -1,6 +1,6 @@
 # Third-Party Notices and Licenses
 
-UAnalyze includes or adapts components from the following open-source projects.
+OpenCIO includes or adapts components from the following open-source projects.
 All original copyright notices and license texts are preserved below in accordance with their respective licenses.
 
 ---
@@ -116,7 +116,7 @@ SOFTWARE.
 
 ## 5. Clean-Room Methodology References (No Code Copied)
 
-The following open-source projects served strictly as architectural and mathematical references for clean-room implementations in UAnalyze:
+The following open-source projects served strictly as architectural and mathematical references for clean-room implementations in OpenCIO:
 - **skfolio/skfolio** (BSD-3-Clause): Hierarchical Risk Parity (HRP) with CVaR tail-risk allocation and Ledoit-Wolf covariance shrinkage concepts, re-implemented from scratch in `uanalyze-mcp/holdings/portfolio_hrp.py`.
 - **Blave-TW/blave-agent** (Apache-2.0): Fixed-position forward-return Monte Carlo Permutation Test (preserving exact turnover fee drag across permutations with mandatory fee parameter) 2D 3x3 neighborhood-mean parameter plateau boundary inspection, and walk-forward efficiency (neighborhood-mean parameter selection with the chosen cell's own in-sample score as the denominator, non-zeroed parameter-switch seams, and weak in-sample denominator skipping) concepts, re-implemented from scratch using only the Python standard library in `uanalyze-mcp/holdings/stat_guard.py`; execution-delay robustness re-runs (`lib/runner.py`), trial iteration counting (`lib/iterate.py`, re-implemented as a hash-chained append-only ledger in `uanalyze-mcp/holdings/trial_ledger.py`), and three-light report-card gate checks (re-implemented in `uanalyze-mcp/holdings/sim_engine.py`).
 - **TauricResearch/TradingAgents** (Apache-2.0): EvidenceStore `[e#]` citation ID binding design, re-implemented in `uanalyze-mcp/holdings/debate.py` and `uanalyze-mcp/holdings/research_lab.py`.

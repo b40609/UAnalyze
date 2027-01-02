@@ -741,7 +741,7 @@ class UAnalyzeScreener:
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="UAnalyze Screener Engine")
+    parser = argparse.ArgumentParser(description="OpenCIO Screener Engine")
     parser.add_argument("--strategy", type=str, default="cheat_tool", 
                         choices=["auto_regime", "three_margins_up", "opex_flywheel", "roic_moat", "revenue_breakout", "forensic_turnaround",
                                  "cheat_tool", "order_visibility", "roic_growth", "revenue_flash", "quick_screener", "crash_rebound", "custom"],

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""UAnalyze MOPS 官方公開財報動態對帳服務（5.5 重構版：零手填寫死數字）。
+"""OpenCIO MOPS 官方公開財報動態對帳服務（5.5 重構版：零手填寫死數字）。
 
 所有數值一律直接由本機 SQLite（`fin_market` 來自 MOPS `ajax_t163sb04/05`；
 `fin` 來自個股 `ajax_t164sb03/05`）確定性讀取，並附實際期別與來源端點；

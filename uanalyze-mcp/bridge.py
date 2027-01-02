@@ -403,7 +403,7 @@ def handle_request():
                 if fmt == "json":
                     print(_safe_json_dumps(chains, ensure_ascii=False))
                 else:
-                    lines = ["# UAnalyze 5.0 內建台股 16 條細分產業鏈圖譜", ""]
+                    lines = ["# OpenCIO 5.0 內建台股 16 條細分產業鏈圖譜", ""]
                     for ch in chains:
                         lines.append(f"- **{ch['name']}** (`{ch['id']}`，{ch['member_count']} 檔)：{', '.join(ch['codes'])} ｜ 週期風險：{ch['cyclical_risk']}")
                     print("\n".join(lines))
@@ -761,7 +761,8 @@ def handle_request():
             if fmt == "json":
                 print(_safe_json_dumps(rep, ensure_ascii=False))
             else:
-                print(format_factor_lab_markdown(rep, horizon=horizon if horizon == "all" else horizon.upper()))
+                report = format_factor_lab_markdown(rep, horizon=horizon if horizon == "all" else horizon.upper())
+                print(report.replace("# UAnalyze 5.0 ", "# OpenCIO 5.0 ", 1))
 
         elif tool_name == "uanalyze_us_customers":
             from holdings.store import Store

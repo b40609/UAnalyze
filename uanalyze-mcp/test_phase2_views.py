@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 Phase 2 差異化進階分析視圖離線測試套件。
+"""OpenCIO 6.0 Phase 2 差異化進階分析視圖離線測試套件。
 
 涵蓋：
 1. KLineChart v10.1.1（Apache-2.0）離線 bundle 與工作檯／分享版／獨立圖表頁內嵌驗證；

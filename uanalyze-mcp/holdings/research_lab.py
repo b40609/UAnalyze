@@ -1,6 +1,6 @@
-"""UAnalyze 5.0 Stage 3：反討好紅藍軍思辨室 × 雙股二選一 PK × 蘇格拉底反詰 × 免綁持股研究論點時光機（Thesis Ledger）。
+"""OpenCIO 5.0 Stage 3：反討好紅藍軍思辨室 × 雙股二選一 PK × 蘇格拉底反詰 × 免綁持股研究論點時光機（Thesis Ledger）。
 
-三大認知鐵律（對齊 UAnalyze 5.0 設計稿與反討好協議）：
+三大認知鐵律（對齊 OpenCIO 5.0 設計稿與反討好協議）：
 1. 先反詰再總結（Anti-Sycophancy）：面對使用者強烈多頭或空頭預設，強制先站對立面調出本機硬數據反證。
 2. 證據三級標註：每條論點明確標示 [硬數據 Fact]（附期別來源）、[跨鏈推論 Inference] 或 [待驗證假設 Assumption]。
 3. 提煉唯一關鍵勝負手（The Crux）與事前驗屍（Pre-Mortem），並產出可量化的證偽線（Kill Switches）寫入論點時光機。
@@ -1882,7 +1882,7 @@ def format_living_rules_markdown(audit_res: dict[str, Any]) -> str:
     sc = audit_res.get("state_counts") or {}
     ec = audit_res.get("evidence_counts") or {}
     L = [
-        f"# UAnalyze 活知識證據鏈與衰退狀態帳本（稽核日 {audit_res.get('audited_at', '')}）",
+        f"# OpenCIO 活知識證據鏈與衰退狀態帳本（稽核日 {audit_res.get('audited_at', '')}）",
         "",
         f"- 總規則數：**{audit_res.get('total', 0)}** ｜ active **{sc.get('active', 0)}** ｜ monitoring **{sc.get('monitoring', 0)}** ｜ decayed **{sc.get('decayed', 0)}** ｜ disabled **{sc.get('disabled', 0)}**",
         f"- 證據分層：EXTRACTED（實證硬數據）**{ec.get('EXTRACTED', 0)}** ｜ INFERRED（經驗推論）**{ec.get('INFERRED', 0)}** ｜ 到期人工覆審：**{audit_res.get('due_for_review_count', 0)}** 條（低頻門檻 < {audit_res.get('min_decay_samples', MIN_DECAY_SAMPLES)} 筆不自動停用）",
@@ -2188,7 +2188,7 @@ def format_scorecard_markdown(sc: dict[str, Any]) -> str:
     na = lambda x, suf="": "—" if x is None else f"{x}{suf}"
     lc = sc.get("ledger_scorecard") or {}
     L = [
-        f"# UAnalyze 因子與研究論點 Spearman IC 計分卡（{sc.get('generated_at', '')}）",
+        f"# OpenCIO 因子與研究論點 Spearman IC 計分卡（{sc.get('generated_at', '')}）",
         "",
         f"> **檢驗口徑**：{sc.get('horizon', '')}",
         f"> **論點時光機計分**：總筆數 {lc.get('total_entries', 0)} ｜ 有效對帳 {lc.get('scored_entries', 0)} ｜ {lc.get('status', '')}",
@@ -2215,7 +2215,7 @@ def format_debate_markdown(res: dict[str, Any]) -> str:
     s = res["snapshot"]
     fs = f"{s['f_score']}/{s['f_score_max']}" if s.get("f_score") is not None else "—"
     L = [
-        f"# UAnalyze 5.0 買方紅藍軍思辨報告｜{res['code']} {res['name']}（{res['industry']}）",
+        f"# OpenCIO 5.0 買方紅藍軍思辨報告｜{res['code']} {res['name']}（{res['industry']}）",
         "",
         f"> **商業模式**：{res['business_model']} ｜ 現價 {na(s['price'], ' 元')} ｜ PE {na(s['pe'])} ｜ 反推 5 年隱含成長 {na(s['implied_g_5y_pct'], '%')} ｜ 累計營收年增 {na(s['cum_yoy'], '%')} ｜ 毛利 {na(s['gross_margin_q'], '%')} ｜ ROE {na(s['roe_ttm_pct'], '%')} ｜ 本業純度 {na(s['core_purity_pct'], '%')} ｜ F-Score {fs}",
         "",
@@ -2247,7 +2247,7 @@ def format_h2h_markdown(res: dict[str, Any]) -> str:
     na = lambda x, suf="": "—" if x is None else f"{x}{suf}"
     a, b = res["stock_a"], res["stock_b"]
     L = [
-        f"# UAnalyze 5.0 雙股二選一 PK 辯論｜{a['code']} {a['name']} vs {b['code']} {b['name']}",
+        f"# OpenCIO 5.0 雙股二選一 PK 辯論｜{a['code']} {a['name']} vs {b['code']} {b['name']}",
         "",
         f"> **核心取捨總結**：{res['tradeoff_summary']}",
         "",
@@ -2272,7 +2272,7 @@ def format_devils_advocate_markdown(res: dict[str, Any]) -> str:
     if not res.get("ok"):
         return f"無法執行反詰：{res.get('error', '未知錯誤')}"
     L = [
-        f"# UAnalyze 5.0 蘇格拉底反詰（Devil's Advocate）｜{res['code']} {res['name']}",
+        f"# OpenCIO 5.0 蘇格拉底反詰（Devil's Advocate）｜{res['code']} {res['name']}",
         "",
         f"> **你的初始立場（{res['user_stance']}）**：{res['user_thesis']}",
         f"> {res['protocol_note']}",
@@ -2294,7 +2294,7 @@ def format_devils_advocate_markdown(res: dict[str, Any]) -> str:
 def format_ledger_markdown(audit_res: dict[str, Any]) -> str:
     na = lambda x, suf="": "—" if x is None else f"{x}{suf}"
     L = [
-        f"# UAnalyze 5.0 研究論點時光機（Thesis Ledger｜更新於 {audit_res['audited_at']}）",
+        f"# OpenCIO 5.0 研究論點時光機（Thesis Ledger｜更新於 {audit_res['audited_at']}）",
         "",
         f"- 總論點數：**{audit_res['total']}** ｜ 證據不足：**{audit_res.get('insufficient_count', 0)}** ｜ 要重看：**{audit_res['falsified_count']}**",
         "",
@@ -2349,7 +2349,7 @@ def format_ledger_markdown(audit_res: dict[str, Any]) -> str:
 # ── 六、CLI 入口 ─────────────────────────────────────────────────────────────
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="UAnalyze 5.0 反討好紅藍軍思辨室與研究論點時光機")
+    ap = argparse.ArgumentParser(description="OpenCIO 5.0 反討好紅藍軍思辨室與研究論點時光機")
     sub = ap.add_subparsers(dest="cmd")
 
     p_deb = sub.add_parser("debate", help="單股買方紅藍軍對決")

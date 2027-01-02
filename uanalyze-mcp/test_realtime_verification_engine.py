@@ -1,6 +1,6 @@
 """
 =============================================================================
-UAnalyze 即時行情源與全台股 API 雙源容災引擎 - 終極實盤驗收測試腳本
+OpenCIO 即時行情源與全台股 API 雙源容災引擎 - 終極實盤驗收測試腳本
 =============================================================================
 驗收標的：
 1. 萬潤 (6187) - TPEX 上櫃股票、CoWoS 設備龍頭 (驗證 694.0 元最新現價與跌停判定)
@@ -31,7 +31,7 @@ from uanalyze_reporter import UAnalyzeReporter
 
 def run_acceptance_tests():
     print("=" * 85)
-    print("【UAnalyze 全台股即時現貨雙源容災引擎 & Real-Time Price Guard 實盤驗收】")
+    print("【OpenCIO 全台股即時現貨雙源容災引擎 & Real-Time Price Guard 實盤驗收】")
     print(f"測試執行時間: {time.strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 85)
 

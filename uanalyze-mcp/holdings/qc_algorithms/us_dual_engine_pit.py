@@ -1,6 +1,6 @@
 """QuantConnect 免費網頁版 Cloud IDE 零倖存者偏差（PIT）交叉驗證腳本。
 
-對齊 UAnalyze 美股實證報告（2026-12-07）：
+對齊 OpenCIO 美股實證報告（2026-12-07）：
 - 2A-1 宏觀防守腿（MODE="macro_spy_vol18"）：SPY SMA200 × 18% 波動目標（1.0x，現金泊 SHY）
 - 2A-2 宏觀雙動能（MODE="macro_dual_vol25"）：SPY/QQQ 雙動能（110D/220D）× 25% 波動目標（上限 1.5x）
 - 2B-2 個股進攻腿（MODE="rot_stage2_top10"，預設）：全美股 PIT 宇宙（100% 含歷史已下市與併購股）
@@ -418,5 +418,5 @@ class UAnalyzeDualEnginePITAlgorithm(QCAlgorithm):  # type: ignore[misc]
 
     def on_end_of_algorithm(self) -> None:
         self.debug(
-            f"UAnalyze PIT 交叉驗證完成 | MODE={MODE} | UNIVERSE={UNIVERSE_FILTER} | 總委託筆數={self._order_count}"
+            f"OpenCIO PIT 交叉驗證完成 | MODE={MODE} | UNIVERSE={UNIVERSE_FILTER} | 總委託筆數={self._order_count}"
         )

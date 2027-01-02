@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 v12 零金鑰全球高頻市場訊號引擎（衍生品尾端風險 × 籌碼 × 預測市場 × 65語系地緣圖譜）。
+"""OpenCIO 6.0 v12 零金鑰全球高頻市場訊號引擎（衍生品尾端風險 × 籌碼 × 預測市場 × 65語系地緣圖譜）。
 
 所有來源均為免費免金鑰官方／公開介面，採純 Python 標準庫實作、逐一容錯隔離，抓不到時沿用上次實測值並標 cached，從未抓到則不計分：
 1. CBOE SKEW Index (`SKEW_History.csv`)：機構尾端崩盤避險定價
@@ -33,7 +33,7 @@ from . import snapshot_provenance as prov
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 GLOBAL_SIGNALS_FILE = PRIVATE_DATA_DIR / "global_signals_snapshot.json"
 
-USER_AGENT = "UAnalyze/6.0 (+local-research)"
+USER_AGENT = "OpenCIO/6.0 (+local-research)"
 
 # 免費免金鑰官方端點常數
 CBOE_SKEW_CSV_URL = "https://cdn.cboe.com/api/global/us_indices/daily_prices/SKEW_History.csv"

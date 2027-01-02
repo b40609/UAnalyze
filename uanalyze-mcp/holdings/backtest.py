@@ -1,4 +1,4 @@
-"""UAnalyze 4.0 本機參數歷史回測驗證器（Phase D 核心：Walk-Forward Regime Backtester）。
+"""OpenCIO 4.0 本機參數歷史回測驗證器（Phase D 核心：Walk-Forward Regime Backtester）。
 
 借鏡 Boris Cherny「Verification Loops」原則：
 模型不應只背講義口訣（「崩盤買科技上游」、「買過去 4 次大漲 3 次的股票」），
@@ -387,7 +387,7 @@ def format_backtest_markdown(rep: dict[str, Any]) -> str:
     na = lambda x, suf="": "—" if x is None else f"{x}{suf}"
     sa = rep.get("survivorship_audit") or {}
     L = [
-        "# UAnalyze 4.0 台股崩盤選股 Walk-Forward 參數消融回測報告",
+        "# OpenCIO 4.0 台股崩盤選股 Walk-Forward 參數消融回測報告",
         "",
         f"- **測試事件視窗（嚴格無前視偏差）**：{'、'.join(rep['walk_forward_events'])}",
         f"- **存活者與偏誤防呆稽核**：谷底有掛牌而 1 年後失聯／下市樣本共 `{sa.get('total_imputed_delisted_samples', 0)}` 筆（{sa.get('missing_1y_policy', '')}；零引用 2026 人工覆寫名單）。",
@@ -426,7 +426,7 @@ def format_backtest_markdown(rep: dict[str, Any]) -> str:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="UAnalyze 4.0 台股崩盤參數 Walk-Forward 實證回測")
+    ap = argparse.ArgumentParser(description="OpenCIO 4.0 台股崩盤參數 Walk-Forward 實證回測")
     ap.add_argument("--format", choices=["markdown", "json"], default="markdown")
     a = ap.parse_args(argv)
     rep = run_crash_parameter_backtest()

@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 前瞻情報、全球驅動傳導與買方備忘錄引擎（Soul Layer）。
+"""OpenCIO 6.0 前瞻情報、全球驅動傳導與買方備忘錄引擎（Soul Layer）。
 
 解決舊版「後照鏡股價計算器、所有產業套同一張比率表、與全球總經/美股供應鏈脫節」三大痛點：
 1. 產業專屬第一性 KPI 自動萃取（讓 ontology.py 真正接管數據呈現，而非僅文字提醒）
@@ -1620,7 +1620,7 @@ def build_buy_side_memo(
     catalyst_path: Path = CATALYST_FILE,
     drivers_path: Path = GLOBAL_DRIVERS_FILE,
 ) -> dict[str, Any]:
-    """為單一個股體檢卡注入 UAnalyze 6.0 買方情報靈魂層（含證據分級與強制護欄）。"""
+    """為單一個股體檢卡注入 OpenCIO 6.0 買方情報靈魂層（含證據分級與強制護欄）。"""
     code = str(card.get("code") or "")
     bm = card.get("business_model") or {}
     bm_id = bm.get("id") or "general_operating"

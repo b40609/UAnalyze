@@ -1,4 +1,4 @@
-# UAnalyze 5.5 專案路由憲法與確定性防呆規範（AGENTS.md）
+# OpenCIO 5.5 專案路由憲法與確定性防呆規範（AGENTS.md）
 
 任何進入本專案的 AI Agent（Claude Code、Codex、Antigravity、T3 Code）在回答任何台股選股、個股體檢、同業比較、估值推演、大盤體制或修改程式碼之前，**必須無條件遵守本檔所有規則**。
 
@@ -35,7 +35,7 @@
 
 ## 三、自然語言 Prompt → 確定性標準引擎 → 離線互動網頁 全景路由表
 
-若當前對話環境已掛載 `.mcp.json` 之 `uanalyze` MCP 伺服器，直接呼叫對應 MCP 工具；若未掛載 MCP（如純終端或未啟用專案 MCP），**一律於 `uanalyze-mcp/` 目錄執行對應確定性 Python CLI 指令**：
+若當前對話環境已掛載 `.mcp.json` 之 `opencio` MCP 伺服器，直接呼叫對應 MCP 工具；若未掛載 MCP（如純終端或未啟用專案 MCP），**一律於 `uanalyze-mcp/` 目錄執行對應確定性 Python CLI 指令**：
 
 | 使用者提問情境（Prompt 範例） | 標準確定性 CLI 指令（於 `uanalyze-mcp/` 執行） | 對應 5.0/5.5 主力 MCP 工具 | 對應靜態檔與離線互動 HTML 儀表板 |
 | :--- | :--- | :--- | :--- |

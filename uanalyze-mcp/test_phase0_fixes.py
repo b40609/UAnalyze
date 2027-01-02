@@ -1,4 +1,4 @@
-"""UAnalyze Phase 0 地基止血與信任修復離線回歸測試套件（100% 離線 :memory: / mock）。
+"""OpenCIO Phase 0 地基止血與信任修復離線回歸測試套件（100% 離線 :memory: / mock）。
 
 涵蓋驗證：
 1. PublicHttp / MarketSource 空回應不毒化快取，隔日自動重抓歷史當日空快取，當日空回應自動清除。

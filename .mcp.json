@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "uanalyze": {
+    "opencio": {
       "command": "node",
       "args": ["uanalyze-mcp/server.js"],
       "env": {

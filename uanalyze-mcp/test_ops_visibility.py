@@ -128,6 +128,37 @@ class TestEmptyCacheGuards(unittest.TestCase):
 
 
 class TestSingleConfigLoader(unittest.TestCase):
+    def test_legacy_config_and_database_are_read_without_migration(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "legacy.env"
+            db = Path(td) / "legacy.db"
+            cfg.write_text(f"UANALYZE_DB_PATH={db}\nUANALYZE_PUBLIC_MIN_INTERVAL=7\n",
+                           encoding="utf-8")
+            # Fresh interpreter so the module-level path is resolved after loading the fixture.
+            script = """
+import os, sqlite3, sys, unittest
+from pathlib import Path
+import app_config
+app_config.load_env(Path(sys.argv[1]), force=True)
+os.environ["UANALYZE_DOTENV"] = "0"
+from holdings.store import DEFAULT_DB
+assert DEFAULT_DB == Path(sys.argv[2])
+with sqlite3.connect(DEFAULT_DB.as_uri() + "?mode=ro", uri=True) as conn:
+    assert conn.execute("PRAGMA user_version").fetchone() == (37,)
+assert app_config.public_setting("PUBLIC_MIN_INTERVAL") == "7"
+os.environ["OPENCIO_PUBLIC_MIN_INTERVAL"] = "9"
+assert app_config.public_setting("PUBLIC_MIN_INTERVAL") == "9"
+"""
+            import sqlite3
+            conn = sqlite3.connect(db)
+            conn.execute("PRAGMA user_version=37")
+            conn.close()
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("OPENCIO_", "UANALYZE_"))}
+            env.update(UANALYZE_DOTENV="1", UANALYZE_WINCRED="0")
+            subprocess.run([sys.executable, "-X", "utf8", "-c", script, str(cfg), str(db)],
+                           cwd=HERE, env=env, check=True)
+
     def test_parse_and_no_override_and_names_only(self):
         with tempfile.TemporaryDirectory() as td:
             env_p = Path(td) / "dotenv"
@@ -165,7 +196,7 @@ class TestSingleConfigLoader(unittest.TestCase):
         init_src = (HERE / "holdings" / "__init__.py").read_text(encoding="utf-8")
         self.assertIn("app_config.load_env()", init_src)
         pd_src = (HERE / "public_data.py").read_text(encoding="utf-8")
-        self.assertLess(pd_src.index("app_config.load_env()"), pd_src.index('os.getenv("UANALYZE_SEC_CONTACT"'),
+        self.assertLess(pd_src.index("app_config.load_env()"), pd_src.index('app_config.public_setting("SEC_CONTACT"'),
                         "SEC 聯絡資訊必須在載入 .env 之後才讀")
         uc_src = (HERE / "uanalyze_client.py").read_text(encoding="utf-8")
         self.assertIn("app_config.load_env()", uc_src)

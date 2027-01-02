@@ -207,7 +207,7 @@ def sync_research_base(
     state_path=RESEARCH_SYNC_STATE,
     t86_errors: tuple[str, ...] = (),
 ) -> dict:
-    """每日盤後增量同步 UAnalyze 4.0/5.0 全市場研究底座（已結束期別永久快取、平日零重抓、單源異常容錯）。"""
+    """每日盤後增量同步 OpenCIO 4.0/5.0 全市場研究底座（已結束期別永久快取、平日零重抓、單源異常容錯）。"""
     store = store or Store()
     today = today or dt.date.today()
     src = src or MarketSource(today=today)
@@ -408,7 +408,7 @@ def run(days: int = 20, months: int = 13, today: dt.date | None = None, store: S
     log(f"上市法人修訂：{sum(revisions.values())} 筆"
         + (f"（{len(t86_errors)} 日失敗，已保留舊資料）" if t86_errors else ""))
 
-    # 6. UAnalyze 4.0/5.0 全市場研究底座增量（季報彙總、多月營收、五維體制、新公告日因子）
+    # 6. OpenCIO 4.0/5.0 全市場研究底座增量（季報彙總、多月營收、五維體制、新公告日因子）
     research_sync = None
     if include_research:
         research_sync = sync_research_base(store, today, src=src, log=log,

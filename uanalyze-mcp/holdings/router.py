@@ -1,4 +1,4 @@
-"""UAnalyze 4.0 動態情境策略路由器（Phase B 核心：Regime-to-Playbook Router）。
+"""OpenCIO 4.0 動態情境策略路由器（Phase B 核心：Regime-to-Playbook Router）。
 
 核心職能（對齊設計稿第四節與 Claude 內部工程師 Routing ＋ Seeing like an Agent 方法論）：
 1. 讀取五維全景市場體制快照（regime.py），確定性路由當下最配適的優分析劇本（P1～P6 / P0）
@@ -542,7 +542,7 @@ def format_router_markdown(res: dict[str, Any]) -> str:
     lad = ps["ladder"]
 
     L = [
-        f"# UAnalyze 4.0 動態情境策略路由報告（基準日 {res['asof_date']}）",
+        f"# OpenCIO 4.0 動態情境策略路由報告（基準日 {res['asof_date']}）",
         "",
         f"> **當前主體制**：{res['regime_summary']['headline']}",
         f"> **路由決策**：{rt['rationale']}",
@@ -687,7 +687,7 @@ def format_router_markdown(res: dict[str, Any]) -> str:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="UAnalyze 4.0 動態情境策略路由器")
+    ap = argparse.ArgumentParser(description="OpenCIO 4.0 動態情境策略路由器")
     ap.add_argument("--override", choices=sorted(PLAYBOOKS.keys()), default=None, help="手動覆寫指定劇本（P0～P6）進行對照")
     ap.add_argument("--limit", type=int, default=15, help="主名單顯示上限（預設 15）")
     ap.add_argument("--format", choices=["markdown", "json"], default="markdown")

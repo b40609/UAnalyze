@@ -1,4 +1,4 @@
-# UAnalyze 看盤被動側錄擴充（零額外請求）
+# OpenCIO 看盤被動側錄擴充（零額外請求）
 
 這是一個純本機、無外部連線的 Manifest V3 瀏覽器擴充，讓你在日常使用 Edge／Chrome 瀏覽自己訂閱的優分析頁面時，順手將頁面**本來就已經下載到記憶體裡的白名單資料 JSON** 存檔至本機，再交由 `holdings.ua_ingest` 匯入 `private/ua_data/`。
 

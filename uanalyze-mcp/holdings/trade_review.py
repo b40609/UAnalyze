@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 個人券商真實對帳單 CSV 唯讀覆盤引擎（`trade_review.py`）× 論點時光機紀律對帳。
+"""OpenCIO 6.0 個人券商真實對帳單 CSV 唯讀覆盤引擎（`trade_review.py`）× 論點時光機紀律對帳。
 
 設計鐵律：
 1. 100% 本機唯讀分析，嚴禁任何實盤下單 API 或券商帳密連線（嚴守個人安全紅線）。
@@ -1919,7 +1919,7 @@ SAMPLE_DEMO_CSV = """成交日期,股票代號,股票名稱,買賣別,成交股�
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 6.0 個人券商對帳單 CSV 唯讀覆盤與統計顯著性檢定引擎")
+    ap = argparse.ArgumentParser(description="OpenCIO 6.0 個人券商對帳單 CSV 唯讀覆盤與統計顯著性檢定引擎")
     ap.add_argument("files", nargs="*", help="一或多個券商匯出之歷史成交 CSV 檔案路徑")
     ap.add_argument("--sample-demo", action="store_true", help="以內建範例 CSV 示範覆盤輸出結構")
     ap.add_argument("--verify-claim", action="store_true", help="離線驗算外部勝率／連勝／月報酬宣稱之尾端機率與倖存者偏差")

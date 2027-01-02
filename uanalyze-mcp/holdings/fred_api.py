@@ -19,7 +19,7 @@ from . import snapshot_provenance as prov
 
 API_KEY_ENV = "FRED_API_KEY"
 OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
-USER_AGENT = "UAnalyze/6.0 (+local-research)"
+USER_AGENT = "OpenCIO/6.0 (+local-research)"
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 HISTORY_DAYS = 3 * 366  # 最長的計算窗口是 24 期週資料，三年綽綽有餘
 

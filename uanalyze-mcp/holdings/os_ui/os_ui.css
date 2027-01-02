@@ -1,4 +1,4 @@
-/* ── UAnalyze OS 個人化層：共用版面底線與元件（token 規則由 os_ui/__init__.py 產生，放在本檔之前）── */
+/* ── OpenCIO OS 個人化層：共用版面底線與元件（token 規則由 os_ui/__init__.py 產生，放在本檔之前）── */
 html:root:not([data-ua-os-off]){background:var(--bg)}
 html:root:not([data-ua-os-off]),html:root:not([data-ua-os-off]) body{overflow-x:clip}
 html:root:not([data-ua-os-off]) body{min-height:100dvh;overscroll-behavior-y:contain;background:var(--bg);color:var(--text)}

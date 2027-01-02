@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 v14 跨國央行流動性 × 能源衝擊官方介面面板（BIS v2 / ECB / OECD / 美國財政部 / EIA v2）。
+"""OpenCIO 6.0 v14 跨國央行流動性 × 能源衝擊官方介面面板（BIS v2 / ECB / OECD / 美國財政部 / EIA v2）。
 
 全數採官方 SDMX CSV / REST JSON 介面與純 Python 標準庫實作，逐一容錯隔離，抓不到時沿用上次實測值並標 cached，從未抓到則不計分：
 1. 美國財政部 Fiscal Data API（免金鑰）：TGA 財政部一般帳戶現金餘額變動（美元流動性抽水／注水指標）
@@ -27,7 +27,7 @@ from . import snapshot_provenance as prov
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 GLOBAL_LIQUIDITY_ENERGY_FILE = PRIVATE_DATA_DIR / "global_liquidity_energy_snapshot.json"
 
-USER_AGENT = "UAnalyze/6.0 (+local-research)"
+USER_AGENT = "OpenCIO/6.0 (+local-research)"
 
 # 官方免費端點常數
 US_TREASURY_TGA_URL = (

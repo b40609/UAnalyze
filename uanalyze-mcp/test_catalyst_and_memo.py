@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 前瞻情報引擎、全球驅動傳導與買方備忘錄（mode="memo"）自動化測試。"""
+"""OpenCIO 6.0 前瞻情報引擎、全球驅動傳導與買方備忘錄（mode="memo"）自動化測試。"""
 from __future__ import annotations
 
 import datetime as dt

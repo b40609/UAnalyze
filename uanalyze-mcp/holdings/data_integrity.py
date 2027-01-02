@@ -1,4 +1,4 @@
-"""UAnalyze 5.6 價格序列資料完整性防呆（對應 2026-11-24 紅隊稽核 V1／V8）。
+"""OpenCIO 5.6 價格序列資料完整性防呆（對應 2026-11-24 紅隊稽核 V1／V8）。
 
 紅隊在 `private/research/quant_20261124/RED_TEAM_AUDIT.md` 抓到兩類「壞序列被靜默採用」：
 - V1：外部來源的槓桿 ETF（00631L）在 2014-10～2015-08 是錯的序列，日報酬與 0050 的相關係數只有 -0.06，
@@ -684,7 +684,7 @@ def build_data_health_card(
 def main(argv=None):
     from .store import Store
 
-    ap = argparse.ArgumentParser(description="UAnalyze 價格序列資料完整性與日更表新鮮度防呆掃描（零網路）")
+    ap = argparse.ArgumentParser(description="OpenCIO 價格序列資料完整性與日更表新鮮度防呆掃描（零網路）")
     ap.add_argument("--codes", nargs="*", help="只掃描指定代號（預設 prices 表全部）")
     ap.add_argument("--pair", nargs=2, metavar=("BASE", "LEV"), help="槓桿 ETF 對原型 ETF 殘差檢查，例如 0050 00631L")
     ap.add_argument("--leverage", type=float, default=2.0)

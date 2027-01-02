@@ -1,4 +1,4 @@
-"""UAnalyze 6.0 v15 美元分層清算與全球流動性脈衝遙測引擎（`holdings/usd_plumbing_telemetry.py`）。
+"""OpenCIO 6.0 v15 美元分層清算與全球流動性脈衝遙測引擎（`holdings/usd_plumbing_telemetry.py`）。
 
 超越靜態月度敘事的機構級即時管道監測（100% 免金鑰官方公開資料，純 Python 標準庫，逐一故障隔離）：
 1. NY Fed Markets Data API（免金鑰 JSON）：
@@ -28,7 +28,7 @@ from . import snapshot_provenance as prov
 PRIVATE_DATA_DIR = Path(__file__).resolve().parents[2] / "private" / "data"
 USD_PLUMBING_FILE = PRIVATE_DATA_DIR / "usd_plumbing_v15_snapshot.json"
 
-USER_AGENT = "UAnalyze/6.0 (+local-research)"
+USER_AGENT = "OpenCIO/6.0 (+local-research)"
 
 # 官方免費免金鑰端點
 NYFED_SOFR_URL = "https://markets.newyorkfed.org/api/rates/secured/sofr/last/30.json"

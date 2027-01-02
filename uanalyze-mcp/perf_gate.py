@@ -135,7 +135,7 @@ def measure(db: Path) -> dict[str, float]:
     once("on")  # 暖機：存下快取
     warm_runs = [once("on") for _ in range(3)]
     warm = statistics.median(t for t, _ in warm_runs)
-    env = dict(os.environ, UANALYZE_DB_PATH=str(db), UANALYZE_DISABLE_DISK_CACHE="0",
+    env = dict(os.environ, OPENCIO_DB_PATH=str(db), UANALYZE_DISABLE_DISK_CACHE="0",
                UANALYZE_SQLITE_NO_CKPT_ON_CLOSE="1", UANALYZE_DOTENV="0", UANALYZE_WINCRED="0", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     payload = json.dumps({"tool": "uanalyze_market_screen", "args": {"strategy": "roic_moat", "limit": 20, "format": "json"}})
     bridge_runs = []
@@ -165,7 +165,7 @@ def evaluate(m: dict[str, float]) -> list[str]:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="UAnalyze 效能閘門（全市場基本面寬表）")
+    ap = argparse.ArgumentParser(description="OpenCIO 效能閘門（全市場基本面寬表）")
     ap.add_argument("--db", help="要量的資料庫檔；不給就造一份合成資料庫")
     a = ap.parse_args(argv)
     with tempfile.TemporaryDirectory() as td:

@@ -21,23 +21,19 @@ import csv
 import datetime as dt
 import io
 import json
-import os
 import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import app_config
 from public_data import PublicDataError, PublicHttp
 
 from .sources import num
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_DB = (
-    Path(os.environ["UANALYZE_TAIFEX_DB_PATH"])
-    if os.environ.get("UANALYZE_TAIFEX_DB_PATH")
-    else REPO / "private" / "data" / "taifex_hist.db"
-)
+DEFAULT_DB = Path(app_config.public_setting("TAIFEX_DB_PATH") or REPO / "private" / "data" / "taifex_hist.db")
 
 TAIFEX_FUT_DOWN_URL = "https://www.taifex.com.tw/cht/3/futDataDown"
 TAIFEX_OPT_DOWN_URL = "https://www.taifex.com.tw/cht/3/dlOptDataDown"

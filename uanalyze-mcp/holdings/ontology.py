@@ -1,4 +1,4 @@
-"""UAnalyze 4.0 因果認知與產業本體論引擎（Phase C 核心）。
+"""OpenCIO 4.0 因果認知與產業本體論引擎（Phase C 核心）。
 
 解決舊版「把參數當死常數、只吐 Pass/Fail、指標與產業錯配」三大病灶：
 1. 產業商業模式 × 指標有效性本體論（Metric-Industry Validity Matrix）
